@@ -1,42 +1,73 @@
-// The server's routes. `/?token=…` (the printed link) and `/pair?code=…` (a one-time pairing code,
-// the QR a phone scans) trade for the session cookie; every other request needs that cookie.
-// `/api/events` streams the state (SSE), `/api/actions` starts a verb, `/api/sessions/end` ends a
-// terminal's helper session, `/api/pairings` mints a pairing link; writes also need the page's own
-// `Origin`.
+// The server's routes. The page and its assets need no cookie; under `/api/`, only the door does:
+// `/api/me` (is this browser a paired device), `/api/pair` (open a pairing request: its code in
+// the body, its id and secret in a cookie scoped to `/api/pair`) and `/api/pair/wait` (the device
+// cookie once approved; never the token in a body). Every other route needs a device cookie the
+// daemon verifies: `/api/events` streams the state (SSE), `/api/actions` starts a verb,
+// `/api/sessions/end` ends a terminal's helper session, `/api/address` is the plain address a
+// phone opens. Writes also need the page's own `Origin`. An unreachable daemon answers 503, never
+// 401: a browser isn't unpaired because the daemon is away.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Api } from 'devsandboxes';
 import { actions, status } from '../shared/status.ts';
 import { SESSION_ID } from '../shared/session.ts';
-import { VERBS, type ActionRequest, type EndSessionRequest, type State, type Verb } from '../shared/wire.ts';
-import type { Watcher } from './daemon.ts';
+import {
+  VERBS,
+  type ActionRequest,
+  type Address,
+  type EndSessionRequest,
+  type Me,
+  type PairBusy,
+  type PairOpened,
+  type PairWaited,
+  type State,
+  type Unpaired,
+  type Verb,
+} from '../shared/wire.ts';
+import { message, using, type Connect, type Watcher } from './daemon.ts';
+import { deviceName, TooManyVerifies, type Devices } from './devices.ts';
 import { Busy, type Jobs } from './jobs.ts';
-import type { Pairings } from './pairing.ts';
 import type { Sessions } from './sessions.ts';
-import { COOKIE, cookie, hostAllowed, sameOrigin, sessionCookie, tokenMatches } from './security.ts';
+import {
+  clearPairCookie,
+  clientAddress,
+  COOKIE,
+  cookie,
+  deviceCookie,
+  hostAllowed,
+  PAIR_COOKIE,
+  pairCookie,
+  parsePairCookie,
+  sameOrigin,
+} from './security.ts';
 
 export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
 export interface AppOptions {
-  token: string;
   watcher: Watcher;
   jobs: Jobs;
   sessions: Sessions;
   endSession: (root: string, instance: string, session: string) => Promise<void>;
   hosts: () => ReadonlySet<string>;
-  pairings: Pairings;
-  pairUrl: (code: string) => string | null;
+  devices: Devices;
+  daemon: Connect;
+  address: () => string | null;
   assets: Handler;
 }
 
 const BODY_LIMIT = 4096;
-const WRITES: Record<string, 'action' | 'end' | 'pair'> = {
+const WRITES: Record<string, 'action' | 'end' | 'pair' | 'wait'> = {
   '/api/actions': 'action',
   '/api/sessions/end': 'end',
-  '/api/pairings': 'pair',
+  '/api/pair': 'pair',
+  '/api/pair/wait': 'wait',
 };
 const HEARTBEAT_MS = 25_000;
+export const MAX_WAITS_PER_ADDRESS = 2;
 
-export function app({ token, watcher, jobs, sessions, endSession, hosts, pairings, pairUrl, assets }: AppOptions): Handler {
+export function app(o: AppOptions): Handler {
+  const { watcher, jobs, sessions, endSession, hosts, devices, assets } = o;
+  const waits = new Map<string, number>();
   const state = (): State => ({
     daemon: { connected: watcher.connected, error: watcher.error },
     ...watcher.view(),
@@ -48,48 +79,108 @@ export function app({ token, watcher, jobs, sessions, endSession, hosts, pairing
     void sessions.refresh();
   };
 
-  return (req, res) => {
-    const host = req.headers.host;
-    if (!hostAllowed(host, hosts())) return text(res, 421, "devsandbox web answers on this machine's own addresses only");
-    const url = new URL(req.url ?? '/', 'http://localhost');
-
-    if (url.pathname === '/pair') {
-      if (!pairings.redeem(url.searchParams.get('code'))) {
-        return text(res, 403, 'This pairing code was used or has expired: show a new one with "Pair a phone" on the dashboard, or press Enter where `pnpm start` runs.');
-      }
-      res.writeHead(303, { 'set-cookie': sessionCookie(token), location: '/' });
-      return void res.end();
-    }
-    if (url.searchParams.has('token')) {
-      if (!tokenMatches(url.searchParams.get('token') ?? undefined, token)) return text(res, 403, 'wrong token');
-      res.writeHead(303, { 'set-cookie': sessionCookie(token), location: '/' });
-      return void res.end();
-    }
-    if (!tokenMatches(cookie(req.headers.cookie, COOKIE), token)) {
-      return text(res, 401, 'Open the link `pnpm start` printed in its terminal, or scan its QR code.');
-    }
-
-    if (url.pathname === '/api/events' && req.method === 'GET') return events(req, res, state, jobs, [watcher, jobs, sessions]);
+  async function api(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const write = WRITES[url.pathname];
     if (write) {
       if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
-      if (!sameOrigin(req.headers.origin, host)) return json(res, 403, { error: 'cross-origin request refused' });
-      if (write === 'pair') return pair(res, pairings, pairUrl);
-      const handle = write === 'action' ? action(req, res, state, jobs) : end(req, res, state, endAndRefresh);
-      return void handle.catch((e) => {
-        if (!res.headersSent) json(res, 500, { error: e instanceof Error ? e.message : String(e) });
-      });
+      if (!sameOrigin(req.headers.origin, req.headers.host)) return json(res, 403, { error: 'cross-origin request refused' });
     }
-    if (url.pathname.startsWith('/api/')) return json(res, 404, { error: 'no such route' });
-    assets(req, res);
+    if (write === 'pair') return pair(req, res, o.daemon);
+    if (write === 'wait') return wait(req, res, o.daemon, waits);
+
+    const token = cookie(req.headers.cookie, COOKIE);
+    let device: string | null;
+    let generation: number;
+    try {
+      ({ device, generation } = await devices.device(token, clientAddress(req)));
+    } catch (e) {
+      if (e instanceof TooManyVerifies) return json(res, 429, { error: e.message, retryAfter: 1 } satisfies PairBusy);
+      return unreachable(res, e);
+    }
+    if (url.pathname === '/api/me' && req.method === 'GET') {
+      if (device !== null) return json(res, 200, { device } satisfies Me);
+      return json(res, 401, { paired: false, stale: token !== undefined } satisfies Unpaired);
+    }
+    if (device === null || token === undefined) return json(res, 401, { error: 'this browser is not paired' });
+
+    if (url.pathname === '/api/events' && req.method === 'GET') {
+      return events(req, res, state, jobs, [watcher, jobs, sessions], () => devices.track(token, generation, () => res.end()));
+    }
+    if (url.pathname === '/api/address' && req.method === 'GET') return json(res, 200, { url: o.address() } satisfies Address);
+    if (write === 'action') return action(req, res, state, jobs);
+    if (write === 'end') return end(req, res, state, endAndRefresh);
+    json(res, 404, { error: 'no such route' });
+  }
+
+  return (req, res) => {
+    if (!hostAllowed(req.headers.host, hosts())) return text(res, 421, "devsandbox web answers on this machine's own addresses only");
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (!url.pathname.startsWith('/api/')) return assets(req, res);
+    void api(req, res, url).catch((e) => {
+      if (!res.headersSent) json(res, 500, { error: message(e) });
+    });
   };
 }
 
-function pair(res: ServerResponse, pairings: Pairings, pairUrl: AppOptions['pairUrl']): void {
-  const { code, expires } = pairings.mint();
-  const url = pairUrl(code);
-  if (url === null) return json(res, 409, { error: 'this machine has no network address a phone could reach' });
-  json(res, 200, { url, expires });
+async function pair(req: IncomingMessage, res: ServerResponse, daemon: Connect): Promise<void> {
+  const name = deviceName(req.headers['user-agent']);
+  let opened;
+  try {
+    opened = await using(daemon, (api) => api.call('webPairing.open', { name, address: clientAddress(req) }));
+  } catch (e) {
+    return daemonError(res, e);
+  }
+  json(res, 200, { code: opened.code, name } satisfies PairOpened, { 'set-cookie': pairCookie(opened.id, opened.secret) });
+}
+
+async function wait(req: IncomingMessage, res: ServerResponse, daemon: Connect, waits: Map<string, number>): Promise<void> {
+  const request = parsePairCookie(cookie(req.headers.cookie, PAIR_COOKIE));
+  if (!request) return json(res, 200, { state: 'unknown' } satisfies PairWaited, { 'set-cookie': clearPairCookie() });
+  const address = clientAddress(req);
+  const waiting = waits.get(address) ?? 0;
+  if (waiting >= MAX_WAITS_PER_ADDRESS) {
+    return json(res, 429, { error: 'too many pairing waits from this address', retryAfter: 1 } satisfies PairBusy);
+  }
+  waits.set(address, waiting + 1);
+  let api: Api | null = null;
+  const hangUp = () => void api?.close().catch(() => {});
+  res.on('close', hangUp);
+  try {
+    api = await daemon();
+    const waited = await api.call('webPairing.wait', request);
+    if (waited.state === 'approved' && waited.token) {
+      return json(res, 200, { state: 'approved' } satisfies PairWaited, {
+        'set-cookie': [deviceCookie(waited.token), clearPairCookie()],
+      });
+    }
+    const state = waited.state === 'approved' ? 'unknown' : waited.state;
+    json(res, 200, { state } satisfies PairWaited, state === 'pending' ? {} : { 'set-cookie': clearPairCookie() });
+  } catch (e) {
+    if (!res.destroyed) daemonError(res, e);
+  } finally {
+    res.off('close', hangUp);
+    hangUp();
+    const left = (waits.get(address) ?? 1) - 1;
+    if (left > 0) waits.set(address, left);
+    else waits.delete(address);
+  }
+}
+
+function daemonError(res: ServerResponse, e: unknown): void {
+  const code = (e as { code?: unknown }).code;
+  const why = message(e).replace(/^devsandbox [\w.]+: /, '');
+  if (code === 'busy') return json(res, 429, { error: why, retryAfter: retryAfter(why) } satisfies PairBusy);
+  if (code === 'invalid') return json(res, 400, { error: why });
+  unreachable(res, e);
+}
+
+function unreachable(res: ServerResponse, e: unknown): void {
+  json(res, 503, { error: `the devsandbox daemon: ${message(e).replace(/^devsandbox [\w.]+: /, '')}` });
+}
+
+export function retryAfter(why: string): number | null {
+  const seconds = /retry in (\d+)\s*s\b/.exec(why)?.[1];
+  return seconds === undefined ? null : Number(seconds);
 }
 
 interface Changes {
@@ -97,7 +188,14 @@ interface Changes {
   off(event: 'change', listener: () => void): unknown;
 }
 
-function events(req: IncomingMessage, res: ServerResponse, state: () => State, jobs: Jobs, sources: Changes[]): void {
+function events(
+  req: IncomingMessage,
+  res: ServerResponse,
+  state: () => State,
+  jobs: Jobs,
+  sources: Changes[],
+  track: () => () => void,
+): void {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
   const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   send('state', state());
@@ -116,7 +214,9 @@ function events(req: IncomingMessage, res: ServerResponse, state: () => State, j
   const heartbeat = setInterval(() => res.write(': ping\n\n'), HEARTBEAT_MS);
   for (const source of sources) source.on('change', changed);
   jobs.on('output', output);
+  const untrack = track();
   req.on('close', () => {
+    untrack();
     clearInterval(heartbeat);
     for (const source of sources) source.off('change', changed);
     jobs.off('output', output);
@@ -197,8 +297,8 @@ function read(req: IncomingMessage): Promise<string> {
   });
 }
 
-function json(res: ServerResponse, code: number, value: unknown): void {
-  res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+function json(res: ServerResponse, code: number, value: unknown, headers: Record<string, string | string[]> = {}): void {
+  res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers });
   res.end(JSON.stringify(value));
 }
 

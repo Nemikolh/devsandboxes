@@ -1,9 +1,8 @@
-// `pnpm start [--port N]` / `pnpm dev`: serve the dashboard on every interface, print the link
-// carrying this run's token for this machine, and a QR code with a one-time pairing link for a
-// phone on the local network (Enter prints a new one). Plain HTTP: anyone who can watch the
-// network can take the session.
+// `pnpm start [--port N]` / `pnpm dev`: serve the dashboard on every interface and print its plain
+// addresses, with a QR code of the network one for a phone (Enter prints it again). No secret is
+// printed: a new browser shows a code, approved on this machine. Plain HTTP: anyone who can watch
+// the network can take a device's cookie.
 
-import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -13,11 +12,11 @@ import { connect, type SessionsList } from 'devsandboxes';
 import { spawn as spawnPty } from 'node-pty';
 import { assets } from './assets.ts';
 import { findBinary } from './binary.ts';
-import { requireDaemon, Watcher } from './daemon.ts';
+import { requireDaemon, using, Watcher } from './daemon.ts';
+import { Devices } from './devices.ts';
 import { app, type Handler } from './http.ts';
 import { Jobs } from './jobs.ts';
 import { lanAddress, ownAddresses } from './network.ts';
-import { PAIRING_TTL_MS, Pairings } from './pairing.ts';
 import { terminalQr } from './qr.ts';
 import { Sessions, type SessionTarget } from './sessions.ts';
 import { terminals } from './terminal.ts';
@@ -46,12 +45,12 @@ process.env.DEVSANDBOX_BINARY = binary;
 const env = Object.fromEntries(
   Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined),
 );
-const token = randomBytes(24).toString('base64url');
 const daemon = requireDaemon(() => connect({ name: 'web' }));
 const watcher = new Watcher(daemon);
 const jobs = new Jobs(daemon, env);
+const devices = new Devices(async (token) => (await using(daemon, (api) => api.call('webDevices.verify', { token }))).device);
+watcher.on('devices', () => void devices.changed());
 const server = createServer();
-const pairings = new Pairings();
 let bound = port;
 
 const HOSTS_TTL_MS = 5000;
@@ -61,18 +60,22 @@ function hosts(): ReadonlySet<string> {
   return hostsSeen.set;
 }
 
-function pairUrl(code: string): string | null {
+function address(): string | null {
   const lan = lanAddress(networkInterfaces());
-  return lan && `http://${lan}:${bound}/pair?code=${code}`;
+  return lan && `http://${lan}:${bound}/`;
 }
 
-function printPairing(): void {
-  const url = pairUrl(pairings.mint().code);
-  if (url === null) return console.log('devsandbox web: no network address a phone could reach');
-  const minutes = PAIRING_TTL_MS / 60_000;
-  console.log(`\n${terminalQr(url)}\n`);
-  console.log(`phone on this network: ${url}`);
-  console.log(`(one use, expires in ${minutes} minutes; press Enter for a new code)`);
+function printAddress(): void {
+  const local = `http://127.0.0.1:${bound}/`;
+  const lan = address();
+  if (lan === null) {
+    console.log(`devsandbox web: ${local} on this machine (no network address a phone could reach)`);
+  } else {
+    console.log(`devsandbox web: ${local} on this machine, ${lan} on your network`);
+    console.log(`\n${terminalQr(lan)}\n`);
+  }
+  console.log('A new browser shows a code: approve it with `devsandbox web approve <code>`.');
+  if (process.stdin.isTTY && lan !== null) console.log('(press Enter to print the QR code again)');
 }
 
 let pageAssets: Handler = assets(join(webDir, 'dist'));
@@ -112,11 +115,11 @@ async function listSessions(targets: SessionTarget[]): Promise<Record<string, st
 
 const sessions = new Sessions(() => watcher.view().instances, listSessions);
 
-server.on('request', app({ token, watcher, jobs, sessions, endSession, hosts, pairings, pairUrl, assets: pageAssets }));
+server.on('request', app({ watcher, jobs, sessions, endSession, hosts, devices, daemon, address, assets: pageAssets }));
 server.on(
   'upgrade',
   terminals({
-    token,
+    devices,
     hosts,
     binary,
     instance: (name) => watcher.view().instances.find((i) => i.name === name),
@@ -131,9 +134,8 @@ server.on('error', (e) => {
 server.listen(port, () => {
   const address = server.address();
   bound = typeof address === 'object' && address ? address.port : port;
-  console.log(`devsandbox web: http://127.0.0.1:${bound}/?token=${token}`);
-  printPairing();
-  if (process.stdin.isTTY) process.stdin.on('data', printPairing);
+  printAddress();
+  if (process.stdin.isTTY) process.stdin.on('data', printAddress);
   watcher.start();
   sessions.start();
 });

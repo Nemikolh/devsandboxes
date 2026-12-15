@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
-import type { Job, JobOutput, SessionInfo, State, TerminalProgram, Verb } from '../shared/wire.ts';
+import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import type { Job, JobOutput, SessionInfo, State, TerminalProgram, Unpaired, Verb } from '../shared/wire.ts';
 import { LiveTerminal } from './live.ts';
 import { PairPhone } from './PairPhone.tsx';
+import { Pairing } from './Pairing.tsx';
 import { DASHBOARD, Link, navigate, useRoute, type Route } from './router.ts';
 import { SessionPicker, terminalRoute } from './SessionPicker.tsx';
 import { closeTab, labelOf, loadTabs, mint, openTab, replaceSession, saveTabs, tabFor, type Tab } from './tabs.ts';
@@ -12,6 +13,7 @@ import { useMedia, useVisibleBox } from './viewport.ts';
 
 const VERB_LABEL: Record<Verb, string> = { start: 'Start', stop: 'Stop', rebuild: 'Rebuild' };
 const NARROW = '(max-width: 860px)';
+const RETRY_MS = 3000;
 
 const terminals = new Terminals((tab) => new LiveTerminal(tab));
 
@@ -22,13 +24,52 @@ interface Sessions {
   end: (instance: string, session: SessionInfo) => void;
 }
 
+type Door = { kind: 'checking' } | { kind: 'paired' } | { kind: 'unpaired'; stale: boolean } | { kind: 'down'; error: string };
+
 export function App() {
+  const [door, setDoor] = useState<Door>({ kind: 'checking' });
+
+  const check = useCallback(async () => {
+    const down = (error: string) => setDoor((d) => (d.kind === 'paired' ? d : { kind: 'down', error }));
+    let res: Response;
+    try {
+      res = await fetch('/api/me');
+    } catch {
+      return down('The server is unreachable, retrying.');
+    }
+    if (res.ok) return setDoor({ kind: 'paired' });
+    const body = (await res.json().catch(() => ({}))) as Partial<Unpaired> & { error?: string };
+    if (res.status === 401) return setDoor({ kind: 'unpaired', stale: body.stale === true });
+    down(`${body.error ?? `HTTP ${res.status}`}; retrying.`);
+  }, []);
+
+  useEffect(() => void check(), [check]);
+  useEffect(() => {
+    if (door.kind !== 'down') return;
+    const retry = setTimeout(() => void check(), RETRY_MS);
+    return () => clearTimeout(retry);
+  }, [door, check]);
+
+  if (door.kind === 'paired') return <Dashboard onLost={check} />;
+  if (door.kind === 'unpaired') return <Pairing stale={door.stale} onPaired={check} />;
+  return (
+    <div class="door">
+      <div class="door-card">
+        <span class="logo" aria-hidden="true" />
+        <p class={door.kind === 'down' ? 'banner bad' : 'detail'}>{door.kind === 'down' ? door.error : 'Connecting…'}</p>
+      </div>
+    </div>
+  );
+}
+
+function Dashboard({ onLost }: { onLost: () => void }) {
   const [state, setState] = useState<State | null>(null);
   const [outputs, setOutputs] = useState<Record<number, string>>({});
   const [stream, setStream] = useState<'connecting' | 'open' | 'lost'>('connecting');
   const [selected, setSelected] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pairing, setPairing] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [tabs, setTabs] = useState<Tab[]>(() => loadTabs(localStorage));
   const [links, setLinks] = useState(() => terminals.links());
   const route = useRoute();
@@ -44,15 +85,23 @@ export function App() {
 
   useEffect(() => {
     const source = new EventSource('/api/events');
+    let retry: ReturnType<typeof setTimeout> | undefined;
     source.onopen = () => setStream('open');
-    source.onerror = () => setStream('lost');
+    source.onerror = () => {
+      setStream('lost');
+      onLost();
+      if (source.readyState === EventSource.CLOSED) retry = setTimeout(() => setAttempt((a) => a + 1), RETRY_MS);
+    };
     source.addEventListener('state', (e) => setState(JSON.parse(e.data) as State));
     source.addEventListener('output', (e) => {
       const { job, data } = JSON.parse(e.data) as JobOutput;
       setOutputs((all) => ({ ...all, [job]: (all[job] ?? '') + data }));
     });
-    return () => source.close();
-  }, []);
+    return () => {
+      source.close();
+      clearTimeout(retry);
+    };
+  }, [attempt]);
 
   const shownTab = route.page === 'terminal' ? (tabs.find((t) => t.session === route.session) ?? null) : null;
 

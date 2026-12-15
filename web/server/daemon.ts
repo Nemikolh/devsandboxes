@@ -1,5 +1,7 @@
 // One daemon connection that keeps every config root watched: `roots.list` (again on
 // `roots.changed`), an `instances.watch` per root, the latest `instances.snapshot` per root kept.
+// It also relays `webDevices.changed` as `devices`, and emits `devices` on every (re)connect,
+// since changes made while it was away were missed.
 // The daemon exits on idle, handoff or shutdown: the relay then closes and this reconnects.
 
 import { EventEmitter } from 'node:events';
@@ -27,6 +29,15 @@ export function requireDaemon(connect: Connect, min = MIN_DAEMON_VERSION): Conne
   };
 }
 
+export async function using<T>(connect: Connect, f: (api: Api) => Promise<T>): Promise<T> {
+  const api = await connect();
+  try {
+    return await f(api);
+  } finally {
+    await api.close().catch(() => {});
+  }
+}
+
 export function atLeast(version: string, min: string): boolean {
   const parse = (v: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(v)?.slice(1).map(Number);
   const [have, want] = [parse(version), parse(min)];
@@ -40,7 +51,7 @@ export interface View {
   instances: InstanceRow[];
 }
 
-export class Watcher extends EventEmitter<{ change: [] }> {
+export class Watcher extends EventEmitter<{ change: []; devices: [] }> {
   connected = false;
   error: string | null = null;
   readonly #connect: Connect;
@@ -87,13 +98,15 @@ export class Watcher extends EventEmitter<{ change: [] }> {
         this.emit('change');
       });
       api.on('roots.changed', () => void this.#refresh(self).catch(() => {}));
+      api.on('webDevices.changed', () => this.emit('devices'));
       api.on('close', () => this.#lost(self, 'the daemon closed the connection'));
-      await api.subscribe(['instances', 'roots']);
+      await api.subscribe(['instances', 'roots', 'web']);
       await this.#refresh(api);
       this.connected = true;
       this.error = null;
       this.#attempt = 0;
       this.emit('change');
+      this.emit('devices');
     } catch (e) {
       if (api) {
         this.#lost(api, message(e));

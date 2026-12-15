@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cookie, hostAllowed, sameOrigin, tokenMatches } from './security.ts';
+import { clearPairCookie, cookie, deviceCookie, hostAllowed, pairCookie, parsePairCookie, sameOrigin } from './security.ts';
 
 describe('hostAllowed', () => {
   const own = new Set(['192.168.0.237', '[fe80::1]']);
@@ -34,10 +34,15 @@ describe('cookie', () => {
   });
 });
 
-describe('tokenMatches', () => {
-  it('compares whole tokens only', () => {
-    expect(tokenMatches('abc', 'abc')).toBe(true);
-    expect(tokenMatches('ab', 'abc')).toBe(false);
-    expect(tokenMatches(undefined, 'abc')).toBe(false);
+describe('the door cookies', () => {
+  it('keeps the device cookie as long as browsers allow, and the pair cookie to /api/pair for 5 minutes', () => {
+    expect(deviceCookie('tok')).toBe('devsandbox_web=tok; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000');
+    expect(pairCookie('P-1', 'sec')).toBe('devsandbox_pair=P-1.sec; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=300');
+    expect(clearPairCookie()).toBe('devsandbox_pair=; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=0');
+  });
+
+  it('splits the pair cookie at its first dot, and refuses a part missing', () => {
+    expect(parsePairCookie('P-1.a.b')).toEqual({ id: 'P-1', secret: 'a.b' });
+    for (const bad of [undefined, '', 'P-1', '.sec', 'P-1.']) expect(parsePairCookie(bad), String(bad)).toBeNull();
   });
 });

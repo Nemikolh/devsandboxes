@@ -724,6 +724,71 @@ button:disabled {
   color: var(--muted);
 }
 
+/* The door: connecting, and the pairing page */
+
+.door {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 16px;
+}
+
+.door-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: min(460px, 100%);
+  padding: 24px 20px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.door-card p {
+  margin: 0;
+}
+
+.door-card .banner {
+  margin: 0;
+  align-self: stretch;
+  justify-content: center;
+}
+
+.door-card .logo {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+
+.pairing h1 {
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.pair-code {
+  font: 600 clamp(44px, 16vw, 80px) / 1.1 var(--mono);
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pair-device {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.pairing code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--panel-2);
+}
+
 @keyframes fade {
   from {
     opacity: 0;

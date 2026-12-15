@@ -11,7 +11,8 @@ on the local network, in plain HTTP; terminals included.
 - Why: the point is driving sandboxes, zidane included, from a phone on
   the same network, with nothing to install on either side.
 - Cost: anyone who can watch the network (shared or public Wi-Fi) can
-  take the session cookie in transit, and with it act on every sandbox,
+  take a device's cookie in transit, good until that device is revoked,
+  and with it act on every sandbox,
   terminals included: a shell where the real tokens of the mounted
   credentials live. The dashboard is for a network you trust.
 - Rejected: `127.0.0.1` only (no phone); an opt-in flag for the network
@@ -40,16 +41,28 @@ page.
   a tab first shown hidden drew blank); a remount per switch (above).
 - Code: `Terminals`, `LiveTerminal`, `TerminalView`
 
-## One-time pairing codes
+## Devices paired by a typed code
 
-A phone gets in by scanning a QR code of a pairing link, not the run's
-token: each code lets one browser in once, within 10 minutes, and sets
-the same session cookie as the token.
+Every browser is a device of the daemon's. A new one opens the plain
+address and shows a 6-digit code; it is let in once someone types that
+code on this machine (`devsandbox web approve <code>`). The browser then holds its own device token, as a
+cookie, until that device is revoked.
 
-- Why: a QR code is shown on a screen, where it can be photographed or
-  seen; a code that is spent at first use and expires soon is worth
-  nothing afterwards, while the token works until the server restarts.
-- Rejected: the token in the QR (any later photo of the screen lets its
-  holder in for the whole run); a code typed by hand (slower, and short
-  enough to type is short enough to guess without rate limiting).
-- Code: `Pairings`, `PAIRING_TTL_MS`
+- Why: no secret is ever in a URL, a QR code or terminal scrollback, so
+  a photo of a screen or a shared link lets no one in. Each device has
+  its own token, so one is revoked without logging out the others, and
+  devices are the daemon's, so they survive a restart of the web server.
+  The 6 digits aren't the credential: they only match the approval to
+  the device by eye, since anyone on the network can open a request at
+  the same moment. The token goes to the holder of the request's secret
+  alone, kept in that browser's `HttpOnly` cookie, so guessing a code
+  gets nothing.
+- Rejected: the run's token in a printed link (in scrollback, shared by
+  every browser, none revocable alone, all logged out on restart);
+  one-time pairing links in a QR code (the link is the credential while
+  it lives, and it still sets the shared run token); a yes/no approval
+  (it can't tell two requests opened at once apart); approving from a
+  paired browser (a stolen cookie could pair more devices: approving
+  stays with this machine).
+- Code: `Devices`, `deviceName`, `pair`, `src/web_devices/pairing.rs`
+  `Pairings`

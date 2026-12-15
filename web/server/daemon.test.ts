@@ -85,7 +85,7 @@ describe('Watcher', () => {
     watcher.start();
     await vi.waitFor(() => expect(watcher.connected).toBe(true));
     expect(api.calls.map((c) => [c.method, c.params])).toEqual([
-      ['subscribe', { topics: ['instances', 'roots'] }],
+      ['subscribe', { topics: ['instances', 'roots', 'web'] }],
       ['roots.list', {}],
       ['instances.watch', { dir: '/a' }],
     ]);

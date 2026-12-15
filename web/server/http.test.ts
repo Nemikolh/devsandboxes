@@ -1,24 +1,31 @@
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Watcher } from './daemon.ts';
+import { using, Watcher } from './daemon.ts';
+import { Devices, MAX_VERIFIES_PER_ADDRESS } from './devices.ts';
 import { FakeApi, row } from './fake.ts';
-import { app, parseAction } from './http.ts';
+import { app, MAX_WAITS_PER_ADDRESS, parseAction, retryAfter } from './http.ts';
 import { Jobs } from './jobs.ts';
-import { Pairings } from './pairing.ts';
 import { Sessions } from './sessions.ts';
 
-const TOKEN = 'secret-token';
+const TOKEN = 'd'.repeat(64);
+const REVOKED = 'e'.repeat(64);
 
 let server: Server;
 let base: string;
 let watcherApi: FakeApi;
 let jobApi: FakeApi;
+let doorApi: FakeApi;
+let daemonDown: boolean;
+let known: Map<string, string>;
 let watcher: Watcher;
 let ended: string[][];
-let pairings: Pairings;
 let listed: number;
 let sessions: Sessions;
+
+function daemonError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
 
 beforeEach(async () => {
   watcherApi = new FakeApi({ 'roots.list': () => [{ root: '/cfg', sandboxes: [{ name: 'web' }], error: null }] });
@@ -42,7 +49,19 @@ beforeEach(async () => {
   const jobs = new Jobs(async () => jobApi.asApi(), {});
   ended = [];
   const endSession = async (...args: string[]) => void ended.push(args);
-  pairings = new Pairings();
+  known = new Map([[TOKEN, 'D-1']]);
+  daemonDown = false;
+  doorApi = new FakeApi({
+    'webDevices.verify': (p) => ({ device: known.get((p as { token: string }).token) ?? null }),
+    'webPairing.open': () => ({ id: 'P-REQ', code: '482913', secret: 'req-secret' }),
+    'webPairing.wait': () => ({ state: 'pending' }),
+  });
+  const daemon = async () => {
+    if (daemonDown) throw new Error('devsandbox hello: the relay exited');
+    return doorApi.asApi();
+  };
+  const devices = new Devices(async (token) => (await using(daemon, (api) => api.call('webDevices.verify', { token }))).device);
+  watcher.on('devices', () => void devices.changed());
   listed = 0;
   sessions = new Sessions(
     () => watcher.view().instances,
@@ -53,14 +72,14 @@ beforeEach(async () => {
   );
   server = createServer(
     app({
-      token: TOKEN,
       watcher,
       jobs,
       sessions,
       endSession,
       hosts: () => new Set(['192.168.0.237']),
-      pairings,
-      pairUrl: (code) => `http://192.168.0.237:7690/pair?code=${code}`,
+      devices,
+      daemon,
+      address: () => 'http://192.168.0.237:7690/',
       assets: (_, res) => res.end('page'),
     }),
   );
@@ -82,18 +101,134 @@ const post = (body: unknown, headers: Record<string, string> = {}, path = '/api/
     body: JSON.stringify(body),
   });
 
+const door = (path: string, headers: Record<string, string> = {}) =>
+  fetch(`${base}${path}`, { method: 'POST', headers: { origin: base, 'user-agent': IPHONE, ...headers } });
+const IPHONE =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1';
+const pairing = { cookie: 'devsandbox_pair=P-REQ.req-secret' };
+
 describe('the door', () => {
-  it('trades the token for a session cookie, and refuses a wrong one', async () => {
-    const ok = await fetch(`${base}/?token=${TOKEN}`, { redirect: 'manual' });
-    expect([ok.status, ok.headers.get('location')]).toEqual([303, '/']);
-    expect(ok.headers.get('set-cookie')).toBe(`devsandbox_web=${TOKEN}; HttpOnly; SameSite=Strict; Path=/`);
-    expect((await fetch(`${base}/?token=nope`)).status).toBe(403);
+  it('serves the page to anyone, and the API to a verified device only', async () => {
+    expect(await (await fetch(`${base}/`)).text()).toBe('page');
+    for (const path of ['/api/events', '/api/address', '/api/nope']) {
+      expect((await fetch(`${base}${path}`)).status, path).toBe(401);
+      expect((await fetch(`${base}${path}`, { headers: { cookie: `devsandbox_web=${REVOKED}` } })).status, path).toBe(401);
+    }
+    expect((await post({ verb: 'stop', instance: 'web-1' }, { cookie: '' })).status).toBe(401);
+    expect(jobApi.calls).toEqual([]);
+    expect(await (await fetch(`${base}/api/address`, { headers: authed })).json()).toEqual({ url: 'http://192.168.0.237:7690/' });
   });
 
-  it('wants the cookie for the page and the API', async () => {
-    expect((await fetch(`${base}/`)).status).toBe(401);
-    expect((await fetch(`${base}/api/events`)).status).toBe(401);
-    expect(await (await fetch(`${base}/`, { headers: authed })).text()).toBe('page');
+  it('says on /api/me whether this browser is a device, and whether it sent a cookie the daemon disowns', async () => {
+    const me = await fetch(`${base}/api/me`, { headers: authed });
+    expect([me.status, await me.json()]).toEqual([200, { device: 'D-1' }]);
+    const none = await fetch(`${base}/api/me`);
+    expect([none.status, await none.json()]).toEqual([401, { paired: false, stale: false }]);
+    const stale = await fetch(`${base}/api/me`, { headers: { cookie: `devsandbox_web=${REVOKED}` } });
+    expect([stale.status, await stale.json()]).toEqual([401, { paired: false, stale: true }]);
+  });
+
+  it("calls a cookie not shaped like a device token unpaired without asking the daemon", async () => {
+    const res = await fetch(`${base}/api/me`, { headers: { cookie: 'devsandbox_web=junk' } });
+    expect([res.status, await res.json()]).toEqual([401, { paired: false, stale: true }]);
+    expect(doorApi.calls).toEqual([]);
+  });
+
+  it('answers 429 past the verifies one address may have in flight', async () => {
+    const held: Array<() => void> = [];
+    doorApi.answers['webDevices.verify'] = () => new Promise((resolve) => held.push(() => resolve({ device: null })));
+    const me = (i: number) => fetch(`${base}/api/me`, { headers: { cookie: `devsandbox_web=${i.toString(16).padStart(64, '0')}` } });
+    const flying = Array.from({ length: MAX_VERIFIES_PER_ADDRESS }, (_, i) => me(i));
+    await vi.waitFor(() => expect(held.length).toBe(MAX_VERIFIES_PER_ADDRESS));
+    const refused = await me(99);
+    expect([refused.status, (await refused.json()).retryAfter]).toEqual([429, 1]);
+    held.forEach((r) => r());
+    expect((await Promise.all(flying)).map((r) => r.status)).toEqual(Array(MAX_VERIFIES_PER_ADDRESS).fill(401));
+  });
+
+  it('answers 503, not 401, when the daemon is unreachable', async () => {
+    daemonDown = true;
+    expect((await fetch(`${base}/api/me`, { headers: authed })).status).toBe(503);
+    expect((await fetch(`${base}/api/events`, { headers: authed })).status).toBe(503);
+    expect((await door('/api/pair')).status).toBe(503);
+    expect((await door('/api/pair/wait', pairing)).status).toBe(503);
+  });
+
+  it("opens a pairing request: the code in the body, the id and secret only in a cookie scoped to /api/pair", async () => {
+    const res = await door('/api/pair');
+    const body = await res.text();
+    expect([res.status, JSON.parse(body)]).toEqual([200, { code: '482913', name: 'iPhone · Safari' }]);
+    expect(body).not.toMatch(/P-REQ|req-secret/);
+    expect(res.headers.get('set-cookie')).toBe('devsandbox_pair=P-REQ.req-secret; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=300');
+    expect(doorApi.calls.at(-1)).toEqual({ method: 'webPairing.open', params: { name: 'iPhone · Safari', address: '127.0.0.1' } });
+  });
+
+  it('refuses a pairing request from another origin', async () => {
+    expect((await door('/api/pair', { origin: 'http://evil.example' })).status).toBe(403);
+    expect((await door('/api/pair/wait', { ...pairing, origin: 'http://evil.example' })).status).toBe(403);
+    expect(doorApi.calls).toEqual([]);
+  });
+
+  it('answers a limited request 429 with when to retry, and a bad name 400', async () => {
+    doorApi.answers['webPairing.open'] = () => {
+      throw daemonError('busy', 'devsandbox webPairing.open: 2 requests already open from this address: retry in 7s');
+    };
+    const busy = await door('/api/pair');
+    expect([busy.status, await busy.json()]).toEqual([429, { error: '2 requests already open from this address: retry in 7s', retryAfter: 7 }]);
+    doorApi.answers['webPairing.open'] = () => {
+      throw daemonError('invalid', 'devsandbox webPairing.open: the name is empty');
+    };
+    expect((await door('/api/pair')).status).toBe(400);
+    expect([retryAfter('the daemon is restarting: retry in 1s'), retryAfter('nope')]).toEqual([1, null]);
+  });
+
+  it('sets the device cookie once approved and clears the request, with no token in the body', async () => {
+    doorApi.answers['webPairing.wait'] = () => ({ state: 'approved', token: 'new-token', device: 'D-2' });
+    const res = await door('/api/pair/wait', pairing);
+    const body = await res.text();
+    expect([res.status, JSON.parse(body)]).toEqual([200, { state: 'approved' }]);
+    expect(body).not.toMatch(/new-token|D-2/);
+    expect(res.headers.getSetCookie()).toEqual([
+      'devsandbox_web=new-token; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000',
+      'devsandbox_pair=; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=0',
+    ]);
+    expect(doorApi.calls.at(-1)).toEqual({ method: 'webPairing.wait', params: { id: 'P-REQ', secret: 'req-secret' } });
+  });
+
+  it('passes denied, expired and pending on, clearing the request once it ended', async () => {
+    for (const state of ['denied', 'expired', 'unknown', 'pending']) {
+      doorApi.answers['webPairing.wait'] = () => ({ state });
+      const res = await door('/api/pair/wait', pairing);
+      expect(await res.json()).toEqual({ state });
+      expect(res.headers.get('set-cookie'), state).toBe(
+        state === 'pending' ? null : 'devsandbox_pair=; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=0',
+      );
+    }
+    const none = await door('/api/pair/wait');
+    expect(await none.json()).toEqual({ state: 'unknown' });
+  });
+
+  it(`lets one address wait on at most ${MAX_WAITS_PER_ADDRESS} requests at once`, async () => {
+    const answers: Array<(v: unknown) => void> = [];
+    doorApi.answers['webPairing.wait'] = () => new Promise((resolve) => answers.push(resolve));
+    const waiting = Array.from({ length: MAX_WAITS_PER_ADDRESS }, () => door('/api/pair/wait', pairing));
+    await vi.waitFor(() => expect(answers.length).toBe(MAX_WAITS_PER_ADDRESS));
+    const refused = await door('/api/pair/wait', pairing);
+    expect([refused.status, (await refused.json()).retryAfter]).toEqual([429, 1]);
+    for (const answer of answers) answer({ state: 'pending' });
+    await Promise.all(waiting);
+    doorApi.answers['webPairing.wait'] = () => ({ state: 'pending' });
+    expect((await door('/api/pair/wait', pairing)).status).toBe(200);
+  });
+
+  it('closes a revoked device\'s event stream, and refuses its next request', async () => {
+    const res = await fetch(`${base}/api/events`, { headers: authed });
+    const reader = res.body!.getReader();
+    await reader.read();
+    known.delete(TOKEN);
+    watcherApi.emit('webDevices.changed', {});
+    while (!(await reader.read()).done);
+    expect((await fetch(`${base}/api/events`, { headers: authed })).status).toBe(401);
   });
 
   it("refuses a request naming another host, as a rebound DNS name would, and admits this machine's addresses", async () => {
@@ -109,17 +244,6 @@ describe('the door', () => {
     expect(await status('192.168.0.237:7690')).toBe(200);
   });
 
-  it('lets a pairing code in once, with the same session cookie as the token', async () => {
-    const { code } = pairings.mint();
-    const first = await fetch(`${base}/pair?code=${code}`, { redirect: 'manual' });
-    expect([first.status, first.headers.get('location'), first.headers.get('set-cookie')]).toEqual([
-      303,
-      '/',
-      `devsandbox_web=${TOKEN}; HttpOnly; SameSite=Strict; Path=/`,
-    ]);
-    expect((await fetch(`${base}/pair?code=${code}`, { redirect: 'manual' })).status).toBe(403);
-    expect((await fetch(`${base}/pair`, { redirect: 'manual' })).status).toBe(403);
-  });
 });
 
 describe('/api/actions', () => {
@@ -156,22 +280,6 @@ describe('/api/sessions/end', () => {
     expect((await post(body, { origin: 'http://localhost:5173' }, '/api/sessions/end')).status).toBe(403);
     expect((await post({ ...body, session: '../x' }, {}, '/api/sessions/end')).status).toBe(400);
     expect(ended).toEqual([]);
-  });
-});
-
-describe('/api/pairings', () => {
-  it('mints a one-time link from the page, which then lets a phone in', async () => {
-    const res = await post({}, {}, '/api/pairings');
-    const { url, expires } = (await res.json()) as { url: string; expires: number };
-    expect(url).toMatch(/^http:\/\/192\.168\.0\.237:7690\/pair\?code=[\w-]{22}$/);
-    expect(expires).toBeGreaterThan(Date.now());
-    const code = new URL(url).searchParams.get('code');
-    expect((await fetch(`${base}/pair?code=${code}`, { redirect: 'manual' })).status).toBe(303);
-  });
-
-  it('wants the cookie and the page origin', async () => {
-    expect((await post({}, { cookie: '' }, '/api/pairings')).status).toBe(401);
-    expect((await post({}, { origin: 'http://evil.example' }, '/api/pairings')).status).toBe(403);
   });
 });
 

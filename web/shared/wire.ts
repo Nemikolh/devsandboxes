@@ -1,4 +1,5 @@
-// What the server sends the page over `/api/events` and accepts on `/api/actions`.
+// What the server and the page exchange: the state over `/api/events`, the requests the API
+// accepts, and the door's answers (`/api/me`, `/api/pair`, `/api/pair/wait`).
 
 import type { InstanceRow } from 'devsandboxes';
 
@@ -71,11 +72,42 @@ export interface EndSessionRequest {
   session: string;
 }
 
-/** `POST /api/pairings`: a one-time link that lets one more browser in. */
-export interface Pairing {
-  url: string;
-  /** Unix ms; the link is refused after it, and after its first use. */
-  expires: number;
+/** `GET /api/me` (200): the paired device this browser's cookie belongs to. */
+export interface Me {
+  /** The daemon's device id, `D-…`. */
+  device: string;
+}
+
+/** `GET /api/me` (401): this browser isn't a paired device here. */
+export interface Unpaired {
+  paired: false;
+  /** It sent a device cookie the daemon doesn't know (revoked, or this address and port never paired it). */
+  stale: boolean;
+}
+
+/** `POST /api/pair`: a pairing request opened for this browser; its id and secret travel in the `devsandbox_pair` cookie only. */
+export interface PairOpened {
+  /** 6 digits, typed on the computer running devsandbox to approve this browser. */
+  code: string;
+  /** The device's name, from its User-Agent. */
+  name: string;
+}
+
+/** `POST /api/pair/wait`: where the request stands; `approved` has set the device cookie, `pending`: ask again, `expired`/`unknown`: open a new one. */
+export interface PairWaited {
+  state: 'approved' | 'denied' | 'expired' | 'pending' | 'unknown';
+}
+
+/** `POST /api/pair` or `/api/pair/wait` (429): too many requests for now. */
+export interface PairBusy {
+  error: string;
+  /** Seconds to wait before trying again, when known. */
+  retryAfter: number | null;
+}
+
+/** `GET /api/address`: the plain address a phone on this network opens, or `null` with no network address. */
+export interface Address {
+  url: string | null;
 }
 
 export interface ActionRequest {

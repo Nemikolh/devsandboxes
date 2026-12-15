@@ -9,8 +9,8 @@ of the Cargo workspace. How it works: `docs/architecture/web/overview.md`.
 ```sh
 pnpm i
 pnpm build      # the page, into dist/
-pnpm start      # serve it on port 7690 (--port N); open the printed link, or scan the QR
-pnpm dev        # the same, with the page served by Vite (hot reload)
+pnpm start      # serve it on port 7690 (--port N); open the printed address, or scan the QR
+pnpm dev        # the same, with the page served by Vite (hot reload): unpaired devices on the network can read its sources
 pnpm check      # tsc
 pnpm test       # vitest
 ```
@@ -37,24 +37,26 @@ wheel would: the shell's scrollback, or the program running in it. `pnpm i` rest
 on `node-pty`'s helper (`scripts/node-pty-helper.ts`); a spawn failing
 with `posix_spawnp failed` means that didn't run.
 
-The printed link carries a token that is new on each start; it sets a
-cookie, after which `http://127.0.0.1:7690/` works in that browser until
-the server restarts.
-
-For a phone on the same network, scan the QR code `pnpm start` prints: a
-one-time pairing link (one use, 10 minutes). Press Enter in that terminal
-for a new one, or use "Pair a phone" in the dashboard. The server is
-plain HTTP on every interface: use it on a network you trust, since
-anyone who can watch the traffic can take the session, terminals
-included.
+Every browser pairs, this machine's included: a new one shows a 6-digit
+code, which you approve with `devsandbox web approve <code>`. A paired browser stays paired across restarts,
+until you revoke it (`devsandbox web devices`, `rename`, `revoke`). For a
+phone on the same network, scan the QR code of the address `pnpm start`
+prints (Enter prints it again), or the one "Pair a phone" shows in the
+dashboard. A browser keeps its pairing per host name, whatever the
+port: reaching the server by another address (your laptop's IP changed)
+means pairing again, and another web server on this machine reached by
+the same name on another port gets the cookie too. The server is plain HTTP on every interface:
+use it on a network you trust, since anyone who can watch the traffic
+can take a device's cookie and act as that device, terminals included.
 
 ## Layout
 
 - `server/`: the Node server. `main.ts` (flags, wiring), `daemon.ts`
   (watches every config root, the daemon version check), `jobs.ts` (verbs
   and their output), `http.ts` (routes), `terminal.ts` (the terminal
-  WebSocket and its PTY), `sessions.ts` (each instance's running sessions), `security.ts` (token, host and origin checks),
-  `network.ts` (this machine's addresses), `pairing.ts` (one-time codes),
+  WebSocket and its PTY), `sessions.ts` (each instance's running sessions), `devices.ts` (the
+  device cookie's verify cache, device names), `security.ts` (cookies,
+  host and origin checks), `network.ts` (this machine's addresses),
   `qr.ts` (the terminal QR), `assets.ts` (serves `dist/`), `binary.ts`,
   `fake.ts` (the tests' `Api`).
 - `shared/`: what both sides use. `wire.ts` (the server-to-page types),
@@ -64,5 +66,6 @@ included.
   sandbox; `App.tsx` renders the route (`router.ts`); `tabs.ts` (the open
   terminal tabs), `SessionPicker.tsx` (them, in the header), `terminals.ts` and `live.ts` (each tab's
   xterm.js and WebSocket, kept across routes), `Terminal.tsx` (the
-  terminal route); `PairPhone.tsx` (the pairing QR).
+  terminal route); `Pairing.tsx` and `pairing.ts` (the pairing page and
+  its loop), `PairPhone.tsx` (the address's QR).
 - `scripts/node-pty-helper.ts`: the `postinstall` fix for `node-pty`.

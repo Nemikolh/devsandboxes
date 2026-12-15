@@ -8,18 +8,22 @@ method or notification it uses. Its rules, with why and what was
 rejected: [decisions](decisions.md). The daemon's paired devices and
 pairing requests: [devices](devices.md).
 
-Code: `web/server/main.ts` (flags, binary, token, the pairing QR, wiring),
-`web/server/daemon.ts` (`Watcher`, `merge`), `web/server/jobs.ts`
-(`Jobs`, `Busy`), `web/server/http.ts` (`app`, `parseAction`),
-`web/server/security.ts` (`hostAllowed`, `sameOrigin`, `tokenMatches`,
-`sessionCookie`), `web/server/network.ts` (`ownAddresses`,
-`lanAddress`), `web/server/pairing.ts` (`Pairings`, `PAIRING_TTL_MS`),
+Code: `web/server/main.ts` (flags, binary, the printed addresses and QR,
+wiring), `web/server/daemon.ts` (`Watcher`, `merge`, `using`),
+`web/server/jobs.ts` (`Jobs`, `Busy`), `web/server/http.ts` (`app`,
+`parseAction`, `retryAfter`, `MAX_WAITS_PER_ADDRESS`),
+`web/server/devices.ts` (`Devices`, `deviceName`, `TooManyVerifies`,
+`MAX_VERIFIES_PER_ADDRESS`, `MAX_CACHED`),
+`web/server/security.ts` (`hostAllowed`, `sameOrigin`, `clientAddress`, `deviceCookie`,
+`pairCookie`, `parsePairCookie`), `web/server/network.ts` (`ownAddresses`,
+`lanAddress`),
 `web/server/qr.ts` (`terminalQr`), `web/server/terminal.ts` (`terminals`, `execArgs`,
 `parseTerminal`, `parseMessage`), `web/server/sessions.ts` (`Sessions`,
 `running`, `programOf`), `web/server/assets.ts` (`assets`, `isAsset`),
 `web/server/binary.ts` (`findBinary`), `web/shared/wire.ts` (`State`,
 `Job`, `JobOutput`, `SessionInfo`, `ActionRequest`, `TerminalMessage`,
-`EndSessionRequest`, `Pairing`), `web/shared/status.ts` (`status`, `actions`,
+`EndSessionRequest`, `Me`, `Unpaired`, `PairOpened`, `PairWaited`,
+`PairBusy`, `Address`), `web/shared/status.ts` (`status`, `actions`,
 `terminalReady`), `web/shared/session.ts` (`SESSION_ID`,
 `mintSessionId`), `web/src/view.ts` (`group`, `usage`, `rootLabel`, `plain`),
 `web/src/router.ts` (`parseRoute`, `routePath`, `navigate`, `useRoute`,
@@ -31,7 +35,8 @@ Code: `web/server/main.ts` (flags, binary, token, the pairing QR, wiring),
 `decayed`, `smoothedVelocity`), `web/src/scrollRoute.ts` (`scrollRoute`,
 `scrollSteps`, `SPEED`), `web/src/KeyBar.tsx`, `web/src/keys.ts`
 (`keySequence`, `withCtrl`, `BAR_KEYS`), `web/src/viewport.ts`
-(`useVisibleBox`, `visibleBox`, `useMedia`), `web/src/PairPhone.tsx`, `web/src/App.tsx`,
+(`useVisibleBox`, `visibleBox`, `useMedia`), `web/src/pairing.ts` (`pair`,
+`formatCode`), `web/src/Pairing.tsx`, `web/src/PairPhone.tsx`, `web/src/App.tsx`,
 `web/scripts/node-pty-helper.ts`.
 
 ## Shape
@@ -52,7 +57,7 @@ reaches the daemon's socket.
   page (`assets`, `isAsset`): an instance name can hold a dot, so a
   route can look like a file.
 - **Listing.** `Watcher` holds one daemon connection: `subscribe`
-  (`instances`, `roots`), `roots.list`, then `instances.watch` on every
+  (`instances`, `roots`, `web`), `roots.list`, then `instances.watch` on every
   root without an `error`; `roots.changed` lists again, watching new roots
   and unwatching gone ones. It keeps each root's latest
   `instances.snapshot`. `merge` gives one row per instance name across
@@ -221,35 +226,95 @@ binary: `pnpm-workspace.yaml` lets `node-pty` build from source.
 
 The daemon's socket acts as the user on every sandbox
 ([role](../daemon/role.md)), and a terminal is a shell in any of them,
-so the server lets in only a browser holding its session cookie:
+so the API lets in only a browser that is one of the daemon's paired
+devices ([devices](devices.md)):
 
 - It listens on every interface, in plain HTTP
-  ([why](decisions.md#local-network-in-plain-http)).
-- Each start makes a random token and prints
-  `http://127.0.0.1:<port>/?token=<token>` for this machine. That URL
-  answers a 303 setting the `devsandbox_web` cookie (`HttpOnly`,
-  `SameSite=Strict`) to the token. Every other request needs the cookie
-  (401 without).
-- For a phone, it prints a QR code (`terminalQr`, two module rows per
-  line in explicit black and white) of
-  `http://<lanAddress>:<port>/pair?code=<code>`, and a new one on each
-  Enter when its stdin is a terminal. `lanAddress` is the first private
-  IPv4 of a non-internal interface, else the first IPv4. The page's
-  "Pair a phone" (`POST /api/pairings`, a `Pairing`) shows one as an SVG.
-  `Pairings` codes are random (128 bits), single use and expire after
-  `PAIRING_TTL_MS` (10 minutes); `/pair` with a live code answers the
-  same 303 and cookie as the token, and 403 once used, expired or
-  unknown ([why](decisions.md#one-time-pairing-codes)).
+  ([why](decisions.md#local-network-in-plain-http)), and prints
+  `http://127.0.0.1:<port>/` for this machine, `http://<lanAddress>:<port>/`
+  for the network and a QR code of the latter (`terminalQr`, two module
+  rows per line in explicit black and white), again on each Enter when
+  its stdin is a terminal. `lanAddress` is the first private IPv4 of a
+  non-internal interface, else the first IPv4. No address carries a
+  secret. The dashboard's "Pair a phone" shows the same QR code as an
+  SVG, from `GET /api/address` (`Address`).
+- **The device cookie.** `devsandbox_web` holds a device's token
+  (`deviceCookie`: `HttpOnly`, `SameSite=Strict`, `Path=/`, a 400-day
+  `Max-Age`, the longest browsers keep). The page and its assets need no
+  cookie; under `/api/`, every route but the door's needs one that
+  `webDevices.verify` maps to a device (401 otherwise). Anyone on the
+  network can send a cookie, so only one shaped like a device token (64
+  lowercase hex) reaches the daemon, any other being unpaired at once;
+  one address has at most `MAX_VERIFIES_PER_ADDRESS` (4) verifies in
+  flight (`TooManyVerifies`: 429 for the API, 503 for a terminal
+  upgrade). `Devices` caches the tokens that verified, least recently
+  used out past `MAX_CACHED` (1000), never those that didn't, so junk
+  cookies push no device out. The cache holds until the `Watcher`'s
+  connection, subscribed to topic `web`, relays `webDevices.changed`, or
+  reconnects (it may have missed one). It tracks the event streams and
+  terminals open under each token; on a change it verifies their tokens
+  again and closes those whose device is gone (an event stream ends, a
+  terminal closes with 1008). Each change counts a generation: a
+  request verified before a change that starts its stream or terminal
+  after it (`track` given an older generation) is verified again, so a
+  revocation can't slip between the check and the tracking. A re-check
+  the daemon can't answer is tried again every `RECHECK_MS` (5 s) while
+  the stream or terminal stays open. A daemon that can't be reached
+  answers 503, never 401: an unreachable daemon doesn't unpair anyone.
+- **Cookies follow the host name, not the port.** A browser sends the
+  device cookie to every port of the host name it was set on: another
+  web server on this machine, reached by the same name on another port,
+  receives it too. And a device reaching this server by another name or
+  address (the laptop's IP changed, `localhost` after `127.0.0.1`) has
+  no cookie there, and pairs again.
+- **The door's routes.** `GET /api/me` answers `{device}` (`Me`), or 401
+  `{paired: false, stale}` (`Unpaired`), `stale` when the browser sent a
+  device cookie the daemon doesn't know. `POST /api/pair` opens a request
+  (`webPairing.open`) named from the User-Agent (`deviceName`:
+  `iPhone · Safari`, else `Browser`) from the socket's address, and
+  answers its code and that name (`PairOpened`); the request's id and
+  secret go only in the `devsandbox_pair` cookie (`pairCookie`:
+  `HttpOnly`, `SameSite=Strict`, `Path=/api/pair`, 5 minutes). The
+  daemon's `busy` is 429 with the seconds it names (`PairBusy`,
+  `retryAfter`), `invalid` 400. `POST /api/pair/wait` waits on that
+  request (`webPairing.wait`, up to 25 s) and answers its state
+  (`PairWaited`); `approved` sets the device cookie and clears the pair
+  cookie, the token never in a body; an ended request clears the pair
+  cookie too. One address waits on at most `MAX_WAITS_PER_ADDRESS` (2)
+  at once, 429 past it, so a page can't pin many daemon connections; a
+  wait whose browser hangs up closes its daemon connection. The daemon
+  answers each outcome once: a browser that hangs up just as `approved`
+  comes back loses that token, its next wait gets `unknown`, and the page
+  opens a new request, to approve again.
+- **The pairing page.** The page asks `/api/me` first: a device gets the
+  dashboard, any other browser `Pairing`, which runs `pair`: it opens a
+  request, shows its code large (`formatCode`: `482 913`) with the
+  device's name and how to approve it (`devsandbox web approve <code>`),
+  and waits again until the request ends. Leaving the page aborts the
+  wait in flight and the loop.
+  `approved` loads the dashboard; `denied` says so, with "Try again";
+  `expired` or `unknown` (a restarted daemon keeps no requests) opens a
+  new one; a 429 waits as long as it says. A stale cookie shows that
+  this browser isn't paired with this address. The dashboard asks `/api/me` again whenever its
+  event stream fails, so a revoked device lands back on the pairing
+  page.
 - A `Host` that is neither a loopback name (`127.0.0.1`, `localhost`,
   `[::1]`) nor one of this machine's own addresses (`ownAddresses`, read
   again at most every 5 s) is refused (421), so a DNS name rebound to
   one of them gets nothing.
-- Writes (`POST /api/actions`, `POST /api/sessions/end`,
-  `POST /api/pairings`) and the terminal's WebSocket upgrade need
+- Writes (`POST /api/actions`, `POST /api/sessions/end`, `POST /api/pair`,
+  `POST /api/pair/wait`) and the terminal's WebSocket upgrade need
   `Origin` to be exactly the server's own, `http://<Host>`: `SameSite`
   doesn't stop another local site, every localhost port being one site,
   and browsers let any page open a WebSocket to 127.0.0.1. A refused
   upgrade answers its HTTP status and starts nothing.
 
-`--dev` serves the page through Vite's middleware (hot reload) behind the
-same checks.
+Approving happens only on this machine, never from a browser
+([why](decisions.md#devices-paired-by-a-typed-code)).
+
+`--dev` serves the page through Vite's middleware (hot reload), which
+only the `Host` check guards: no cookie is asked for, so any device on
+the network, paired or not, can read what Vite serves (the dev sources,
+and `/@fs` paths within what Vite's `server.fs` allows) and open its
+hot-reload socket. The API stays
+behind the device cookie.

@@ -2,7 +2,8 @@
 // the dashboard's own terminal does. Each runs in a helper session the page names, so closing the
 // tab leaves the shell (and zidane in it) running in the container, and the same id reattaches.
 // Browsers let any page open a WebSocket to 127.0.0.1, so the upgrade gets the same checks as a
-// write: one of this machine's own `Host`s, exact `Origin`, the session cookie. The runtime's `exec` gives the
+// write: one of this machine's own `Host`s, exact `Origin`, a verified device cookie; a device revoked
+// while its terminal is open gets it closed (1008). The runtime's `exec` gives the
 // container `TERM=xterm` (8 colours) whatever the PTY here says, so the program starts under
 // `env` with what xterm.js renders: 256 colours and truecolor.
 
@@ -13,7 +14,8 @@ import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { SESSION_ID } from '../shared/session.ts';
 import { terminalReady } from '../shared/status.ts';
 import { TERMINAL_PROGRAMS, type TerminalMessage, type TerminalProgram } from '../shared/wire.ts';
-import { COOKIE, cookie, hostAllowed, sameOrigin, tokenMatches } from './security.ts';
+import type { Devices } from './devices.ts';
+import { clientAddress, COOKIE, cookie, hostAllowed, sameOrigin } from './security.ts';
 
 export interface Pty {
   onData(listener: (data: string) => void): unknown;
@@ -26,7 +28,7 @@ export interface Pty {
 export type SpawnPty = (file: string, args: string[], size: { cols: number; rows: number }) => Pty;
 
 export interface TerminalOptions {
-  token: string;
+  devices: Devices;
   hosts: () => ReadonlySet<string>;
   binary: string;
   instance: (name: string) => InstanceRow | undefined;
@@ -52,12 +54,23 @@ export function terminals(o: TerminalOptions): (req: IncomingMessage, socket: Du
     const host = req.headers.host;
     if (!hostAllowed(host, o.hosts())) return refuse(socket, 421, 'Misdirected Request');
     if (!sameOrigin(req.headers.origin, host)) return refuse(socket, 403, 'Forbidden');
-    if (!tokenMatches(cookie(req.headers.cookie, COOKIE), o.token)) return refuse(socket, 401, 'Unauthorized');
-    const request = parseTerminal(url.searchParams);
-    if (typeof request === 'string') return refuse(socket, 400, 'Bad Request');
-    const row = o.instance(request.instance);
-    if (!row || !terminalReady(row)) return refuse(socket, 409, 'Conflict');
-    wss.handleUpgrade(req, socket, head, (ws) => attach(ws, o, request));
+    const token = cookie(req.headers.cookie, COOKIE);
+    void o.devices.device(token, clientAddress(req)).then(
+      ({ device, generation }) => {
+        if (socket.destroyed) return;
+        if (device === null || token === undefined) return refuse(socket, 401, 'Unauthorized');
+        const request = parseTerminal(url.searchParams);
+        if (typeof request === 'string') return refuse(socket, 400, 'Bad Request');
+        const row = o.instance(request.instance);
+        if (!row || !terminalReady(row)) return refuse(socket, 409, 'Conflict');
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          const untrack = o.devices.track(token, generation, () => ws.close(1008, 'device revoked'));
+          ws.on('close', untrack);
+          attach(ws, o, request);
+        });
+      },
+      () => refuse(socket, 503, 'Service Unavailable'),
+    );
   };
 }
 

@@ -3,10 +3,11 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
+import { Devices } from './devices.ts';
 import { row } from './fake.ts';
 import { execArgs, LOGIN_SHELL, parseMessage, parseTerminal, terminals, TERMINAL_ENV, type Pty } from './terminal.ts';
 
-const TOKEN = 'secret-token';
+const TOKEN = 'd'.repeat(64);
 const SESSION = '1797262784-0a1f';
 
 class FakePty implements Pty {
@@ -41,15 +42,24 @@ class FakePty implements Pty {
 let server: Server;
 let base: string;
 let spawned: Array<{ file: string; args: string[]; size: { cols: number; rows: number }; pty: FakePty }>;
+let known: Map<string, string>;
+let daemonDown: boolean;
+let devices: Devices;
 
 beforeEach(async () => {
   spawned = [];
+  known = new Map([[TOKEN, 'D-1']]);
+  daemonDown = false;
+  devices = new Devices(async (token) => {
+    if (daemonDown) throw new Error('no daemon');
+    return known.get(token) ?? null;
+  });
   const instances = [row('web-1'), row('web-2', { status: { state: 'exited', text: 'Exited (0)' } })];
   server = createServer((_, res) => res.end());
   server.on(
     'upgrade',
     terminals({
-      token: TOKEN,
+      devices,
       hosts: () => new Set(['192.168.0.237']),
       binary: '/bin/devsandbox',
       instance: (name) => instances.find((i) => i.name === name),
@@ -122,10 +132,27 @@ describe('/api/terminal', () => {
   it('refuses another origin, a missing cookie, a foreign host, bad params and an instance not running', async () => {
     expect(await refusal(open(query(), { origin: 'http://evil.example' }))).toBe(403);
     expect(await refusal(open(query(), { cookie: '' }))).toBe(401);
+    expect(await refusal(open(query(), { cookie: `devsandbox_web=${'e'.repeat(64)}` }))).toBe(401);
     expect(await refusal(open(query(), { host: 'evil.example' }))).toBe(421);
     expect(await refusal(open(`instance=web-1&session=nope&cols=80&rows=24`))).toBe(400);
     expect(await refusal(open(`instance=web-2&session=${SESSION}&cols=80&rows=24`))).toBe(409);
     expect(spawned).toEqual([]);
+  });
+
+  it('answers 503 when the daemon cannot verify the cookie', async () => {
+    daemonDown = true;
+    expect(await refusal(open(query()))).toBe(503);
+    expect(spawned).toEqual([]);
+  });
+
+  it("closes a revoked device's terminal, hanging up exec", async () => {
+    const ws = open(query());
+    await new Promise((resolve) => ws.on('open', resolve));
+    const closed = new Promise((resolve) => ws.on('close', (code, reason) => resolve([code, reason.toString()])));
+    known.delete(TOKEN);
+    await devices.changed();
+    expect(await closed).toEqual([1008, 'device revoked']);
+    await vi.waitFor(() => expect(spawned[0].pty.killed).toEqual(['SIGHUP']));
   });
 });
 

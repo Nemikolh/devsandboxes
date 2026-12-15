@@ -15,8 +15,10 @@ limitation means editing this file in the same commit.
 - **web**: the daemon serves the web dashboard (Rust, started from the
   TUI or `devsandbox web start`), and devices pair by a 6-digit code typed
   in the TUI or the CLI, kept by the daemon across restarts, renamable
-  and revocable there. Building: step 1, devices and pairing in the
-  daemon. → [plan](plans/active/web-pairing.md)
+  and revocable there. Done: step 1 (pairing in the daemon,
+  `devsandbox web devices|approve|…`, the Node server pairing through
+  them). Next: step 2, the TUI's Devices tab and pairing modal.
+  → [plan](plans/active/web-pairing.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
@@ -1474,6 +1476,14 @@ is frozen: no new work on it.
   → [decisions](architecture/web/decisions.md#local-network-in-plain-http); `hostAllowed`
 - Away from the local network (cellular, another site) a phone can't
   reach it. → [web](architecture/web/overview.md#the-door); `lanAddress`
+- Browsers send the device cookie to every port of the host name it was
+  set on, so any other web server on this machine reached by the same
+  name gets a paired device's token; and a device reaching the server by
+  another address (its IP changed) is unpaired there.
+  → [web](architecture/web/overview.md#the-door); `deviceCookie`
+- `pnpm dev` (Vite's middleware and hot reload) is only `Host`-checked:
+  any device on the network, unpaired too, can read the dev sources.
+  → [web](architecture/web/overview.md#the-door)
 - It isn't packaged (run from a checkout) and CI doesn't run its checks.
   → [web](architecture/web/overview.md)
 - It doesn't list or act on fleet machines' instances (no `machines` on

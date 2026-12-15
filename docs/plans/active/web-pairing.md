@@ -1,6 +1,6 @@
 # Web pairing: the daemon serves the web dashboard, devices pair by a code
 
-Status: agreed; step 1 in progress.
+Status: agreed; step 1 done (devices and pairing in the daemon, the CLI, the Node server pairing through them), step 2 next.
 
 Today the web dashboard ([web](../../architecture/web/overview.md)) is a
 Node server started by hand (`pnpm start`) from a checkout. It lets a
@@ -164,9 +164,11 @@ devsandbox web deny <code>
   Devices tab and in the dashboard's "Pair a phone".
 - Gone: the run token, the token link, `/?token=`, `/pair?code=` and
   `Pairings`. This machine's browser pairs like any other device.
-- A cookie is per address and port: a device whose laptop changed
-  address, or a server moved to another port, is unpaired there. The
-  pairing page says the browser isn't paired with this address.
+- A cookie is per host name, whatever the port: a device reaching the
+  server by another address (its laptop's IP changed) is unpaired there,
+  and another web server on the same host name, on another port, gets
+  the cookie too. The pairing page says the browser isn't paired with
+  this address.
 
 ## What stays true
 
@@ -195,9 +197,8 @@ server restarts. HTTPS (`tailscale serve`, a limitation in
 4. **Retire the Node server.** `web/server/` and its docs go; `web/`
    keeps the page.
 
-Each step updates its area's docs, `docs/status.md`, and replaces the web
-decision [One-time pairing
-codes](../../architecture/web/decisions.md#one-time-pairing-codes) (it
-rejected a typed code as guessable; here the code isn't the credential)
-with "Devices paired by a typed code", plus "The daemon serves the web
-dashboard" for step 3.
+Each step updates its area's docs and `docs/status.md`. The web decision
+"One-time pairing codes" (it rejected a typed code as guessable; here the
+code isn't the credential) is replaced by [Devices paired by a typed
+code](../../architecture/web/decisions.md#devices-paired-by-a-typed-code);
+step 3 adds "The daemon serves the web dashboard".
