@@ -364,6 +364,8 @@ pub(crate) mod tests {
     use crate::serve::proto::Version;
     use crate::serve::snapshots::Join;
 
+    const PEER_AGENT_PROBE: Duration = Duration::from_millis(200);
+
     pub(crate) fn connect(dir: &Path) -> Conn {
         let v = Version { semver: "0.6.0".into(), build: 1 };
         client::connect_with(dir, "test", &v, client::START_TIMEOUT, &|_, _| Ok(())).unwrap()
@@ -418,6 +420,7 @@ pub(crate) mod tests {
                 },
                 reannounce: Duration::from_millis(20),
                 push_wait: Duration::from_secs(5),
+                agent_probe: PEER_AGENT_PROBE,
                 member: k_member.clone(),
             };
             std::thread::spawn(move || {
@@ -678,7 +681,7 @@ pub(crate) mod tests {
         });
         pair.wait_box("box connected", connected);
         let socket = endpoint::link_agent_socket(&pair.k_dir, "lap");
-        std::thread::sleep(crate::serve::fleet::agent::PROBE + Duration::from_millis(500));
+        std::thread::sleep(PEER_AGENT_PROBE + Duration::from_millis(500));
         assert!(!socket.exists(), "agent off: not served");
 
         let set = |on: bool| {

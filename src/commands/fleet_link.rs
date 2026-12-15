@@ -75,6 +75,7 @@ pub struct PeerOptions {
     pub follow: Follow,
     pub reannounce: Duration,
     pub push_wait: Duration,
+    pub agent_probe: Duration,
     pub member: PathBuf,
 }
 
@@ -100,6 +101,7 @@ pub fn fleet_link_peer(peer: &str) -> Result<()> {
         },
         reannounce: REANNOUNCE,
         push_wait: PUSH_WAIT,
+        agent_probe: agent::PROBE,
         member: member.clone(),
     };
     run_peer(io::stdin(), io::stdout(), peer, opts)
@@ -225,11 +227,11 @@ pub fn run_peer(reader: impl Read + Send + 'static, writer: impl Write + Send + 
         };
         held = Some(Announce::hold(conn, params, Arc::clone(&opts.daemon), opts.reannounce, on_end));
         if theirs.caps & caps::AGENT != 0 {
-            let (path, outlet, over) = (endpoint::link_agent_socket(&dir, peer), Arc::clone(&outlet), Arc::clone(&over));
+            let (path, outlet, over, every) = (endpoint::link_agent_socket(&dir, peer), Arc::clone(&outlet), Arc::clone(&over), opts.agent_probe);
             agent_thread = std::thread::Builder::new()
                 .name("fleet-link-agent".into())
                 .spawn(move || {
-                    if let Err(e) = agent::serve(&path, &*outlet, &over, agent::PROBE) {
+                    if let Err(e) = agent::serve(&path, &*outlet, &over, every) {
                         eprintln!("fleet-link: {e:#}");
                     }
                 })
@@ -545,6 +547,7 @@ mod tests {
             follow: Follow { steps, dev_builds: Arc::new(|| true), builds: update::builds_dir(member.parent().unwrap()) },
             reannounce: Duration::from_millis(20),
             push_wait: Duration::from_secs(5),
+            agent_probe: agent::PROBE,
             member,
         };
         std::thread::spawn(move || run_peer(r, w, "L", opts))
@@ -560,6 +563,15 @@ mod tests {
         assert_eq!(got, lent::Attach { name: "pi".into(), channel: Channel::Pty, key, introduced_by: Some("lap".into()) });
         let member = fleet::proof::Proven { introduced_by: None, ..proven };
         assert_eq!(lent::attach_params(&attach_params(&member, Channel::Api)).unwrap().introduced_by, None);
+    }
+
+    fn shut_down(dirs: &[&PathBuf], daemons: [std::thread::JoinHandle<Result<Exit>>; 2]) {
+        for dir in dirs {
+            assert!(conn_at(dir).call("shutdown", json!({})).unwrap().error.is_none());
+        }
+        for daemon in daemons {
+            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
+        }
     }
 
     fn machine_rows(dir: &Path) -> Vec<Value> {
@@ -608,8 +620,8 @@ mod tests {
         let cfg = k_data.join("fleet/L/cfg");
         std::fs::create_dir_all(&cfg).unwrap();
         let code = |c: &mut Conn, m: &str, p: Value| c.call(m, p).unwrap().error.map(|e| e.code);
-        assert_eq!(code(&mut api.conn, "instances.list", json!({"dir": cfg})), None, "under L's fleet root");
-        assert_eq!(code(&mut api.conn, "instances.list", json!({"dir": k_own})), None, "K's own root");
+        assert_eq!(code(&mut api.conn, "instances.list", json!({"dir": cfg, "depth": "disk"})), None, "under L's fleet root");
+        assert_eq!(code(&mut api.conn, "instances.list", json!({"dir": k_own, "depth": "disk"})), None, "K's own root");
         assert_eq!(code(&mut api.conn, "instances.list", json!({"dir": base})), Some("denied".into()));
         assert_eq!(code(&mut api.conn, "member.get", json!({})), Some("denied".into()));
         assert_eq!(code(&mut api.conn, "links.inbound", json!({"peer": "x", "version": "v"})), Some("denied".into()));
@@ -625,10 +637,7 @@ mod tests {
         wait_for(|| inbound_row(&k_dir).is_none(), "L no longer listed");
         assert!(matches!(dialer.join().unwrap(), link::End::Closed));
         drop(k);
-        for (dir, daemon) in [&k_dir, &l_dir].into_iter().zip(daemons) {
-            assert!(conn_at(dir).call("shutdown", json!({})).unwrap().error.is_none());
-            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
-        }
+        shut_down(&[&k_dir, &l_dir], daemons);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -677,10 +686,7 @@ mod tests {
         k_io.shutdown(Shutdown::Both).unwrap();
         k_end.join().unwrap().unwrap();
         assert!(matches!(dialer.join().unwrap(), link::End::Closed));
-        for (dir, daemon) in [(&k_dir, second), (&l_dir, l_daemon)] {
-            assert!(conn_at(dir).call("shutdown", json!({})).unwrap().error.is_none());
-            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
-        }
+        shut_down(&[&k_dir, &l_dir], [second, l_daemon]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -706,10 +712,7 @@ mod tests {
         k_io.shutdown(Shutdown::Both).unwrap();
         assert!(matches!(dialer.join().unwrap(), link::End::Closed));
         wait_for(|| inbound_row(&k_dir).is_none(), "L no longer listed");
-        for (dir, daemon) in [&k_dir, &l_dir].into_iter().zip(daemons) {
-            assert!(conn_at(dir).call("shutdown", json!({})).unwrap().error.is_none());
-            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
-        }
+        shut_down(&[&k_dir, &l_dir], daemons);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -932,10 +935,7 @@ mod tests {
         k_io.shutdown(Shutdown::Both).unwrap();
         k_end.join().unwrap().unwrap();
         assert!(matches!(dialer.join().unwrap(), link::End::Closed));
-        for (dir, daemon) in [&k_dir, &l_dir].into_iter().zip(daemons) {
-            assert!(conn_at(dir).call("shutdown", json!({})).unwrap().error.is_none());
-            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
-        }
+        shut_down(&[&k_dir, &l_dir], daemons);
         let _ = std::fs::remove_dir_all(&base);
     }
 

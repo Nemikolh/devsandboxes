@@ -106,6 +106,8 @@ pub struct Options {
     pub packages: Option<PathBuf>,
     pub lame_duck_max: Duration,
     pub settle_timeout: Duration,
+    pub watch: Duration,
+    pub report_debounce: Duration,
     pub host_seam: Option<HostSeam>,
     pub broker: Option<Arc<crate::broker::serve::Service>>,
 }
@@ -155,6 +157,8 @@ impl Options {
             packages: None,
             lame_duck_max: LAME_DUCK_MAX,
             settle_timeout: SETTLE_TIMEOUT,
+            watch: WATCH,
+            report_debounce: fleet::reports::DEBOUNCE,
             host_seam: None,
             broker: None,
         }
@@ -370,6 +374,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             control_plane: Arc::new(move || lock_control_plane(&control_plane).clone()),
             always_on: Arc::new(move || keep_alive || lock_control_plane(&always).is_this()),
             log,
+            debounce: opts.report_debounce,
         })
     });
     let routes = shared.member.is_some().then(|| {
@@ -525,7 +530,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         helper::install(client.clone());
         let _ = shared.helper.set(client);
     }
-    let watcher = Watcher::spawn(&shared, host.as_ref().map(Host::changes));
+    let watcher = Watcher::spawn(&shared, host.as_ref().map(Host::changes), opts.watch);
     let exit = loop {
         if let Some(exit) = *shared.stop.lock().unwrap() {
             break exit;
@@ -1703,11 +1708,11 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn spawn(shared: &Arc<Shared>, instances: Option<Arc<AtomicU64>>) -> Self {
+    fn spawn(shared: &Arc<Shared>, instances: Option<Arc<AtomicU64>>, every: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (shared, stop) = (Arc::clone(shared), Arc::clone(&stop));
-            std::thread::Builder::new().name("serve-watch".into()).spawn(move || watch(&shared, instances, &stop))
+            std::thread::Builder::new().name("serve-watch".into()).spawn(move || watch(&shared, instances, every, &stop))
         };
         let thread = thread.map_err(|e| log(&format!("cannot start the notification thread: {e}"))).ok();
         Self { stop, thread }
@@ -1723,7 +1728,7 @@ impl Drop for Watcher {
     }
 }
 
-fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, stop: &AtomicBool) {
+fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, every: Duration, stop: &AtomicBool) {
     let mut seen = ops::generation();
     let mut stamp = ops::stamp(&shared.inbox);
     let mut state_stamp = crate::inbox::store::stamp_at(&shared.state);
@@ -1734,7 +1739,7 @@ fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, stop: &AtomicBool) 
     let instances_now = || instances.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
     let mut instances_seen = instances_now();
     while !stop.load(Ordering::SeqCst) {
-        let generation = ops::wait_changed(seen, WATCH);
+        let generation = ops::wait_changed(seen, every);
         let now = ops::stamp(&shared.inbox);
         if generation != seen || now != stamp {
             (seen, stamp) = (generation, now);
@@ -3518,6 +3523,8 @@ pub(crate) mod tests {
             packages: Some(std::env::temp_dir().join(format!("dsv-packages-{}", std::process::id()))),
             lame_duck_max: LAME_DUCK_MAX,
             settle_timeout: SETTLE_TIMEOUT,
+            watch: Duration::from_millis(50),
+            report_debounce: fleet::reports::DEBOUNCE,
             host_seam: None,
             broker: None,
         }
@@ -3811,7 +3818,7 @@ pub(crate) mod tests {
         assert!(r.error.is_none());
         drain_notes(&mut conn, Duration::ZERO);
         note(&store, "three");
-        assert!(conn.next_notification(Duration::from_millis(800)).unwrap().is_none());
+        assert!(conn.next_notification(Duration::from_millis(300)).unwrap().is_none());
 
         drop(conn);
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
@@ -3828,7 +3835,7 @@ pub(crate) mod tests {
         let mut conn = connect(&dir);
         let r = conn.call("subscribe", json!({"topics": ["instances"]})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
-        assert!(conn.next_notification(Duration::from_millis(700)).unwrap().is_none(), "nothing moved yet");
+        assert!(conn.next_notification(Duration::from_millis(300)).unwrap().is_none(), "nothing moved yet");
 
         std::fs::write(&state, "[instance.a]\n").unwrap();
         wait_for(&mut conn, "instances.changed");
@@ -3860,11 +3867,15 @@ pub(crate) mod tests {
         let r = conn.call("subscribe", json!({"topics": ["roots"]})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
 
-        std::fs::write(&state, instance("a")).unwrap();
+        let put = |toml: String| {
+            std::fs::write(state.with_extension("tmp"), toml).unwrap();
+            std::fs::rename(state.with_extension("tmp"), &state).unwrap();
+        };
+        put(instance("a"));
         wait_for(&mut conn, "roots.changed");
-        std::fs::write(&state, format!("{}{}", instance("a"), instance("b"))).unwrap();
-        assert!(conn.next_notification(Duration::from_millis(1200)).unwrap().is_none(), "same roots");
-        std::fs::write(&state, "").unwrap();
+        put(format!("{}{}", instance("a"), instance("b")));
+        assert!(conn.next_notification(Duration::from_millis(300)).unwrap().is_none(), "same roots");
+        put(String::new());
         wait_for(&mut conn, "roots.changed");
 
         drop(conn);
@@ -3895,7 +3906,7 @@ pub(crate) mod tests {
         }
         note(&store, "one");
         let id = ops::load(&store).unwrap().threads[0].id;
-        drain_notes(&mut a, Duration::from_millis(700));
+        drain_notes(&mut a, Duration::from_millis(300));
         drain_notes(&mut b, Duration::ZERO);
         let r = a.call("inbox.thread.markRead", json!({ "thread": id })).unwrap();
         assert!(r.error.is_none(), "{r:?}");
@@ -4627,9 +4638,10 @@ pub(crate) mod tests {
         true
     }
 
-    const VERB_SCRIPT: &str = r#"case "$*" in
-        *slow*) trap 'echo int > "$DIR/int"; exit 130' INT; echo ready; sleep 2; touch "$DIR/done" ;;
-        *start*) sleep 1; touch "$DIR/started" ;;
+    const VERB_SCRIPT: &str = r#"go() { i=0; while [ ! -e "$DIR/go" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; }
+    case "$*" in
+        *slow*) trap 'echo int > "$DIR/int"; exit 130' INT; echo ready; go; touch "$DIR/done" ;;
+        *start*) go; touch "$DIR/started" ;;
         *) echo "hi $*"; echo 'Error: nope' >&2; exit 2 ;;
     esac"#;
 
@@ -4924,6 +4936,8 @@ pub(crate) mod tests {
             }
         }
         drop((reader, writer));
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(root.join("go"), "").unwrap();
         assert!(wait_file(&root.join("done"), Duration::from_secs(5)), "the verb didn't finish");
         assert!(!root.join("int").exists(), "SIGINTed");
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
@@ -4942,6 +4956,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(600));
         assert!(!daemon.is_finished(), "idled out with a verb in flight");
         assert!(!root.join("started").exists());
+        std::fs::write(root.join("go"), "").unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         assert!(root.join("started").exists(), "exited before the verb did");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4970,6 +4985,7 @@ pub(crate) mod tests {
         let mut rest = String::new();
         let _ = reader.read_to_string(&mut rest);
         assert!(!rest.contains("\"id\":1"), "answered: {rest}");
+        std::fs::write(root.join("go"), "").unwrap();
         assert!(wait_file(&root.join("done"), Duration::from_secs(4)), "the verb didn't finish");
         assert!(!root.join("int").exists(), "the drain cancelled it");
         let _ = std::fs::remove_dir_all(&dir);
@@ -5038,8 +5054,9 @@ pub(crate) mod tests {
         let instance = "[instance.w]\ninstance_id = \"id-w\"\nsandbox = \"web\"\ncontainer = \"devsandbox-w\"\n\
                         folder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n";
         std::fs::write(&state, format!("{instance}config_dir = {:?}\n", own.to_str().unwrap())).unwrap();
-        let options = Options { state: Some(state), member: Some(data.join("member.toml")), ..opts(1, 1000) };
+        let options = Options { state: Some(state), member: Some(data.join("member.toml")), ..opts(1, 150) };
         let daemon = spawn_daemon(&dir, options);
+        let (hold, _) = hello_at(&dir, &v(1));
 
         let (mut stream, answer) = attach_raw(&dir, json!({"peer": "lap.local", "channel": "api", "key": attach_key()}), b"");
         assert_eq!(answer["result"]["trust"], "worker", "{answer}");
@@ -5052,8 +5069,8 @@ pub(crate) mod tests {
         assert_eq!(code(&mut conn, "member.set", allow.clone()), Some("denied".into()));
         let lent = || member::load(&data.join("member.toml")).unwrap().unwrap_or_default().allow;
         assert_eq!(lent(), Default::default(), "nothing written");
-        assert_eq!(code(&mut conn, "instances.list", json!({"dir": own})), None, "an own root");
-        assert_eq!(code(&mut conn, "instances.list", json!({"dir": other})), Some("denied".into()));
+        assert_eq!(code(&mut conn, "instances.list", json!({"dir": own, "depth": "disk"})), None, "an own root");
+        assert_eq!(code(&mut conn, "instances.list", json!({"dir": other, "depth": "disk"})), Some("denied".into()));
         assert_eq!(code(&mut conn, "machines.list", json!({})), Some("denied".into()));
         assert_eq!(code(&mut conn, "link.attach", json!({"peer": "again", "channel": "api", "key": attach_key()})), Some("denied".into()), "one-way");
         for (peer, hash) in [("lap.local", "0123456789abcdef"), ("other", "fedcba9876543210")] {
@@ -5065,7 +5082,7 @@ pub(crate) mod tests {
 
         member::write_for_test(&data.join("member.toml"), &Member { trust: crate::worker_policy::Trust::Full, ..Default::default() });
         assert_eq!(code(&mut conn, "machines.list", json!({})), None);
-        assert_eq!(code(&mut conn, "instances.list", json!({"dir": other})), None);
+        assert_eq!(code(&mut conn, "instances.list", json!({"dir": other, "depth": "disk"})), None);
         assert_eq!(code(&mut conn, "member.get", json!({})), Some("denied".into()));
         assert_eq!(code(&mut conn, "member.set", allow.clone()), Some("denied".into()), "not under `full` either");
         assert_eq!(lent(), Default::default(), "nothing written");
@@ -5083,7 +5100,7 @@ pub(crate) mod tests {
         assert_eq!(code(&mut plain, "member.set", allow), None, "a local client sets them");
         assert!(lent().gpus && lent().privileged);
         assert_eq!(code(&mut plain, "code.haves", json!({"repos": []})), Some("denied".into()), "a local client has no fleet root");
-        drop(plain);
+        drop((plain, hold));
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&data);
@@ -5132,8 +5149,9 @@ pub(crate) mod tests {
         let data = scratch("attach-ch-data");
         std::fs::create_dir_all(&data).unwrap();
         let (state, own, other) = attach_fixture(&data);
-        let options = Options { state: Some(state), member: Some(data.join("member.toml")), ..opts(1, 1000) };
+        let options = Options { state: Some(state), member: Some(data.join("member.toml")), ..opts(1, 150) };
         let daemon = spawn_daemon(&dir, options);
+        let (hold, _) = hello_at(&dir, &v(1));
         let fleet = data.join("fleet/control_plane");
 
         let (mut stream, answer) = attach_raw(&dir, json!({"peer": "control_plane", "channel": "api", "key": attach_key()}), b"");
@@ -5144,9 +5162,9 @@ pub(crate) mod tests {
         let Hello::Ready(hello) = client::hello(&mut stream, &v(1), "fleet-link").unwrap() else { panic!("no hello") };
         let mut conn = client::Conn::new(stream, hello).unwrap();
         let code = |conn: &mut client::Conn, method: &str, params: Value| conn.call(method, params).unwrap().error.map(|e| e.code);
-        assert_eq!(code(&mut conn, "instances.list", json!({"dir": cfg})), None, "under the fleet root");
-        assert_eq!(code(&mut conn, "instances.list", json!({"dir": own})), None, "an own root");
-        assert_eq!(code(&mut conn, "instances.list", json!({"dir": other})), Some("denied".into()));
+        assert_eq!(code(&mut conn, "instances.list", json!({"dir": cfg, "depth": "disk"})), None, "under the fleet root");
+        assert_eq!(code(&mut conn, "instances.list", json!({"dir": own, "depth": "disk"})), None, "an own root");
+        assert_eq!(code(&mut conn, "instances.list", json!({"dir": other, "depth": "disk"})), Some("denied".into()));
         assert_eq!(code(&mut conn, "member.get", json!({})), Some("denied".into()));
         drop(conn);
 
@@ -5198,7 +5216,7 @@ pub(crate) mod tests {
         (&stream).read_to_string(&mut rest).unwrap();
         let refused = crate::serve::fleet::endpoint::parse_answer(rest.as_bytes()).unwrap().unwrap_err();
         assert_eq!((refused.code.as_str(), refused.message.as_str()), ("internal", "this daemon runs no bridges"), "no helper client: {rest:?}");
-        drop(stream);
+        drop((stream, hold));
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5213,8 +5231,9 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let (state, _own, other) = attach_fixture(&data);
         let helper = helper::HelperClient::new(crate::serve::helper::tests::Fake::default(), crate::serve::helper::tests::log);
-        let options = Options { state: Some(state), member: Some(data.join("member.toml")), helper: Some(helper), ..opts(1, 1000) };
+        let options = Options { state: Some(state), member: Some(data.join("member.toml")), helper: Some(helper), ..opts(1, 150) };
         let daemon = spawn_daemon(&dir, options);
+        let (hold, _) = hello_at(&dir, &v(1));
         let other = other.to_str().unwrap();
 
         let (stream, answer) = attach_raw(&dir, json!({"peer": "control_plane", "channel": "pty", "key": attach_key()}), b"");
@@ -5253,6 +5272,7 @@ pub(crate) mod tests {
             crate::serve::fleet::endpoint::parse_answer(reply.as_bytes()).unwrap().unwrap_err()
         };
         assert_eq!(endpoint_answer(false).code, "not-running", "stopped, `start: false`: no wake");
+        drop(hold);
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5282,9 +5302,10 @@ pub(crate) mod tests {
             machines: Some(data.join("machines.toml")),
             member: Some(data.join("member.toml")),
             host_agent: Some(host_agent),
-            ..opts(1, 1000)
+            ..opts(1, 150)
         };
         let daemon = spawn_daemon(&dir, options);
+        let (hold, _) = hello_at(&dir, &v(1));
         let status = |stream: &mut Stream| {
             let mut b = [0u8; 1];
             stream.read_exact(&mut b).unwrap();
@@ -5328,7 +5349,7 @@ pub(crate) mod tests {
         let mut back = [0u8; 4];
         stream.read_exact(&mut back).unwrap();
         assert_eq!(&back, b"ping", "relayed to the agent");
-        drop(stream);
+        drop((stream, hold));
 
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
         let _ = std::fs::remove_dir_all(&dir);

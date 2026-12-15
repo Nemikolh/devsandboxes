@@ -61,10 +61,17 @@ struct Tracked {
     since_ms: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Tracker {
     links: BTreeMap<String, Tracked>,
     due: Option<Instant>,
+    debounce: Duration,
+}
+
+impl Default for Tracker {
+    fn default() -> Tracker {
+        Tracker { links: BTreeMap::new(), due: None, debounce: DEBOUNCE }
+    }
 }
 
 pub fn links_of(machines: &[Machine]) -> Vec<(String, bool, LinkState)> {
@@ -99,7 +106,7 @@ impl Tracker {
             }
         }
         if changed && self.due.is_none() {
-            self.due = Some(at + DEBOUNCE);
+            self.due = Some(at + self.debounce);
         }
         up
     }
@@ -300,6 +307,7 @@ pub struct Io {
     pub control_plane: Arc<dyn Fn() -> ControlPlane + Send + Sync>,
     pub always_on: Arc<dyn Fn() -> bool + Send + Sync>,
     pub log: fn(&str),
+    pub debounce: Duration,
 }
 
 pub struct Publisher {
@@ -351,6 +359,7 @@ fn up(io: &Io, name: &str) -> bool {
 
 fn run(p: &Published, io: &Io) {
     let mut st = p.lock();
+    st.tracker.debounce = io.debounce;
     loop {
         if st.stop {
             return;
@@ -566,7 +575,8 @@ mod tests {
     fn a_members_report_reaches_the_control_plane_and_the_control_planes_reaches_the_member() {
         use crate::serve::fleet::dialer::tests::{Pair, connect, wait_for};
         use serde_json::json;
-        let pair = Pair::build("reports-pair", Vec::new(), |_| {}, |_| {}, |k, l| {
+        let fast = |o: &mut crate::serve::daemon::Options| o.report_debounce = Duration::from_millis(50);
+        let pair = Pair::build("reports-pair", Vec::new(), fast, fast, |k, l| {
             test_support::fleet_of("box", &[("lap", l), ("box", k)]);
             for (toml, control_plane) in [(k, "self"), (l, "box")] {
                 let mut m = member::load(toml).unwrap().unwrap();

@@ -3612,7 +3612,8 @@ the socket is unlinked if it is still its own. Two kinds run on K:
   `commands::fleet_link::run_peer`, `fleet-link --peer L`'s own, over its
   link's outlet (`link::Outlet`), started once the link's `Hello`s are
   through with a dialer that advertised `caps::AGENT`
-  (`endpoint::link_agent_socket`); it ends with the link.
+  (`endpoint::link_agent_socket`); it ends with the link. Its probe
+  period is `PeerOptions::agent_probe`.
 - **`agent-route-<L>.sock`**, for any other L
   (`endpoint::route_agent_socket`): the daemon's `fleet::agent_routes`.
   For each member whose link report in K's graph lists K among its agent
