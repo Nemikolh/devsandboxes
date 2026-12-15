@@ -1,7 +1,8 @@
-//! `devsandbox web devices|rename|revoke|pending|approve|deny`
-//! (docs/reference/web-cli.md): the web dashboard's paired devices and the
-//! pairing requests waiting for their code, through the daemon's
-//! `webDevices.*` and `webPairing.*` methods. Approving takes the 6 digits
+//! `devsandbox web start|stop|status|devices|rename|revoke|pending|approve|deny`
+//! (docs/reference/web-cli.md): the web dashboard's server, run by the
+//! daemon, its paired devices and the pairing requests waiting for their
+//! code, through the daemon's `web.*`, `webDevices.*` and `webPairing.*`
+//! methods. `start` waits up to [`START_WAIT`] for the server to listen. Approving takes the 6 digits
 //! the device shows, never a yes/no (docs/architecture/web/devices.md).
 //! `rename` and `revoke` take a device id or a unique device name.
 
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::Envelope;
 use crate::render::Cell;
-use crate::serve::api::{PairingDecided, PairingRequest, WebDevice};
+use crate::serve::api::{PairingDecided, PairingRequest, WebDevice, WebStatus};
 use crate::serve::client::{self, Conn};
 use crate::serve::endpoint;
 use crate::serve::proto::Response;
@@ -45,7 +46,22 @@ struct Pending {
 }
 
 fn connect() -> Result<Conn> {
-    client::connect(&endpoint::socket_dir()?, "cli").context("web devices and pairing need devsandbox serve")
+    client::connect(&endpoint::socket_dir()?, "cli").context("the web dashboard needs devsandbox serve")
+}
+
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const START_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+pub fn start(port: Option<u16>, listen: Option<std::net::IpAddr>, json: bool) -> Result<()> {
+    run(|call, view| start_with(call, port, listen, json, view, &mut || std::thread::sleep(START_POLL)))
+}
+
+pub fn stop(json: bool) -> Result<()> {
+    run(|call, view| stop_with(call, json, view))
+}
+
+pub fn status(json: bool) -> Result<()> {
+    run(|call, view| status_with(call, json, view))
 }
 
 fn run(with: impl FnOnce(&mut Call, View) -> Result<String>) -> Result<()> {
@@ -91,6 +107,65 @@ fn shown<T: Serialize>(json: bool, data: &T, verb: &str, text: impl FnOnce() -> 
     }
     let doc = serde_json::to_string_pretty(&Envelope::new(data)).with_context(|| format!("serialize web {verb}"))?;
     Ok(doc + "\n")
+}
+
+fn start_with(call: &mut Call, port: Option<u16>, listen: Option<std::net::IpAddr>, json: bool, view: View, pause: &mut dyn FnMut()) -> Result<String> {
+    let mut params = serde_json::Map::new();
+    if let Some(port) = port {
+        params.insert("port".into(), json!(port));
+    }
+    if let Some(listen) = listen {
+        params.insert("listen".into(), json!(listen.to_string()));
+    }
+    let mut status: WebStatus = result(call("web.start", Value::Object(params))?, "web.start")?;
+    for _ in 0..START_WAIT.as_millis() / START_POLL.as_millis() {
+        if status.running || status.error.is_some() || !status.enabled {
+            break;
+        }
+        pause();
+        status = result(call("web.status", Value::Null)?, "web.status")?;
+    }
+    shown(json, &status, "start", || {
+        let mut out = status_text(view.style, &status);
+        if status.running {
+            out.push_str(
+                "pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n",
+            );
+        }
+        out
+    })
+}
+
+fn stop_with(call: &mut Call, json: bool, view: View) -> Result<String> {
+    let status: WebStatus = result(call("web.stop", Value::Null)?, "web.stop")?;
+    shown(json, &status, "stop", || view.style.ok("stopped the web server (kept stopped when the daemon starts again)") + "\n")
+}
+
+fn status_with(call: &mut Call, json: bool, view: View) -> Result<String> {
+    let status: WebStatus = result(call("web.status", Value::Null)?, "web.status")?;
+    shown(json, &status, "status", || status_text(view.style, &status))
+}
+
+fn status_text(style: Style, s: &WebStatus) -> String {
+    let mut out = match (s.enabled, s.running, s.pid) {
+        (false, ..) => "stopped (`devsandbox web start` runs it)\n".to_string(),
+        (true, true, Some(pid)) => style.ok(&format!("running, pid {pid}")) + "\n",
+        (true, true, None) => style.ok("running") + "\n",
+        (true, false, _) if s.error.is_some() => format!("not running, starting it again (restarts: {})\n", s.restarts),
+        (true, false, _) => "starting\n".to_string(),
+    };
+    if s.enabled {
+        for url in &s.urls {
+            out.push_str(&format!("  {url}\n"));
+        }
+        if s.running && s.restarts > 0 {
+            out.push_str(&format!("restarts: {}\n", s.restarts));
+        }
+    }
+    if let Some(error) = &s.error {
+        out.push_str(&format!("last error: {error}\n"));
+    }
+    out
 }
 
 fn listed(call: &mut Call) -> Result<Vec<WebDevice>> {
@@ -243,6 +318,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn web(enabled: bool, running: bool, error: Option<&str>) -> WebStatus {
+        WebStatus {
+            enabled,
+            running,
+            pid: running.then_some(4242),
+            port: 7690,
+            listen: "0.0.0.0".into(),
+            urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.0.237:7690/".into()],
+            error: error.map(Into::into),
+            restarts: u32::from(error.is_some()) * 2,
+        }
+    }
+
+    struct Server {
+        answers: Vec<WebStatus>,
+        sent: Vec<(String, Value)>,
+    }
+
+    impl Server {
+        fn call(&mut self) -> impl FnMut(&str, Value) -> Result<Response> + '_ {
+            move |method, params| {
+                self.sent.push((method.to_string(), params));
+                let answer = if self.answers.len() > 1 { self.answers.remove(0) } else { self.answers[0].clone() };
+                Ok(Response::ok(None, serde_json::to_value(answer).unwrap()))
+            }
+        }
+    }
+
+    #[test]
+    fn start_sends_where_waits_until_it_listens_and_says_how_to_pair() {
+        let mut s = Server { answers: vec![web(true, false, None), web(true, false, None), web(true, true, None)], sent: vec![] };
+        let mut pauses = 0;
+        let out = start_with(&mut s.call(), Some(7699), Some("127.0.0.1".parse().unwrap()), false, view(), &mut || pauses += 1).unwrap();
+        assert_eq!(pauses, 2);
+        let methods: Vec<&str> = s.sent.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["web.start", "web.status", "web.status"]);
+        assert_eq!(s.sent[0].1, json!({"port": 7699, "listen": "127.0.0.1"}));
+        assert_eq!(
+            out,
+            "running, pid 4242\n  http://127.0.0.1:7690/\n  http://192.168.0.237:7690/\n\
+             pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
+        );
+
+        let mut s = Server { answers: vec![web(true, false, None)], sent: vec![] };
+        let out = start_with(&mut s.call(), None, None, true, view(), &mut || {}).unwrap();
+        assert_eq!(s.sent[0].1, json!({}));
+        assert_eq!(s.sent.len(), 1 + (START_WAIT.as_millis() / START_POLL.as_millis()) as usize, "gives up waiting");
+        assert_eq!(data(&out)["running"], false);
+
+        let busy = "devsandbox: cannot listen on 0.0.0.0 port 7690: Address already in use (exit 1)";
+        let mut s = Server { answers: vec![web(true, false, Some(busy))], sent: vec![] };
+        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        assert_eq!(s.sent.len(), 1, "an error answers at once");
+        assert!(out.starts_with("not running, starting it again (restarts: 2)\n"), "{out}");
+        assert!(out.ends_with(&format!("last error: {busy}\n")), "{out}");
+        assert!(!out.contains("pair a device"), "{out}");
+    }
+
+    #[test]
+    fn status_and_stop_say_whether_it_runs_where_and_why_not() {
+        let mut s = Server { answers: vec![web(false, false, None)], sent: vec![] };
+        assert_eq!(status_with(&mut s.call(), false, view()).unwrap(), "stopped (`devsandbox web start` runs it)\n");
+        let out = status_with(&mut s.call(), true, view()).unwrap();
+        assert_eq!(data(&out)["enabled"], false);
+        let mut s = Server { answers: vec![web(true, true, Some("the web server ended (signal 9)"))], sent: vec![] };
+        assert_eq!(
+            status_with(&mut s.call(), false, view()).unwrap(),
+            "running, pid 4242\n  http://127.0.0.1:7690/\n  http://192.168.0.237:7690/\nrestarts: 2\nlast error: the web server ended (signal 9)\n"
+        );
+        let mut s = Server { answers: vec![web(false, false, None)], sent: vec![] };
+        assert_eq!(stop_with(&mut s.call(), false, view()).unwrap(), "stopped the web server (kept stopped when the daemon starts again)\n");
+        assert_eq!(s.sent, [("web.stop".to_string(), Value::Null)]);
     }
 
     fn data(out: &str) -> Value {

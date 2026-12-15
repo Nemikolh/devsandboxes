@@ -66,3 +66,26 @@ cookie, until that device is revoked.
   stays with this machine).
 - Code: `Devices`, `deviceName`, `pair`, `src/web_devices/pairing.rs`
   `Pairings`
+
+## The daemon serves the web dashboard
+
+The web server is `devsandbox serve-web`, a child process the daemon
+runs from its own binary while `[web] enabled`, restarting it with a
+backoff when it dies and stopping it on `devsandbox web stop` and on its
+own exit.
+
+- Why: a bug or a crash in the network-facing server, which parses what
+  any device on the network sends, stays out of the daemon, which holds
+  the credentials and every bridge; the child is only a client of the
+  socket. One place starts it, so it comes back with the daemon after a
+  restart or a handoff, and while it runs it holds the daemon (no idle
+  exit under an open page). Its stdin is the daemon's, so it never
+  outlives it, not even a `SIGKILL`.
+- Rejected: a thread in the daemon (a crash or a stuck lock there takes
+  the daemon down, and the server's dependencies grow the daemon's
+  surface); the Node server spawned by the TUI (it would need Node and a
+  checkout, and live only while a TUI is open); a separate service unit
+  (a second thing to install and keep in step with the daemon's version,
+  and nothing to stop it when the daemon goes).
+- Code: `src/serve/web.rs` `Web`, `src/serve/daemon.rs` `start_web`,
+  `src/web_server/serve.rs` `run`

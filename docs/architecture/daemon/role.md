@@ -141,7 +141,13 @@ The daemon exits `IDLE_TIMEOUT` (10 min) after its last holder left
   (`Kind::Ssh` entries of `machines::service::Handle::entries`): a
   member's daemon stays up while it's in a fleet, or its machines would
   lose it as an inbound neighbor. A machine dialing this host holds it
-  through its `fleet-link`'s `links.inbound` connection (`clients`). `--keep-alive` or `[serve] keep-alive = true` in
+  through its `fleet-link`'s `links.inbound` connection (`clients`);
+- `web`: 1 while the web dashboard's server is wanted (`[web] enabled`
+  at start, or `web.start` until `web.stop`), between its restarts too
+  (`serve::web::Web::wanted`, [server](../web/server.md#supervision)).
+  Its own connections to the socket are `clients` as well.
+
+`--keep-alive` or `[serve] keep-alive = true` in
 `daemon.config.toml` (read once at start; a bad file is logged, defaults
 used) disables the idle exit, as does being a
 [fleet control plane](fleet.md#control-plane-mode) (`control_plane = "self"` in `member.toml`, asked
@@ -157,7 +163,8 @@ held calls and `access wait` answered `pending`,
 web pairing requests (`Pairings::drain`: `webPairing.wait` answered
 `pending`, `webPairing.open` refused `busy`,
 [devices](../web/devices.md#pairing-requests)), the host poll
-stops, the git guard watch is told to stop (no pass starts after it, and a
+stops, the web dashboard's server is stopped (`Web::shutdown`,
+[server](../web/server.md#supervision)), the git guard watch is told to stop (no pass starts after it, and a
 running one skips what is left of its reads), and every bridge is quiesced
 (`Host::quiesce`: `Caps(0)`, so the
 helper opens no new stream on it, and the broker drained;

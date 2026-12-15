@@ -208,7 +208,11 @@ among the root's findings on every write. The ops (`findings`, `migrate`,
 for `devsandbox serve` (`[serve] keep-alive`; being a
 [fleet control plane](daemon/fleet.md#control-plane-mode), which implies keep-alive, is
 `member.toml`'s `control_plane` instead) and `[packages] max-gib`, the
-[package cache](daemon/package-cache.md)'s cap (20 by default). Unknown keys are ignored so a
+[package cache](daemon/package-cache.md)'s cap (20 by default), and `[web]`,
+the web dashboard's server the daemon runs: `enabled` (false), `port`
+(7690), `listen` (`0.0.0.0`), which `devsandbox web start|stop` rewrite
+with `toml_edit`, the rest of the file and its comments kept
+(`daemon_config::set_web`; [server](web/server.md#supervision)). Unknown keys are ignored so a
 newer binary's file still loads. See [daemon](daemon/).
 
 Limitations: [status.md](../status.md#config)

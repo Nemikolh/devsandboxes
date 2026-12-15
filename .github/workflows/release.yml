@@ -102,12 +102,28 @@ jobs:
         with:
           name: devsbd-aarch64
           path: ${{ runner.temp }}/devsbd/aarch64
+      # The web dashboard's page, embedded from target/web/dist (build.rs
+      # `embed_web`, `.cargo/config.toml`); DEVSANDBOX_WEB_REQUIRED=1 makes a
+      # missing page a build error. Not on Windows: `serve-web` is unix-only.
+      - if: ${{ !contains(matrix.target, 'windows') }}
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      - if: ${{ !contains(matrix.target, 'windows') }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - if: ${{ !contains(matrix.target, 'windows') }}
+        run: scripts/build-web.sh
       - run: cargo build --release --target ${{ matrix.target }}
         env:
           # Static CRT on Windows so the binary doesn't need the VC++ redistributable
           RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
           DEVSANDBOX_DEVSBD_DIR: ${{ runner.temp }}/devsbd
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
+          DEVSANDBOX_WEB_REQUIRED: ${{ contains(matrix.target, 'windows') && '' || '1' }}
           # Stamps the fleet `Hello` as `published` (build.rs `stamp_build`):
           # these archives are the release assets a fleet member downloads to
           # follow a hub on this version (`fleet::update::asset_name`).

@@ -1731,6 +1731,24 @@ export interface AccessDecided {
   request: AccessRequest;
 }
 
+/** The web dashboard's server, as `web.*` answer and `web.changed` carries. */
+export interface WebStatus {
+  /** The daemon wants it running (`[web] enabled`), restarting it when it dies. */
+  enabled: boolean;
+  /** Listening, its address line printed. */
+  running: boolean;
+  /** The server's process while there is one. */
+  pid: number | null;
+  port: number;
+  listen: string;
+  /** Where it is reached: this machine's address first, then the network's, if any. */
+  urls: string[];
+  /** Why the last run ended or couldn't start (the port in use, …). */
+  error: string | null;
+  /** Runs started again after one ended, since the last `web.start`. */
+  restarts: number;
+}
+
 /** A paired web device (`webDevices.*`): never its token or the token's hash. */
 export interface WebDevice {
   /** `D-` and 12 characters. */
@@ -2034,6 +2052,8 @@ export interface ApiEvents {
   'roots.changed': {};
   /** What `access.pending` lists changed; needs the `access` topic (local clients only). */
   'access.changed': {};
+  /** The web server started, stopped, died or is restarting; needs the `web` topic (local clients only). */
+  'web.changed': WebStatus;
   /** What `webPairing.pending` lists changed; needs the `web` topic (local clients only). */
   'webPairing.changed': {};
   /** A web device was paired, renamed or revoked; needs the `web` topic (local clients only). */
@@ -2342,6 +2362,16 @@ export interface ApiMethods {
    * create, with `once` on a login request whose `login.new` is set only (else `invalid`). Local clients only.
    */
   'access.decide': { params: { request: string; answer: AccessAnswer; name?: string }; result: AccessDecided };
+  /** Local clients only. */
+  'web.status': { params: {}; result: WebStatus };
+  /**
+   * Run the web server, now and whenever the daemon starts (`[web] enabled = true` in
+   * `daemon.config.toml`, with `port` and `listen` when given); restarted when its address changed or it
+   * isn't running. `invalid` for a bad address or port 0. Local clients only.
+   */
+  'web.start': { params: { port?: number; listen?: string }; result: WebStatus };
+  /** Stop the web server and keep it stopped (`[web] enabled = false`). Local clients only. */
+  'web.stop': { params: {}; result: WebStatus };
   /**
    * Open a pairing request for a web device. `invalid` for a bad name; `busy` past a limit (5 open, 2 per
    * address, one per address every 10 s), the message saying when to retry. Local clients only.

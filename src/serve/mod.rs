@@ -33,5 +33,6 @@ pub mod snapshots;
 mod updates;
 pub mod verbs;
 pub mod verbs_client;
+pub mod web;
 #[cfg(test)]
 pub(crate) mod dts;

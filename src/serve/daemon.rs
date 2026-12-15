@@ -110,6 +110,10 @@ pub struct Options {
     pub report_debounce: Duration,
     pub host_seam: Option<HostSeam>,
     pub broker: Option<Arc<crate::broker::serve::Service>>,
+    pub web: crate::daemon_config::WebConfig,
+    pub web_spawn: Option<super::web::Spawn>,
+    pub web_timing: super::web::Timing,
+    pub daemon_config: Option<PathBuf>,
 }
 
 pub type HostSeam = Arc<Mutex<Option<Host>>>;
@@ -161,6 +165,10 @@ impl Options {
             report_debounce: fleet::reports::DEBOUNCE,
             host_seam: None,
             broker: None,
+            web: Default::default(),
+            web_spawn: None,
+            web_timing: Default::default(),
+            daemon_config: None,
         }
     }
 }
@@ -186,7 +194,7 @@ pub fn serve(socket_dir: Option<PathBuf>, keep_alive: bool) -> Result<()> {
         log(&format!("warning: {e:#}; using defaults"));
         Default::default()
     });
-    let opts = Options::new(keep_alive || config.serve.keep_alive);
+    let opts = Options { web: config.web, ..Options::new(keep_alive || config.serve.keep_alive) };
     match run(&dir, &opts)? {
         Exit::AlreadyRunning => {}
         Exit::Idle => log("idle, exiting"),
@@ -237,6 +245,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     shared.home = opts.home.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     shared.socket_dir = dir.to_path_buf();
     shared.desktop = opts.host;
+    shared.daemon_config = opts.daemon_config.clone().or_else(|| crate::daemon_config::path().ok());
     shared.local_capacity = opts.local_capacity.clone();
     if let Some(installed) = &opts.runtime_installed {
         shared.installed = Arc::clone(installed);
@@ -360,6 +369,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     }
     publish_access(&shared);
     publish_web_pairing(&shared);
+    start_web(&shared, opts);
     shared.asks.log_to(log);
     shared.asks.load();
     if opts.pin_builds {
@@ -569,6 +579,9 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     });
     shared.asks.drain();
     let mut bridges = host.as_mut().and_then(Host::quiesce);
+    if let Some(web) = shared.web.get() {
+        web.shutdown();
+    }
     shared.drain(DRAIN_TIMEOUT);
     drop(watcher);
     drop(cred_sync);
@@ -796,6 +809,9 @@ struct Shared {
     broker: OnceLock<Arc<crate::broker::serve::Service>>,
     web_devices: Arc<crate::web_devices::devices::Devices>,
     pairings: Arc<crate::web_devices::pairing::Pairings>,
+    web: OnceLock<super::web::Web>,
+    web_switch: Mutex<()>,
+    daemon_config: Option<PathBuf>,
     desktop: bool,
 }
 
@@ -857,6 +873,9 @@ impl Shared {
             broker: OnceLock::new(),
             pairings: Arc::new(crate::web_devices::pairing::Pairings::new(Arc::clone(&web_devices))),
             web_devices,
+            web: OnceLock::new(),
+            web_switch: Mutex::default(),
+            daemon_config: None,
             desktop: false,
         }
     }
@@ -988,12 +1007,14 @@ impl Shared {
         let forwards = registry.map_or(0, Registry::active);
         let verbs = self.verbs.len() + self.remote_verbs.load(Ordering::SeqCst);
         let links = self.links().map_or(0, |l| l.entries().iter().filter(|e| matches!(e.kind, machines::Kind::Ssh { .. })).count());
-        let Some(host) = host else { return Holders { clients, forwards, verbs, links, ..Default::default() } };
+        let web = self.web.get().map_or(0, |w| usize::from(w.wanted()));
+        let Some(host) = host else { return Holders { clients, forwards, verbs, links, web, ..Default::default() } };
         Holders {
             clients,
             forwards,
             verbs,
             links,
+            web,
             live_instances: host.live_instances(),
             control: host.control(),
             autostart: host.autostarting(),
@@ -1554,6 +1575,61 @@ fn publish_web_pairing(shared: &Arc<Shared>) {
     }));
 }
 
+fn start_web(shared: &Arc<Shared>, opts: &Options) {
+    let weak = Arc::downgrade(shared);
+    let on_change: super::web::OnChange = Box::new(move |status| {
+        if let Some(shared) = weak.upgrade() {
+            let params = serde_json::to_value(status).unwrap_or_default();
+            shared.publish(Topic::Web, |p| p.web = Some(params.clone()));
+        }
+    });
+    let spawn = opts.web_spawn.clone().unwrap_or_else(super::web::serve_web);
+    let web = super::web::Web::new(opts.web.port, opts.web.listen, spawn, super::web::lan(), opts.web_timing, on_change, log);
+    let web = shared.web.get_or_init(|| web);
+    if opts.web.enabled {
+        log(&format!("web: [web] enabled: starting the web server on {} port {}", opts.web.listen, opts.web.port));
+        web.start(opts.web.port, opts.web.listen);
+    }
+}
+
+impl api::WebServing for Shared {
+    fn status(&self) -> api::WebStatus {
+        match self.web.get() {
+            Some(web) => web.status(),
+            None => api::WebStatus {
+                enabled: false,
+                running: false,
+                pid: None,
+                port: crate::daemon_config::WEB_PORT,
+                listen: crate::daemon_config::WebConfig::default().listen.to_string(),
+                urls: Vec::new(),
+                error: None,
+                restarts: 0,
+            },
+        }
+    }
+
+    fn start(&self, port: Option<u16>, listen: Option<std::net::IpAddr>) -> Result<api::WebStatus> {
+        let web = self.web.get().context("this daemon runs no web server")?;
+        let path = self.daemon_config.as_deref().context("no daemon.config.toml to keep `[web] enabled` in")?;
+        let _switch = self.web_switch.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = crate::daemon_config::load_from(path)?.web;
+        crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: true, port, listen })?;
+        let (port, listen) = (port.unwrap_or(saved.port), listen.unwrap_or(saved.listen));
+        log(&format!("web: starting the web server on {listen} port {port}"));
+        Ok(web.start(port, listen))
+    }
+
+    fn stop(&self) -> Result<api::WebStatus> {
+        let web = self.web.get().context("this daemon runs no web server")?;
+        let path = self.daemon_config.as_deref().context("no daemon.config.toml to keep `[web] enabled` in")?;
+        let _switch = self.web_switch.lock().unwrap_or_else(|e| e.into_inner());
+        crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: false, port: None, listen: None })?;
+        log("web: stopping the web server");
+        Ok(web.stop())
+    }
+}
+
 pub(crate) fn pairing_popup(name: &str, address: &str) -> String {
     format!(
         "A device wants into devsandbox web: {name} ({}). Approve it in devsandbox's dashboard (:pair) or with `devsandbox web approve` and the code it shows.",
@@ -1625,6 +1701,7 @@ struct Pending {
     opens: Vec<Value>,
     roots: bool,
     access: bool,
+    web: Option<Value>,
     web_pairing: bool,
     web_devices: bool,
     closing: Option<&'static str>,
@@ -1656,6 +1733,7 @@ impl Pending {
             || !self.opens.is_empty()
             || self.roots
             || self.access
+            || self.web.is_some()
             || self.web_pairing
             || self.web_devices
             || self.closing.is_some()
@@ -1690,6 +1768,9 @@ impl Pending {
         }
         if std::mem::take(&mut self.access) {
             out.push(Notification { method: "access.changed".into(), params: json!({}) });
+        }
+        if let Some(params) = self.web.take() {
+            out.push(Notification { method: "web.changed".into(), params });
         }
         if std::mem::take(&mut self.web_pairing) {
             out.push(Notification { method: "webPairing.changed".into(), params: json!({}) });
@@ -2591,7 +2672,7 @@ fn local_call(method: &str, params: Value, shared: &Shared, conn: &ConnState) ->
     let forwards = shared.forwards.get().map(|h| h as &dyn api::Forwarding);
     let data = shared.data_dir().filter(|_| (shared.installed)());
     let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref() });
-    api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), host })
+    api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), web_server: Some(shared), host })
 }
 
 fn forward(id: Option<u64>, method: &str, params: Value, machine: &str, shared: &Shared) -> Response {
@@ -3356,6 +3437,7 @@ fn subscribe(params: Value, conn: &mut ConnState, on: bool) -> Result<Value, api
                     Topic::Roots => p.roots = false,
                     Topic::Access => p.access = false,
                     Topic::Web => {
+                        p.web = None;
                         p.web_pairing = false;
                         p.web_devices = false;
                     }
@@ -3590,6 +3672,10 @@ pub(crate) mod tests {
             report_debounce: fleet::reports::DEBOUNCE,
             host_seam: None,
             broker: None,
+            web: Default::default(),
+            web_spawn: Some(Arc::new(|_, _| Err(std::io::Error::other("a test daemon runs no web server: set Options.web_spawn")))),
+            web_timing: crate::serve::web::Timing { tick: Duration::from_millis(10), grace: Duration::from_millis(300), ..Default::default() },
+            daemon_config: Some(std::env::temp_dir().join(format!("dsv-daemon-config-{}", std::process::id())).join("daemon.config.toml")),
         }
     }
 
@@ -4698,6 +4784,108 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_daemon_runs_the_web_server_while_enabled_holding_it_and_stops_it_on_exit() {
+        let dir = scratch("web-server");
+        let config = scratch("web-server-config").join("daemon.config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "# mine\n[web]\nenabled = true\nport = 7699\n").unwrap();
+        let spawned: Arc<Mutex<Vec<u16>>> = Arc::default();
+        let seen = Arc::clone(&spawned);
+        let web_opts = |spawned: Arc<Mutex<Vec<u16>>>| Options {
+            web: crate::daemon_config::WebConfig { enabled: true, port: 7699, listen: "127.0.0.1".parse().unwrap() },
+            web_spawn: Some(Arc::new(move |port, _| {
+                spawned.lock().unwrap().push(port);
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", "echo up; exec cat >/dev/null"]);
+                Ok(cmd)
+            })),
+            daemon_config: Some(config.clone()),
+            ..opts(1, 50)
+        };
+        let daemon = spawn_daemon(&dir, web_opts(seen));
+        let mut conn = connect(&dir);
+        let status = |conn: &mut client::Conn| conn.call("web.status", json!({})).unwrap().result.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status(&mut conn)["running"] != true {
+            assert!(Instant::now() < deadline, "never ran: {}", status(&mut conn));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let up = status(&mut conn);
+        crate::serve::dts::assert_matches("WebStatus", &up);
+        assert_eq!((&up["enabled"], &up["port"], &up["urls"]), (&json!(true), &json!(7699), &json!(["http://127.0.0.1:7699/"])));
+        let pid = up["pid"].as_u64().unwrap() as libc::pid_t;
+        drop(conn);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!daemon.is_finished(), "the web server holds the daemon past its idle timeout");
+
+        let mut conn = connect(&dir);
+        conn.call("subscribe", json!({"topics": ["web"]})).unwrap();
+        let r = conn.call("web.stop", json!({})).unwrap();
+        assert_eq!(r.result.as_ref().unwrap()["enabled"], false, "{r:?}");
+        let changed = wait_for(&mut conn, "web.changed");
+        crate::serve::dts::assert_matches("WebStatus", &changed.params);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "stopped and reaped");
+        let kept = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(kept, "# mine\n[web]\nenabled = false\nport = 7699\n");
+        let r = conn.call("web.start", json!({"port": 7700})).unwrap();
+        assert_eq!(r.result.as_ref().unwrap()["port"], 7700, "{r:?}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n[web]\nenabled = true\nport = 7700\n");
+        let r = conn.call("web.stop", json!({})).unwrap();
+        assert!(r.error.is_none(), "{r:?}");
+        drop(conn);
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle, "nothing holds it once stopped");
+        assert_eq!(*spawned.lock().unwrap(), [7699, 7700]);
+
+        std::fs::write(&config, "[web]\nenabled = true\n").unwrap();
+        let daemon = spawn_daemon(&dir, Options { keep_alive: true, ..web_opts(Arc::default()) });
+        let mut conn = connect(&dir);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status(&mut conn)["running"] != true {
+            assert!(Instant::now() < deadline, "never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = status(&mut conn)["pid"].as_u64().unwrap() as libc::pid_t;
+        conn.call("shutdown", json!({})).unwrap();
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the daemon's exit stops it");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_web_starts_and_stops_leave_the_config_and_the_server_agreeing() {
+        let store = scratch("web-switch");
+        let mut shared = Shared::new(v(1), store.join("inbox.json"), store.join("state.toml"), fake_join());
+        let config = store.join("daemon.config.toml");
+        shared.daemon_config = Some(config.clone());
+        let shared = Arc::new(shared);
+        let spawn: crate::serve::web::Spawn = Arc::new(|_, _| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "echo up; exec cat >/dev/null"]);
+            Ok(cmd)
+        });
+        start_web(&shared, &Options { web_spawn: Some(spawn), ..opts(1, 50) });
+        for round in 0..5 {
+            let callers: Vec<_> = (0..6)
+                .map(|i| {
+                    let shared = Arc::clone(&shared);
+                    std::thread::spawn(move || {
+                        let server: &dyn api::WebServing = &*shared;
+                        if (i + round) % 2 == 0 { server.start(Some(7690 + i as u16 % 2), None) } else { server.stop() }.unwrap();
+                    })
+                })
+                .collect();
+            for c in callers {
+                c.join().unwrap();
+            }
+            let enabled = crate::daemon_config::load_from(&config).unwrap().web.enabled;
+            assert_eq!(enabled, shared.web.get().unwrap().wanted(), "round {round}");
+        }
+        shared.web.get().unwrap().stop();
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
     fn shutdown_answers_drains_and_exits() {
         let dir = scratch("shutdown");
         let daemon = spawn_daemon(&dir, Options { keep_alive: true, ..opts(1, 50) });
@@ -4730,13 +4918,14 @@ pub(crate) mod tests {
             forwards: true,
             forwards_status: Some("forwarding".into()),
             closing: Some("idle"),
+            web: Some(serde_json::to_value(api::WebServing::status(&*bare_shared("web-typings"))).unwrap()),
             ..Pending::default()
         };
         let dir = PathBuf::from("/cfg");
         let list = fake_join()(&dir, &crate::snapshot::RuntimeView::disk());
         p.snapshots.insert(dir.clone(), snapshots::params(&dir, &list).unwrap());
         let notes = p.take();
-        assert_eq!(notes.len(), 7, "a Pending flag isn't covered here");
+        assert_eq!(notes.len(), 8, "a Pending flag isn't covered here");
         for n in notes {
             let ty = dts::prop_type("ApiEvents", &n.method)
                 .unwrap_or_else(|| panic!("index.d.ts `ApiEvents` lacks `'{}'`", n.method));

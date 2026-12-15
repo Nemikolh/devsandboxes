@@ -1204,7 +1204,7 @@ mod tests {
         ];
         for op in &ops {
             let (method, params) = op_call(op);
-            api::call(method, params, &Ctx { inbox: &via_api, client: "tui", bridges: None, forwards: None, access: None, web: None, host: None }).unwrap_or_else(|e| panic!("{op:?}: {e:?}"));
+            api::call(method, params, &Ctx { inbox: &via_api, client: "tui", bridges: None, forwards: None, access: None, web: None, web_server: None, host: None }).unwrap_or_else(|e| panic!("{op:?}: {e:?}"));
             inbox::ops::apply(&via_ops, std::slice::from_ref(op), "tui").unwrap();
         }
         let strip = |path: &std::path::Path| -> String {
@@ -1270,7 +1270,7 @@ mod tests {
         let devices = Arc::new(Devices::new(&dir));
         let web = Fake { pairings: Pairings::new(devices.clone()), devices };
         let inbox = dir.join("inbox.json");
-        let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: None, web: Some(&web), host: None };
+        let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: None, web: Some(&web), web_server: None, host: None };
         let ask = |(method, params): (&str, Value)| match api::call(method, params, &ctx) {
             Ok(v) => Answer::Ok(v),
             Err(e) => Answer::Refused(e.message),
@@ -1419,7 +1419,7 @@ mod tests {
             }
         }
         let path = std::env::temp_dir().join(format!("devsandbox-tui-fwd-{}", std::process::id())).join("inbox.json");
-        let ctx = Ctx { inbox: &path, client: "tui", bridges: None, forwards: Some(&Fake), access: None, web: None, host: None };
+        let ctx = Ctx { inbox: &path, client: "tui", bridges: None, forwards: Some(&Fake), access: None, web: None, web_server: None, host: None };
         let dir = Path::new("/cfg");
 
         let (method, params) = list_call(dir);
@@ -1646,7 +1646,7 @@ mod tests {
         )
         .unwrap();
         let inbox = dir.join("inbox.json");
-        let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: None, web: None, host: None };
+        let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: None, web: None, web_server: None, host: None };
         let ask = |(method, params): (&str, Value)| match api::call(method, params, &ctx) {
             Ok(v) => Answer::Ok(v),
             Err(e) => Answer::Refused(e.message),

@@ -19,9 +19,10 @@ limitation means editing this file in the same commit.
   `devsandbox web devices|approve|…`, the Node server pairing through
   them); step 2 (the TUI's Devices tab and pairing modal). In progress:
   step 3, `serve-web` in Rust: the page embedded, the door (pairing,
-  device checks), the event stream, actions, sessions and terminals are
-  built and run by hand (`devsandbox serve-web`); the daemon starting
-  and supervising it is next.
+  device checks), the event stream, actions, sessions and terminals,
+  run and supervised by the daemon (`[web]` in `daemon.config.toml`,
+  `devsandbox web start|stop|status`, `web.*`); the TUI's start, stop,
+  address and QR code are next.
   → [plan](plans/active/web-pairing.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints

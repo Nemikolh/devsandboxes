@@ -589,7 +589,7 @@ mod tests {
             let api = crate::serve::api::call(
                 m.method(),
                 m.params(id),
-                &crate::serve::api::Ctx { inbox: &copy, client: "cli", bridges: None, forwards: None, access: None, web: None, host: None },
+                &crate::serve::api::Ctx { inbox: &copy, client: "cli", bridges: None, forwards: None, access: None, web: None, web_server: None, host: None },
             );
             match (&cli, &api) {
                 (Ok(_), Ok(_)) => {

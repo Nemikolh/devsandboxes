@@ -17,12 +17,13 @@ pub struct Holders {
     pub updates: usize,
     pub verbs: usize,
     pub links: usize,
+    pub web: usize,
 }
 
 impl Holders {
     pub fn any(&self) -> bool {
-        let Holders { clients, forwards, live_instances, control, autostart, updates, verbs, links } = *self;
-        clients + forwards + live_instances + control + autostart + updates + verbs + links > 0
+        let Holders { clients, forwards, live_instances, control, autostart, updates, verbs, links, web } = *self;
+        clients + forwards + live_instances + control + autostart + updates + verbs + links + web > 0
     }
 }
 
@@ -75,6 +76,7 @@ mod tests {
             Holders { updates: 1, ..Default::default() },
             Holders { verbs: 1, ..Default::default() },
             Holders { links: 1, ..Default::default() },
+            Holders { web: 1, ..Default::default() },
         ];
         for h in rows {
             assert_eq!(decide(&h, start, late, false, T), Decision::Hold, "{h:?}");

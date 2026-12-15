@@ -8,8 +8,14 @@
 //! Where it can be reached follows `--listen` ([`Reach`]): on every
 //! interface, `127.0.0.1` here and the LAN address (read again on each
 //! ask) on the network; on loopback, that address here only; on one
-//! address, that address alone, for this machine and the network.
+//! address, that address alone, for this machine and the network. [`urls`]
+//! lists the same addresses for the daemon's `web.status`.
+//!
+//! Under `--exit-with-stdin` (the daemon's child) it exits when its stdin
+//! ends: the daemon holds the other end, so its death, `SIGKILL` included,
+//! takes the server with it.
 
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 
@@ -22,7 +28,7 @@ use super::devices::Devices;
 use super::state::Dashboard;
 use super::{assets, http, network};
 
-pub const DEFAULT_PORT: u16 = 7690;
+pub const DEFAULT_PORT: u16 = crate::daemon_config::WEB_PORT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reach {
@@ -51,6 +57,13 @@ impl Reach {
         }
     }
 
+    fn urls(self, network: Option<String>, port: u16) -> Vec<String> {
+        match self {
+            Reach::Everywhere => std::iter::once(format!("http://127.0.0.1:{port}/")).chain(network).collect(),
+            Reach::Loopback(at) | Reach::Only(at) => vec![format!("http://{at}/")],
+        }
+    }
+
     fn banner(self, network: Option<&str>, port: u16) -> String {
         match (self, network) {
             (Reach::Only(_), Some(network)) => format!("devsandbox web: {network} on this machine and your network"),
@@ -65,7 +78,31 @@ impl Reach {
     }
 }
 
-pub fn run(listen: IpAddr, port: u16) -> Result<()> {
+pub fn urls(listen: IpAddr, port: u16, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<String> {
+    let reach = Reach::new(listen, port);
+    reach.urls(reach.network(lan, port), port)
+}
+
+fn exit_at_eof(mut input: impl Read, exit: impl FnOnce()) {
+    let mut buf = [0u8; 256];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    exit();
+}
+
+pub fn run(listen: IpAddr, port: u16, exit_with_stdin: bool) -> Result<()> {
+    if exit_with_stdin {
+        std::thread::Builder::new()
+            .name("serve-web-stdin".into())
+            .spawn(|| exit_at_eof(std::io::stdin(), || std::process::exit(0)))
+            .context("cannot watch stdin")?;
+    }
     let listener = TcpListener::bind(SocketAddr::new(listen, port)).with_context(|| format!("cannot listen on {listen} port {port}"))?;
     let bound = listener.local_addr().context("cannot read the listening address")?.port();
     let reach = Reach::new(listen, bound);
@@ -98,6 +135,28 @@ mod tests {
         let network = reach.network(lan, 7690);
         let banner = reach.banner(network.as_deref(), 7690);
         (network, banner)
+    }
+
+    #[test]
+    fn urls_list_where_the_banner_says() {
+        assert_eq!(urls("0.0.0.0".parse().unwrap(), 7690, lan), ["http://127.0.0.1:7690/", "http://192.168.0.237:7690/"]);
+        assert_eq!(urls("::".parse().unwrap(), 7690, || None), ["http://127.0.0.1:7690/"]);
+        assert_eq!(urls("127.0.0.1".parse().unwrap(), 7699, lan), ["http://127.0.0.1:7699/"]);
+        assert_eq!(urls("::1".parse().unwrap(), 7690, lan), ["http://[::1]:7690/"]);
+        assert_eq!(urls("192.168.0.50".parse().unwrap(), 7690, lan), ["http://192.168.0.50:7690/"]);
+    }
+
+    #[test]
+    fn it_exits_once_stdin_ends() {
+        let (mut read, write) = std::io::pipe().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || exit_at_eof(&mut read, move || tx.send(()).unwrap()));
+        let mut write = write;
+        std::io::Write::write_all(&mut write, b"noise\n").unwrap();
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "input is not an end");
+        drop(write);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        watcher.join().unwrap();
     }
 
     #[test]

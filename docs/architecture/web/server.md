@@ -32,11 +32,15 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `src/web_server/terminal.rs` (`parse_terminal`, `exec_args`,
 `parse_message`, `attach`, `Spawn`, `Exec`, `open_pty`, `ChildSlot`,
 `whole_text`, `TERMINAL_ENV`, `LOGIN_SHELL`, `GRACE`), `build.rs`
-(`embed_web`), `scripts/build-web.sh`.
+(`embed_web`), `scripts/build-web.sh`; supervised by
+`src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`),
+`src/serve/daemon.rs` (`start_web`, `Shared`'s `api::WebServing`),
+`src/daemon_config.rs` (`WebConfig`, `set_web`).
 
 ## The subcommand
 
-`devsandbox serve-web [--port N] [--listen ADDR]` (hidden; `run`):
+`devsandbox serve-web [--port N] [--listen ADDR] [--exit-with-stdin]`
+(hidden; `run`):
 port 7690 and `0.0.0.0` by default, `::` for every interface. It binds,
 prints one line on stdout and serves until killed. Where it says it can
 be reached, and what `GET /api/address` answers, follow `--listen`
@@ -47,7 +51,55 @@ address, that address on this machine and no network address; on any
 other address, that address alone, for both. It is a client of the daemon's socket, as
 `client:"web"`: every call goes through `serve::client::connect`, so it
 lazily starts a daemon like any command, except under `--in-process`,
-where a missing daemon is only unreachable.
+where a missing daemon is only unreachable. `--exit-with-stdin` makes it
+exit when its stdin ends (`exit_at_eof`). `urls` lists the same
+addresses as the line, for `web.status`.
+
+## Supervision
+
+The daemon runs it (`serve::web::Web`), as `<this binary> --in-process
+serve-web --port P --listen L --exit-with-stdin` (`serve_web`, the
+binary resolved per spawn, `exe::devsandbox`):
+
+- **On and off.** `daemon.config.toml` `[web]` (`WebConfig`: `enabled`,
+  `port` 7690, `listen` `0.0.0.0`) is read at the daemon's start; with
+  `enabled` it starts the server (`start_web`). `web.start {port?,
+  listen?}` writes `enabled = true` and what it was given
+  (`daemon_config::set_web`, with `toml_edit`: the rest of the file and
+  its comments kept, written to a temp file then renamed), reads the
+  saved `port` and `listen`, and starts it there; already wanted there
+  (running, starting, or waiting out its backoff), that run is kept with
+  its backoff and restart count, else it is stopped and started again.
+  `web.stop` writes `enabled = false` and stops it. One lock
+  (`Shared::web_switch`) holds each start or stop across its config
+  write and the server's start or stop, so the file and the server
+  agree. A config that is a symlink is written through to its target,
+  the file's permissions kept, from a temp file of its own per write.
+- **Restarts.** One thread per wanted period owns the child: it spawns
+  it with piped stdin, stdout and stderr, and polls it every 50 ms. A
+  child that ends (or can't spawn) is started again after 1 s, 2 s, 4 s
+  … capped at 30 s (`Backoff`), back to 1 s after a run of 60 s or
+  more. The first stdout line, the address line, makes it `running`;
+  each output line goes to the daemon's log as `web: <line>`, and the
+  last stderr line with the exit (`exit 1`, `signal 9`) is the status's
+  `error`: a port in use is `cannot listen on … port …` and a retry.
+- **Stopping.** Its stdin is closed and `SIGTERM` sent at once, then
+  `SIGKILL` if it is still there 2 s later, and it is reaped. Only the owning thread signals
+  or reaps it, so no signal reaches a recycled pid.
+- **Dying with the daemon.** The daemon holds the write end of the
+  child's stdin and never writes: when the daemon is gone, `SIGKILL`
+  included, the child reads its end and exits. Every exit path stops it
+  before connections drain ([daemon](../daemon/role.md#drain))
+  (`Web::shutdown`: still wanted, as the config says, so no status says
+  disabled; a `web.start` still in flight after it spawns nothing). On a handoff the new daemon starts its own child while the
+  old one may still hold the port: that first run fails to bind, and the
+  backoff starts it again 1 s later.
+- **Holding the daemon.** While wanted, between restarts too, it is one
+  `Holders::web` ([daemon](../daemon/role.md#holders-and-idle-exit)).
+- **Status.** `web.status` and every change (wanted, spawned, listening,
+  died, stopped) as `web.changed` on topic `web`: `enabled`, `running`,
+  `pid`, `port`, `listen`, `urls` (`serve::urls`), `error`, `restarts`
+  (since the last start) ([API](../../reference/api.md#web-server)).
 
 ## The page
 

@@ -40,6 +40,7 @@ pub struct Ctx<'a> {
     pub forwards: Option<&'a dyn Forwarding>,
     pub access: Option<&'a Registry>,
     pub web: Option<&'a dyn WebPairing>,
+    pub web_server: Option<&'a dyn WebServing>,
     pub host: Option<HostPaths<'a>>,
 }
 
@@ -69,6 +70,12 @@ pub trait WebPairing {
     fn pairings(&self) -> &Pairings;
     fn opened(&self, name: &str, address: &str);
     fn devices_changed(&self);
+}
+
+pub trait WebServing {
+    fn status(&self) -> WebStatus;
+    fn start(&self, port: Option<u16>, listen: Option<std::net::IpAddr>) -> anyhow::Result<WebStatus>;
+    fn stop(&self) -> anyhow::Result<WebStatus>;
 }
 
 pub const MAX_ENSURE_WAIT: Duration = Duration::from_secs(15);
@@ -158,6 +165,9 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "forwards.rm" => forwards_rm(parse(params)?, ctx),
         "access.pending" => access_pending(ctx),
         "access.decide" => access_decide(parse(params)?, ctx),
+        "web.status" => to_value(web_server(ctx)?.status()),
+        "web.start" => web_start(parse(params)?, ctx),
+        "web.stop" => to_value(web_server(ctx)?.stop().map_err(ApiError::internal)?),
         "webPairing.open" => web_pairing_open(parse(params)?, ctx),
         "webPairing.wait" => web_pairing_wait(parse(params)?, ctx),
         "webPairing.pending" => web_pairing_pending(ctx),
@@ -193,9 +203,10 @@ pub enum Topic {
     /// `access.changed`: what `access.pending` lists changed, re-fetch.
     /// Local clients only.
     Access,
+    /// `web.changed`: the web server's status, whole;
     /// `webPairing.changed`: what `webPairing.pending` lists changed;
-    /// `webDevices.changed`: a device was paired, renamed or revoked.
-    /// Re-fetch. Local clients only.
+    /// `webDevices.changed`: a device was paired, renamed or revoked
+    /// (re-fetch). Local clients only.
     Web,
 }
 
@@ -1265,6 +1276,53 @@ fn access_decide(p: DecideParams, ctx: &Ctx) -> Answer {
     Ok(json!({ "request": AccessRequest::new(&request) }))
 }
 
+/// The web dashboard's server, as `web.*` answer and `web.changed` carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebStatus {
+    /// The daemon wants it running (`[web] enabled`), restarting it when
+    /// it dies.
+    pub enabled: bool,
+    /// Listening, its address line printed.
+    pub running: bool,
+    /// The server's process while there is one.
+    pub pid: Option<u32>,
+    pub port: u16,
+    pub listen: String,
+    /// Where it is reached: this machine's address first, then the
+    /// network's, if any.
+    pub urls: Vec<String>,
+    /// Why the last run ended or couldn't start (the port in use, …).
+    pub error: Option<String>,
+    /// Runs started again after one ended, since the last `web.start`.
+    pub restarts: u32,
+}
+
+fn web_server<'a>(ctx: &Ctx<'a>) -> Result<&'a dyn WebServing, ApiError> {
+    ctx.web_server.ok_or_else(|| ApiError::internal(anyhow::anyhow!("this daemon runs no web server")))
+}
+
+#[derive(Deserialize)]
+struct WebStartParams {
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    listen: Option<String>,
+}
+
+fn web_start(p: WebStartParams, ctx: &Ctx) -> Answer {
+    let web = web_server(ctx)?;
+    if p.port == Some(0) {
+        return Err(ApiError::invalid("`port` must be 1 to 65535"));
+    }
+    let listen = match p.listen {
+        Some(l) => Some(l.parse().map_err(|_| {
+            ApiError::invalid(format!("`listen` must be an IP address (`0.0.0.0`, `::`, or one of this machine's), got `{}`", crate::open::printable(&l)))
+        })?),
+        None => None,
+    };
+    to_value(web.start(p.port, listen).map_err(ApiError::internal)?)
+}
+
 /// A paired web device, as `webDevices.*` show it: never its token or the
 /// token's hash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1539,7 +1597,7 @@ mod tests {
     }
 
     fn run(path: &Path, method: &str, params: Value) -> Answer {
-        call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, web: None, host: None })
+        call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: None })
     }
 
     #[derive(Default)]
@@ -1577,7 +1635,7 @@ mod tests {
         let path = store_path("ensure-wait");
         let not = Readiness { ready: false, error: Some("helper in devsandbox-web is outdated".into()) };
         let fake = FakeBridges { readiness: Some(not), ..FakeBridges::default() };
-        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, web: None, host: None });
+        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, web: None, web_server: None, host: None });
 
         assert_eq!(ensure(json!({"instance": "web"})).unwrap(), json!({"ok": true}), "no wait: unchanged");
         assert!(fake.waits.borrow().is_empty());
@@ -1597,7 +1655,7 @@ mod tests {
         assert_eq!(fake.woken.borrow().len(), 4, "a bad wait wakes nothing");
 
         let ready = FakeBridges { readiness: Some(Readiness { ready: true, error: None }), ..FakeBridges::default() };
-        let r = call("bridges.ensure", json!({"instance": "web", "wait": 10}), &Ctx { inbox: &path, client: "api:test", bridges: Some(&ready), forwards: None, access: None, web: None, host: None });
+        let r = call("bridges.ensure", json!({"instance": "web", "wait": 10}), &Ctx { inbox: &path, client: "api:test", bridges: Some(&ready), forwards: None, access: None, web: None, web_server: None, host: None });
         assert_eq!(r.unwrap(), json!({"ok": true, "ready": true, "error": null}));
     }
 
@@ -1605,7 +1663,7 @@ mod tests {
     fn bridges_ensure_records_the_agent_and_reconciles_the_instance() {
         let path = store_path("ensure");
         let fake = FakeBridges::default();
-        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, web: None, host: None });
+        let ensure = |params: Value| call("bridges.ensure", params, &Ctx { inbox: &path, client: "api:test", bridges: Some(&fake), forwards: None, access: None, web: None, web_server: None, host: None });
 
         assert_eq!(ensure(json!({"instance": "web", "agent": "/tmp/ssh-x/agent.1"})).unwrap(), json!({"ok": true}));
         assert_eq!(ensure(json!({"instance": "web", "agent": null})).unwrap(), json!({"ok": true}));
@@ -2370,7 +2428,7 @@ mod tests {
         let home = base.join("home");
         let state = base.join("state.toml");
         let host = HostPaths { state: &state, home: Some(&home), data: None, member: None };
-        let ctx = Ctx { inbox: &base.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, host: Some(host) };
+        let ctx = Ctx { inbox: &base.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) };
         let candidates = call("roots.list", Value::Null, &ctx).unwrap();
         assert_eq!(candidates, json!([]), "no state, no ~/.devsandboxes");
         std::fs::create_dir_all(home.join(".devsandboxes")).unwrap();
@@ -2551,7 +2609,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let host = HostPaths { state: &state, home: None, data: None, member: None };
         let run = |method: &str, params: Value| {
-            call(method, params, &Ctx { inbox: &state.with_file_name("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, host: Some(host) })
+            call(method, params, &Ctx { inbox: &state.with_file_name("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) })
         };
         let file = root.join(crate::config::CONFIG_FILE);
         assert_eq!(code(run("config.findings", json!({"root": root}))), "not-found", "no config file");
@@ -2852,7 +2910,7 @@ mod tests {
         use crate::devsbd::forward::HostPort;
         let path = store_path("forwards");
         let fake = FakeForwards::default();
-        let fwd = |method: &str, params: Value| call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: Some(&fake), access: None, web: None, host: None });
+        let fwd = |method: &str, params: Value| call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: Some(&fake), access: None, web: None, web_server: None, host: None });
 
         let rows = fwd("forwards.list", json!({"dir": "/cfg"})).unwrap();
         assert_eq!(rows[0]["id"], 1);
@@ -2952,7 +3010,7 @@ mod tests {
         let registry = Registry::new(data.clone());
         home::update(&home::path(&data), |h| Ok(h.insert("github-work".into(), home::Entry::new("github", None)))).unwrap();
         let access = |method: &str, params: Value| {
-            call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, host: None })
+            call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: None })
         };
         assert_eq!(access("access.pending", Value::Null).unwrap(), json!({"requests": []}));
 
@@ -3086,7 +3144,7 @@ mod tests {
     }
 
     fn web_call<'a>(path: &'a Path, web: &'a FakeWeb) -> impl Fn(&str, Value) -> Answer + 'a {
-        move |method, params| call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, web: Some(web), host: None })
+        move |method, params| call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, web: Some(web), web_server: None, host: None })
     }
 
     fn other_code(code: &str) -> &'static str {
@@ -3225,6 +3283,75 @@ mod tests {
         let e = open("10.0.2.1").unwrap_err();
         assert_eq!((e.code, e.message.as_str()), ("busy", "the daemon is restarting: retry in 1s"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[derive(Default)]
+    struct FakeServer {
+        calls: std::cell::RefCell<Vec<String>>,
+        fail: bool,
+    }
+
+    impl FakeServer {
+        fn shown(&self, enabled: bool, port: u16, listen: &str) -> WebStatus {
+            WebStatus {
+                enabled,
+                running: enabled,
+                pid: enabled.then_some(42),
+                port,
+                listen: listen.into(),
+                urls: if enabled { vec![format!("http://127.0.0.1:{port}/")] } else { vec![] },
+                error: None,
+                restarts: 0,
+            }
+        }
+    }
+
+    impl WebServing for FakeServer {
+        fn status(&self) -> WebStatus {
+            self.calls.borrow_mut().push("status".into());
+            self.shown(false, 7690, "0.0.0.0")
+        }
+
+        fn start(&self, port: Option<u16>, listen: Option<std::net::IpAddr>) -> anyhow::Result<WebStatus> {
+            self.calls.borrow_mut().push(format!("start {port:?} {listen:?}"));
+            if self.fail {
+                anyhow::bail!("cannot write daemon.config.toml");
+            }
+            Ok(self.shown(true, port.unwrap_or(7690), &listen.map_or("0.0.0.0".into(), |l| l.to_string())))
+        }
+
+        fn stop(&self) -> anyhow::Result<WebStatus> {
+            self.calls.borrow_mut().push("stop".into());
+            Ok(self.shown(false, 7690, "0.0.0.0"))
+        }
+    }
+
+    #[test]
+    fn the_web_server_is_started_stopped_and_shown() {
+        use crate::serve::dts::assert_matches;
+        let path = store_path("web-server");
+        let server = FakeServer::default();
+        let api = |method: &str, params: Value| {
+            call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: Some(&server), host: None })
+        };
+        let status = api("web.status", Value::Null).unwrap();
+        assert_matches("WebStatus", &status);
+        assert_eq!(status["enabled"], false);
+        let started = api("web.start", json!({"port": 7699, "listen": "127.0.0.1"})).unwrap();
+        assert_matches("WebStatus", &started);
+        assert_eq!((&started["running"], &started["pid"], &started["urls"]), (&json!(true), &json!(42), &json!(["http://127.0.0.1:7699/"])));
+        api("web.start", json!({})).unwrap();
+        assert_eq!(api("web.stop", json!({})).unwrap()["enabled"], false);
+        assert_eq!(*server.calls.borrow(), ["status", "start Some(7699) Some(127.0.0.1)", "start None None", "stop"]);
+
+        assert_eq!(code(api("web.start", json!({"listen": "everywhere"}))), "invalid");
+        assert_eq!(code(api("web.start", json!({"port": 0}))), "invalid");
+        assert_eq!(code(api("web.start", json!({"port": 70000}))), "invalid");
+        assert_eq!(server.calls.borrow().len(), 4, "refused before the server");
+        let failing = FakeServer { fail: true, ..Default::default() };
+        let r = call("web.start", json!({}), &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: Some(&failing), host: None });
+        assert_eq!(code(r), "internal");
+        assert_eq!(code(run(&path, "web.status", json!({}))), "internal", "no web server in this context");
     }
 
     #[test]

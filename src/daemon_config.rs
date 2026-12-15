@@ -14,6 +14,7 @@
 #![cfg_attr(not(unix), allow(dead_code, reason = "only `serve` (unix-only) reads it so far"))]
 
 use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -24,6 +25,7 @@ use serde::Deserialize;
 pub struct DaemonConfig {
     pub serve: ServeConfig,
     pub packages: PackagesConfig,
+    pub web: WebConfig,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -41,6 +43,27 @@ pub struct PackagesConfig {
 impl Default for PackagesConfig {
     fn default() -> Self {
         PackagesConfig { max_gib: 20 }
+    }
+}
+
+/// `[web]`: the web dashboard's server, run by the daemon. `devsandbox web
+/// start|stop` write it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct WebConfig {
+    /// Whether the daemon runs it: read when the daemon starts.
+    pub enabled: bool,
+    pub port: u16,
+    /// The address it listens on: `0.0.0.0` (every IPv4 interface), `::`
+    /// (every interface) or one of this machine's.
+    pub listen: IpAddr,
+}
+
+pub const WEB_PORT: u16 = 7690;
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        WebConfig { enabled: false, port: WEB_PORT, listen: IpAddr::V4(Ipv4Addr::UNSPECIFIED) }
     }
 }
 
@@ -120,7 +143,7 @@ pub fn load() -> Result<DaemonConfig> {
     load_from(&path()?)
 }
 
-fn load_from(path: &Path) -> Result<DaemonConfig> {
+pub fn load_from(path: &Path) -> Result<DaemonConfig> {
     match std::fs::read_to_string(path) {
         Ok(contents) => parse(&contents).with_context(|| format!("invalid daemon config {}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonConfig::default()),
@@ -130,6 +153,78 @@ fn load_from(path: &Path) -> Result<DaemonConfig> {
 
 fn parse(contents: &str) -> Result<DaemonConfig> {
     Ok(toml::from_str(contents)?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebChange {
+    pub enabled: bool,
+    pub port: Option<u16>,
+    pub listen: Option<IpAddr>,
+}
+
+pub fn set_web(path: &Path, change: WebChange) -> Result<()> {
+    let path = &through_links(path);
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let edited = edit_web(&contents, change).with_context(|| format!("invalid daemon config {}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, edited).with_context(|| format!("cannot write {}", tmp.display())).and_then(|()| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, meta.permissions()).with_context(|| format!("cannot set {}'s permissions", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn through_links(path: &Path) -> PathBuf {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&at) {
+            Ok(target) => at = at.parent().map_or_else(|| target.clone(), |dir| dir.join(&target)),
+            Err(_) => break,
+        }
+    }
+    at
+}
+
+fn edit_web(contents: &str, change: WebChange) -> Result<String> {
+    parse(contents)?;
+    let mut doc: toml_edit::DocumentMut = contents.parse()?;
+    let web = doc
+        .entry("web")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .context("`web` is not a table")?;
+    set_keeping_decor(web, "enabled", change.enabled.into());
+    if let Some(port) = change.port {
+        set_keeping_decor(web, "port", i64::from(port).into());
+    }
+    if let Some(listen) = change.listen {
+        set_keeping_decor(web, "listen", listen.to_string().into());
+    }
+    Ok(doc.to_string())
+}
+
+fn set_keeping_decor(table: &mut dyn toml_edit::TableLike, key: &str, mut value: toml_edit::Value) {
+    if let Some(old) = table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        *value.decor_mut() = old.decor().clone();
+        *old = value;
+    } else {
+        table.insert(key, toml_edit::Item::Value(value));
+    }
 }
 
 #[cfg(test)]
@@ -188,6 +283,92 @@ mod tests {
         assert_eq!(c.packages.max_bytes(), 20 << 30);
         assert_eq!(parse("").unwrap(), c, "an empty file is the defaults");
         assert_eq!(parse("[serve]\n").unwrap(), c, "an empty table too");
+    }
+
+    #[test]
+    fn web_defaults_and_parses() {
+        let c = DaemonConfig::default();
+        assert_eq!((c.web.enabled, c.web.port, c.web.listen.to_string().as_str()), (false, 7690, "0.0.0.0"));
+        assert_eq!(parse("[web]\n").unwrap(), c);
+        let c = parse("[web]\nenabled = true\nport = 7699\nlisten = \"::\"\n").unwrap();
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, listen: "::".parse().unwrap() });
+        assert!(parse("[web]\nlisten = \"everywhere\"\n").is_err());
+        assert!(parse("[web]\nport = 70000\n").is_err());
+    }
+
+    #[test]
+    fn setting_web_keeps_the_rest_of_the_file_and_its_comments() {
+        let start = WebChange { enabled: true, port: None, listen: None };
+        assert_eq!(edit_web("", start).unwrap(), "[web]\nenabled = true\n");
+
+        let file = "# mine\n[serve]\nkeep-alive = true # always\n\n# the dashboard\n[web]\n# on?\nenabled = false # for now\nport = 7691\n";
+        let edited = edit_web(file, start).unwrap();
+        assert_eq!(edited, file.replace("enabled = false", "enabled = true"));
+        let moved = WebChange { enabled: true, port: Some(7699), listen: Some("127.0.0.1".parse().unwrap()) };
+        let edited = edit_web(&edited, moved).unwrap();
+        assert!(edited.starts_with("# mine\n[serve]\nkeep-alive = true # always\n\n# the dashboard\n[web]\n# on?\nenabled = true # for now\nport = 7699\n"), "{edited}");
+        let c = parse(&edited).unwrap();
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, listen: "127.0.0.1".parse().unwrap() });
+        assert!(c.serve.keep_alive);
+        let stopped = edit_web(&edited, WebChange { enabled: false, port: None, listen: None }).unwrap();
+        assert_eq!(parse(&stopped).unwrap().web.port, 7699, "stopping keeps where");
+        assert!(!parse(&stopped).unwrap().web.enabled);
+
+        assert!(edit_web("web = 1\n", start).is_err());
+        assert!(edit_web("[serve]\nkeep-alive = \"yes\"\n", start).is_err(), "an invalid file is left alone");
+    }
+
+    #[test]
+    fn set_web_writes_the_file() {
+        let dir = std::env::temp_dir().join(format!("devsandbox-daemon-config-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("daemon.config.toml");
+        set_web(&path, WebChange { enabled: true, port: Some(7699), listen: None }).unwrap();
+        assert_eq!(load_from(&path).unwrap().web, WebConfig { enabled: true, port: 7699, ..Default::default() });
+        set_web(&path, WebChange { enabled: false, port: None, listen: None }).unwrap();
+        assert!(!load_from(&path).unwrap().web.enabled);
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["daemon.config.toml"], "no temp file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_web_writes_through_a_symlink_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("devsandbox-daemon-config-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let target = dir.join("dotfiles/daemon.config.toml");
+        std::fs::write(&target, "# mine\n[serve]\nkeep-alive = true\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("daemon.config.toml");
+        std::os::unix::fs::symlink("dotfiles/daemon.config.toml", &link).unwrap();
+        set_web(&link, WebChange { enabled: true, port: None, listen: None }).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "# mine\n[serve]\nkeep-alive = true\n\n[web]\nenabled = true\n");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(dir.join("dotfiles")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["daemon.config.toml"], "no temp file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writes_never_share_a_temp_file() {
+        let dir = std::env::temp_dir().join(format!("devsandbox-daemon-config-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("daemon.config.toml");
+        let writers: Vec<_> = (0..8u16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || set_web(&path, WebChange { enabled: i % 2 == 0, port: Some(7000 + i), listen: None }))
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap().unwrap();
+        }
+        assert!(load_from(&path).unwrap().web.port >= 7000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -18,6 +18,17 @@ jobs:
         with:
           cache-workspace-crates: true
       - run: scripts/build-devsbd.sh
+      # Build the web dashboard's page into target/web/dist (where
+      # .cargo/config.toml points build.rs) so the binary under test embeds it.
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+          cache: true
+          cache_dependency_path: web/pnpm-lock.yaml
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: scripts/build-web.sh
       # tests/service_manager.rs needs a systemd user manager; the runner has
       # no login session, so linger starts one.
       - name: Start a systemd user manager
@@ -29,6 +40,7 @@ jobs:
       - run: cargo test --workspace
         env:
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
+          DEVSANDBOX_WEB_REQUIRED: "1"
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
       # The zidane agent extensions (.zidane/extensions) used in this repo.
       - uses: pnpm/action-setup@v6
@@ -36,9 +48,6 @@ jobs:
           package_json_file: .zidane/extensions/package.json
           cache: true
           cache_dependency_path: .zidane/extensions/pnpm-lock.yaml
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
       - run: pnpm install --frozen-lockfile
         working-directory: .zidane/extensions
       - run: pnpm check

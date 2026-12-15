@@ -43,9 +43,9 @@
 //!
 //! Under `trust = "full"` none of that: the peer has the API a local client
 //! has, except `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `access.*`,
-//! `credentials.*`, `webPairing.*` and `webDevices.*` (this member's own settings, membership
+//! `credentials.*`, `web.*`, `webPairing.*` and `webDevices.*` (this member's own settings, membership
 //! log and link graph, its links, its brokered credentials with their permission requests,
-//! and its web dashboard's devices and pairing requests; the `access` and `web` topics too),
+//! and its web dashboard's server, devices and pairing requests; the `access` and `web` topics too),
 //! refused under both; a verb's `env` is still the peer's when it
 //! has one.
 //!
@@ -471,7 +471,7 @@ pub fn admit_fleet(method: &str, params: &Value, from: Option<&Peer>, log: Optio
 
 pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state: &Path) -> Result<Value, ApiError> {
     const OWN: &[&str] =
-        &["member.", "membership.", "graph.", "link.", "links.", "placements.", "access.", "credentials.", "webPairing.", "webDevices."];
+        &["member.", "membership.", "graph.", "link.", "links.", "placements.", "access.", "credentials.", "web.", "webPairing.", "webDevices."];
     if OWN.iter().any(|p| method.starts_with(p)) {
         return Err(ApiError::denied(format!("`{method}` is this member's own: local clients only")));
     }
@@ -1149,7 +1149,7 @@ mod tests {
         let e = admit("gc", gc, &s, &fleet(&root), &state).unwrap_err();
         assert_eq!(e.code, "denied");
         assert!(e.message.contains("host maintenance"), "{}", e.message);
-        for m in ["member.get", "member.set", "membership.get", "membership.adopt", "membership.sign", "link.attach", "link.anything", "links.inbound", "fleet.leave", "fleet.rm", "access.pending", "access.decide", "credentials.login", "webPairing.open", "webPairing.wait", "webPairing.pending", "webPairing.decide", "webDevices.list", "webDevices.rename", "webDevices.revoke", "webDevices.verify"] {
+        for m in ["member.get", "member.set", "membership.get", "membership.adopt", "membership.sign", "link.attach", "link.anything", "links.inbound", "fleet.leave", "fleet.rm", "access.pending", "access.decide", "credentials.login", "web.status", "web.start", "web.stop", "webPairing.open", "webPairing.wait", "webPairing.pending", "webPairing.decide", "webDevices.list", "webDevices.rename", "webDevices.revoke", "webDevices.verify"] {
             for reach in [&r, &fleet(&root)] {
                 assert_eq!(admit(m, json!({}), &s, reach, &state).unwrap_err().code, "denied", "{m}");
             }

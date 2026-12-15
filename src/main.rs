@@ -510,6 +510,9 @@ enum Command {
         /// (every interface) or one of this machine's
         #[arg(long, default_value = "0.0.0.0")]
         listen: std::net::IpAddr,
+        /// Exit when stdin ends (the daemon's child: it holds the other end)
+        #[arg(long, hide = true)]
+        exit_with_stdin: bool,
     },
     /// Register remote hosts (over ssh) whose sandboxes this one manages
     /// (docs/architecture/daemon/machines.md)
@@ -578,8 +581,9 @@ enum Command {
         #[command(subcommand)]
         cmd: AccessCommand,
     },
-    /// The web dashboard's paired devices and the pairing requests waiting
-    /// for their code (docs/reference/web-cli.md)
+    /// The web dashboard: its server, run by the daemon, its paired devices
+    /// and the pairing requests waiting for their code
+    /// (docs/reference/web-cli.md)
     #[cfg(unix)]
     Web {
         #[command(subcommand)]
@@ -690,6 +694,31 @@ enum AccessCommand {
 #[cfg(unix)]
 #[derive(Subcommand)]
 enum WebCommand {
+    /// Have the daemon run the web dashboard's server, now and whenever it
+    /// starts, and print where to reach it
+    Start {
+        /// The port to listen on (saved; 7690 until set)
+        #[arg(long)]
+        port: Option<u16>,
+        /// The address to listen on (saved; `0.0.0.0`, every IPv4 interface,
+        /// until set): `::` for every interface, or one of this machine's
+        #[arg(long)]
+        listen: Option<std::net::IpAddr>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the web dashboard's server, and keep it stopped when the daemon
+    /// starts again
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Whether the web dashboard's server runs, where to reach it, and why
+    /// not
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// List the paired devices: id, name, when each paired and was last seen
     Devices {
         #[arg(long)]
@@ -1393,7 +1422,7 @@ fn dispatch(
             Ok(())
         }
         #[cfg(unix)]
-        Command::ServeWeb { port, listen } => web_server::serve::run(listen, port),
+        Command::ServeWeb { port, listen, exit_with_stdin } => web_server::serve::run(listen, port, exit_with_stdin),
         #[cfg(unix)]
         Command::Machine { cmd } => match cmd {
             MachineCommand::Add { target, name, agent, control_plane, auto_install, yes, allow, allow_bind, allow_local_env } => {
@@ -1445,6 +1474,9 @@ fn dispatch(
         Command::Access { cmd: AccessCommand::Forget { folder, repo } } => commands::access::forget(&folder, &repo),
         #[cfg(unix)]
         Command::Web { cmd } => match cmd {
+            WebCommand::Start { port, listen, json } => commands::web::start(port, listen, json),
+            WebCommand::Stop { json } => commands::web::stop(json),
+            WebCommand::Status { json } => commands::web::status(json),
             WebCommand::Devices { json } => commands::web::devices(json),
             WebCommand::Rename { device, name, json } => commands::web::rename(&device, &name, json),
             WebCommand::Revoke { device, json } => commands::web::revoke(&device, json),
@@ -1559,11 +1591,15 @@ mod tests {
     fn serve_web_parses() {
         let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("devsandbox").chain(args.iter().copied()));
         match parse(&["serve-web"]).unwrap().command {
-            Some(Command::ServeWeb { port, listen }) => assert_eq!((port, listen.to_string().as_str()), (7690, "0.0.0.0")),
+            Some(Command::ServeWeb { port, listen, exit_with_stdin }) => {
+                assert_eq!((port, listen.to_string().as_str(), exit_with_stdin), (7690, "0.0.0.0", false))
+            }
             _ => panic!("not serve-web"),
         }
-        match parse(&["--in-process", "serve-web", "--port", "7697", "--listen", "::"]).unwrap().command {
-            Some(Command::ServeWeb { port, listen }) => assert_eq!((port, listen.to_string().as_str()), (7697, "::")),
+        match parse(&["--in-process", "serve-web", "--port", "7697", "--listen", "::", "--exit-with-stdin"]).unwrap().command {
+            Some(Command::ServeWeb { port, listen, exit_with_stdin }) => {
+                assert_eq!((port, listen.to_string().as_str(), exit_with_stdin), (7697, "::", true))
+            }
             _ => panic!("not serve-web --port --listen"),
         }
         assert!(parse(&["serve-web", "--listen", "everywhere"]).is_err());
@@ -1619,6 +1655,18 @@ mod tests {
             Ok(_) => panic!("not web"),
             Err(e) => Err(e),
         };
+        match parse(&["start"]).unwrap() {
+            WebCommand::Start { port: None, listen: None, json: false } => {}
+            _ => panic!("not web start"),
+        }
+        match parse(&["start", "--port", "7699", "--listen", "127.0.0.1", "--json"]).unwrap() {
+            WebCommand::Start { port, listen, json: true } => assert_eq!((port, listen.map(|l| l.to_string())), (Some(7699), Some("127.0.0.1".into()))),
+            _ => panic!("not web start --port --listen"),
+        }
+        assert!(parse(&["start", "--listen", "everywhere"]).is_err());
+        assert!(parse(&["start", "--port", "70000"]).is_err());
+        assert!(matches!(parse(&["stop"]).unwrap(), WebCommand::Stop { json: false }));
+        assert!(matches!(parse(&["status", "--json"]).unwrap(), WebCommand::Status { json: true }));
         assert!(matches!(parse(&["devices"]).unwrap(), WebCommand::Devices { json: false }));
         assert!(matches!(parse(&["devices", "--json"]).unwrap(), WebCommand::Devices { json: true }));
         assert!(matches!(parse(&["pending", "--json"]).unwrap(), WebCommand::Pending { json: true }));
