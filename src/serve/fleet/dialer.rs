@@ -2049,6 +2049,7 @@ pub(crate) mod tests {
         assert!(wire.why.as_deref().is_some_and(|w| w.starts_with("bad wire request")), "a routed CRED stream reaches b's wire handler: {wire:?}");
         let refused = ask("m");
         assert!(!refused.ok && refused.why.as_deref().is_some_and(|w| w.starts_with("no path to `m` opened")), "{refused:?}");
+        drop((k, api));
         trio.finish();
     }
 
