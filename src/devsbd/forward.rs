@@ -728,9 +728,9 @@ mod tests {
     }
 
     #[test_utils::docker_test(helper)]
-    fn forwards_to_a_loopback_echo_server_with_docker() -> Result<(), &'static str> {
+    fn forwards_into_a_container_with_docker() -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-fwd-echo-{stamp}");
+        let name = format!("devsandbox-fwd-{stamp}");
         let serve = "busybox nc -lk -s 127.0.0.1 -p 8080 -e cat";
         let cleanup = || {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
@@ -738,203 +738,180 @@ mod tests {
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sh", "-c", serve])));
             let arch = install(&name, None).unwrap();
+            forwards_to_a_loopback_echo_server(&name, arch);
+            listening_process_comes_from_the_helper(&name, arch)?;
+            forward_to_a_closed_port_notes_refused(&name, arch);
+            forward_heals_after_a_container_restart(&name, arch);
+            Ok(())
+        })
+    }
 
-            let forward = Forward::start(ForwardSpec {
-                bind: LOOPBACK,
-                host_port: HostPort::Prefer(0),
-                open: loopback_route(name.clone(), arch, 8080),
-                probe: no_probe(),
-            })
-            .unwrap();
-            assert!(wait_active(&forward), "forward never became Active: {:?}", forward.status().state);
-            let addr = forward.status().local_addr;
+    fn forwards_to_a_loopback_echo_server(name: &str, arch: Arch) {
+        let forward = Forward::start(ForwardSpec {
+            bind: LOOPBACK,
+            host_port: HostPort::Prefer(0),
+            open: loopback_route(name.to_string(), arch, 8080),
+            probe: no_probe(),
+        })
+        .unwrap();
+        assert!(wait_active(&forward), "forward never became Active: {:?}", forward.status().state);
+        let addr = forward.status().local_addr;
 
-            let small = || -> io::Result<bool> {
-                let mut c = TcpStream::connect(addr)?;
-                c.set_read_timeout(Some(Duration::from_secs(5)))?;
-                c.write_all(b"ping\n")?;
-                let mut buf = [0u8; 5];
-                c.read_exact(&mut buf)?;
-                Ok(&buf == b"ping\n")
-            };
-            let mut round_tripped = false;
-            for _ in 0..40 {
-                if matches!(small(), Ok(true)) {
-                    round_tripped = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(200));
+        let small = || -> io::Result<bool> {
+            let mut c = TcpStream::connect(addr)?;
+            c.set_read_timeout(Some(Duration::from_secs(5)))?;
+            c.write_all(b"ping\n")?;
+            let mut buf = [0u8; 5];
+            c.read_exact(&mut buf)?;
+            Ok(&buf == b"ping\n")
+        };
+        let mut round_tripped = false;
+        for _ in 0..40 {
+            if matches!(small(), Ok(true)) {
+                round_tripped = true;
+                break;
             }
-            assert!(round_tripped, "small echo did not round-trip");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(round_tripped, "small echo did not round-trip");
 
-            const N: usize = 20 << 20;
-            let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-            let mut w = c.try_clone().unwrap();
-            let writer = std::thread::spawn(move || {
-                let mut off = 0;
-                let mut buf = vec![0u8; 64 * 1024];
-                while off < N {
-                    let len = buf.len().min(N - off);
-                    for (j, b) in buf[..len].iter_mut().enumerate() {
-                        *b = (off + j) as u8;
-                    }
-                    w.write_all(&buf[..len]).unwrap();
-                    off += len;
-                }
-                w.shutdown(std::net::Shutdown::Write).unwrap();
-            });
-            let mut got = 0;
+        const N: usize = 20 << 20;
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut w = c.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut off = 0;
             let mut buf = vec![0u8; 64 * 1024];
+            while off < N {
+                let len = buf.len().min(N - off);
+                for (j, b) in buf[..len].iter_mut().enumerate() {
+                    *b = (off + j) as u8;
+                }
+                w.write_all(&buf[..len]).unwrap();
+                off += len;
+            }
+            w.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let mut got = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = c.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            for (j, &b) in buf[..n].iter().enumerate() {
+                assert_eq!(b, (got + j) as u8, "byte {} differs", got + j);
+            }
+            got += n;
+        }
+        writer.join().unwrap();
+        assert_eq!(got, N, "20 MiB echoed intact");
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let msg = format!("hello-{i}\n");
+                    let mut c = TcpStream::connect(addr).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    c.write_all(msg.as_bytes()).unwrap();
+                    let mut buf = vec![0u8; msg.len()];
+                    c.read_exact(&mut buf).unwrap();
+                    assert_eq!(buf, msg.as_bytes());
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        drop(forward);
+    }
+
+    fn listening_process_comes_from_the_helper(name: &str, arch: Arch) -> Result<(), &'static str> {
+        let fallback = || -> Box<dyn Fn(&str, u16) -> Option<String> + Send + Sync> {
+            Box::new(|container, _| Some(format!("fallback in {container}")))
+        };
+        let process_of = |forward: &Forward| {
+            let deadline = Instant::now() + PROBE_REFRESH + Duration::from_secs(5);
             loop {
-                let n = c.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
+                if let Some(p) = forward.status().process {
+                    return Some(p);
                 }
-                for (j, &b) in buf[..n].iter().enumerate() {
-                    assert_eq!(b, (got + j) as u8, "byte {} differs", got + j);
+                if Instant::now() >= deadline {
+                    return None;
                 }
-                got += n;
+                std::thread::sleep(Duration::from_millis(100));
             }
-            writer.join().unwrap();
-            assert_eq!(got, N, "20 MiB echoed intact");
+        };
 
-            let handles: Vec<_> = (0..8)
-                .map(|i| {
-                    std::thread::spawn(move || {
-                        let msg = format!("hello-{i}\n");
-                        let mut c = TcpStream::connect(addr).unwrap();
-                        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                        c.write_all(msg.as_bytes()).unwrap();
-                        let mut buf = vec![0u8; msg.len()];
-                        c.read_exact(&mut buf).unwrap();
-                        assert_eq!(buf, msg.as_bytes());
-                    })
+        let direct = Forward::start(ForwardSpec {
+            bind: LOOPBACK,
+            host_port: HostPort::Prefer(0),
+            open: loopback_route(name.to_string(), arch, 8080),
+            probe: fallback(),
+        })
+        .unwrap();
+        assert!(wait_active(&direct), "forward never became Active: {:?}", direct.status().state);
+        let found = process_of(&direct).ok_or("listening process never found")?;
+        assert!(found.contains(" (pid ") && !found.contains("fallback"), "{found}");
+        assert_eq!(crate::commands::port::listening_procs(name, 8080), None, "lsof path can't tell");
+        drop(direct);
+
+        let elsewhere = {
+            let name = name.to_string();
+            Box::new(move || {
+                Ok(Route {
+                    container: name.clone(),
+                    arch: Some(arch),
+                    host: "127.0.0.1".into(),
+                    port: 8080,
+                    label: "test:8080 (via)".into(),
+                    process_container: "svc-container".into(),
+                    agent: true,
                 })
-                .collect();
-            for h in handles {
-                h.join().unwrap();
+            })
+        };
+        let via = Forward::start(ForwardSpec {
+            bind: LOOPBACK,
+            host_port: HostPort::Prefer(0),
+            open: local_opener(elsewhere),
+            probe: fallback(),
+        })
+        .unwrap();
+        assert!(wait_active(&via), "forward never became Active: {:?}", via.status().state);
+        assert_eq!(process_of(&via).as_deref(), Some("fallback in svc-container"));
+        drop(via);
+        Ok(())
+    }
+
+    fn forward_to_a_closed_port_notes_refused(name: &str, arch: Arch) {
+        let forward = Forward::start(ForwardSpec {
+            bind: LOOPBACK,
+            host_port: HostPort::Prefer(0),
+            open: loopback_route(name.to_string(), arch, 9),
+            probe: no_probe(),
+        })
+        .unwrap();
+        assert!(wait_active(&forward), "forward never became Active: {:?}", forward.status().state);
+        let addr = forward.status().local_addr;
+
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(c.read(&mut buf).unwrap(), 0, "refused dial closes the client");
+
+        let mut refused = false;
+        for _ in 0..200 {
+            if forward.drain_notes().iter().any(|n| n.contains("refused")) {
+                refused = true;
+                break;
             }
-            drop(forward);
-            Ok(())
-        })
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(refused, "no note mentioning refused");
+        drop(forward);
     }
 
-    #[test_utils::docker_test(helper)]
-    fn listening_process_comes_from_the_helper_with_docker() -> Result<(), &'static str> {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-fwd-procs-{stamp}");
-        let serve = "busybox nc -lk -s 127.0.0.1 -p 8080 -e cat";
-        let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-        };
-        crate::test_support::with_cleanup(cleanup, || {
-            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sh", "-c", serve])));
-            let arch = install(&name, None).unwrap();
-            let fallback = || -> Box<dyn Fn(&str, u16) -> Option<String> + Send + Sync> {
-                Box::new(|container, _| Some(format!("fallback in {container}")))
-            };
-            let process_of = |forward: &Forward| {
-                let deadline = Instant::now() + PROBE_REFRESH + Duration::from_secs(5);
-                loop {
-                    if let Some(p) = forward.status().process {
-                        return Some(p);
-                    }
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            };
-
-            let direct = Forward::start(ForwardSpec {
-                bind: LOOPBACK,
-                host_port: HostPort::Prefer(0),
-                open: loopback_route(name.clone(), arch, 8080),
-                probe: fallback(),
-            })
-            .unwrap();
-            assert!(wait_active(&direct), "forward never became Active: {:?}", direct.status().state);
-            let found = process_of(&direct).ok_or("listening process never found")?;
-            assert!(found.contains(" (pid ") && !found.contains("fallback"), "{found}");
-            assert_eq!(crate::commands::port::listening_procs(&name, 8080), None, "lsof path can't tell");
-            drop(direct);
-
-            let elsewhere = {
-                let name = name.clone();
-                Box::new(move || {
-                    Ok(Route {
-                        container: name.clone(),
-                        arch: Some(arch),
-                        host: "127.0.0.1".into(),
-                        port: 8080,
-                        label: "test:8080 (via)".into(),
-                        process_container: "svc-container".into(),
-                        agent: true,
-                    })
-                })
-            };
-            let via = Forward::start(ForwardSpec {
-                bind: LOOPBACK,
-                host_port: HostPort::Prefer(0),
-                open: local_opener(elsewhere),
-                probe: fallback(),
-            })
-            .unwrap();
-            assert!(wait_active(&via), "forward never became Active: {:?}", via.status().state);
-            assert_eq!(process_of(&via).as_deref(), Some("fallback in svc-container"));
-            drop(via);
-            Ok(())
-        })
-    }
-
-    #[test_utils::docker_test(helper)]
-    fn forward_to_a_closed_port_notes_refused_with_docker() -> Result<(), &'static str> {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-fwd-closed-{stamp}");
-        let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-        };
-        crate::test_support::with_cleanup(cleanup, || {
-            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            let forward = Forward::start(ForwardSpec {
-                bind: LOOPBACK,
-                host_port: HostPort::Prefer(0),
-                open: loopback_route(name.clone(), arch, 9),
-                probe: no_probe(),
-            })
-            .unwrap();
-            assert!(wait_active(&forward), "forward never became Active: {:?}", forward.status().state);
-            let addr = forward.status().local_addr;
-
-            let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let mut buf = [0u8; 1];
-            assert_eq!(c.read(&mut buf).unwrap(), 0, "refused dial closes the client");
-
-            let mut refused = false;
-            for _ in 0..200 {
-                if forward.drain_notes().iter().any(|n| n.contains("refused")) {
-                    refused = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(refused, "no note mentioning refused");
-            drop(forward);
-            Ok(())
-        })
-    }
-
-    #[test_utils::docker_test(helper)]
-    fn forward_heals_after_a_container_restart_with_docker() -> Result<(), &'static str> {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-fwd-heal-{stamp}");
-        let serve = "busybox nc -lk -s 127.0.0.1 -p 8080 -e cat";
-        let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-        };
+    fn forward_heals_after_a_container_restart(name: &str, arch: Arch) {
         let echo_ok = |addr: SocketAddr| -> bool {
             for _ in 0..40 {
                 if let Ok(mut c) = TcpStream::connect(addr) {
@@ -950,25 +927,20 @@ mod tests {
             }
             false
         };
-        crate::test_support::with_cleanup(cleanup, || {
-            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sh", "-c", serve])));
-            let arch = install(&name, None).unwrap();
-            let forward = Forward::start(ForwardSpec {
-                bind: LOOPBACK,
-                host_port: HostPort::Prefer(0),
-                open: loopback_route(name.clone(), arch, 8080),
-                probe: no_probe(),
-            })
-            .unwrap();
-            assert!(wait_active(&forward), "forward never became Active: {:?}", forward.status().state);
-            let addr = forward.status().local_addr;
-            assert!(echo_ok(addr), "echo before restart");
-
-            assert!(ok(crate::test_support::runtime_cmd().args(["restart", "-t", "1", &name])));
-            assert!(echo_ok(addr), "echo after restart (healed)");
-            assert_eq!(forward.status().state, ForwardState::Active, "back to Active");
-            drop(forward);
-            Ok(())
+        let forward = Forward::start(ForwardSpec {
+            bind: LOOPBACK,
+            host_port: HostPort::Prefer(0),
+            open: loopback_route(name.to_string(), arch, 8080),
+            probe: no_probe(),
         })
+        .unwrap();
+        assert!(wait_active(&forward), "forward never became Active: {:?}", forward.status().state);
+        let addr = forward.status().local_addr;
+        assert!(echo_ok(addr), "echo before restart");
+
+        assert!(ok(crate::test_support::runtime_cmd().args(["restart", "-t", "1", name])));
+        assert!(echo_ok(addr), "echo after restart (healed)");
+        assert_eq!(forward.status().state, ForwardState::Active, "back to Active");
+        drop(forward);
     }
 }

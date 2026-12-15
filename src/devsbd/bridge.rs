@@ -2421,56 +2421,6 @@ pub(crate) mod tests {
             let revived = bridge();
             assert_eq!(revived.outcome(Duration::from_secs(10)), Some(Ok(())), "revived daemon");
             assert!(list().contains("devsbd-relay-test"), "via revived daemon");
-            Ok(())
-        })
-    }
-
-    #[test_utils::docker_test(helper)]
-    fn agent_less_bridge_does_not_steal_agent_routing_with_docker() -> Result<(), &'static str> {
-        if !ok(Command::new("ssh-agent").arg("-h")) && !ok(Command::new("which").arg("ssh-agent")) {
-            return Err("no host ssh-agent");
-        }
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let tmp = std::env::temp_dir().join(format!("devsbd-agentroute-{stamp}"));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let sock = tmp.join("agent.sock");
-        let key = tmp.join("id");
-        let name = format!("devsandbox-agentroute-test-{stamp}");
-        let mut agent = Command::new("ssh-agent").arg("-D").arg("-a").arg(&sock).stdout(Stdio::null()).spawn().unwrap();
-        let cleanup = || {
-            let _ = agent.kill();
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-            let _ = std::fs::remove_dir_all(&tmp);
-        };
-        crate::test_support::with_cleanup(cleanup, || {
-            for _ in 0..100 {
-                if sock.exists() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(ok(Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-C", "devsbd-agentroute", "-f"])
-                .arg(&key)));
-            assert!(ok(Command::new("ssh-add").arg(&key).env("SSH_AUTH_SOCK", &sock)));
-            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            if !ok(crate::test_support::runtime_cmd().args(["exec", &name, "apk", "add", "--no-cache", "-q", "openssh-client-default"])) {
-                return Err("apk add failed (no network?)");
-            }
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
-            let list = || {
-                let out = crate::test_support::runtime_cmd()
-                    .args(["exec", "-e", "SSH_AUTH_SOCK=/run/devsandbox/ssh-agent.sock", &name, "ssh-add", "-l"])
-                    .output()
-                    .unwrap();
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            };
-
-            let agent_path = sock.clone();
-            let agent_bridge = spawn_with(&name, hash(arch).unwrap(), Some(move || Some(agent_path.clone())), None).unwrap();
-            assert_eq!(agent_bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "agent bridge");
-            assert!(list().contains("devsbd-agentroute"), "via agent bridge");
 
             let mut port_bridges = Vec::new();
             for round in 0..6 {
@@ -2491,10 +2441,10 @@ pub(crate) mod tests {
                     clients.into_iter().map(|c| c.join().unwrap()).collect::<Vec<_>>()
                 });
                 for (i, out) in outputs.iter().enumerate() {
-                    assert!(out.contains("devsbd-agentroute"), "round {round} client {i}: agent-less bridge stole routing: {out:?}");
+                    assert!(out.contains("devsbd-relay-test"), "round {round} client {i}: agent-less bridge stole routing: {out:?}");
                 }
             }
-            assert!(list().contains("devsbd-agentroute"), "agent-less bridge stole routing");
+            assert!(list().contains("devsbd-relay-test"), "agent-less bridge stole routing");
             Ok(())
         })
     }
@@ -2622,17 +2572,33 @@ pub(crate) mod tests {
             };
             let mine = "printf '#!/bin/sh\\necho mine\\n' > /usr/local/bin/xdg-open && chmod 755 /usr/local/bin/xdg-open";
             let dangling = "ln -s /opt/nowhere/xdg-open /usr/local/bin/xdg-open";
-            for (name, setup) in names.iter().zip([mine, dangling]) {
-                assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", name, "alpine:3.20", "sleep", "300"])));
-                sh(name, setup);
-                install(name, None).unwrap();
-                let opener = format!("readlink {}", crate::devsbd::OPENER);
-                assert_eq!(sh(name, &opener), "devsbd", "the BIN_DIR names are linked");
-            }
+            std::thread::scope(|s| {
+                for (name, setup) in names.iter().zip([mine, dangling]) {
+                    s.spawn(move || {
+                        assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", name, "alpine:3.20", "sleep", "300"])));
+                        sh(name, setup);
+                        install(name, None).unwrap();
+                        let opener = format!("readlink {}", crate::devsbd::OPENER);
+                        assert_eq!(sh(name, &opener), "devsbd", "the BIN_DIR names are linked");
+                    });
+                }
+            });
             assert_eq!(sh(&names[0], "xdg-open https://example.test"), "mine", "the image's file kept");
             assert_eq!(sh(&names[1], "readlink /usr/local/bin/xdg-open"), "/opt/nowhere/xdg-open", "the image's link kept");
             Ok(())
         })
+    }
+
+    fn outbox_drained(name: &str) -> bool {
+        let list = format!("ls -A {}", notify::OUTBOX);
+        for _ in 0..50 {
+            let out = crate::test_support::runtime_cmd().args(["exec", name, "sh", "-c", &list]).output().unwrap();
+            if out.status.success() && out.stdout.is_empty() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
     }
 
     #[test_utils::docker_test(helper)]
@@ -2673,7 +2639,8 @@ pub(crate) mod tests {
             }
             let second = rx.recv_timeout(Duration::from_secs(15)).expect("notify delivered");
             assert!(matches!(second.message, notify::Message::Notify(_)), "{:?}", second.message);
-            assert!(rx.recv_timeout(Duration::from_secs(2)).is_err(), "exactly one put arrived");
+            assert!(outbox_drained(&name), "outbox drained");
+            assert!(rx.try_recv().is_err(), "exactly one put arrived");
             Ok(())
         })
     }
@@ -2725,7 +2692,8 @@ pub(crate) mod tests {
                 "a's newest body, ahead of b: {got:?}"
             );
             assert!(matches!(&got[2], notify::Message::ThreadWithdraw { id, .. } if id == "b"), "{got:?}");
-            assert!(rx.recv_timeout(Duration::from_secs(2)).is_err(), "nothing else arrived");
+            assert!(outbox_drained(&name), "outbox drained");
+            assert!(rx.try_recv().is_err(), "nothing else arrived");
             Ok(())
         })
     }
@@ -2945,7 +2913,7 @@ pub(crate) mod tests {
                 let (mut to, _notes) = services("follow-test", control);
                 let (path, followers) = (path.clone(), Arc::clone(&followers));
                 to.follow = Arc::new(move |_: &str, req: &Request, out: &mut dyn Write| {
-                    let ping = Duration::from_secs(1);
+                    let ping = Duration::from_millis(200);
                     if let Err(resp) = follow_events(&path, OWNER, req.key.as_deref(), out, &followers, ping) {
                         let _ = out.write_all(control::encode_response(&resp).as_bytes());
                     }
@@ -3307,143 +3275,8 @@ pub(crate) mod tests {
     }
 
     #[test_utils::docker_test(helper)]
-    fn an_endpoint_stream_reaches_a_unix_socket_in_the_container_with_docker() -> Result<(), &'static str> {
-        use crate::serve::helper::{EndpointError, HelperClient};
-        use std::io::{Read, Write};
-
-        const ECHO: &str = "import socket\n\
-            s = socket.socket(socket.AF_UNIX)\n\
-            s.bind('/run/echo.sock')\n\
-            s.listen()\n\
-            while True:\n    \
-                c, _ = s.accept()\n    \
-                while (b := c.recv(4096)):\n        \
-                    c.sendall(b)\n    \
-                c.close()\n";
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-endpoint-test-{stamp}");
-        let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-        };
-        crate::test_support::with_cleanup(cleanup, || {
-            let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
-            assert!(ok(crate::test_support::runtime_cmd().args(run)));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
-            let board = BridgeBoard::default();
-            let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
-            assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
-            let client = HelperClient::new(board.clone(), |_| {});
-
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut conn = loop {
-                match client.open_endpoint(&name, "e of i", &crate::devsbd::endpoint::Request::Socket("/run/echo.sock".into())) {
-                    Ok(conn) => break conn,
-                    Err(EndpointError::Refused(_)) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
-                    Err(e) => panic!("open_endpoint: {e}"),
-                }
-            };
-            let Conn::Unix(s) = &conn else { unreachable!() };
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            conn.write_all(b"ping\n").unwrap();
-            let mut buf = [0u8; 5];
-            conn.read_exact(&mut buf).unwrap();
-            assert_eq!(&buf, b"ping\n");
-            conn.shutdown(std::net::Shutdown::Write).unwrap();
-            let mut rest = Vec::new();
-            conn.read_to_end(&mut rest).unwrap();
-            assert!(rest.is_empty(), "the server closed on our Eof: {rest:?}");
-
-            let nope = crate::devsbd::endpoint::Request::Socket("/run/nope.sock".into());
-            let Err(EndpointError::Refused(why)) = client.open_endpoint(&name, "e of i", &nope) else {
-                panic!("a missing socket was not refused")
-            };
-            assert_eq!(why, "no such socket (/run/nope.sock)");
-            Ok(())
-        })
-    }
-
-    #[test_utils::docker_test(helper)]
-    fn endpoint_open_on_the_daemon_reaches_the_containers_socket_with_docker() -> Result<(), &'static str> {
-        use crate::serve::daemon::tests::{hello_at, opts, scratch, spawn_daemon, v};
-        use crate::serve::daemon::{Exit, Options};
-        use crate::serve::helper::HelperClient;
-        use std::io::{BufRead, BufReader, Read, Write};
-
-        const ECHO: &str = "import socket\n\
-            s = socket.socket(socket.AF_UNIX)\n\
-            s.bind('/run/echo.sock')\n\
-            s.listen()\n\
-            while True:\n    \
-                c, _ = s.accept()\n    \
-                while (b := c.recv(4096)):\n        \
-                    c.sendall(b)\n    \
-                c.close()\n";
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-endpoint-open-test-{stamp}");
-        let dir = scratch("endpoint-open-docker");
-        let state_dir = scratch("endpoint-open-docker-state");
-        let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_dir_all(&state_dir);
-        };
-        crate::test_support::with_cleanup(cleanup, || {
-            let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
-            assert!(ok(crate::test_support::runtime_cmd().args(run)));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
-            let board = BridgeBoard::default();
-            let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
-            assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
-
-            std::fs::create_dir_all(&state_dir).unwrap();
-            let state = state_dir.join("state.toml");
-            let record = format!(
-                "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
-                 [[instance.web.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n"
-            );
-            std::fs::write(&state, record).unwrap();
-            let client = HelperClient::new(board.clone(), |_| {});
-            let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
-
-            let open = format!("{}\n", serde_json::json!({"id": 1, "method": "endpoint.open", "params": {"instance": "web", "name": "echo"}}));
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut conn = loop {
-                let (stream, _) = hello_at(&dir, &v(1));
-                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                let mut conn = BufReader::new(stream);
-                conn.get_ref().write_all(open.as_bytes()).unwrap();
-                let mut line = String::new();
-                conn.read_line(&mut line).unwrap();
-                let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
-                if answer["result"]["ok"] == true {
-                    break conn;
-                }
-                assert_eq!(answer["error"]["code"], "failed", "{answer}");
-                assert!(Instant::now() < deadline, "the echo server never listened: {answer}");
-                std::thread::sleep(Duration::from_millis(200));
-            };
-            conn.get_ref().write_all(b"ping\n").unwrap();
-            conn.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
-            let mut echoed = String::new();
-            conn.read_to_string(&mut echoed).unwrap();
-            assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
-            drop(conn);
-            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
-            Ok(())
-        })
-    }
-
-    #[test_utils::docker_test(helper)]
-    fn an_endpoint_stream_outlives_a_daemon_handoff_with_docker() -> Result<(), &'static str> {
-        use crate::serve::client::Hello;
-        use crate::serve::daemon::tests::{hello_at, opts, scratch, spawn_daemon, v};
-        use crate::serve::daemon::{Exit, Options};
-        use crate::serve::helper::HelperClient;
-        use std::io::{BufRead, BufReader, Read, Write};
+    fn endpoint_streams_reach_a_unix_socket_in_the_container_with_docker() -> Result<(), &'static str> {
+        use crate::serve::daemon::tests::scratch;
 
         const ECHO: &str = "import socket, threading\n\
             s = socket.socket(socket.AF_UNIX)\n\
@@ -3457,90 +3290,190 @@ pub(crate) mod tests {
                 c, _ = s.accept()\n    \
                 threading.Thread(target=echo, args=(c,)).start()\n";
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-endpoint-handoff-test-{stamp}");
-        let dir = scratch("endpoint-handoff-docker");
-        let state_dir = scratch("endpoint-handoff-docker-state");
+        let name = format!("devsandbox-endpoint-test-{stamp}");
+        let dirs = ["endpoint-open-docker", "endpoint-verb-docker", "endpoint-handoff-docker"]
+            .map(|tag| (scratch(tag), scratch(&format!("{tag}-state"))));
         let cleanup = || {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_dir_all(&state_dir);
+            for (dir, state_dir) in &dirs {
+                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir_all(state_dir);
+            }
         };
         crate::test_support::with_cleanup(cleanup, || {
             let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
             assert!(ok(crate::test_support::runtime_cmd().args(run)));
             let arch = install(&name, None).unwrap();
             start_daemon(&name);
-            let bridge = |board: &BridgeBoard| {
-                let none: Option<fn() -> Option<PathBuf>> = None;
-                let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
-                assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
-                bridge
-            };
-            std::fs::create_dir_all(&state_dir).unwrap();
-            let state = state_dir.join("state.toml");
-            let record = format!(
-                "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
-                 [[instance.web.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n"
-            );
-            std::fs::write(&state, record).unwrap();
-            let open = |build: u64| {
-                let req = format!("{}\n", serde_json::json!({"id": 1, "method": "endpoint.open", "params": {"instance": "web", "name": "echo"}}));
-                let deadline = Instant::now() + Duration::from_secs(20);
-                let mut conn = loop {
-                    let (stream, _) = hello_at(&dir, &v(build));
-                    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                    let mut conn = BufReader::new(stream);
-                    conn.get_ref().write_all(req.as_bytes()).unwrap();
-                    let mut line = String::new();
-                    conn.read_line(&mut line).unwrap();
-                    let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    if answer["result"]["ok"] == true {
-                        break conn;
-                    }
-                    assert_eq!(answer["error"]["code"], "failed", "{answer}");
-                    assert!(Instant::now() < deadline, "the echo server never listened: {answer}");
-                    std::thread::sleep(Duration::from_millis(200));
-                };
-                let mut caller = String::new();
-                conn.read_line(&mut caller).unwrap();
-                conn
-            };
-            let echo = |conn: &mut BufReader<UnixStream>, line: &str| {
-                conn.get_ref().write_all(line.as_bytes()).unwrap();
-                let mut back = String::new();
-                conn.read_line(&mut back).unwrap();
-                back
-            };
-
-            let (board_a, board_b) = (BridgeBoard::default(), BridgeBoard::default());
-            let bridge_a = bridge(&board_a);
-            let held_a = board_a.link(&name).unwrap().held;
-            let host_seam = crate::serve::daemon::tests::hosting(vec![(name.clone(), bridge_a)]);
-            let client_a = HelperClient::new(board_a.clone(), |_| {});
-            let old = spawn_daemon(&dir, Options { helper: Some(client_a), state: Some(state.clone()), host_seam, ..opts(1, 60_000) });
-            let mut through_old = open(1);
-            assert_eq!(echo(&mut through_old, "one\n"), "one\n");
-
-            let (_newer, newer) = hello_at(&dir, &v(2));
-            assert!(matches!(newer, Hello::Handoff), "{newer:?}");
-            let _bridge_b = bridge(&board_b);
-            let client_b = HelperClient::new(board_b.clone(), |_| {});
-            let successor = spawn_daemon(&dir, Options { helper: Some(client_b), state: Some(state), ..opts(2, 300) });
-            let mut through_new = open(2);
-            assert_eq!(echo(&mut through_new, "two\n"), "two\n");
-            assert_eq!(board_b.link(&name).unwrap().held.load(Ordering::SeqCst), 1, "the new stream went through the successor");
-            assert_eq!(held_a.load(Ordering::SeqCst), 1, "and not through the lame duck");
-
-            assert_eq!(echo(&mut through_old, "still\n"), "still\n", "the old stream survived the handoff");
-            assert!(!old.is_finished(), "the lame duck waits for its stream");
-            through_old.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
-            through_old.read_to_end(&mut Vec::new()).unwrap();
-            drop(through_old);
-            assert_eq!(old.join().unwrap().unwrap(), Exit::Handoff);
-            drop(through_new);
-            assert_eq!(successor.join().unwrap().unwrap(), Exit::Idle);
+            an_endpoint_stream_reaches_a_unix_socket_in_the_container(&name, arch);
+            endpoint_open_on_the_daemon_reaches_the_containers_socket(&name, arch, &dirs[0]);
+            the_endpoint_verb_pipes_stdio_and_listens_for_the_containers_socket(&name, arch, &dirs[1]);
+            an_endpoint_stream_outlives_a_daemon_handoff(&name, arch, &dirs[2]);
             Ok(())
         })
+    }
+
+    fn echo_state(name: &str, state_dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(state_dir).unwrap();
+        let state = state_dir.join("state.toml");
+        let record = format!(
+            "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
+             [[instance.web.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n"
+        );
+        std::fs::write(&state, record).unwrap();
+        state
+    }
+
+    fn an_endpoint_stream_reaches_a_unix_socket_in_the_container(name: &str, arch: crate::devsbd::Arch) {
+        use crate::serve::helper::{EndpointError, HelperClient};
+
+        let board = BridgeBoard::default();
+        let none: Option<fn() -> Option<PathBuf>> = None;
+        let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+        let client = HelperClient::new(board.clone(), |_| {});
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut conn = loop {
+            match client.open_endpoint(name, "e of i", &crate::devsbd::endpoint::Request::Socket("/run/echo.sock".into())) {
+                Ok(conn) => break conn,
+                Err(EndpointError::Refused(_)) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => panic!("open_endpoint: {e}"),
+            }
+        };
+        let Conn::Unix(s) = &conn else { unreachable!() };
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        conn.write_all(b"ping\n").unwrap();
+        let mut buf = [0u8; 5];
+        conn.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping\n");
+        conn.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "the server closed on our Eof: {rest:?}");
+
+        let nope = crate::devsbd::endpoint::Request::Socket("/run/nope.sock".into());
+        let Err(EndpointError::Refused(why)) = client.open_endpoint(name, "e of i", &nope) else {
+            panic!("a missing socket was not refused")
+        };
+        assert_eq!(why, "no such socket (/run/nope.sock)");
+    }
+
+    fn endpoint_open_on_the_daemon_reaches_the_containers_socket(
+        name: &str,
+        arch: crate::devsbd::Arch,
+        (dir, state_dir): &(PathBuf, PathBuf),
+    ) {
+        use crate::serve::daemon::tests::{hello_at, opts, spawn_daemon, v};
+        use crate::serve::daemon::{Exit, Options};
+        use crate::serve::helper::HelperClient;
+        use std::io::{BufRead, BufReader};
+
+        let board = BridgeBoard::default();
+        let none: Option<fn() -> Option<PathBuf>> = None;
+        let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+
+        let state = echo_state(name, state_dir);
+        let client = HelperClient::new(board.clone(), |_| {});
+        let daemon = spawn_daemon(dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
+
+        let open = format!("{}\n", serde_json::json!({"id": 1, "method": "endpoint.open", "params": {"instance": "web", "name": "echo"}}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut conn = loop {
+            let (stream, _) = hello_at(dir, &v(1));
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut conn = BufReader::new(stream);
+            conn.get_ref().write_all(open.as_bytes()).unwrap();
+            let mut line = String::new();
+            conn.read_line(&mut line).unwrap();
+            let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if answer["result"]["ok"] == true {
+                break conn;
+            }
+            assert_eq!(answer["error"]["code"], "failed", "{answer}");
+            assert!(Instant::now() < deadline, "the echo server never listened: {answer}");
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        conn.get_ref().write_all(b"ping\n").unwrap();
+        conn.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+        let mut echoed = String::new();
+        conn.read_to_string(&mut echoed).unwrap();
+        assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
+        drop(conn);
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
+    }
+
+    fn an_endpoint_stream_outlives_a_daemon_handoff(name: &str, arch: crate::devsbd::Arch, (dir, state_dir): &(PathBuf, PathBuf)) {
+        use crate::serve::client::Hello;
+        use crate::serve::daemon::tests::{hello_at, opts, spawn_daemon, v};
+        use crate::serve::daemon::{Exit, Options};
+        use crate::serve::helper::HelperClient;
+        use std::io::{BufRead, BufReader};
+
+        let bridge = |board: &BridgeBoard| {
+            let none: Option<fn() -> Option<PathBuf>> = None;
+            let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+            assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+            bridge
+        };
+        let state = echo_state(name, state_dir);
+        let open = |build: u64| {
+            let req = format!("{}\n", serde_json::json!({"id": 1, "method": "endpoint.open", "params": {"instance": "web", "name": "echo"}}));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut conn = loop {
+                let (stream, _) = hello_at(dir, &v(build));
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut conn = BufReader::new(stream);
+                conn.get_ref().write_all(req.as_bytes()).unwrap();
+                let mut line = String::new();
+                conn.read_line(&mut line).unwrap();
+                let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if answer["result"]["ok"] == true {
+                    break conn;
+                }
+                assert_eq!(answer["error"]["code"], "failed", "{answer}");
+                assert!(Instant::now() < deadline, "the echo server never listened: {answer}");
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            let mut caller = String::new();
+            conn.read_line(&mut caller).unwrap();
+            conn
+        };
+        let echo = |conn: &mut BufReader<UnixStream>, line: &str| {
+            conn.get_ref().write_all(line.as_bytes()).unwrap();
+            let mut back = String::new();
+            conn.read_line(&mut back).unwrap();
+            back
+        };
+
+        let (board_a, board_b) = (BridgeBoard::default(), BridgeBoard::default());
+        let bridge_a = bridge(&board_a);
+        let held_a = board_a.link(name).unwrap().held;
+        let host_seam = crate::serve::daemon::tests::hosting(vec![(name.to_string(), bridge_a)]);
+        let client_a = HelperClient::new(board_a.clone(), |_| {});
+        let old = spawn_daemon(dir, Options { helper: Some(client_a), state: Some(state.clone()), host_seam, ..opts(1, 60_000) });
+        let mut through_old = open(1);
+        assert_eq!(echo(&mut through_old, "one\n"), "one\n");
+
+        let (_newer, newer) = hello_at(dir, &v(2));
+        assert!(matches!(newer, Hello::Handoff), "{newer:?}");
+        let _bridge_b = bridge(&board_b);
+        let client_b = HelperClient::new(board_b.clone(), |_| {});
+        let successor = spawn_daemon(dir, Options { helper: Some(client_b), state: Some(state), ..opts(2, 300) });
+        let mut through_new = open(2);
+        assert_eq!(echo(&mut through_new, "two\n"), "two\n");
+        assert_eq!(board_b.link(name).unwrap().held.load(Ordering::SeqCst), 1, "the new stream went through the successor");
+        assert_eq!(held_a.load(Ordering::SeqCst), 1, "and not through the lame duck");
+
+        assert_eq!(echo(&mut through_old, "still\n"), "still\n", "the old stream survived the handoff");
+        assert!(!old.is_finished(), "the lame duck waits for its stream");
+        through_old.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+        through_old.read_to_end(&mut Vec::new()).unwrap();
+        drop(through_old);
+        assert_eq!(old.join().unwrap().unwrap(), Exit::Handoff);
+        drop(through_new);
+        assert_eq!(successor.join().unwrap().unwrap(), Exit::Idle);
     }
 
     #[test_utils::docker_test(helper)]
@@ -3649,106 +3582,77 @@ pub(crate) mod tests {
         crate::runtime::backend().is_running(container).unwrap()
     }
 
-    #[test_utils::docker_test(helper)]
-    fn the_endpoint_verb_pipes_stdio_and_listens_for_the_containers_socket_with_docker() -> Result<(), &'static str> {
+    fn the_endpoint_verb_pipes_stdio_and_listens_for_the_containers_socket(
+        name: &str,
+        arch: crate::devsbd::Arch,
+        (dir, state_dir): &(PathBuf, PathBuf),
+    ) {
         use crate::commands::endpoint::{bind, open, pipe, serve};
         use crate::serve::client::{START_TIMEOUT, connect_with};
-        use crate::serve::daemon::tests::{opts, scratch, spawn_daemon, v};
+        use crate::serve::daemon::tests::{opts, spawn_daemon, v};
         use crate::serve::daemon::{Exit, Options};
         use crate::serve::endpoint::Stream;
         use crate::serve::helper::HelperClient;
-        use std::io::{Read, Write};
 
-        const ECHO: &str = "import socket\n\
-            s = socket.socket(socket.AF_UNIX)\n\
-            s.bind('/run/echo.sock')\n\
-            s.listen()\n\
-            while True:\n    \
-                c, _ = s.accept()\n    \
-                while (b := c.recv(4096)):\n        \
-                    c.sendall(b)\n    \
-                c.close()\n";
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("devsandbox-endpoint-verb-test-{stamp}");
-        let dir = scratch("endpoint-verb-docker");
-        let state_dir = scratch("endpoint-verb-docker-state");
-        let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_dir_all(&state_dir);
+        let board = BridgeBoard::default();
+        let none: Option<fn() -> Option<PathBuf>> = None;
+        let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+
+        let state = echo_state(name, state_dir);
+        let client = HelperClient::new(board.clone(), |_| {});
+        let daemon = spawn_daemon(dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
+        let conn = || connect_with(dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(())).unwrap();
+
+        let refused = open(conn(), None, "web", "nope", true).unwrap_err().to_string();
+        assert!(refused.contains("has no endpoint `nope`"), "{refused}");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (stream, early) = loop {
+            match open(conn(), None, "web", "echo", true) {
+                Ok(opened) => break opened,
+                Err(e) => assert!(Instant::now() < deadline, "the echo server never listened: {e:#}"),
+            }
+            std::thread::sleep(Duration::from_millis(200));
         };
-        crate::test_support::with_cleanup(cleanup, || {
-            let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
-            assert!(ok(crate::test_support::runtime_cmd().args(run)));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
-            let board = BridgeBoard::default();
-            let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
-            assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+        let (stdin, stdin_far) = Stream::pair().unwrap();
+        let (stdout, stdout_far) = Stream::pair().unwrap();
+        stdout_far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let piped = std::thread::spawn(move || pipe(stdin, stdout, stream, &early));
+        (&stdin_far).write_all(b"ping\n").unwrap();
+        stdin_far.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut echoed = String::new();
+        (&stdout_far).read_to_string(&mut echoed).unwrap();
+        assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
+        piped.join().unwrap().unwrap();
 
-            std::fs::create_dir_all(&state_dir).unwrap();
-            let state = state_dir.join("state.toml");
-            let record = format!(
-                "[instance.web]\nsandbox = \"web\"\ncontainer = \"{name}\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n\
-                 [[instance.web.endpoints]]\nname = \"echo\"\nsocket = \"/run/echo.sock\"\n"
-            );
-            std::fs::write(&state, record).unwrap();
-            let client = HelperClient::new(board.clone(), |_| {});
-            let daemon = spawn_daemon(&dir, Options { helper: Some(client), state: Some(state), ..opts(1, 200) });
-            let conn = || connect_with(&dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(())).unwrap();
-
-            let refused = open(conn(), None, "web", "nope", true).unwrap_err().to_string();
-            assert!(refused.contains("has no endpoint `nope`"), "{refused}");
-
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let (stream, early) = loop {
-                match open(conn(), None, "web", "echo", true) {
-                    Ok(opened) => break opened,
-                    Err(e) => assert!(Instant::now() < deadline, "the echo server never listened: {e:#}"),
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            };
-            let (stdin, stdin_far) = Stream::pair().unwrap();
-            let (stdout, stdout_far) = Stream::pair().unwrap();
-            stdout_far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let piped = std::thread::spawn(move || pipe(stdin, stdout, stream, &early));
-            (&stdin_far).write_all(b"ping\n").unwrap();
-            stdin_far.shutdown(std::net::Shutdown::Write).unwrap();
+        let listen = dir.join("echo.sock");
+        let socket = bind(&listen).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopped, daemon_dir) = (stop.clone(), dir.clone());
+        let opener = move || {
+            let conn = connect_with(&daemon_dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(()))?;
+            open(conn, None, "web", "echo", true)
+        };
+        let served = std::thread::spawn(move || {
+            serve(&socket, "web/echo", 2, opener, || stopped.load(std::sync::atomic::Ordering::SeqCst))
+        });
+        let a = Stream::connect(&listen).unwrap();
+        let b = Stream::connect(&listen).unwrap();
+        for (c, word) in [(&a, "a"), (&b, "b")] {
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            (&*c).write_all(format!("from {word}\n").as_bytes()).unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        for (c, word) in [(&a, "a"), (&b, "b")] {
             let mut echoed = String::new();
-            (&stdout_far).read_to_string(&mut echoed).unwrap();
-            assert_eq!(echoed, "{\"caller\":\"user\"}\nping\n");
-            piped.join().unwrap().unwrap();
-
-            let listen = dir.join("echo.sock");
-            let socket = bind(&listen).unwrap();
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (stopped, daemon_dir) = (stop.clone(), dir.clone());
-            let opener = move || {
-                let conn = connect_with(&daemon_dir, "cli", &v(1), START_TIMEOUT, &|_, _| Ok(()))?;
-                open(conn, None, "web", "echo", true)
-            };
-            let served = std::thread::spawn(move || {
-                serve(&socket, "web/echo", 2, opener, || stopped.load(std::sync::atomic::Ordering::SeqCst))
-            });
-            let a = Stream::connect(&listen).unwrap();
-            let b = Stream::connect(&listen).unwrap();
-            for (c, word) in [(&a, "a"), (&b, "b")] {
-                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                (&*c).write_all(format!("from {word}\n").as_bytes()).unwrap();
-                c.shutdown(std::net::Shutdown::Write).unwrap();
-            }
-            for (c, word) in [(&a, "a"), (&b, "b")] {
-                let mut echoed = String::new();
-                (&*c).read_to_string(&mut echoed).unwrap();
-                assert_eq!(echoed, format!("{{\"caller\":\"user\"}}\nfrom {word}\n"));
-            }
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            served.join().unwrap().unwrap();
-            assert!(!listen.exists());
-            assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
-            Ok(())
-        })
+            (&*c).read_to_string(&mut echoed).unwrap();
+            assert_eq!(echoed, format!("{{\"caller\":\"user\"}}\nfrom {word}\n"));
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        served.join().unwrap().unwrap();
+        assert!(!listen.exists());
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Idle);
     }
 
     #[test_utils::docker_test(helper)]
