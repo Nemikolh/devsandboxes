@@ -28,6 +28,17 @@
 //! `std::env::consts` names them (`linux/x86_64`). The git hash is watched
 //! through `HEAD`, the ref it names (worktree-aware, via `git rev-parse
 //! --git-path`) and `packed-refs`, so a commit or checkout reruns the script.
+//!
+//! Embeds the web dashboard's built page (`embed_web`) as the helper is:
+//! never built here, `DEVSANDBOX_WEB_DIR` holds Vite's output
+//! (`scripts/build-web.sh`), every file under it becomes a row of
+//! `web_assets.rs`'s `ASSETS` (URL path, `include_bytes!`, content type).
+//! A missing dir is an empty table; `DEVSANDBOX_WEB_REQUIRED=1` makes a
+//! table without `/index.html` a build error. Symlinks are never followed
+//! and names that aren't UTF-8 can't be URL paths: both are left out with
+//! a warning, or a build error under `DEVSANDBOX_WEB_REQUIRED=1`. The dir
+//! is watched (created empty when missing, as the helper's arch dir), so a
+//! rebuilt page reruns the script.
 
 use sha2::{Digest, Sha256};
 use std::process::Command;
@@ -35,6 +46,7 @@ use std::{env, fs, path::Path, path::PathBuf};
 
 fn main() {
     stamp_build();
+    embed_web();
     println!("cargo:rerun-if-env-changed=DEVSANDBOX_DEVSBD_DIR");
     println!("cargo:rerun-if-env-changed=DEVSANDBOX_DEVSBD_REQUIRED");
     let required = env::var_os("DEVSANDBOX_DEVSBD_REQUIRED").is_some_and(|v| v == "1");
@@ -109,6 +121,77 @@ fn stamp_build() {
         if path.exists() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
+    }
+}
+
+fn embed_web() {
+    println!("cargo:rerun-if-env-changed=DEVSANDBOX_WEB_DIR");
+    println!("cargo:rerun-if-env-changed=DEVSANDBOX_WEB_REQUIRED");
+    let required = env::var_os("DEVSANDBOX_WEB_REQUIRED").is_some_and(|v| v == "1");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let dir = env::var_os("DEVSANDBOX_WEB_DIR").map(PathBuf::from);
+    let mut files = Vec::new();
+    if let Some(dir) = &dir {
+        if dir.exists() || fs::create_dir_all(dir).is_ok() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+        }
+        if let Ok(root) = fs::canonicalize(dir) {
+            walk_web(&root, &root, &mut files, required);
+        }
+    }
+    files.sort();
+    if required && !files.iter().any(|(url, _)| url == "/index.html") {
+        panic!(
+            "DEVSANDBOX_WEB_REQUIRED=1 but no web page: {} has no index.html; run scripts/build-web.sh",
+            dir.map_or_else(|| "DEVSANDBOX_WEB_DIR (unset)".to_string(), |d| d.display().to_string())
+        );
+    }
+    let mut table = String::from("pub static ASSETS: &[Asset] = &[\n");
+    for (url, path) in &files {
+        table.push_str(&format!("    ({url:?}, include_bytes!({path:?}), {:?}),\n", content_type(url)));
+    }
+    table.push_str("];\n");
+    write_if_changed(&out.join("web_assets.rs"), table.as_bytes());
+}
+
+fn walk_web(root: &Path, dir: &Path, files: &mut Vec<(String, String)>, required: bool) {
+    let refuse = |path: &Path, why: &str| {
+        if required {
+            panic!("DEVSANDBOX_WEB_REQUIRED=1 but {} {why}; rerun scripts/build-web.sh", path.display());
+        }
+        println!("cargo:warning=web page: {} {why}: not embedded", path.display());
+    };
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            refuse(&path, "is a symlink");
+            continue;
+        }
+        if kind.is_dir() {
+            walk_web(root, &path, files, required);
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+        match (parts, path.to_str()) {
+            (Some(parts), Some(abs)) => files.push((format!("/{}", parts.join("/")), abs.to_string())),
+            _ => refuse(&path, "has a name that isn't UTF-8"),
+        }
+    }
+}
+
+fn content_type(url: &str) -> &'static str {
+    match url.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
     }
 }
 

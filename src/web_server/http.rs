@@ -273,6 +273,19 @@ impl Conn {
         }
     }
 
+    pub fn hung_up(&self) -> bool {
+        let stream = &self.reader.get_ref().stream;
+        if stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let gone = match stream.peek(&mut [0; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+        };
+        stream.set_nonblocking(false).is_err() || gone
+    }
+
     pub(super) fn into_reader(self) -> BufReader<Timed> {
         self.reader
     }
@@ -362,6 +375,21 @@ impl Response {
     }
 }
 
+#[cfg(test)]
+impl Response {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub fn header_value(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
 fn field_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
 }
@@ -402,6 +430,7 @@ pub fn reason(status: u16) -> &'static str {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "",

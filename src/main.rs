@@ -498,6 +498,19 @@ enum Command {
     #[cfg(unix)]
     #[command(hide = true)]
     FleetHello,
+    /// The web dashboard's server, a client of the running daemon: the page
+    /// and its API, behind paired devices
+    #[cfg(unix)]
+    #[command(hide = true)]
+    ServeWeb {
+        /// The port to listen on
+        #[arg(long, default_value_t = web_server::serve::DEFAULT_PORT)]
+        port: u16,
+        /// The address to listen on: `0.0.0.0` (every IPv4 interface), `::`
+        /// (every interface) or one of this machine's
+        #[arg(long, default_value = "0.0.0.0")]
+        listen: std::net::IpAddr,
+    },
     /// Register remote hosts (over ssh) whose sandboxes this one manages
     /// (docs/architecture/daemon/machines.md)
     #[cfg(unix)]
@@ -1380,6 +1393,8 @@ fn dispatch(
             Ok(())
         }
         #[cfg(unix)]
+        Command::ServeWeb { port, listen } => web_server::serve::run(listen, port),
+        #[cfg(unix)]
         Command::Machine { cmd } => match cmd {
             MachineCommand::Add { target, name, agent, control_plane, auto_install, yes, allow, allow_bind, allow_local_env } => {
                 let allow = commands::machine::AddAllow { flags: allow, binds: allow_bind, local_env: allow_local_env };
@@ -1537,6 +1552,21 @@ mod tests {
             assert!(parse(gone).is_err(), "{gone:?}");
         }
         assert!(matches!(parse(&["fleet-hello"]).unwrap().command, Some(Command::FleetHello)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_web_parses() {
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("devsandbox").chain(args.iter().copied()));
+        match parse(&["serve-web"]).unwrap().command {
+            Some(Command::ServeWeb { port, listen }) => assert_eq!((port, listen.to_string().as_str()), (7690, "0.0.0.0")),
+            _ => panic!("not serve-web"),
+        }
+        match parse(&["--in-process", "serve-web", "--port", "7697", "--listen", "::"]).unwrap().command {
+            Some(Command::ServeWeb { port, listen }) => assert_eq!((port, listen.to_string().as_str()), (7697, "::")),
+            _ => panic!("not serve-web --port --listen"),
+        }
+        assert!(parse(&["serve-web", "--listen", "everywhere"]).is_err());
     }
 
     #[cfg(unix)]

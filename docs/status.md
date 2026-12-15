@@ -17,8 +17,11 @@ limitation means editing this file in the same commit.
   in the TUI or the CLI, kept by the daemon across restarts, renamable
   and revocable there. Done: step 1 (pairing in the daemon,
   `devsandbox web devices|approve|…`, the Node server pairing through
-  them); step 2 (the TUI's Devices tab and pairing modal). Next: step 3,
-  `serve-web` in Rust.
+  them); step 2 (the TUI's Devices tab and pairing modal). In progress:
+  step 3, `serve-web` in Rust: the page embedded and the door (pairing,
+  device checks) are built and run by hand (`devsandbox serve-web`); its
+  event stream, actions and terminals (501 so far), and the daemon
+  starting and supervising it, are next.
   → [plan](plans/active/web-pairing.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints

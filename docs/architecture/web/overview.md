@@ -6,8 +6,9 @@ rebuilds an instance, and opens a terminal in a running one (a login
 shell, or zidane's TUI). Read this before changing `web/`, or a daemon
 method or notification it uses. Its rules, with why and what was
 rejected: [decisions](decisions.md). The daemon's paired devices and
-pairing requests: [devices](devices.md). The Rust HTTP and WebSocket
-pieces `serve-web` is built on: [server](server.md).
+pairing requests: [devices](devices.md). `devsandbox serve-web`, the
+Rust port of this server (its transport, the embedded page and the
+door so far): [server](server.md).
 
 Code: `web/server/main.ts` (flags, binary, the printed addresses and QR,
 wiring), `web/server/daemon.ts` (`Watcher`, `merge`, `using`),
@@ -313,6 +314,9 @@ devices ([devices](devices.md)):
 
 Approving happens only on this machine, never from a browser
 ([why](decisions.md#devices-paired-by-a-typed-code)).
+
+`serve-web` ports this door as it is here ([server](server.md#the-door)).
+
 
 `--dev` serves the page through Vite's middleware (hot reload), which
 only the `Host` check guards: no cookie is asked for, so any device on

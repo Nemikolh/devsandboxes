@@ -80,6 +80,7 @@ pub(crate) fn machine_use(command: Option<&Command>) -> MachineUse {
         Command::Api { .. } => MachineUse::Refused("api"),
         Command::FleetLink { .. } => MachineUse::Refused("fleet-link"),
         Command::FleetHello => MachineUse::Refused("fleet-hello"),
+        Command::ServeWeb { .. } => MachineUse::Refused("serve-web"),
         Command::Machine { .. } => MachineUse::Refused("machine"),
         Command::Login { .. } => MachineUse::Refused("login"),
         Command::Access { .. } => MachineUse::Refused("access"),

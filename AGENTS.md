@@ -39,7 +39,10 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
   `site/README.md`).
 - `web/` — the web dashboard: a Node server, client of the daemon through
   `npm/devsandboxes`, and a Preact page; a standalone pnpm project (see
-  `web/README.md`, `docs/architecture/web/overview.md`).
+  `web/README.md`, `docs/architecture/web/overview.md`). The page is
+  built by `scripts/build-web.sh` and embedded by `build.rs` for
+  `devsandbox serve-web` (`src/web_server/`); as for the helper,
+  `build.rs` never builds it: rerun the script after touching the page.
 
 ## Rules that are easy to miss
 
