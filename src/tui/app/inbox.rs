@@ -501,9 +501,14 @@ impl App {
     }
 
     pub fn tab_title(&self, tab: Tab) -> String {
-        match (tab, self.inbox.needs_you()) {
-            (Tab::Inbox, n) if n > 0 => format!("{} ({n})", tab.title()),
-            _ => tab.title().to_string(),
+        let count = match tab {
+            Tab::Inbox => self.inbox.needs_you(),
+            Tab::Devices => self.web_devices.len(),
+            _ => 0,
+        };
+        match count {
+            0 => tab.title().to_string(),
+            n => format!("{} ({n})", tab.title()),
         }
     }
 

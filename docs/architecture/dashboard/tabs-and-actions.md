@@ -104,7 +104,8 @@ always listed. Each keeps its own selected row.
   ([../daemon/machines.md](../daemon/machines.md) *Dashboard*). A
   routed machine's actions and tabs work as on any machine's rows.
 - **Devices**: the browsers paired with the web dashboard
-  ([../web/devices.md](../web/devices.md)), modelled on Ports. The worker
+  ([../web/devices.md](../web/devices.md)), modelled on Ports; the tab
+  title carries their count (`App::tab_title`). The worker
   fetches `webDevices.list` and `webPairing.pending` on connect and on
   `webDevices.changed` / `webPairing.changed` (topic `web`);
   `DaemonUpdate::WebDevices` and `Pairings` reach `App::set_web_devices`

@@ -611,6 +611,18 @@ mod tests {
     }
 
     #[test]
+    fn the_devices_tab_title_counts_the_paired_devices() {
+        let mut app = new_app();
+        assert_eq!(app.tab_title(Tab::Devices), "Devices", "none paired: no count");
+        app.set_pairings(vec![pairing("P-1")]);
+        assert_eq!(app.tab_title(Tab::Devices), "Devices", "a request isn't a device");
+        app.set_web_devices(vec![device("D-1", "iPhone · Safari"), device("D-2", "Mac · Firefox")]);
+        assert_eq!(app.tab_title(Tab::Devices), "Devices (2)");
+        app.set_web_devices(Vec::new());
+        assert_eq!(app.tab_title(Tab::Devices), "Devices");
+    }
+
+    #[test]
     fn requests_come_first_and_the_lists_clamp_the_selection() {
         let mut app = devices_app();
         let ids = |app: &App| {
