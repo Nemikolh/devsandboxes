@@ -1,9 +1,5 @@
 name: Pages
 
-# Deploys the docs site (site/) to GitHub Pages (devsandboxes.com).
-# Called by release.yml after a release is published, so the docs match what
-# users can install. Run it by hand ("Run workflow", pick the branch or tag)
-# to ship docs-only changes between releases.
 on:
   workflow_call:
   workflow_dispatch:
@@ -42,7 +38,6 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
-    # Never cancel a deploy halfway; a newer run queues behind it.
     concurrency:
       group: pages
       cancel-in-progress: false

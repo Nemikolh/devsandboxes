@@ -1,4 +1,1 @@
-.github/workflows/ci.yml comment 22
-.github/workflows/pages.yml comment 5
-.github/workflows/release.yml comment 42
 src/inbox/wire.rs doc 29

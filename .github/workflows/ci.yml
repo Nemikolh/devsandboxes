@@ -10,16 +10,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # Build the devsbd helpers into target/devsbd (where .cargo/config.toml
-      # points build.rs) so the docker-gated bridge/forward tests have a helper
-      # to install. Those tests fail rather than skip on CI (src/test_support.rs).
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: true
       - run: scripts/build-devsbd.sh
-      # Build the web dashboard's page into target/web/dist (where
-      # .cargo/config.toml points build.rs) so the binary under test embeds it.
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: web/package.json
@@ -34,8 +29,6 @@ jobs:
           go-version-file: devsbts/go.mod
           cache-dependency-path: devsbts/go.sum
       - run: scripts/build-devsbts.sh
-      # tests/service_manager.rs needs a systemd user manager; the runner has
-      # no login session, so linger starts one.
       - name: Start a systemd user manager
         run: |
           sudo loginctl enable-linger "$USER"
@@ -48,7 +41,6 @@ jobs:
           DEVSANDBOX_WEB_REQUIRED: "1"
           DEVSANDBOX_DEVSBTS_REQUIRED: "1"
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
-      # The zidane agent extensions (.zidane/extensions) used in this repo.
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: .zidane/extensions/package.json
@@ -58,7 +50,6 @@ jobs:
         working-directory: .zidane/extensions
       - run: pnpm check
         working-directory: .zidane/extensions
-      # zidane runs extensions under bun; their tests use bun:test.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
@@ -81,10 +72,6 @@ jobs:
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
       - run: govulncheck ./...
 
-  # The same suite under rootless podman (the runner user), the runtime mode
-  # the docker job can't reach. Gated tests follow DEVSANDBOX_RUNTIME
-  # (src/test_support.rs); docker-only ones pass as not applicable. Pinned:
-  # ubuntu-latest moves to 26.04 and a newer podman.
   test-podman:
     runs-on: ubuntu-24.04
     steps:
@@ -94,8 +81,6 @@ jobs:
         with:
           cache-workspace-crates: true
       - run: scripts/build-devsbd.sh
-      # Rootless podman's systemd cgroup manager needs a user session, as on
-      # a desktop; without one it half falls back to cgroupfs.
       - name: Start a systemd user manager
         run: |
           sudo loginctl enable-linger "$USER"
@@ -112,7 +97,6 @@ jobs:
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
 
-  # `serve install` under a real launchd (the Linux job covers systemd).
   service-manager-macos:
     runs-on: macos-latest
     steps:
@@ -121,17 +105,12 @@ jobs:
         env:
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
 
-  # The release ships a Windows binary, and most of the code is cfg(unix):
-  # without this, a gate left wrong only shows up when a release tag builds.
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - run: cargo build --bin devsandbox
 
-  # The docs site deploys only on release (release.yml); this keeps main
-  # always deployable. It reads ../Cargo.toml, ../skills and ../npm, so
-  # changes there can break it too.
   site:
     runs-on: ubuntu-latest
     defaults:
@@ -150,5 +129,4 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm test
-      # Also runs the internal link check.
       - run: pnpm build

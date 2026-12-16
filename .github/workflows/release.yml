@@ -22,8 +22,6 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
             exit 1
           fi
-          # release.sh bumps the npm packages in tandem; catch a hand-edited drift
-          # before building anything.
           for pkg in npm/devsandboxes npm/platforms/*; do
             node -e '
               const p = require(`./${process.argv[1]}/package.json`);
@@ -33,9 +31,6 @@ jobs:
             ' "$pkg" "$version"
           done
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          # The git hash build.rs `stamp_build` puts in every build's fleet
-          # `Hello` (same command, same checkout): one value all four `build`
-          # runners are checked against.
           git=$(git rev-parse --short=12 HEAD)
           if ! [[ "$git" =~ ^[0-9a-f]{12}$ ]]; then
             echo "git rev-parse --short=12 HEAD gave '$git', not a 12-digit hash" >&2
@@ -56,8 +51,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      # rust-lld (via .cargo/config.toml) cross-links musl from any host, so no
-      # musl-tools needed for the helper.
       - run: rustup target add ${{ matrix.arch }}-unknown-linux-musl
       - run: cargo build -p devsbd --profile devsbd --target ${{ matrix.arch }}-unknown-linux-musl
       - uses: actions/upload-artifact@v7
@@ -72,7 +65,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # platform: the `<os>/<arch>` (std::env::consts) its fleet-hello says.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             platform: linux/x86_64
@@ -97,9 +89,6 @@ jobs:
       - run: rustup target add ${{ matrix.target }}
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      # Both helpers get embedded into every release binary (build.rs reads
-      # $DEVSANDBOX_DEVSBD_DIR/<arch>/devsbd); DEVSANDBOX_DEVSBD_REQUIRED=1 makes
-      # a missing helper a build error so a release never ships without it.
       - uses: actions/download-artifact@v7
         with:
           name: devsbd-x86_64
@@ -108,9 +97,6 @@ jobs:
         with:
           name: devsbd-aarch64
           path: ${{ runner.temp }}/devsbd/aarch64
-      # The web dashboard's page, embedded from target/web/dist (build.rs
-      # `embed_web`, `.cargo/config.toml`); DEVSANDBOX_WEB_REQUIRED=1 makes a
-      # missing page a build error. Not on Windows: `serve-web` is unix-only.
       - if: ${{ !contains(matrix.target, 'windows') }}
         uses: pnpm/action-setup@v6
         with:
@@ -135,21 +121,12 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
       - run: cargo build --release --target ${{ matrix.target }}
         env:
-          # Static CRT on Windows so the binary doesn't need the VC++ redistributable
           RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
           DEVSANDBOX_DEVSBD_DIR: ${{ runner.temp }}/devsbd
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
           DEVSANDBOX_WEB_REQUIRED: ${{ contains(matrix.target, 'windows') && '' || '1' }}
           DEVSANDBOX_DEVSBTS_REQUIRED: ${{ contains(matrix.target, 'windows') && '' || '1' }}
-          # Stamps the fleet `Hello` as `published` (build.rs `stamp_build`):
-          # these archives are the release assets a fleet member downloads to
-          # follow a hub on this version (`fleet::update::asset_name`).
           DEVSANDBOX_PUBLISHED: "1"
-      # These binaries are what fleet members download to follow a published
-      # hub, and the member checks the download's `fleet-hello` is the hub's
-      # build: a wrong stamp (`dev`, `unknown` git, another platform) makes
-      # members re-download in a loop or refuse the hub. Not on Windows: it is
-      # never a fleet member (no `fleet-hello`, no `update::release_target`).
       - name: Check the fleet stamp
         if: ${{ !contains(matrix.target, 'windows') }}
         shell: bash
@@ -187,19 +164,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # Outside the checkout: untracked archives would make `cargo publish`
-      # refuse to run on a dirty tree.
       - uses: actions/download-artifact@v7
         with:
           path: ${{ runner.temp }}/dist
           pattern: devsandbox-*
           merge-multiple: true
       - run: scripts/changelog-section.sh ${{ needs.version.outputs.version }} > "$RUNNER_TEMP/notes.md"
-      # Fleet members install these archives only if SHA256SUMS verifies
-      # against the key embedded in the binary (release-signing.pub,
-      # `fleet::update::RELEASE_KEY`;
-      # docs/architecture/daemon/decisions.md#signed-release-checksums). Raw pure-ed25519 over the
-      # file's bytes: what `update::verify_sums` checks.
       - name: Sign the checksums
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -230,8 +200,6 @@ jobs:
           fi
           openssl pkeyutl -sign -inkey "$tmp/k.pem" -rawin -in SHA256SUMS -out SHA256SUMS.sig
           rm -f "$tmp/k.pem"
-          # Verified against the committed key itself (its SPKI DER: the
-          # ed25519 prefix, then the 32 raw bytes), not one derived from the secret.
           printf "$(printf '302a300506032b6570032100%s' "$want" | sed 's/../\\x&/g')" > "$tmp/pub.der"
           openssl pkeyutl -verify -pubin -keyform DER -inkey "$tmp/pub.der" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
           if [ "$(wc -c < SHA256SUMS.sig)" -ne 64 ]; then
@@ -252,8 +220,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # npm trusted publishing: the registry trades this job's OIDC token for a
-      # short-lived publish token, so no NPM_TOKEN secret is involved.
       id-token: write
     steps:
       - uses: actions/checkout@v5
@@ -262,16 +228,14 @@ jobs:
           path: dist
           pattern: devsandbox-*
           merge-multiple: true
-      # No registry-url: its generated .npmrc expects a token.
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      # Trusted publishing needs npm >= 11.5.1.
       - run: npm install -g npm@latest
       - name: Stage binaries into the platform packages
         run: |
           v=${{ needs.version.outputs.version }}
-          stage() { # <rust target> <npm platform dir> <archive ext>
+          stage() {
             bin=npm/platforms/$2/bin
             mkdir -p "$bin"
             case "$3" in
@@ -283,9 +247,6 @@ jobs:
           stage aarch64-unknown-linux-musl linux-arm64 tar.gz
           stage aarch64-apple-darwin darwin-arm64 tar.gz
           stage x86_64-pc-windows-msvc win32-x64 zip
-      # Platform packages first: the root package's optionalDependencies pin
-      # them exactly, so it must never be visible before they are. Already
-      # published versions are skipped so a failed run can be re-run.
       - name: Publish to npm
         run: |
           v=${{ needs.version.outputs.version }}
@@ -298,11 +259,8 @@ jobs:
             fi
           done
 
-  # Docs follow releases: deployed only once the binaries and npm packages the
-  # site's install commands point at are live.
   pages:
     needs: [release, npm]
-    # A called workflow can't be granted more than its caller job has.
     permissions:
       contents: read
       pages: write

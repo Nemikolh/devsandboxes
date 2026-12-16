@@ -488,12 +488,16 @@ federated view is the machines it links to.
 ## Signed release checksums
 
 Releases carry a `SHA256SUMS` signed with an ed25519 key whose public
-half, `release-signing.pub`, is compiled in. A member verifies the
-signature, then the archive's sha256 by its exact asset line, before
-unpacking; unsigned releases have no path.
+half, `release-signing.pub`, is compiled in. The signature is pure
+ed25519 over `SHA256SUMS`'s bytes. A member verifies the signature, then
+the archive's sha256 by its exact asset line, before unpacking; unsigned
+releases have no path. The release workflow (`Sign the checksums`)
+verifies the signature against the committed `release-signing.pub`
+itself, not a key derived from the secret, before publishing.
 
 - Why: proof that the project's release process built the archive must
-  come from something the member already holds.
+  come from something the member already holds; checking the committed
+  key checks what members will.
 - Rejected: TLS plus the version check: TLS says GitHub, the hello what
   the binary claims; an unsigned checksum file: replaceable with the
   asset; a key fetched at runtime: same trust root; an unsigned

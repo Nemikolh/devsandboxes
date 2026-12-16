@@ -52,10 +52,9 @@ cargo build               # target/debug/devsandbox
 
 `.cargo/config.toml` points `build.rs` at the three outputs
 (`DEVSANDBOX_DEVSBD_DIR`, `DEVSANDBOX_WEB_DIR`, `DEVSANDBOX_DEVSBTS_DIR`;
-CI points the helper's at its downloaded artifacts) and links the musl
-targets with `rust-lld`:
-they ship their own CRT objects, so both arches cross-build from any host
-without a C toolchain.
+the release workflow points the helper's at its downloaded artifacts)
+and links the musl targets with `rust-lld`: they ship their own CRT
+objects, so both arches cross-build from any host without a C toolchain.
 
 Skip a script and the binary embeds what an earlier run left in
 `target/devsbd`, `target/web/dist` or `target/devsbts` (stale), or
@@ -176,3 +175,101 @@ it is missing, and fail when the `CI` variable is set. They run against
 the runtime `DEVSANDBOX_RUNTIME` selects (`docker`, `podman`, or
 `container` for Apple container). `cargo test --test docs_links` checks every `docs/…` path
 cited in code and every relative link in the docs.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull
+requests:
+
+- `test` builds the helper, the page and the sidecar (*Building*),
+  then runs `cargo test --workspace` with `DEVSANDBOX_DEVSBD_REQUIRED=1`,
+  `DEVSANDBOX_WEB_REQUIRED=1` and `DEVSANDBOX_DEVSBTS_REQUIRED=1`: the
+  helper-gated tests (*Checks*) have a helper to install, and the binary
+  under test embeds the page and the sidecar.
+  `DEVSANDBOX_SERVICE_MANAGER_E2E=1` runs `tests/service_manager.rs`,
+  which needs a systemd user manager; the runner has no login session,
+  so `Start a systemd user manager` gets one through `loginctl
+  enable-linger`. The job then checks and tests the zidane agent
+  extensions (`.zidane/extensions`), whose tests run under bun (`bun
+  test`), as zidane runs them.
+- `devsbts` runs `go vet`, `go test` and `govulncheck` on the sidecar's
+  Go module (`devsbts/`): `govulncheck` fails on a known vulnerability
+  in code the sidecar reaches, and Dependabot (`.github/dependabot.yml`)
+  proposes the module's updates weekly, so its dependencies
+  (`tailscale.com` among them) stay tracked.
+- `test-podman` runs the same Rust suite, without the page or the
+  sidecar, under rootless podman as the runner user
+  (`DEVSANDBOX_RUNTIME=podman`), the runtime mode `test` can't reach;
+  docker-only tests pass as not applicable. Rootless podman's systemd cgroup manager needs a user
+  session, as on a desktop (without one it half falls back to
+  cgroupfs), so linger starts one here too. The job is pinned to
+  `ubuntu-24.04`: `ubuntu-latest` moves to 26.04 and a newer podman.
+- `service-manager-macos` runs `tests/service_manager.rs` (`serve
+  install`) under a real launchd, as `test` does under systemd.
+- `build-windows` builds `devsandbox` on Windows: a release ships a
+  Windows binary and most of the code is `cfg(unix)`, so a wrong gate
+  shows here rather than when a release tag builds.
+- `site` runs `pnpm check`, `pnpm test` and `pnpm build` (which runs
+  the internal link check, `site/scripts/check-links.mjs`) in `site/`.
+  The site deploys only on release, so this keeps `main` deployable; it
+  reads `../Cargo.toml`, `../skills` and `../npm`, so changes outside
+  `site/` can break it.
+
+## Releases
+
+`release.sh` pushes a `v*` tag, which runs
+`.github/workflows/release.yml`:
+
+- `version` fails unless the tag is `Cargo.toml`'s version and every
+  npm package (`npm/devsandboxes`, `npm/platforms/*`) says it as its
+  `version` and `optionalDependencies`: `release.sh` bumps them in
+  tandem, and this catches a hand-edited drift before anything builds.
+  It outputs the version and `git rev-parse --short=12 HEAD`, the hash
+  `build.rs`'s `stamp_build` puts in every build's fleet `Hello` (same
+  command, same checkout): one value every checked `build` runner is
+  held to.
+- `devsbd` builds the helper for each arch, as an artifact.
+- `build` builds each release target, embedding both helpers
+  (downloaded into `DEVSANDBOX_DEVSBD_DIR`, as `<arch>/devsbd`) and,
+  except on Windows (`serve-web` is unix-only), the page and the
+  sidecar, built for the matrix's `goos`/`goarch`;
+  `DEVSANDBOX_DEVSBD_REQUIRED`, `DEVSANDBOX_WEB_REQUIRED` and
+  `DEVSANDBOX_DEVSBTS_REQUIRED` make a missing one a build error, so a
+  release never ships without it.
+  Windows links its CRT statically (`+crt-static`), so the binary needs
+  no VC++ redistributable. `DEVSANDBOX_PUBLISHED=1` stamps the fleet
+  `Hello` `published` (`stamp_build`): these archives are the release
+  assets a fleet member downloads to follow a hub on this version
+  (`fleet::update::asset_name`). `Check the fleet stamp` fails the job
+  unless the binary's `fleet-hello` is this release's build on the
+  matrix's `platform`
+  ([fleet: Versions](architecture/daemon/fleet.md#versions)); Windows,
+  never a fleet member, skips it.
+- `release` downloads the archives outside the checkout (untracked
+  files would make `cargo publish` refuse a dirty tree), writes the
+  notes with `scripts/changelog-section.sh`, signs `SHA256SUMS` (`Sign
+  the checksums`, [signed release
+  checksums](architecture/daemon/decisions.md#signed-release-checksums);
+  the check builds the committed key's SPKI DER, the ed25519 prefix then
+  `release-signing.pub`'s 32 raw bytes, to verify against), publishes
+  the GitHub release, then `cargo publish`es.
+- `npm` stages each archive's binary into its `npm/platforms/*`
+  package (`stage <rust target> <npm platform dir> <archive ext>`) and
+  publishes through npm trusted publishing: the registry
+  trades the job's OIDC token (`id-token: write`) for a short-lived
+  publish token, so there is no `NPM_TOKEN` secret, `setup-node` takes
+  no `registry-url` (its generated `.npmrc` expects a token), and npm
+  is upgraded (trusted publishing needs 11.5.1 or later). The platform
+  packages go first: the root package's `optionalDependencies` pin them
+  exactly, so it must never be visible before them. A version already
+  published is skipped, so a failed run can be re-run.
+- `pages` calls `.github/workflows/pages.yml` once `release` and `npm`
+  are done, so the docs deploy only when the binaries and packages
+  their install commands point at are live. It grants `pages: write`
+  and `id-token: write` itself: a called workflow gets no more than its
+  caller job has.
+
+`pages.yml` deploys the site to GitHub Pages, also by hand for
+docs-only changes ([site deployment](../site/README.md#deployment)). Its
+`deploy` job's `concurrency` (`group: pages`, `cancel-in-progress:
+false`) never cancels a deploy halfway: a newer run queues behind it.
