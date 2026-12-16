@@ -121,15 +121,9 @@ A replaced token still sits in its agent's store, readable by anything
 in the sandbox, and its refresh token stays valid at the vendor until it
 expires or the user revokes the grant; deleting the file doesn't revoke
 it. So `run` (and `start`, `rebuild`) warns, per server with a granted
-credential: the store holding the old login and where to revoke it.
-Two sources, either enough:
-
-- the broker records each server it replaced a token for, per instance:
-  it sees every agent's, whatever its store;
-- the known stores, read before any call: zidane's `mcp-credentials` in
-  its config dir, Claude Code's `~/.claude/.credentials.json`, Codex's
-  `~/.codex/` (when it isn't the keyring), `mcp-remote`'s `~/.mcp-auth/`.
-  Exact paths and how each keys a server, confirmed in step 4.
+credential, where to revoke it: the broker records each server it
+replaced a token for, per instance incarnation, so it sees every
+agent's, whatever its store (built: `credentials::replaced`).
 
 ### Auth on the resource host
 
@@ -288,7 +282,7 @@ here.
    zidane and `mcp-remote`: recorded calls per agent as in
    `tests/fixtures/agents/`, plus docker tests with each agent's proxy
    and CA use; the broker's record of replaced tokens and `run`'s
-   warning, with each agent's store. Then Codex,
+   warning. Then Codex,
    once both work: whether its MCP client
    honors `HTTPS_PROXY` and the system store, and if not, the
    `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a proxy setting in its
@@ -308,3 +302,9 @@ and the status limitation on MCP logins goes.
 - A devsandbox-registered app for the registered-app servers, its code
   exchange behind a devsandbox service: spares users their own app, but
   puts a service in the path.
+- Reading the agents' own stores at `run` to warn before any call:
+  each agent keys its store its own way (zidane's
+  `<config dir>/mcp-credentials.json` by its own server names, not
+  hosts), so it is per-agent parsing that breaks with their releases,
+  while the broker's record already catches every agent's old login on
+  its first call.
