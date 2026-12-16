@@ -1587,7 +1587,7 @@ fn start_web(shared: &Arc<Shared>, opts: &Options) {
     });
     let spawn = opts.web_spawn.clone().unwrap_or_else(super::web::serve_web);
     let tailscale = opts.web_tailscale.clone().unwrap_or_else(super::tailscale::Tailscale::system);
-    let reaches = super::web::Reaches { lan: super::web::lan(), tailscale };
+    let reaches = super::web::Reaches { lan: super::web::lan(), tailscale, free: super::web::free() };
     let web = super::web::Web::new(opts.web.port, opts.web.reach, spawn, reaches, opts.web_timing, on_change, log);
     let web = shared.web.get_or_init(|| web);
     if opts.web.enabled {

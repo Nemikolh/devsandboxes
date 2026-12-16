@@ -286,7 +286,8 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
    - **`web start [--port N] [--reach machine|network|tailscale]`**,
      **`web stop`**, **`web status`** — the web dashboard's server, run by
      devsandbox serve: `start` runs it now and whenever the daemon starts
-     (saved with its port, 7690, and its reach in `daemon.config.toml`:
+     (saved with its port, 7690, the next free one above while it is
+     taken, and its reach in `daemon.config.toml`:
      `machine`, this machine only; `network`, plain HTTP on every
      interface; or `tailscale`, HTTPS on the user's tailnet through
      `tailscale serve`, the default when Tailscale is connected with HTTPS

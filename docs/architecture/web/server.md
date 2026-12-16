@@ -102,6 +102,13 @@ serve-web --port P --reach R --exit-with-stdin [--tailnet-name N]`
   each output line goes to the daemon's log as `web: <line>`, and the
   last stderr line with the exit (`exit 1`, `signal 9`) is the status's
   `error`: a port in use is `cannot listen on … port …` and a retry.
+  A start's first run takes the saved port; each later run takes the
+  first free one from it, up to 20 above (`serve::free_port`, probed
+  where the reach listens, else the saved one), logged as `web: port P
+  is in use: using Q`. `port`, `urls` and the `tailscale serve` rule
+  follow the port in use (a rule on an earlier one is turned off once
+  the new one is set); the config keeps the saved port
+  ([why](decisions.md#a-port-in-use-moves-the-run-not-the-config)).
 - **Is Tailscale ready.** `serve::tailscale::Tailscale` runs the
   `tailscale` CLI (on `PATH`, else on macOS the app's bundled
   `/Applications/Tailscale.app/Contents/MacOS/Tailscale`: `find`), each
@@ -147,7 +154,8 @@ serve-web --port P --reach R --exit-with-stdin [--tailnet-name N]`
   (`Web::shutdown`: still wanted, as the config says, so no status says
   disabled; a `web.start` still in flight after it spawns nothing). On a handoff the new daemon starts its own child while the
   old one may still hold the port: that first run fails to bind, and the
-  backoff starts it again 1 s later.
+  backoff starts it again 1 s later, on the next free port if it is
+  still held.
 - **Holding the daemon.** While wanted, between restarts too, it is one
   `Holders::web` ([daemon](../daemon/role.md#holders-and-idle-exit)).
 - **Status.** `web.status` and every change (wanted, spawned, listening,

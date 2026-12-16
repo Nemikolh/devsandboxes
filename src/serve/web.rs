@@ -8,7 +8,9 @@
 //! (`--exit-with-stdin`).
 //! Its first stdout line (the address line) marks it running; its output
 //! goes to the daemon's log, `web: `-prefixed, the last stderr line naming
-//! why a run ended.
+//! why a run ended. A start's first run takes the saved port; later runs
+//! take the first free one from it ([`Free`]), which the status and the
+//! `tailscale serve` rule follow while the saved port stays wanted.
 //!
 //! A start where it is already wanted (running, starting or waiting out
 //! its backoff) keeps that run; [`Web::shutdown`] (the daemon's exit)
@@ -41,6 +43,7 @@ use crate::daemon_config::WebReach;
 
 pub type Spawn = Arc<dyn Fn(u16, WebReach, Option<&str>) -> std::io::Result<Command> + Send + Sync>;
 pub type Lan = Arc<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>;
+pub type Free = Arc<dyn Fn(WebReach, u16) -> u16 + Send + Sync>;
 pub type OnChange = Box<dyn Fn(WebStatus) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy)]
@@ -99,10 +102,15 @@ pub fn lan() -> Lan {
     Arc::new(|| crate::web_server::network::lan_address(&crate::web_server::network::interfaces()))
 }
 
+pub fn free() -> Free {
+    Arc::new(crate::web_server::serve::free_port)
+}
+
 #[derive(Clone)]
 pub struct Reaches {
     pub lan: Lan,
     pub tailscale: Tailscale,
+    pub free: Free,
 }
 
 pub fn default_reach(tailscale: &Readiness) -> WebReach {
@@ -147,6 +155,7 @@ struct State {
     wanted: bool,
     port: u16,
     reach: Option<WebReach>,
+    bound: Option<u16>,
     served: Option<u16>,
     running: bool,
     pid: Option<u32>,
@@ -184,7 +193,7 @@ enum Line {
 
 impl Web {
     pub fn new(port: u16, reach: Option<WebReach>, spawn: Spawn, reaches: Reaches, timing: Timing, on_change: OnChange, log: fn(&str)) -> Web {
-        let state = State { wanted: false, port, reach, served: None, running: false, pid: None, error: None, restarts: 0, stop: false };
+        let state = State { wanted: false, port, reach, bound: None, served: None, running: false, pid: None, error: None, restarts: 0, stop: false };
         let readiness = Mutex::new(Readiness::Absent);
         let inner = Inner { state: Mutex::new(state), wake: Condvar::new(), spawn, reaches, readiness, timing, on_change, log };
         Web { inner: Arc::new(inner), run: Mutex::new(None), shut: AtomicBool::new(false) }
@@ -233,7 +242,7 @@ impl Web {
         }
         {
             let mut s = self.inner.lock();
-            *s = State { wanted: true, port, reach: Some(reach), served: kept, running: false, pid: None, error: None, restarts: 0, stop: false };
+            *s = State { wanted: true, port, reach: Some(reach), bound: None, served: kept, running: false, pid: None, error: None, restarts: 0, stop: false };
         }
         self.inner.changed();
         let inner = Arc::clone(&self.inner);
@@ -296,8 +305,9 @@ impl Inner {
 
     fn status(&self) -> WebStatus {
         let s = self.lock();
-        let (port, reach, served) = (s.port, s.reach, s.served);
+        let (reach, served) = (s.reach, s.served);
         let (enabled, running, pid, error, restarts) = (s.wanted, s.running, s.pid, s.error.clone(), s.restarts);
+        let port = if enabled { s.bound.unwrap_or(s.port) } else { s.port };
         drop(s);
         let tailscale = self.cached();
         let reach = reach.unwrap_or_else(|| default_reach(&tailscale));
@@ -367,7 +377,13 @@ impl Inner {
         }
     }
 
-    fn run_once(&self, port: u16, reach: WebReach) -> Ended {
+    fn run_once(&self, wanted: u16, reach: WebReach) -> Ended {
+        let first = self.lock().restarts == 0;
+        let port = if first { wanted } else { (self.reaches.free)(reach, wanted) };
+        if port != wanted {
+            (self.log)(&format!("web: port {wanted} is in use: using {port}"));
+        }
+        self.lock().bound = Some(port);
         let tailnet = match reach {
             WebReach::Tailscale => match self.refresh().ready() {
                 Ok(name) => Some(name.to_string()),
@@ -409,12 +425,18 @@ impl Inner {
                     }
                     let mut s = self.lock();
                     s.running = true;
-                    match served {
-                        Some(Ok(())) => s.served = Some(port),
-                        Some(Err(why)) => s.error = Some(format!("tailscale serve: {why}")),
-                        None => {}
-                    }
+                    let stale = match served {
+                        Some(Ok(())) => s.served.replace(port).filter(|&old| old != port),
+                        Some(Err(why)) => {
+                            s.error = Some(format!("tailscale serve: {why}"));
+                            None
+                        }
+                        None => None,
+                    };
                     drop(s);
+                    if let Some(old) = stale {
+                        self.serve_off(old);
+                    }
                     self.changed();
                 }
             }

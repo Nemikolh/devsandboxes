@@ -34,12 +34,21 @@ use super::state::Dashboard;
 use super::{assets, http, network};
 
 pub const DEFAULT_PORT: u16 = crate::daemon_config::WEB_PORT;
+pub const PORT_TRIES: u16 = 20;
 
 fn listen_on(reach: WebReach) -> IpAddr {
     match reach {
         WebReach::Machine | WebReach::Tailscale => IpAddr::V4(Ipv4Addr::LOCALHOST),
         WebReach::Network => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
     }
+}
+
+pub fn free_port(reach: WebReach, port: u16) -> u16 {
+    let listen = listen_on(reach);
+    let taken = |p: u16| {
+        matches!(TcpListener::bind(SocketAddr::new(listen, p)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    (port..=port.saturating_add(PORT_TRIES)).find(|&p| !taken(p)).unwrap_or(port)
 }
 
 pub fn tailnet_name(reach: WebReach, name: Option<&str>) -> Result<Option<String>, String> {
@@ -209,6 +218,16 @@ mod tests {
         assert_eq!(listen_on(WebReach::Machine).to_string(), "127.0.0.1");
         assert_eq!(listen_on(WebReach::Network).to_string(), "0.0.0.0");
         assert_eq!(listen_on(WebReach::Tailscale).to_string(), "127.0.0.1", "tailscale serve reaches it on loopback");
+    }
+
+    #[test]
+    fn a_port_in_use_gives_the_next_free_one() {
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let free = free_port(WebReach::Machine, port);
+        assert!(free > port && free <= port.saturating_add(PORT_TRIES), "{port} -> {free}");
+        drop(held);
+        assert_eq!(free_port(WebReach::Machine, port), port, "free again: the port asked for");
     }
 
     #[test]

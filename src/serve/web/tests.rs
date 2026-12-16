@@ -42,9 +42,13 @@ fn on(script: &str, tailscale: Tailscale) -> Harness {
 }
 
 fn with(spawn: Spawn, spawned: Spawned, tailscale: Tailscale) -> Harness {
+    with_free(spawn, spawned, tailscale, Arc::new(|_, port| port))
+}
+
+fn with_free(spawn: Spawn, spawned: Spawned, tailscale: Tailscale, free: Free) -> Harness {
     let seen: Arc<Mutex<Vec<WebStatus>>> = Arc::default();
     let into = Arc::clone(&seen);
-    let reaches = Reaches { lan: Arc::new(|| Some(Ipv4Addr::new(192, 168, 0, 237))), tailscale };
+    let reaches = Reaches { lan: Arc::new(|| Some(Ipv4Addr::new(192, 168, 0, 237))), tailscale, free };
     let web = Web::new(7690, Some(WebReach::Network), spawn, reaches, T, Box::new(move |s| into.lock().unwrap().push(s)), quiet);
     Harness { web, seen, spawned }
 }
@@ -124,7 +128,7 @@ fn tailscale_is_offered_once_installed_and_available_once_ready() {
 #[test]
 fn an_unset_reach_shows_the_default_of_the_moment() {
     let (ts, _) = tailnet(READY, "exit 0");
-    let reaches = Reaches { lan: Arc::new(|| None), tailscale: ts };
+    let reaches = Reaches { lan: Arc::new(|| None), tailscale: ts, free: free() };
     let web = Web::new(7690, None, serve_web(), reaches, T, Box::new(|_| {}), quiet);
     assert_eq!(web.status().reach, "network", "never checked: the network");
     assert_eq!(web.refresh().name(), Some("mac.tail1.ts.net"));
@@ -350,6 +354,35 @@ fn a_dead_server_is_started_again_with_a_backoff_and_says_why() {
     let s = h.web.status();
     assert_eq!((s.restarts, s.error.as_deref()), (1, Some("the web server ended (signal 9)")));
     h.web.stop();
+}
+
+#[test]
+fn a_run_after_a_failure_moves_to_a_free_port_and_its_status_and_serve_rule_follow() {
+    let dir = scratch("free");
+    let once = dir.join("ran");
+    let script = format!("if [ -e {0} ]; then echo up; exec cat >/dev/null; fi; touch {0}; echo 'Address already in use' >&2; exit 1", once.display());
+    let spawned: Spawned = Arc::default();
+    let log = Arc::clone(&spawned);
+    let spawn: Spawn = Arc::new(move |port, reach, tailnet| {
+        log.lock().unwrap().push((port, reach, tailnet.map(String::from)));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        Ok(cmd)
+    });
+    let (ts, ran) = tailnet(READY, "exit 0");
+    let h = with_free(spawn, Arc::clone(&spawned), ts, Arc::new(|_, port| port + 1));
+    h.web.start(7690, WebReach::Tailscale);
+    until("running", || h.web.status().running);
+    let ports: Vec<u16> = spawned.lock().unwrap().iter().map(|s| s.0).collect();
+    assert_eq!(ports, [7690, 7691], "the saved port first");
+    let s = h.web.status();
+    assert_eq!((s.port, s.urls.as_slice()), (7691, ["http://127.0.0.1:7691/".to_string(), "https://mac.tail1.ts.net:7691/".to_string()].as_slice()));
+    assert_eq!(served(&ran), ["serve --bg --https=7691 http://127.0.0.1:7691"]);
+    assert!(h.web.runs(7690, WebReach::Tailscale), "still wanted on the saved port");
+    let stopped = h.web.stop();
+    assert_eq!(stopped.port, 7690);
+    assert_eq!(served(&ran)[1], "serve --https=7691 off");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -703,7 +703,8 @@ enum WebCommand {
     /// Have the daemon run the web dashboard's server, now and whenever it
     /// starts, and print where to reach it
     Start {
-        /// The port to listen on (saved; 7690 until set)
+        /// The port to listen on (saved; 7690 until set; the next free one
+        /// above while it is taken)
         #[arg(long)]
         port: Option<u16>,
         /// Where it is reached: `machine` (this machine only), `network`

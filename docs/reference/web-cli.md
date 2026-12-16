@@ -43,6 +43,8 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   (`[web] enabled = true` in `daemon.config.toml`); `--port` and the
   reach are saved there too (7690 until set; without `--reach`, the
   saved reach, else `tailscale` when it is ready, else `network`).
+  A port in use makes the restart after the failed run listen on the
+  next free port above it, the saved one kept.
   `machine` is this machine only (`127.0.0.1`), `network` every
   interface in plain HTTP, `tailscale` HTTPS on the tailnet through
   `tailscale serve`; `tailscale` not ready fails with why (`Tailscale

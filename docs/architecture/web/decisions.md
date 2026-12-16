@@ -63,6 +63,26 @@ place on its own exit.
 - Code: `src/serve/tailscale.rs` `serve_on`, `serve_off`;
   `src/serve/web.rs` `Web::stop`, `Web::shutdown`
 
+## A port in use moves the run, not the config
+
+A run after a failed one listens on the first free port from the saved
+one (up to 20 above); the first run of a start always tries the saved
+port, and the config is never rewritten.
+
+- Why: another process on the web port (another daemon's server, a dev
+  build's) left the server restarting forever with no address and no
+  QR code. Trying the saved port first gives a handoff's old child the
+  first backoff to let it go, and keeping the config brings the server
+  back to its usual address at the next start.
+- Cost: a run that moved has another address until it restarts; a
+  phone paired there pairs again only if the host name changes, not the
+  port (cookies are per host name).
+- Rejected: an OS-picked port (a new address on every move); `serve-web`
+  picking and reporting its port (a parsed banner line); writing
+  the moved port to the config (a transient clash would stick).
+- Code: `src/web_server/serve.rs` `free_port`; `src/serve/web.rs`
+  `Inner::run_once`
+
 ## Behind serve, the host decides
 
 Behind `tailscale serve`, a request whose `Host` is the tailnet name
