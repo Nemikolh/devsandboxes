@@ -42,6 +42,10 @@ is frozen: no new work on it.
 - **machines**: peer links over mutual TLS instead of ssh (ssh kept for
   `machine add`'s install and first contact); routed streams on inner
   TLS. → [plan](plans/active/mtls-links.md)
+- **web**: the dashboard on its own embedded Tailscale node
+  (`devsandbox-<machine>`, a tsnet sidecar run by `serve-web`) in place of
+  `tailscale serve`: no root, no serve rule, nothing local can forge its
+  way in, every Mac alike. → [plan](plans/active/web-tsnet.md)
 - **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
   docker/podman, refused where the host can't), Kata after.
   → [plan](plans/active/isolation.md)
@@ -246,6 +250,13 @@ is frozen: no new work on it.
   typed, not canonicalized, so two symlinks to one root are two names
   (each bound to the same path).
   → [fleet](architecture/daemon/fleet.md#approvals-and-pushes); `changes::sign_config`
+- **web** (embedded Tailscale), to settle before v1: shipping Tailscale
+  fixes once the dashboard runs its own tsnet node, frozen at the version
+  devsandbox was built with. Whether a Tailscale bulletin touching tsnet
+  commits us to a patch release (a rule in the `release` skill), whether
+  devsandbox tells users they're behind (it has no update check today),
+  and whether it refuses to start a node below a minimum version.
+  → [web-tsnet](plans/active/web-tsnet.md#security)
 
 ## Known limitations
 
