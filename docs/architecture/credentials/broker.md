@@ -311,8 +311,13 @@ constraint (`GET /{repo}/info/refs?service=git-receive-pack`): the
 request's query must hold that parameter exactly once with that raw
 value; other parameters are ignored, and a route without one ignores the
 query. `{var}` takes one non-empty segment and `{repo}` two, `owner/repo`;
-literal segments compare raw (percent-encoding and case included), so an
-encoded form never matches a literal route and lands in `other`.
+a route's literal segments (`claim::check_path`) hold only ASCII letters,
+digits and `-._~!a route's literal segments (`claim::check_path`) hold only unreserved
+characters, sub-delims, `:` and `@`, never a `%`, a brace (but a whole
+`{var}`) or a dot-segment, and compare raw (percent-encoding and case'()*+,;=:@`, never a `%`, a brace (but a whole
+`{var}`) or a dot-segment, and compare raw (percent-encoding and case
+included): a literal holds no encoding, so an encoded form never matches
+it and lands in `other`, never in a wider scope.
 
 `{repo}`'s segments are strict, as `fence::normalize` reads them: owner
 `[A-Za-z0-9-]`, repo `[A-Za-z0-9._-]`, so an encoded character there
@@ -514,15 +519,20 @@ byte as sent:
 - every selection set: `dsbx__t: __typename`;
 - a `Repository`: `dsbx__id: databaseId dsbx__vis: visibility`;
 - an object of class `Owned([f, …])` (`github::schema::class_of`):
-  `dsbx__<T>__<f>: <f> { … }` along the path, the last hop holding the
-  owner type's own markers;
+  `dsbx__<T>__<f>: <f> { … }` along the path, each hop holding
+  `dsbx__t` and the next hop's key, the last the owner type's own markers;
 - an interface or union: `... on <X> { … }` for each possible type
   needing more than `dsbx__t`, or one `... on <I> { dsbx__<I>__<f>: … }`
   for those an interface `I` covers when all its possible types are
   `Owned([f])` (`RepositoryNode`, `GitObject`).
 
-The alias names the type the marker is written for, so two markers that
-meet in one merged selection set are always the same field and type.
+A marker whose path doesn't resolve through `github::schema` (a field it
+lacks, a leaf, or one taking a required argument) is left out, so its
+object prunes. The alias names the type the marker is written for:
+GraphQL refuses two fields of one response name with different return
+types, nullability included, even across fragments on different types,
+and `github::schema` keeps no nullability, so only a type's own marker,
+always the same text, may meet itself in a merged selection set.
 `Query.__schema` and `Query.__type` subtrees aren't marked. It refuses
 (the message names what): a name or alias starting with `dsbx__`, a field
 `github::schema` doesn't have on its parent type, a type condition naming
@@ -830,9 +840,11 @@ dropped, at most `serve::MAX_PUSH_DRAIN` (128 MiB), then a `200` of
 `unpack ok` and `ng <ref> <reason>` for every command, the refused ref's
 with the refusal's reason and `do` in at most `receive_pack::MAX_REASON`
 (400) bytes, the reason cut before the `do`, the others' "another ref
-of this push was refused" (`receive_pack::report`; under side-band the
-reason and `do` whole on channel 2 first, which git prints as
-`remote: devsandbox: …`). git prints
+of this push was refused", then a flush (`receive_pack::report`). Under
+`side-band` or `side-band-64k` the reason and `do` go whole on channel 2
+first, which git prints as `remote: devsandbox: …`, then that status,
+its flush included, on channel 1, each split to the band's packet size,
+and a closing flush. git prints
 `! [remote rejected] <ref> (<reason>)` per ref. One refused ref refuses
 the push; a refusal no ask names (a kept deny, a scope) gives every ref
 the reason. Past the drain bound, or with no `report-status` negotiated,
@@ -875,6 +887,9 @@ The package cache's pass-through requests are the one exception
 (`upstream::Request::passthrough`, [package cache](../daemon/package-cache.md#upstream)):
 nothing is masked there, so they carry the client's `Accept-Encoding`
 and get the answer back as encoded.
+The upstream client's idle bound (`upstream::IDLE`, 5 min) is on one
+read or write, never the call: a streamed response may run for hours,
+and a non-streamed model call may think that long before its first byte.
 It dials through the host's proxy env, the proxy as configured (exempt
 from the address check: it's the host's own), the target resolved and
 checked on the host and the tunnel opened to the checked address, SNI by

@@ -1,51 +1,23 @@
 //! The read fence's marker pass (docs/architecture/credentials/broker.md,
-//! *GraphQL*): [`mark`] rewrites a GraphQL document so every selection
-//! set also selects what the prune needs to place its objects against the
-//! fence, inserting marker text before each closing `}` and leaving every
-//! other byte as sent.
+//! *GraphQL*): [`mark`] inserts, before each selection set's closing `}`,
+//! the markers `broker::github::prune` needs to place its objects against
+//! the fence, every other byte of the document as sent.
 //!
-//! The contract the prune reads, for each selection set of type `T`
-//! (object or abstract, the roots included):
+//! The markers are the contract the prune reads: `dsbx__t: __typename` in
+//! every selection set, a `Repository`'s id and visibility, an `Owned`
+//! object's owner keys `dsbx__<Y>__<f>` along its path, and for an
+//! abstract type the markers of each possible type, in inline fragments. A
+//! marker whose path doesn't resolve through the graph is left out, so its
+//! object prunes. Each alias names the type it's written for, so markers
+//! meeting in one merged selection set never conflict.
 //!
-//! - `dsbx__t: __typename`, always;
-//! - `T` = `Repository`: `dsbx__id: databaseId dsbx__vis: visibility`;
-//! - `T` an object of class `Owned([f1, …, fn])`: one owner key
-//!   `dsbx__T__f1: f1 { … }`, each hop `dsbx__t` plus `dsbx__T__f(i+1)`,
-//!   the last hop's selection the full marker set of `fn`'s type, so an
-//!   owner (an `Owned` one, an interface or union) is marked by the same
-//!   rule;
-//! - `T` abstract: for each possible object type `X` needing more than
-//!   `dsbx__t`, `... on X { <X's markers but dsbx__t> }`; or, where an
-//!   interface `I` has a field `f` and all its possible types are
-//!   `Owned([f])`, one `... on I { dsbx__I__f: f { … } }` for the ones it
-//!   covers.
-//!
-//! So an object of `Owned(path)` type `X` holds owner keys
-//! `dsbx__<Y>__<path[0]>`, `Y` being `X` or an interface `X` implements,
-//! and none for another field. The prune keeps it when at least one is
-//! present and every one present holds a kept owner. A marker whose path
-//! doesn't resolve through the graph is left out, so its object prunes.
-//!
-//! The alias names the type it's written for because GraphQL refuses two
-//! fields of one response name with different return types, nullability
-//! included, even across fragments on different types, and the graph
-//! dropped nullability: only a type's own marker, always the same text,
-//! may meet itself in a merged selection set.
-//!
-//! Refused: a name or alias starting with `dsbx__`, a field the graph
-//! doesn't have on its parent type, a type condition naming no composite
-//! type of the graph, a composite field without a selection set, a leaf
-//! with one; a `Ref.compare` whose `headRef`, literal or through
-//! `variables`, isn't a string or holds a `:` (`USER:branch` names another
-//! fork of the network, its commits placed through the in-fence
-//! `baseTarget`); a `Query.search` whose `query`, literal or through
-//! `variables`, isn't a string; and whatever [`super::parse`] refuses of
-//! the document. Each `Query.search` query is reported
-//! ([`Marked::searches`]): one not scoped to the fence is refused once the
-//! fence is known.
-//! `Query.__schema` and `Query.__type` subtrees are GitHub's public schema:
-//! neither walked nor marked; their response names are reported
-//! ([`Marked::introspection`]) so the prune keeps them unmarked.
+//! Refused: a name or alias starting with `dsbx__`, a field or type
+//! condition the graph doesn't have, a composite field without a selection
+//! set or a leaf with one, a `Ref.compare` whose `headRef` names another
+//! fork (`USER:branch`), a `Query.search` whose `query` isn't a string, and
+//! whatever [`super::parse`] refuses. Each search query is reported
+//! ([`Marked::searches`]) for the fence check; `__schema` and `__type`
+//! subtrees are neither walked nor marked ([`Marked::introspection`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -5,20 +5,13 @@
 //! inputs from it.
 //!
 //! Strict where the upstream might read the request differently from us:
-//! one JSON object (an array is a batch), no duplicate keys anywhere, only
-//! `query`, `variables` and `operationName`; a document of exactly one
-//! operation, no subscription, every fragment defined once, no fragment
-//! cycle, no duplicate argument, input field or variable. Fragments,
-//! spread or inline, are expanded into the mutation's top-level selection
-//! whatever their type condition (an over-read only denies more); aliases
-//! only rename a response key, so a field is mapped by its name.
-//! Nesting past 64 (selections, values, types) is refused, so a body within
-//! [`MAX_BODY`] can't exhaust the stack.
-//!
-//! The parse also keeps what [`mark`] needs to rewrite the document in
-//! place: each token's byte offset, each fragment's and inline fragment's
-//! type condition, each field's alias and each selection set's closing
-//! `}` offset.
+//! what [`parse`] can't read the one way is refused, never guessed.
+//! Fragments, spread or inline, are expanded into the mutation's top-level
+//! selection whatever their type condition (an over-read only denies more);
+//! aliases only rename a response key, so a field is mapped by its name.
+//! Nesting past 64 is refused, so a body within [`MAX_BODY`] can't exhaust
+//! the stack. The parse keeps the offsets [`mark`] rewrites the document
+//! at, every other byte as sent.
 //!
 //! Hand-written rather than a parser crate: the executable subset is small,
 //! and a reader that refuses what it doesn't need to understand (`\u{…}`

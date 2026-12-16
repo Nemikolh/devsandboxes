@@ -1,34 +1,23 @@
 //! The worker policy (docs/architecture/daemon/fleet.md, *Worker policy*):
 //! what a config under a fleet root (`<data>/devsandbox/fleet/<peer>/`, the
 //! root a link peer reaches on this host) may ask of this host, beyond
-//! containers that see only what was placed there. Denied by default; each item has
-//! an allowance in `member.toml`'s `[allow]` table ([`Allow`]); none of it
-//! applies under `trust = "full"` ([`Trust`]).
+//! containers that see only what was placed there. Denied by default; each
+//! item has an allowance in `member.toml`'s `[allow]` table ([`Allow`]);
+//! none of it applies under `trust = "full"` ([`Trust`]).
 //!
-//! A config is under the policy by its path, whatever process runs it (a
-//! daemon's verb subprocess for a peer, a local CLI pointed at the dir): every
-//! entry point calls [`Policy::for_dir`] itself, so there is no flag to
-//! forget. The authority is the check of the final runtime argv
-//! ([`Policy::check_run`], [`Policy::check_build`]) right before it runs, so
-//! nothing the pipeline adds after the config (features, identity, caches)
-//! escapes it: a flag that isn't on its allow list is refused. The config
-//! checks ([`Policy::check_config`], [`Policy::check_path`]) refuse earlier,
-//! before anything is done on the host, and cover what never reaches a
-//! container's argv (`initializeCommand`, `dispatcher`, `inbox`,
-//! `${localEnv:…}`, which `config::resolve_var` also never expands for a
-//! name [`local_env_allowed`] refuses).
-//!
-//! Binds through a config root's `shared-volumes/` or `shared-files/` need no
-//! allowance, only a resolved path under the fleet root; what a container can
-//! plant there is guarded host-side (`commands::run::mounts::guard_create`).
-//! `${localEnv:…}` names are exact because the control plane writes the config:
-//! any other would hand it this host's env. [`args`] is the one argv walk
-//! `key_guard` shares.
-//!
-//! Cross-platform (no `serve`): `member.toml` is read here for its `trust`
-//! and `[allow]` only (the rest is `serve::fleet::member`'s). An unknown
-//! `[allow]` key is ignored: an allowance a newer binary knows is one an older
-//! one doesn't grant.
+//! A config is under the policy by its path, whatever process runs it:
+//! every entry point calls [`Policy::for_dir`] itself, so there is no flag
+//! to forget. The authority is the check of the final runtime argv
+//! ([`Policy::check_run`], [`Policy::check_build`]) right before it runs,
+//! so nothing the pipeline adds after the config escapes it: a flag that
+//! isn't on its allow list is refused. The config checks
+//! ([`Policy::check_config`], [`Policy::check_path`]) refuse earlier and
+//! cover what never reaches an argv. `${localEnv:…}` names are exact
+//! because the control plane writes the config: any other would hand it
+//! this host's env. [`args`] is the one argv walk `key_guard` shares.
+//! Cross-platform (no `serve`): `member.toml` is read for `trust` and
+//! `[allow]` only, and an unknown `[allow]` key is ignored: an allowance a
+//! newer binary knows is one an older one doesn't grant.
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};

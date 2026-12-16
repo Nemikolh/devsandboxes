@@ -171,11 +171,13 @@ by `rebuild`), a broker port like the others (`instance::ports`,
 `forward_refusal`), carried as the broker file's `listen <port> lfs`.
 
 The broker reads a batch's body before policy (`route::lfs_operation`,
-at most `route::MAX_LFS_BATCH`; a body that isn't a JSON object naming
-`operation` once, as `download` or `upload`, is a 400), so a download is
-a read and an upload a write: outside the repo fence a download goes
-upstream without a credential (public LFS objects download), an upload
-is refused ([broker](broker.md#the-repo-fence)). An upload's scope is
+at most `route::MAX_LFS_BATCH`, 1 MiB, as git-lfs sends at most 100
+objects of an oid and a size per batch; a body that isn't a JSON
+object naming `operation` once, as `download` or `upload`, is a 400),
+so a download is a read and an upload a write: outside the repo fence a
+download goes upstream without a credential (public LFS objects
+download), an upload is refused ([broker](broker.md#the-repo-fence)).
+An upload's scope is
 `lfs.upload` instead of the route's. A batch that would be injected on a
 host `lfs.hosts` names, for an instance recorded without an LFS
 listener, is refused (`policy::no_lfs_listener`, before any ask), as

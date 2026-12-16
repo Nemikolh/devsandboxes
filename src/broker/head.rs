@@ -1,30 +1,23 @@
-//! A request head with strict framing: what the broker reads at the start
-//! of every request on a connection, base URL (plain HTTP from the tool)
-//! and intercept (inside the TLS the broker terminates after devsbd's
-//! `CONNECT`) alike, so both see origin-form targets; absolute-form is
-//! accepted too, since RFC 9112 requires it and it costs a split.
+//! A request head with strict framing
+//! (docs/architecture/credentials/broker.md, *Per connection*): what the
+//! broker reads at the start of every request on a connection, base URL and
+//! intercept alike; origin-form targets, and absolute-form too, since RFC
+//! 9112 requires it.
 //!
-//! Line endings are CRLF only: a bare LF (which httparse would accept) or a
-//! lone CR anywhere in the head is refused, as are obs-fold and whitespace
-//! before a colon (httparse refuses both in requests). Empty lines before
-//! the request line are skipped (RFC 9112 2.2), counted against
-//! [`MAX_HEAD`].
-//!
-//! The body length is decided here, once ([`Framing`]), so nothing
-//! downstream can read a different one: `Content-Length` together with
-//! `Transfer-Encoding`, `Content-Length`s that differ, a
-//! `Transfer-Encoding` other than exactly one `chunked` (or any on
-//! HTTP/1.0) are refused, as are `Upgrade` and `Connection: upgrade`, but
-//! for [`read_upgradable_head`]'s WebSocket handshake: an HTTP/1.1 `GET`
-//! with no body and no `Expect`, one `Upgrade` naming only `websocket`,
-//! `upgrade` among its `Connection` tokens, one `Sec-WebSocket-Key` and one
-//! `Sec-WebSocket-Version` ([`RequestHead::websocket`]; any other upgrade is
-//! refused there too). A handshake's connection is never kept alive: it is
-//! switched or closed.
+//! Refused, never guessed: any line ending but CRLF (a bare LF, which
+//! httparse would accept, or a lone CR), obs-fold, whitespace before a
+//! colon, a head past [`MAX_HEAD`] (empty lines before the request line
+//! are skipped, and counted). The body length is decided here, once
+//! ([`Framing`]), so nothing downstream can read a different one:
+//! `Content-Length` with `Transfer-Encoding`, `Content-Length`s that
+//! differ, a `Transfer-Encoding` other than exactly one `chunked` (any on
+//! HTTP/1.0) are refused, and so is every upgrade but the WebSocket
+//! handshake [`read_upgradable_head`] takes ([`RequestHead::websocket`]),
+//! whose connection is switched or closed, never kept alive.
 //!
 //! `read_head` is `None` when a keep-alive connection ends cleanly before a
-//! request starts; `read_raw_head` has the same bounds and CRLF rule and also
-//! reads upstream response heads.
+//! request starts; `read_raw_head` has the same bounds and CRLF rule and
+//! also reads upstream response heads.
 
 use std::io::{self, BufRead};
 

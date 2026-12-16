@@ -1,123 +1,18 @@
 //! The broker's decision per request
-//! (docs/architecture/credentials/broker.md, *Policy*), pure
-//! over the instance records, the parsed head and two sources read on
-//! demand (the home's `credentials.toml`, the instance's config `access`),
-//! so a config or grant edit applies to the next call. First refusal
-//! answers:
+//! (docs/architecture/credentials/broker.md, *Policy*): [`decide`] answers
+//! each call with one [`Action`], the first refusal winning, and
+//! [`admit_connect`] admits an intercepted `CONNECT` before its TLS.
 //!
-//! 1. the bridge's instance has a record (key and `instance_id`) with claims;
-//! 2. base URL: the stream's listener is one of its base-URL claims' and
-//!    stands for the upstream the helper's header names; intercept: the
-//!    `CONNECT` target is port 443 of an upstream of one of its
-//!    intercept-mode claims ([`intercept_claim`]) (that claim is "the
-//!    claim" below); every request to an upstream the claim marks `auth`
-//!    is refused, phantom or not, in OAuth's error shape, a phantom of
-//!    another claim or instance in a slot marked a leak; but a route its
-//!    `pass` names (a `GET` or `HEAD`), which goes upstream uninjected when
-//!    it has no query and no body, its path is strict and no slot holds
-//!    the claim's own phantom (one that does is a leak); and a `POST`
-//!    without a query to its `brokered.token`, or to a `brokered.device`
-//!    user-code or poll endpoint, which is [`Action::Exchange`]
-//!    (`super::exchange`, `super::device`; a `403` or `404` refusal for a
-//!    device endpoint is a `400`, since Codex reads those as pending): the target credential
-//!    resolved as in step 5, none naming a new one (`access.<kind>.credential`,
-//!    else the kind; refused when that name is taken), the approved copy as
-//!    in step 6 (a new one's: the built-in this devsandbox ships), whose
-//!    `brokered` rules from there;
-//! 3. the path is strict ([`route::check_path`]), whatever comes next, so
-//!    nothing an upstream would resolve differently is ever forwarded;
-//! 4. the phantom, looked for only in inject slots: any other claim's
-//!    phantom (this instance's or another's) in any of this instance's
-//!    slots is a leak; a slot repeated, or both slots of a two-slot claim
-//!    filled, is refused; no phantom of the claim in one of its slots: the
-//!    call goes upstream uninjected (a `private` upstream answers a bare
-//!    401 instead, never dialed); a placed instance's claim ([`placed`])
-//!    stops here with its phantom found, as the rest needs the home of the
-//!    member that placed it: under a `granted` claim an intercepted call is
-//!    [`Action::Relay`], which that member decides again, under a `none`
-//!    one it is refused naming `devsandbox login <kind>` there; this host's
-//!    home is never read for it ([`read_sources`]);
-//! 5. the credential: `access.<kind>.credential`, else the one granted to
-//!    the instance's profile (`home::resolve`);
-//! 6. the claim's version is approved for it; from here on the home's copy
-//!    rules, never the instance's;
-//! 7. the upstream and the phantom's slot are in that copy;
-//! 8. the route: `never` routes refused; a route in no scope is `other`,
-//!    asked for a claim without a repo fence, refused for a fenced one
-//!    (an answer couldn't name a repo) or one pinning `other: deny`, GraphQL
-//!    operations included; a path past `{repo}` that decodes
-//!    badly refused;
-//!    `POST /graphql` to a claim with GraphQL routes is its operation's
-//!    instead ([`graphql_scopes`]): a query's `graphql query` route,
-//!    repo-less, or each top-level mutation field's `graphql mutation
-//!    <name>`, every `fence` input it holds placed inside the fence or the
-//!    call refused (a write), one holding none of its `fence` inputs or an
-//!    input in [`BY_URL`] refused, a `createPullRequest`'s `headRefName` naming
-//!    another owner's fork only as [`check_head`] allows; a fenced claim's call to any upstream but
-//!    `api.github.com` (when the claim has it), or with a query string,
-//!    is refused, else it
-//!    carries the fence's pinned ids for the read fence
-//!    ([`Injection::read_fence`]) and its entries, which every `search`
-//!    must be scoped to ([`Injection::fence_names`]);
-//! 9. the repo fence, for a fenced claim ([`Pinned::fenced`]): a route
-//!    whose `fence` names an input (a body field) but `{repo}`, a
-//!    `/repositories/{id}` route's `{id}` and a fork's `organization` can't
-//!    be placed and is refused; a `{repo}` or repository id outside the instance's fence
-//!    ([`fence_for`], resolved to ids by [`github::Fence`]) goes upstream
-//!    with the phantom stripped ([`Action::Outside`]), or is refused naming
-//!    `access.<kind>.repos` for a write ([`route::is_write`]; an LFS batch
-//!    by its body's `operation`, [`Call::lfs`]); a `{repo}` naming an
-//!    entry's old name is sent to its current one; an in-fence pull
-//!    request's creation has its body's `head` and `head_repo` checked
-//!    ([`check_pull_body`]), and an in-fence fork's body's `organization`
-//!    must be absent or `null` ([`check_fork_body`]); a route without either
-//!    is repo-less: refused to any upstream but `api.github.com` when the
-//!    claim has it (route matching ignores the host), a list route's
-//!    answer there cut to the fence
-//!    ([`Injection::repo_list`]), a search there as
-//!    [`github::search::decide`] takes it: scoped as sent, else sent with
-//!    its `q` made public-only ([`Injection::path`]), a code search only
-//!    when its other `repo:`s resolve public ([`code_public`]), the rest
-//!    stripped; one without a single `q` refused; every REST answer there is scrubbed of
-//!    other repositories' objects ([`Injection::scrub`]);
-//! 10. the org fence, for a claim with `orgs` ([`check_org`]): a route
-//!     holding `orgs.var` names an org of the credential's `orgs`,
-//!     narrowed by `access.<kind>.orgs` when it names any, by slug in any
-//!     case or by the id one resolves to ([`orgs::place`]), else is
-//!     refused, reads too; a credential naming no orgs refuses every such
-//!     route. An `orgs.lists` route's answer is filtered to them
-//!     ([`Injection::orgs`]);
-//! 11. every scope the call needs must be granted (`max`, unset: every
-//!     scope) and requested (`access.<kind>.scopes`, empty: every scope);
-//!     `other` takes neither. Then one in `access.<kind>.ask` on a fenced
-//!     claim's repo-less route is refused (never asked); else, for each
-//!     asked one (in `access.<kind>.ask`, or `other`) by its [`AskKey`]
-//!     (instance, credential, scope, the repo a fenced claim's call
-//!     names): a deny kept for it in `access.json`
-//!     ([`Sources::remembered`]) refuses, any asked one's before an ask;
-//!     then one allowed by a rule on the credential
-//!     ([`home::Entry::rule_for`]), a *this instance* answer kept for it
-//!     or [`Sources::granted`] goes through, and the first other one is
-//!     [`Action::Ask`]: the caller holds the call for an answer and
-//!     decides again ([`super::asks`]). An `upload` LFS batch needs the
-//!     claim's `lfs.upload` scope instead of its route's. After the scope
-//!     asks, each target of a `presence` route or mutation the call is,
-//!     and each ref a push's commands move ([`Call::push`]), ([`presence`];
-//!     an id resolved by the home, else refused) is asked
-//!     the same way, keyed by route and target too, whatever its scope
-//!     allows, and no rule answers it.
-//!
-//! A git smart-HTTP request ([`route::git_service`]) is refused in git's
-//! shape whatever the claim's: git prints a text body.
-//!
-//! Deciding for a placement on the member that placed it
-//! ([`Sources::for_placement`]), every refusal's `do` names that member
-//! ([`Context::on_placer`], [`on_placer_todo`]): the command runs there, not
-//! where the sandbox is.
-//!
-//! A `CONNECT` to a package cache host the caller's record binds and no
-//! claim takes is admitted by [`admit_connect`] and never reaches these
-//! steps: the package cache serves it (`super::packages`).
+//! Pure over the instance records, the parsed head and [`Sources`] (the
+//! home's `credentials.toml`, the instance's config `access`, the fences'
+//! lookups, the kept answers), read on demand, so a config or grant edit
+//! applies to the next call. It never holds a call nor writes a file: an
+//! ask is returned for the caller to hold and decide again
+//! ([`Action::Ask`]). Once the credential is found, the home's approved
+//! copy of the claim rules, never the instance's. A placed instance's claim
+//! stops at its phantom: this host's home is never read for it
+//! ([`read_sources`]), its call relayed to the member that placed it
+//! ([`Action::Relay`]) or refused.
 
 use anyhow::Result;
 

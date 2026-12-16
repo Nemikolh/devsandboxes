@@ -1,93 +1,23 @@
-//! The broker as `serve` runs it: [`Service`] is the [`Broker`] the daemon's
-//! bridges hand every `HTTP_PROXY` connection to
-//! (docs/architecture/credentials/broker.md). Per connection it reads
-//! requests until either side closes; per request it refuses browsers and a
-//! foreign `Host`, decides ([`policy::decide`]; an ask holds the call for its
-//! permission request, [`asks`], then decides again), then answers the
-//! refusal or makes the call: one upstream connection per request, the body streamed
-//! both ways, the injected value redacted on the way back, `Location` and the
-//! claim's `rewrite` fields pointed at the loopback (base-URL mode only). An
-//! intercepted connection is admitted before its TLS, then served the same
-//! way over the TLS the broker terminates ([`super::intercept`]) with the
-//! member CA's leaf for its host. An OAuth credential's
-//! token is renewed ahead of expiry, and on an upstream 401 renewed and the
-//! call replayed when its body was held; any other injected call's 401 is
-//! turned into a refusal naming `devsandbox login`. An LFS batch's body is
-//! read before policy, except on an auth host (its `operation` makes it a read or a write), and an
-//! injected batch's response has its transfers put behind handles on the
-//! instance's LFS listener ([`super::lfs`]), whose connections this serves
-//! too: each request's handle forwarded to its stored `href` with its
-//! stored header. A push to a claim with `presence` ref forms is read
-//! through its command list before policy ([`super::receive_pack`]), the
-//! bytes read sent ahead of the pack streamed after the decision; a
-//! refusal past that read answers `report-status` once the pack is
-//! drained, up to [`MAX_PUSH_DRAIN`]. A brokered claim's token exchange ([`Action::Exchange`])
-//! is the broker's own call ([`super::exchange`]): its body read after
-//! policy, checked, sent with the recorded flow's verifier, the tokens held
-//! for a login request and stored before the tool gets the phantom; a
-//! refresh grant with the instance's refresh phantom is answered here, the
-//! home renewing the real token behind it, and never forwarded. A device
-//! login's user code and poll ([`super::device`]) are sent by the broker
-//! with the real values behind the instance's phantoms, the answers
-//! rewritten to phantoms, the flow kept in [`Logins`]. In intercept mode a
-//! WebSocket handshake to a route the claim's `websocket` lists is decided
-//! and sent like any call; its `101` hands both TLS connections to
-//! [`websocket::pump`] ([`Service::switched`]), any other upgrade is
-//! refused at its head. Every request leaves one `access.log` line, a
-//! switched WebSocket's at its open.
+//! The broker as `serve` runs it (docs/architecture/credentials/broker.md):
+//! [`Service`] is the [`Broker`] the daemon's bridges hand every
+//! `HTTP_PROXY` connection to (a claim's calls, an LFS listener's
+//! transfers, a cache host's registry requests), and on the member that
+//! placed an instance the end serving its relayed calls
+//! ([`Service::serve_placed`]).
 //!
-//! A placed instance's request to a claim's auth upstream, but a `pass`
-//! probe, a call policy sends to the member that placed it
-//! ([`Action::Relay`]: its phantom under a `granted` claim), and every
-//! request on its LFS listener are relayed to that member before any body
-//! is read for policy, the body streamed ([`placed`]), and that member's
-//! broker serves it ([`Service::serve_placed`]) on records built from its
-//! placements ([`At::Placed`]) in place of `state.toml`'s, so the
-//! credential, the fences, the login's flow, exchange, ask and store, and
-//! an injected batch's LFS handles are that member's.
-//! A relayed WebSocket handshake's `101` turns its `CRED` stream into the
-//! session's other side on both ends ([`websocket::Plain`]). Every other
-//! call of a placed instance is decided and sent here.
-//!
-//! A drain ([`Broker::drain`], the daemon's lame duck) closes every
-//! connection waiting between requests; a request in flight is answered
-//! with `Connection: close` (unless its answer is already out) and is its
-//! connection's last, package cache connections included (their
-//! `packages::Turns`); a switched WebSocket runs on to its end.
-//!
-//! An intercepted connection to a package cache host the instance binds and
-//! no claim takes (`policy::admit_connect`) is handed, over the same TLS,
-//! to the package cache ([`super::packages`]) instead: no policy, no
-//! phantom, its `access.log` lines of kind `packages` with the verdict
-//! `packages::Served::marker`. A store that can't open passes its requests
-//! through uncached, the reason on each line. A placed instance's misses
-//! ask its placing member first, through the daemon's `packages::Peers`.
-//!
-//! An `orgs.lists` route's answer is cut to the org fence's orgs
-//! ([`rewrite::org_list`]), refused when it's past the rewrite bound or
-//! isn't a JSON array. Under the read fence ([`Injection::read_fence`]) a
-//! GraphQL call goes upstream marked ([`graphql::mark_body`]: decoded, its
-//! length recomputed, as `application/json`, replayed so after a renewal),
-//! refused before anything is sent when a `search` field's `query` isn't
-//! scoped to the fence ([`Injection::fence_names`]), and its answer is
-//! pruned ([`github::prune`]), refused the same two ways (a non-2xx that
-//! isn't JSON passes as sent). A repo-less list's 2xx under it
-//! ([`Injection::repo_list`]) is cut to the fence's and public repos'
-//! items ([`github::lists::filter`], a `/search/issues` page's other repos
-//! looked up through [`github::Live`]), refused the same two ways. Then
-//! any REST answer under it ([`Injection::scrub`]) typed JSON is scrubbed
-//! of other repositories' objects ([`github::scrub`], through the same
-//! lookup), refused the same two ways (a non-2xx that isn't JSON passes);
-//! a 2xx of any other type passes only as a raw type ([`RAW_TYPES`]) or
-//! empty, else is refused.
-//!
-//! Nothing is cached but GitHub's answers about the repo fence's names
-//! ([`github::Cache`]) and orgs' ids ([`orgs::Cache`]): `state.toml` per request, `credentials.toml`, the
-//! store and the instance's config only for a call carrying its phantom,
-//! so an edit to any of them applies to the next call. The member CA and the
-//! package store load at the first connection that needs them, so a host
-//! that intercepts nothing never makes a CA key, and one that serves no cache
-//! never makes a store; a failed load or open is retried.
+//! A claim's call goes upstream only as [`policy::decide`] lets it, but a
+//! placed instance's request to an auth upstream (not a `pass` probe),
+//! relayed to its placer before policy. An LFS transfer goes only to the
+//! `href` behind a handle the broker issued ([`super::lfs`]), a cache
+//! host's request only to the package cache ([`super::packages`]): neither
+//! is decided by policy. Each request leaves one `access.log` line. The
+//! real credential exists only on the way out: injected into the claim's
+//! slot, masked wherever it comes back; an upstream 401 to an injected call
+//! never reaches the tool. A login's code exchange is the broker's own
+//! call; a refresh grant is answered here, the home renewing the real token
+//! behind it, never forwarded. Nothing is cached but GitHub's and orgs'
+//! answers: `state.toml` is read per request, the home and the instance's
+//! config per call carrying its phantom, so edits apply to the next call.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};

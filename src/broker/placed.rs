@@ -1,33 +1,21 @@
 //! A placed instance's calls that need its credential or its logins
 //! (docs/architecture/credentials/broker.md, *Placed instances*): its
-//! worker's broker sends every request to a claim's auth upstream but its
-//! `pass` probes, under a `granted` claim every call carrying its
-//! phantom (`policy::Action::Relay`), and every request on its LFS
-//! listener, to the member that placed it ([`Relay`] to a [`To`], over
-//! `CRED`'s `call` or `lfs`), which serves it as its own instance's
-//! against records built from its placements ([`Placement`]), so the
-//! credential, the fences, the asks, the LFS handles and a brokered
-//! login's flow and store all live there.
+//! worker's broker relays them ([`Relay`] to a [`To`], over `CRED`'s
+//! `call` or `lfs`) to the member that placed it, which serves each as its
+//! own instance's against records built from its placements
+//! ([`Placement`]), so the credential, the fences, the asks, the LFS
+//! handles and a brokered login's flow and store all live there.
 //!
-//! The relayed request is the head as the worker read it ([`head`]), with
-//! its framing (`Content-Length`, or `Transfer-Encoding: chunked` for a
-//! body [`send_body`] streams chunked again), its `Expect: 100-continue`
-//! when it has a body, and `Connection: close`: the placer serves one
-//! request per stream, then closes it, and the worker's connection ends
-//! with it. A WebSocket handshake keeps its `Upgrade` and asks `Connection:
-//! Upgrade` instead; after the placer's `101` the stream carries the session
-//! both ways (`websocket::pump`). The body streams as the tool sends it,
-//! never held whole, after the placer's `100 Continue` when the tool asked for one. A worker that
-//! can't reach the placer answers `503` with [`RETRY_AFTER_SECS`].
-//!
-//! A sandbox can't hold the link's streams: the worker relays at most
-//! [`MAX_RELAYS_PER_INSTANCE`] of an instance's calls at once ([`Slots`]),
-//! and each end gives a call's body [`BODY_DEADLINE`] of reading time in
-//! all ([`Budget`]; the time it waits on the other end, an ask's hold
-//! included, doesn't count), beside its per-read wait; an LFS transfer's
-//! body, an object of any size, gets [`LFS_BODY_DEADLINE`] and
-//! [`PLACER_WAIT`] per read on both ends. A relayed head that
-//! wouldn't fit the placer's parser is never sent ([`fits`]).
+//! One request per stream: the head as the worker read it ([`head`]), with
+//! `Connection: close` (`Upgrade` for a WebSocket handshake), its body
+//! streamed as the tool sends it, never held whole. A head that wouldn't
+//! fit the placer's parser is never sent ([`fits`]); a placer the worker
+//! can't reach is a `503` with [`RETRY_AFTER_SECS`]. A sandbox can't hold
+//! the link's streams: at most [`MAX_RELAYS_PER_INSTANCE`] of an
+//! instance's calls at once ([`Slots`]), and each end bounds a body's
+//! reading time ([`Budget`]: [`BODY_DEADLINE`], an LFS transfer's
+//! [`LFS_BODY_DEADLINE`]), the time it waits on the other end, an ask's
+//! hold included, not counted.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

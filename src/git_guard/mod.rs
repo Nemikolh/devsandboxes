@@ -1,42 +1,23 @@
 //! The git guard (docs/architecture/instances/mounts-and-state.md, *Git
 //! guard*): a sandbox binds the user's checkout read-write, `.git`
 //! included, so code in it can plant what the user's own git on the host
-//! runs, or point it at another repo. At `run`, `start`, `stop` and `rm`, and
-//! on the daemon's watch ([`watch_pass`], `serve::guard`), the guard checks
-//! every checkout an instance binds and sets aside what the record of its
-//! first `run` doesn't hold, putting back the last good copy where one is
-//! kept; a `core.hooksPath` moves into the sandbox's own git config instead
-//! ([`hooks`]). A watch pass also returns what it read, for the watch to
-//! watch, and skips check 8 and check 9's enclosing-repo part unless an index
-//! changed; the commands' passes always run both. A clone devsandbox seeded
-//! (`checkout = "clone"`, [`record_clone`]) is no checkout of the user's:
-//! their git never reads it, so its scope (`Scope::clone`) sets aside only
-//! what `host_git` refuses beyond the three classes it passes there.
+//! runs, or point it at another repo. Each pass (the commands' [`guard`],
+//! the daemon watch's [`watch_pass`]) checks every checkout an instance
+//! binds and sets aside what the record of its first `run` doesn't hold,
+//! putting back the last good copy where one is kept; a `core.hooksPath`
+//! moves into the sandbox's own git config instead ([`hooks`]).
 //!
 //! Best effort: an error warns and never fails the command, and only the
 //! paths [`checks`] lists are closed. The record (`git-guard.toml`) is
-//! written once per bound base, at its first `run`, so what was there before
-//! any sandbox is the user's; it keeps which common dir that base's `.git`
-//! named, and the guard never takes a common dir from the current `.git`,
-//! which the sandbox can rewrite. Every file it reads or moves under a bound
-//! path goes through handles that never follow a symlink ([`fs`]). Set-aside
-//! items are never deleted: one too big to copy is left in place. The
-//! record, the cache of check 6's GitHub answers ([`lookup`]), the last
-//! good copies and the set-aside items live in the data dir, which
-//! `key_guard` keeps out of every container.
-//!
-//! Only the user can say a change is theirs: each command pass notes the
-//! checkouts it covered ([`noted`]) for the question asked once the command
-//! is done (`commands::guard::ask_noted`), and with [`ask_after`] on, a tell
-//! leaves out the commands that answer it, since the question follows.
-//! Every pass that sets an item aside, the watch's too, also syncs the
-//! instance's guard threads in the Inbox (`asks`), and every answer
-//! ([`keep`]) marks its thread done (or gone) and syncs again, so the
-//! dashboard can ask too. All of it runs under the record's lock, taken
-//! before the Inbox's: nothing takes them the other way round, and an
-//! answer can't slip between reading a manifest and writing its thread.
-//! The Inbox is `inbox.json` beside the record; failing to write it is one
-//! more tell.
+//! written once per bound base, at its first `run`, so what was there
+//! before any sandbox is the user's; the guard never takes a common dir
+//! from the current `.git`, which the sandbox can rewrite. Nothing under a
+//! bound path is read or moved through a symlink ([`fs`]), a set-aside
+//! item is never deleted, and only the user says a change is theirs
+//! ([`keep`]). All of it runs under the record's lock, taken before the
+//! Inbox's and never after it, so an answer can't slip between reading a
+//! manifest and writing its thread. The guard's files live in the data
+//! dir, which `key_guard` keeps out of every container.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -3,32 +3,21 @@
 //! (docs/architecture/credentials/broker.md, *Presence*), pure over `Read`
 //! and bytes.
 //!
-//! [`parse`] reads a request body, already de-chunked and decoded, as
-//! `gitprotocol-pack(5)` gives it: `*shallow (command-list | push-cert)`
-//! through its flush. Each pkt-line is read exactly, never past that flush,
-//! into one buffer of at most [`MAX_PKT`] bytes, so what follows (the push
-//! options, the pack) is left in the reader to stream on unread;
-//! [`Push::consumed`] counts the bytes read. A body of one flush is git's
-//! probe before a chunked push ([`Request::Probe`]). A push-cert is read
-//! through `push-cert-end` only to name its commands ([`Push::push_cert`]).
-//!
+//! [`parse`] reads `*shallow (command-list | push-cert)` through its flush
+//! and never a byte past it, so the push options and the pack are left in
+//! the reader to stream on unread ([`Push::consumed`] counts what it read).
 //! Stricter than receive-pack wherever the two could read a request
 //! differently, so a request is either read as the upstream reads it or
 //! refused: capabilities only on the first command or the push-cert line,
 //! shallow lines only before them, no empty pkt-line (`0004`), object ids
-//! of the negotiated `object-format` (sha1, 40 hex digits, by default),
-//! full ref names (`refs/…`) of at most [`MAX_REF`] bytes with no space or
-//! control character, at most [`MAX_COMMANDS`] commands and
-//! [`MAX_COMMAND_LIST`] bytes in all. Errors from the reader pass through
-//! as [`Error::Io`]; a body that ends early is [`Error::Malformed`].
+//! of the negotiated `object-format`, full ref names of at most [`MAX_REF`]
+//! bytes with no space or control character, at most [`MAX_COMMANDS`]
+//! commands and [`MAX_COMMAND_LIST`] bytes. Errors from the reader pass
+//! through as [`Error::Io`]; a body that ends early is [`Error::Malformed`].
 //!
 //! [`report`] answers every command `ng`, as one refused ref refuses the
-//! push: `unpack ok`, an `ng <ref> <reason>` per command, a flush; inside
-//! side-band channel 1 when negotiated, after the reason on channel 2,
-//! which git prints as `remote: …`. An `ng` reason is one line of at most
-//! [`MAX_REASON`] bytes, the reason cut before its `do`; channel 2 carries
-//! both uncut. `ng` lines read the same under
-//! `report-status-v2`, which only adds options to `ok` lines.
+//! push; `ng` lines read the same under `report-status-v2`, which only adds
+//! options to `ok` lines.
 
 use std::fmt;
 use std::io::{self, Read};

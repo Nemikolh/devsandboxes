@@ -1,35 +1,23 @@
 //! Permission requests (docs/architecture/credentials/broker.md,
-//! *Permission requests*): a call
-//! policy answers with [`Action::Ask`](super::policy::Action::Ask) is held
-//! on its connection's thread while a request waits in the daemon's one
-//! [`Registry`] for an answer. Requests are keyed by [`AskKey`]: a call
-//! with the key of an unanswered request joins it, so a retry never opens
-//! a second one. An instance with [`MAX_OPEN_SCOPE_ASKS`] scope requests
-//! (or [`MAX_OPEN_PRESENCE_ASKS`] presence ones) still held is refused at
-//! once, so volume can't wear an approver down. A presence request
-//! ([`AskKey::presence`]) is never answered *always*. A login request
-//! ([`Ask::login`]) is answered only *once* (a new credential's name with
-//! it, [`Registry::decide`]) or *deny*, never kept, never joined, one per
-//! target credential, and is gone once its hold ends. A request no call
-//! waits on any more stays listed for [`LATE_GRANT`]: a `once` answer then
-//! becomes a one-shot grant for the instance's next matching call
-//! ([`Registry::granted`]). *This instance* and deny answers are kept in
-//! `access.json` ([`answers`]), *always* answers as a rule on the
-//! credential in `credentials.toml` ([`home::Rule`]), before the waiters
-//! wake. In the container, `devsbd access wait` waits on its instance's
-//! request without holding a call ([`serve_wait`]).
+//! *Permission requests*): a call policy answers with
+//! [`Action::Ask`](super::policy::Action::Ask) is held on its connection's
+//! thread while a request waits in the daemon's one [`Registry`].
 //!
-//! Open requests and late grants outlive the daemon, login requests aside
-//! (they stand for tokens held in memory): every change is written to
-//! `asks.json` ([`open_asks`]) under the registry's lock, and a starting
-//! daemon reads them back with their ids ([`Registry::load`]). Held calls
-//! stay in their process: [`Registry::drain`] releases each, `pending`
-//! with [`DRAIN_RETRY_AFTER_SECS`], and every `access wait`, `pending`. A
-//! draining registry then opens no request, raises no popup and writes no
-//! join: a call matching a request it holds is released against that id,
-//! any other is refused ([`restarting`]), so the retries reach the
-//! successor. A late grant is taken only while it is still in the file,
-//! which two live daemons share.
+//! A call with the key ([`AskKey`]) of an unanswered request joins it, so
+//! a retry never opens a second one; an instance with
+//! [`MAX_OPEN_SCOPE_ASKS`] scope or [`MAX_OPEN_PRESENCE_ASKS`] presence
+//! requests still held is refused at once, so volume can't wear an
+//! approver down. A presence request is never answered *always*; a login
+//! request ([`Ask::login`]) only *once* or *deny*, never kept, never
+//! joined. A kept answer (*this instance* and deny in `access.json`,
+//! *always* as a rule in `credentials.toml`) is written before the
+//! waiters wake; a failed write leaves the request unanswered.
+//!
+//! Open requests and late grants outlive the daemon in `asks.json`, login
+//! requests aside (they stand for tokens held in memory). Held calls never
+//! move between processes: a draining registry ([`Registry::drain`])
+//! releases each for a retry and opens nothing, so the retries reach the
+//! successor.
 
 use std::cell::RefCell;
 use std::io::Write;

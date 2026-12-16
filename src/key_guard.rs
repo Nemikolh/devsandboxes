@@ -1,39 +1,22 @@
-//! The member key at rest (docs/architecture/daemon/fleet.md, *Member
-//! identity*): no container devsandbox creates or image it builds may reach
-//! `member.key` (nor its pending `member.key.next` or its `member.key.lock`),
-//! nor the credential broker's files beside it
-//! (`daemon_config::credential_files`: `credentials.toml`, the file store,
-//! `access.json`, `asks.json`, `member-ca.key`, `member-ca.toml`, the web
-//! dashboard's `web-devices.json`, and their locks), nor
-//! the package cache's store (`daemon_config::package_store`), which every
-//! instance's installs trust, nor the git guard's record, its cache of
-//! GitHub answers and its tree of last good copies and set-aside items
-//! (`git_guard::guarded`), which decide what the user's checkout gets back. Unlike the worker policy (`worker_policy`), this holds on every host,
-//! for every config and trust level, and no allowance lifts it: a bind whose
-//! source is one of those files or a dir above them (`$HOME`, the data dir,
-//! `/`) is refused, and so is a build whose context, dockerfile,
-//! `--build-context`, `--secret` or `--ssh` path covers them (the runtime
-//! reads all of it). For the store and the git guard's tree, a path inside
-//! it is refused too: a writable bind of `blobs/` would be as good as the
-//! whole.
+//! The key guard (docs/architecture/daemon/fleet.md, *Member identity*):
+//! no container devsandbox creates or image it builds may reach the member
+//! key files (`daemon_config::member_key_files`), the credential broker's
+//! files beside them (`daemon_config::credential_files`), the package
+//! cache's store, which every instance's installs trust, nor the git
+//! guard's files (`git_guard::guarded`), which decide what the user's
+//! checkout gets back. Unlike the worker policy, this holds on every host,
+//! for every config and trust level, and no allowance lifts it: the guard
+//! reads no fleet root and no `member.toml`.
 //!
-//! Checked over the final runtime argv right before it runs ([`check_argv`]),
-//! like the worker policy's authority, and over a config's `mounts` before
-//! their missing sources are created on the host ([`check_mount`]).
-//! Cross-platform: the key's path is `daemon_config::member_key`'s, not
-//! `serve`'s. The guard reads no fleet root and no `member.toml`, so a plain
-//! local config's dir and `trust = "full"` change nothing. Guarded files
-//! count even before they exist (reserved names, the store before the daemon
-//! first writes it), each as written and as resolved, so a symlinked data dir
-//! is caught either way. With no data or cache dir in the env there is
-//! nothing to guard.
-//!
-//! A `run` argv is read up to the image: devsandbox writes every flag of it,
-//! so `worker_policy::args` knows which take a value, and a malformed tail is
-//! left to the runtime. A `build` argv's `build.options` are free-form, so a
-//! flag's arity isn't known: each path flag is found by itself, not by
-//! walking the argv, and the context is the last argument
-//! (`services::build_args` puts it there).
+//! Refused: a bind or build path (context, dockerfile, `--build-context`,
+//! `--secret`, `--ssh`) that is one of those files or a dir above them
+//! (`$HOME`, the data dir, `/`), and for the store and the git guard's
+//! tree a path inside them too (a writable bind of `blobs/` is as good as
+//! the whole). A guarded file counts before it exists, as written and as
+//! resolved. Every runtime `run`/`build` spawn passes [`check_argv`] on its
+//! final argv; a config's `mounts` pass [`check_mount`] before their
+//! missing sources are created. With no data or cache dir in the env there
+//! is nothing to guard.
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};

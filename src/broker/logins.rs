@@ -2,28 +2,19 @@
 //! *Brokered login*): an authorize URL an instance opens on the endpoint of
 //! a brokered claim it holds is [`rewrite`]n to carry the host's PKCE
 //! challenge and the claim's paste `redirectUri`, or refused, never opened
-//! as is: opened as is, its localhost callback would be forwarded into the
-//! container, which holds the verifier for the code. Anything off such an
-//! endpoint is left alone; on one, every doubt refuses. A URL on (or near)
-//! a claim's `browserRefused` endpoint is [`refused_browser`], naming the
-//! claim's hint: opened as is, its loopback callback would be forwarded
-//! into the container, which holds the verifier for the code.
+//! as is: its localhost callback would be forwarded into the container,
+//! which holds the verifier for the code. Anything off such an endpoint is
+//! left alone; on one, every doubt refuses. A URL on (or near) a claim's
+//! `browserRefused` endpoint is [`refused_browser`], naming the claim's
+//! hint.
 //!
-//! The daemon's one [`Logins`] keeps each rewritten flow (instance, claim
-//! kind, the sandbox's challenge, the host's verifier) for [`FLOW_TTL`], at
-//! most [`MAX_FLOWS_PER_INSTANCE`] per instance, for the token exchange to
-//! [`Logins::take`] once. In memory only: the verifier is a secret, and a
+//! The daemon's one [`Logins`] keeps each rewritten flow for [`FLOW_TTL`]
+//! and each brokered device login ([`DeviceFlow`], *Device login*) for
+//! [`DEVICE_TTL`], at most [`MAX_FLOWS_PER_INSTANCE`] of each per
+//! instance, each found only by its own instance and claim kind and taken
+//! once by its exchange. A new device flow past the cap is refused, never
+//! an older one dropped. In memory only: the verifier is a secret, and a
 //! flow lost to a restart is one more login.
-//!
-//! It keeps each brokered device login too ([`DeviceFlow`]: instance, claim
-//! kind, the phantom handle the sandbox polls with and the real
-//! `device_auth_id` behind it, the user code, then the first phantom code
-//! and verifier a successful poll issued and the real ones behind them)
-//! for [`DEVICE_TTL`], restarted when its code is issued, at most
-//! [`MAX_FLOWS_PER_INSTANCE`] live per instance (a new one refused, never
-//! an older one dropped), found only by its own instance and kind (another
-//! instance's or claim's reads as [`Missing`]), and taken once by the
-//! exchange of its phantom code.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

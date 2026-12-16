@@ -13,12 +13,11 @@
 //!
 //! Written by `login`, a brokered login's exchange and `access approve`
 //! (and `run` recording a pending version, a placed sandbox's wiring with
-//! its [`Origin`], capped at [`MAX_WIRED_PENDING`]) under the sibling lock, temp
-//! file and rename (`serve::locked_file`). A login's secret and its entry
-//! are written together by [`store_login`], the store under this file's
-//! lock, every check (the entry, the version to record) before the secret
-//! is replaced. Kept out of
-//! every container by `key_guard`.
+//! its [`Origin`], capped at [`MAX_WIRED_PENDING`]) under the sibling lock,
+//! temp file and rename (`serve::locked_file`). A login's secret and its
+//! entry are written together by [`store_login`], the store under this
+//! file's lock, every check (the entry, the version to record) before the
+//! secret is replaced. Kept out of every container by `key_guard`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

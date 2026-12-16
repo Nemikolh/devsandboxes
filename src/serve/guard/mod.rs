@@ -1,29 +1,19 @@
 //! The git guard's watch in the daemon (docs/architecture/daemon/host-poll.md,
 //! *The git guard watch*): a `serve-guard` thread fed the poll's running list
-//! holds one watch set per running instance that binds a checkout, armed
-//! when the instance starts running, dropped when it stops, and runs a guard
-//! pass (`git_guard::watch_pass`) moments after a sandbox writes under it.
+//! holds one watch set per running instance that binds a checkout and runs
+//! a guard pass (`git_guard::watch_pass`) moments after a sandbox writes
+//! under it, on this thread, never the poll's.
 //!
-//! The set is what the last pass read ([`Interest`]): git dirs whole; a bound
-//! root or gitlink path only for the names the checks read there (`.git`, a
-//! file the pass read), so an editor saving in the work tree runs nothing;
-//! on macOS each file read too, beside its dir (kqueue tells a dir's entries
-//! changing, not a file's bytes, and names nothing). Events within
-//! [`DEBOUNCE`] of the first coalesce into one pass for that instance, on
-//! this thread, never the poll's; a change to an index the pass read makes
-//! it deep (check 8 and check 9's enclosing-repo part), and so does a lost
-//! event queue. A pass that arms a watch it didn't hold is followed by
-//! another, so a write between the pass and the arm isn't missed. A clean
-//! pass writes nothing under the watched paths, so the guard's own
-//! set-asides end in a pass that finds nothing; a sandbox planting again and
-//! again is acted on [`MAX_WATCH_ACTS`] times per [`ACTS_WINDOW`], then left
-//! to the commands for the rest of the window, told once. Past the OS
-//! layer's cap for an instance, when the system's watches run out, or when a
-//! pass panics, the instance is told once and left to the commands until it
-//! next starts running. A standing warning is logged when it first appears,
-//! not at every pass. Stopping, no pass starts and a running one skips what
-//! is left of its reads; the join waits [`JOIN_WAIT`], then leaves it. The OS
-//! layer is [`Os`], so the logic is tested with a fake.
+//! The set is what the last pass read ([`Interest`]), so an editor saving
+//! in the work tree runs nothing; a pass that arms a watch it didn't hold is
+//! followed by another, so a write between the pass and the arm isn't
+//! missed. A clean pass writes nothing under the watched paths, so the
+//! guard's own set-asides end in a pass that finds nothing. What the watch
+//! can't keep up with is left to the commands, told once: a sandbox
+//! planting past [`MAX_WATCH_ACTS`] per [`ACTS_WINDOW`], an instance past
+//! the OS layer's cap or the system's watches, a pass that panics.
+//! Stopping, the join waits [`JOIN_WAIT`], then leaves the pass running.
+//! The OS layer is [`Os`], so the logic is tested with a fake.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};

@@ -57,13 +57,10 @@ pub struct InstanceClaim {
     pub state: Option<ClaimState>,
 }
 
-/// A placed instance's claim as its placer last answered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClaimState {
-    /// A credential resolves for the placement's profile on the placer.
     Granted,
-    /// None does, or the placer couldn't be asked.
     None,
 }
 
@@ -76,12 +73,10 @@ pub struct Resend {
     pub files: BTreeMap<String, Vec<Template>>,
 }
 
-/// A phantom file's template, as its feature declares it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
     pub feature: String,
-    /// Relative to the container's home.
     pub path: String,
     pub template: String,
 }

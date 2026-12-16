@@ -1,50 +1,18 @@
 //! The credential broker's HTTP core (docs/architecture/credentials/broker.md,
-//! *Per connection*): what `serve` runs over every request an
-//! instance's `HTTP_PROXY` stream carries, before policy and injection.
-//! All of it but [`upstream`] is pure over `BufRead` / `Write` / byte
-//! slices, so it runs on any platform and tests need no sockets.
-//!
-//! - [`head`]: a request head, parsed with strict framing (one unambiguous
-//!   body length or refusal), and case-insensitive header lookup.
-//! - [`body`]: a request body by `Content-Length` or chunked, and a
-//!   response body re-framed chunked.
-//! - [`guard`]: the refusals that keep a browser in the sandbox from
-//!   driving the broker (`Origin`, `Sec-Fetch-Site`, `Host`).
-//! - [`redact`]: masking the injected value wherever it comes back.
-//! - [`upstream`]: the HTTPS client calls go out on, with the address
-//!   check on every address it dials.
-//! - [`route`], [`rewrite`], [`refusal`]: a path against a claim's routes,
-//!   upstream URLs turned into loopback ones, the broker's own answers.
-//! - [`lfs`]: LFS batch responses' transfers behind handles on the
-//!   instance's LFS listener.
-//! - [`presence`]: the `presence` routes a call is and the targets they
-//!   name.
-//! - [`receive_pack`]: a push's commands read off its request ahead of
-//!   the pack, and the `report-status` that refuses it.
-//! - [`policy`], [`github`], [`orgs`], [`asks`], [`logins`], [`device`],
-//!   [`exchange`], [`audit`], [`intercept`], [`serve`] (unix, with `serve`):
-//!   the decision per call, the repo fence resolved to GitHub's ids, org
-//!   slugs resolved to their ids, the permission requests held calls wait
-//!   on, brokered logins' rewritten authorize URLs and recorded flows, a
-//!   device login's user code and poll, their token exchange,
-//!   `access.log`, intercept mode's TLS, and the
-//!   [`Broker`](crate::devsbd::bridge::Broker) the daemon's bridges hand
-//!   connections to.
-//! - [`packages`] (unix): the package cache, registry tarballs answered
-//!   from and kept in a per-machine store.
-//! - [`placed`] (unix): a placed instance's logins and credentialed calls,
-//!   relayed from its worker's broker to the member that placed it.
-//! - [`websocket`] (unix): a switched WebSocket's two connections (TLS, or
-//!   a placed instance's `CRED` stream) relayed as opaque bytes.
+//! *Per connection*): what `serve` runs over every request an instance's
+//! `HTTP_PROXY` stream carries, before policy and injection. The modules
+//! built off unix too are pure over `BufRead` / `Write` / byte slices,
+//! [`upstream`] aside, so they run on any platform and tests need no
+//! sockets.
 //!
 //! A refusal reaches the caller as an `io::Error` of kind `InvalidData`
 //! carrying an [`HttpError`] ([`refusal`]), so one `?` covers transport
 //! failures and protocol violations alike while the caller can still answer
-//! the latter with a status.
-//! Any other `io::Error` is a transport failure: the connection drops with no
-//! answer. `CONNECT` inside a brokered connection is refused (devsbd opens
-//! tunnels), and so is `Upgrade`, but a WebSocket handshake in intercept
-//! mode to a route its claim's `websocket` lists.
+//! the latter with a status. Any other `io::Error` is a transport failure:
+//! the connection drops with no answer. `CONNECT` inside a brokered
+//! connection is refused (devsbd opens tunnels), and so is `Upgrade`, but a
+//! WebSocket handshake in intercept mode to a route its claim's `websocket`
+//! lists.
 
 #![cfg_attr(not(unix), allow(dead_code, reason = "off unix nothing serves the broker"))]
 #![allow(clippy::result_large_err, reason = "a `Refusal` is the slow path's value; boxing it would touch every `?`")]

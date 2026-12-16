@@ -2006,9 +2006,12 @@ signatures, signed statements and the rollback rule.
   before the worker policy's check: a `run`'s binds (`-v`, `--volume`,
   `--mount type=bind`, read with `worker_policy::args`,
   `volume_source`, `mount_fields`; named volumes and tmpfs aren't host
-  paths) and a build's context, `-f`, `--build-context`, `--secret`'s
-  `src` and `--ssh` files (found flag by flag: `build.options` is
-  free-form). `key_guard::check_mount` refuses a config `mounts` bind
+  paths), read up to the image only: devsandbox writes every flag before
+  it, so the walk knows which take a value, and a malformed tail is left
+  to the runtime; and a build's context (its last argument, where
+  `services::build_args` puts it), `-f`, `--build-context`, `--secret`'s
+  `src` and `--ssh` files (found flag by flag, not by walking the argv:
+  `build.options` is free-form, so a flag's arity isn't known). `key_guard::check_mount` refuses a config `mounts` bind
   earlier, before `mounts::resolve_mounts` creates missing sources. The
   refusal names the path, the key file and why, and points to a narrower
   path. devsandbox never loads the key into an ssh-agent (no code path
@@ -3727,8 +3730,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
 
   | op | request fields | after `{"ok": true}` |
   |---|---|---|
-  | `wire` | `wiring::WireRequest`: `claims` (one `WireClaim` per kind: `kind`; `features`, in order, more than one only for a built-in; `claim`, the canonical pinned claim; `phantom`; `minted`, token kind → phantom; `files`, the phantom file templates filled from a login), `home` (the container's, which phantom file paths are under), `instance` (its name on the worker, shown with a version it leaves pending), `lfs` (the LFS listener port, when a claim has `lfs`) | one `wiring::WireAnswer` line: `claims` (per claim of the request, in its order, a `ClaimAnswer`: `kind`, `state`, `why` it was answered `none`, `minted` (the request's plus those its filled files name), `files` (granted only: `{path, content}`, `path` absolute in the container)), `notes` (`warning:` / `note:` lines for the run's output), `refused` (`{credential, why}`: the credential that must approve the claim's version there; the run is refused) |
-  | `state` | `cred_state::StateLength`: `length`, then that many bytes of `cred_state::StateRequest`: `claims` (kind → `granted` / `none`), `access` (kind → the placer's `access` entry), `minted` (kind → token kind → phantom) | nothing |
+  | `wire` | `wiring::WireRequest`: `claims` (one `WireClaim` per kind: `kind`; `features`, in order, more than one only for a built-in; `claim`, the canonical pinned claim; `phantom`; `minted`, token kind → phantom; `files`, the phantom file templates filled from a login, each an `instance::Template` as its feature declares it: `feature`, `path` relative to the container's home, `template`), `home` (the container's, which phantom file paths are under), `instance` (its name on the worker, shown with a version it leaves pending), `lfs` (the LFS listener port, when a claim has `lfs`) | one `wiring::WireAnswer` line: `claims` (per claim of the request, in its order, a `ClaimAnswer`: `kind`, `state` (`instance::ClaimState`, as `state`'s; the worker records a claim the answer leaves out, or every claim when it can't ask, as `none`), `why` it was answered `none`, `minted` (the request's plus those its filled files name), `files` (granted only: `{path, content}`, `path` absolute in the container)), `notes` (`warning:` / `note:` lines for the run's output), `refused` (`{credential, why}`: the credential that must approve the claim's version there; the run is refused) |
+  | `state` | `cred_state::StateLength`: `length`, then that many bytes of `cred_state::StateRequest`: `claims` (kind → `granted` when a credential resolves for the placement's profile there with the claim's version approved, else `none`), `access` (kind → the placer's `access` entry), `minted` (kind → token kind → phantom) | nothing |
   | `call` | `cred_call::CallFields`: `upstream`, the host the call goes to | the relayed HTTP exchange, or a WebSocket session after a `101` |
   | `lfs` | `cred_call::LfsFields`: `port`, the LFS listener the stream came in on | the relayed HTTP exchange |
   | `wait` | `cred_call::WaitFields`: `id` (the permission request's, `R-…`), `timeout` (seconds, at most `control::MAX_WAIT`) | ping lines, then one control response |

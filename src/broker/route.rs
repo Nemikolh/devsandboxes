@@ -1,31 +1,15 @@
-//! A request's path against a claim's routes: the strict path check every
-//! call passes before policy reads anything else, and the match that maps a
-//! method and path to a scope, a `never` route or `other`
-//! (docs/architecture/credentials/broker.md, *Route matching*).
+//! A request's path against a claim's routes
+//! (docs/architecture/credentials/broker.md, *Route matching*): the strict
+//! path check every call passes before policy reads anything else
+//! ([`check_path`]), and the match that maps a method and path to a scope,
+//! a `never` route or `other`.
 //!
-//! The query string takes part only where a route constrains it
-//! (`?service=git-receive-pack`: that parameter, once, with that raw
-//! value). Segments compare raw, percent-encoding and case included: a
-//! route's literal segments are unreserved characters only
-//! (`claim::check_path`), so an encoded form of one never matches it and
-//! lands in `other`, never in a wider scope. The one exception is the dot
-//! check: `%2e` in any case is refused like `.`, so no encoded dot-segment
-//! reaches an upstream that would resolve it.
-//!
-//! `{repo}` takes two segments, `owner/repo`, strict as
-//! `fence::normalize` reads them (case-folded, `.git`/`.wiki.git`
-//! dropped, no encoded character). Past it, `%2F` is decoded once and
-//! the decoded path matched (gh sends `git/ref/tags%2Fv1`); a double
-//! encoding (`%25XX`) or a dot-segment or `//` after decoding is refused.
-//! Anywhere else, a variable's segment holding an encoded `/` or `\`
-//! (`%2F`, `%5C`, any case) is refused: an upstream that decodes it before
-//! routing would reach a route the claim never listed
-//! (`/users/me%2Fevents`).
-//!
-//! `never` routes are tried first and win when a scope's route matches the
-//! same path; among scopes, a route constraining the query wins over one
-//! that doesn't (`info/refs`'s `?service=`). An LFS batch body is bounded at
-//! 1 MiB: git-lfs sends at most 100 objects of an oid and a size per batch.
+//! What an upstream could resolve to another route never lands in a wider
+//! scope: segments compare raw, so an encoded form of a literal lands in
+//! `other`; no encoded dot-segment passes the check; past `{repo}`, `%2F`
+//! is decoded once and a double encoding refused; anywhere else, a
+//! variable holding an encoded `/` or `\` is refused. `never` routes win
+//! over any scope's.
 
 use serde::Deserialize;
 

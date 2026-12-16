@@ -2,31 +2,19 @@
 //! answers the requests of one intercepted connection to a registry host,
 //! already in plaintext inside the TLS the broker terminates.
 //!
-//! A tarball request ([`keepable`]: a bodiless `GET` on a
+//! A tarball request [`keepable`] allows (a bodiless `GET` on a
 //! [`tarball::is_tarball`] path, without `Authorization` or `Cookie`) is
-//! answered from the [`store`] when it's kept there. Otherwise it's fetched
-//! upstream and streamed to the client and, when the answer is a whole
-//! `200` ([`fillable`]), into a temp file hashed on the way and renamed into
-//! the store once the body has ended where its framing says. Any other
-//! request is passed through, streamed both ways, never kept.
-//!
-//! One fetch per URL at a time ([`Flights`]): a tarball request that
-//! misses while another fetches the same URL waits for that fetch, then
-//! reads the blob; when that fetch kept nothing it fetches for itself,
-//! without keeping.
-//!
-//! A tarball miss for an instance another fleet member placed here asks
-//! that member first ([`Peer`]), under the URL's lead: a blob it keeps is
-//! pulled into the store as an upstream one is, the request answered from
-//! it. A peer that lacks it, fails or takes longer than the cache's
-//! [`PEER_WAIT`] leaves the miss to upstream.
-//!
-//! Without a store (it can't be opened) [`pass_through`] answers every
-//! request as one that isn't kept.
-//!
-//! A connection's [`Turns`] is the broker's drain: asked before each
-//! request after the first whether to read it, and whether the request in
-//! flight is answered with `Connection: close` as the connection's last.
+//! answered from the [`store`] when it's kept there; else it's fetched
+//! upstream, and the answer is kept only when it's a whole `200`
+//! ([`fillable`]), renamed into the store once its body has ended where its
+//! framing says. Any other request is passed through, never kept. One
+//! fetch per URL at a time ([`Flights`]). A miss for an instance another
+//! fleet member placed here asks that member first ([`Peer`]), for at most
+//! [`PEER_WAIT`].
+//! Without a store, [`pass_through`] answers every request uncached. A
+//! connection's [`Turns`] is the broker's drain: asked before each request
+//! after the first whether to read it, and whether the one in flight is
+//! the connection's last.
 
 pub mod store;
 pub mod tarball;

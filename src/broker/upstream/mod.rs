@@ -1,22 +1,15 @@
 //! The broker's upstream client (docs/architecture/credentials/broker.md,
-//! *The call*): one HTTPS request per connection, over rustls
-//! with the host's native roots, through the host's proxy env.
+//! *The call*): one HTTPS request per connection, over rustls with the
+//! host's native roots, through the host's proxy env.
 //!
 //! It owns the transport and nothing else: no redirects followed (a 3xx
 //! comes back as is), no headers of its own beyond `Host`, the body's
 //! framing, `Accept-Encoding: identity` and `Connection: close`, and every
 //! address dialed passes [`addr::allowed`] first. A pass-through request
-//! ([`Request::passthrough`], the package cache's uncached ones) sends the
-//! client's `Accept-Encoding` instead and gets its body back as encoded;
-//! a bodiless `GET`/`HEAD` one also keeps its connection alive for the
-//! next ([`pool`]). [`Upstream::upgrade`]
-//! sends a WebSocket handshake instead (`Connection: Upgrade`, `Upgrade:
-//! websocket`, no body): its `101` (one naming any other protocol is a bad
-//! response) comes back with the connection itself ([`Upgraded`]), the
-//! bytes read past the head included. The idle timeout bounds one
-//! read or write, never the call (a streamed response may run for hours);
-//! its default is 5 min, as a non-streamed model call may think that long
-//! before its first byte.
+//! ([`Request::passthrough`]) sends the client's `Accept-Encoding` instead
+//! and gets its body back as encoded. [`Upstream::upgrade`] hands back a
+//! WebSocket's `101` with the connection itself ([`Upgraded`]). The idle
+//! timeout ([`IDLE`]) bounds one read or write, never the call.
 //!
 //! Hand-rolled over rustls and the broker's own head and body parsers
 //! rather than ureq: the check has to run on the address dialed, the proxy
