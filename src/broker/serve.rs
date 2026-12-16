@@ -1497,6 +1497,25 @@ impl Service {
             token = Some(new.token);
         }
 
+        if let Some((inj, _)) = &inject
+            && resp.status == 403
+            && let Some(asked) = head::insufficient_scope(&resp.headers)
+        {
+            let answered = format!("`{upstream_host}` answered 403 to credential `{}`", inj.credential);
+            let why = match asked {
+                Some(asked) => format!("{answered}: its token lacks the OAuth scope `{}` the server asked for", receive_pack::printable(asked.as_bytes())),
+                None => format!("{answered}: its token lacks an OAuth scope the server needs"),
+            };
+            let r = Refusal {
+                credential: Some(inj.credential.clone()),
+                scope: cx.scope.clone(),
+                ..Refusal::refused(why).todo(format!("devsandbox login {}", inj.credential))
+            };
+            let r = policy::on_placer_todo(r, cx.on_placer);
+            self.refuse(w, &r, cx.shape.as_ref(), !keep, line)?;
+            return Ok(keep);
+        }
+
         if let Some((inj, fresh)) = &inject {
             self.track_expiry(inj, fresh, &resp.headers);
         }

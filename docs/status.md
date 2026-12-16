@@ -25,8 +25,10 @@ limitation means editing this file in the same commit.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials**: hosted MCP servers on a list devsandbox ships
   (Linear, Notion first), their tokens on the host and spent by the
-  broker for every agent, with no agent config. Next: the claim
-  contract (rollout step 1). → [plan](plans/active/mcp-servers.md)
+  broker for every agent, with no agent config. Built: the claim
+  contract (`bare` routes, replaced tokens, `authRoutes`,
+  `insufficient_scope` refusals). Next: the host login (rollout step
+  2). → [plan](plans/active/mcp-servers.md)
 
 ## Planned
 

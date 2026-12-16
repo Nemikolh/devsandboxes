@@ -1169,6 +1169,103 @@ fn an_auth_route_of_a_resource_host_is_the_brokers_refusal_while_granted_and_the
     assert_eq!((log[0]["verdict"].as_str(), log[0]["credential"].as_str()), (Some("uninjected"), None));
 }
 
+const SCOPE_CHALLENGE: &str = "Bearer error=\"insufficient_scope\", \
+                               scope=\"files:read files:write admin:everything admin:everything admin:everything admin:everything admin:everything\", \
+                               resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\"";
+
+fn lacks_scope(challenge: &str) -> Vec<u8> {
+    format!("HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 2\r\n\r\nno").into_bytes()
+}
+
+#[test]
+fn an_insufficient_scope_403_to_a_bare_call_is_a_login_refusal_in_the_claims_shape() {
+    let (port, seen) = upstream_server(|_, _| lacks_scope(SCOPE_CHALLENGE));
+    let rig = mcp_rig("scope-bare", port, mcp_home(&mcp()));
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/mcp", "Content-Type: application/json\r\n", INITIALIZE);
+    assert_eq!(a.status, 403, "{a:?}");
+    assert!(!a.head.to_ascii_lowercase().contains("www-authenticate"), "{}", a.head);
+    let body = a.json();
+    assert_eq!((body["jsonrpc"].as_str(), body["error"]["code"].as_i64()), (Some("2.0"), Some(-32001)), "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`mcp.example.com` answered 403 to credential `mcp-example-work`"), "{message}");
+    assert!(
+        message.contains("lacks the OAuth scope `files:read files:write admin:everything admin:everything admin:everything admin:…`"),
+        "the scope asked for, bounded: {message}"
+    );
+    assert_eq!(body["devsandbox"]["do"], "devsandbox login mcp-example-work");
+    assert_eq!((body["devsandbox"]["credential"].as_str(), body["devsandbox"]["scope"].as_str()), (Some("mcp-example-work"), Some("mcp")));
+    assert_eq!(seen.lock().unwrap().len(), 1, "no check, no replay");
+    assert_eq!(rig.broken("mcp-example-work"), None);
+    let log = rig.log(1);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["status"].as_u64(), log[0]["phantom"].as_str()), (Some("refused"), Some(403), Some("bare")));
+
+    assert_eq!(c.call("POST", "/mcp", "Content-Type: application/json\r\n", INITIALIZE).status, 403, "the connection is kept");
+}
+
+#[test]
+fn an_insufficient_scope_403_to_a_phantom_call_is_a_login_refusal() {
+    let (port, seen) = upstream_server(|_, _| lacks_scope("Basic realm=\"x\", Bearer error=insufficient_scope"));
+    let rig = Rig::new("scope-phantom", port);
+    let a = rig.connect("sentry.io").call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
+    assert_eq!(a.status, 403, "{a:?}");
+    assert!(!a.head.to_ascii_lowercase().contains("www-authenticate"), "{}", a.head);
+    let v = a.json();
+    assert!(v["detail"].as_str().unwrap().contains("lacks an OAuth scope the server needs"), "{v}");
+    assert_eq!(v["devsandbox"]["do"], "devsandbox login sentry-work");
+    assert_eq!(seen.lock().unwrap().len(), 1, "no check");
+    assert_eq!(rig.broken("sentry-work"), None);
+    assert_eq!(rig.log(1)[0]["verdict"], "refused");
+}
+
+#[test]
+fn an_insufficient_scope_403_to_a_replay_after_a_renewal_is_a_login_refusal() {
+    let (port, seen) = upstream_server(|head, body| match renewing(head, body) {
+        r if r.starts_with(b"HTTP/1.1 200") && path(head) != "/token" => lacks_scope("Bearer error=\"insufficient_scope\", scope=\"releases\""),
+        r => r,
+    });
+    let rig = Rig::new("scope-replay", port);
+    rig.oauth("ghr_old", Instance::now() + 86_400, port);
+    let a = rig.connect("sentry.io").call("POST", RELEASES, &bearer(OWN), br#"{"version":"1"}"#);
+    assert_eq!(a.status, 403, "{a:?}");
+    assert!(!a.head.to_ascii_lowercase().contains("www-authenticate"), "{}", a.head);
+    let v = a.json();
+    assert!(v["detail"].as_str().unwrap().contains("lacks the OAuth scope `releases`"), "{v}");
+    assert_eq!(v["devsandbox"]["do"], "devsandbox login sentry-work");
+    let paths: Vec<String> = seen.lock().unwrap().iter().map(|(h, _)| path(h).to_string()).collect();
+    assert_eq!(paths, [RELEASES, "/token", RELEASES], "renewed and replayed, then refused");
+    assert_eq!((rig.stored(), rig.broken("sentry-work")), ("ghu_live".to_string(), None));
+    let log = rig.log(1);
+    no_tokens_in(&log);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["refreshed"].as_bool()), (Some("refused"), Some(true)));
+}
+
+#[test]
+fn any_other_403_to_an_injected_call_comes_back_as_is() {
+    let (port, _) = upstream_server(|head, _| match path(head) {
+        "/api/0/issues/1/" => lacks_scope("Bearer error=\"invalid_token\""),
+        _ => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno".to_vec(),
+    });
+    let rig = Rig::new("scope-other", port);
+    let mut c = rig.connect("sentry.io");
+    let a = c.call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
+    assert_eq!((a.status, a.body.as_slice(), a.header("www-authenticate")), (403, &b"no"[..], Some("Bearer error=\"invalid_token\"")), "{a:?}");
+    let a = c.call("GET", "/api/0/issues/2/", &bearer(OWN), b"");
+    assert_eq!((a.status, a.body.as_slice()), (403, &b"no"[..]), "{a:?}");
+    let verdicts: Vec<String> = rig.log(2).iter().map(|l| l["verdict"].as_str().unwrap().to_string()).collect();
+    assert_eq!(verdicts, ["allow", "allow"]);
+}
+
+#[test]
+fn an_insufficient_scope_403_to_an_uninjected_call_comes_back_as_is() {
+    let (port, _) = upstream_server(|_, _| lacks_scope(SCOPE_CHALLENGE));
+    let rig = mcp_rig("scope-none", port, Home::default());
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/mcp", "Content-Type: application/json\r\n", INITIALIZE);
+    assert_eq!((a.status, a.body.as_slice(), a.header("www-authenticate")), (403, &b"no"[..], Some(SCOPE_CHALLENGE)), "{a:?}");
+    assert_eq!(rig.log(1)[0]["verdict"], "uninjected");
+}
+
 const CLAUDE_PHANTOM: &str = "sk-ant-oat01-dsbx_own";
 const REAL_ACCESS: &str = "sk-ant-oat01-REALaccess";
 const REAL_REFRESH: &str = "sk-ant-ort01-REALrefresh";

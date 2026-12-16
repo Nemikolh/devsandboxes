@@ -47,6 +47,7 @@ pub(crate) fn mcp() -> claim::Claim {
         "scopes": { "mcp": ["POST /mcp", "GET /mcp"] },
         "other": "deny",
         "bare": ["POST /mcp", "GET /mcp", "DELETE /mcp"],
+        "refusal": { "shape": "mcp" },
     });
     claim::parse_test_builtin("mcp-example", &v).unwrap()
 }
@@ -2650,7 +2651,7 @@ fn off_its_auth_routes_a_resource_host_is_decided_as_before() {
     for path in ["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"] {
         let o = to_mcp(&state, &src, "GET", path, "");
         assert!(matches!(o.action, Action::Uninjected { private: false }), "{path}: {:?}", o.action);
-        assert_eq!(o.context.shape, None, "{path}");
+        assert_eq!(o.context.shape, claim.pinned.refusal, "{path}: the claim's shape, not OAuth's");
     }
     let o = to_mcp(&state, &src, "GET", "/token", "");
     assert!(matches!(o.action, Action::Uninjected { private: false }), "another method: {:?}", o.action);

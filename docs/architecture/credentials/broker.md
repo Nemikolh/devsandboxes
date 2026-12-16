@@ -997,10 +997,25 @@ calls the claim's `check` route on the same upstream with the token
 (`Target::check_401`: a `GET` or `HEAD` with no sandbox input, the slot
 filled, no `access.log` line); only a `401` there marks the credential
 broken, as the tool shaped every byte of its own call but the slot. A
-`401` to an uninjected call passes through. A failed call is answered
-with the status `UpstreamError::status` gives (`403` for a refused
-address, `502` otherwise, `400` for a malformed request body),
-refusal-shaped.
+`401` to an uninjected call passes through.
+
+An upstream `403` to an injected call whose `WWW-Authenticate` holds a
+`Bearer` challenge with `error="insufficient_scope"` (RFC 6750 §3, MCP's
+step-up; `head::insufficient_scope`) never reaches the tool either: it
+is the broker's `403` naming the upstream, the OAuth scope the challenge
+asks for (printable, cut to 80 bytes) and `devsandbox login
+<credential>`, unread and unchecked. The tool would start its own
+step-up login, which for a granted credential meets refused auth routes
+and would aim at a login in the sandbox; the scope is the host login's
+to widen. The credential isn't marked broken: it works, just not for
+that call. The challenges are read leniently (a param or element that
+doesn't parse is skipped, a value read lossily), since a missed one
+lets the tool's step-up through. Any other `403`, and any `403` to an
+uninjected call, passes through.
+
+A failed call is answered with the status `UpstreamError::status` gives
+(`403` for a refused address, `502` otherwise, `400` for a malformed
+request body), refusal-shaped.
 
 ## Intercept mode
 
@@ -1957,7 +1972,8 @@ refusal's own `oauth_error`, `access_denied` for a denied login;
 `error_description` the reason), the shape every auth host refusal
 takes and every refusal policy makes on an auth route (the serve loop's
 own there, before policy, keep the claim's). No shape: `json` with `message`. `403`
-for policy refusals, held calls' refusals and leaks, `400` for
+for policy refusals, held calls' refusals, leaks and an injected call's
+upstream `401` or `insufficient_scope` `403`, `400` for
 malformed requests, strict paths, auth hosts and auth routes (a leak there too, and
 a brokered exchange's refusals but a drained login's `403`), `503` when a file
 can't be read or a token endpoint can't be reached, `502` for a failed

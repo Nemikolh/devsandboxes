@@ -313,6 +313,98 @@ pub(super) fn list_elements<'a>(headers: &'a [Header], name: &'a str) -> impl It
         .map(trim_ows)
 }
 
+pub fn insufficient_scope(headers: &[Header]) -> Option<Option<String>> {
+    header_indices(headers, "www-authenticate").find_map(|i| {
+        let value = String::from_utf8_lossy(&headers[i].value);
+        challenges(&value)
+            .into_iter()
+            .find(|c| c.scheme.eq_ignore_ascii_case("bearer") && c.param("error") == Some("insufficient_scope"))
+            .map(|c| c.param("scope").map(str::to_string))
+    })
+}
+
+struct Challenge<'a> {
+    scheme: &'a str,
+    params: Vec<(&'a str, String)>,
+}
+
+impl Challenge<'_> {
+    fn param(&self, name: &str) -> Option<&str> {
+        self.params.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+fn challenges(v: &str) -> Vec<Challenge<'_>> {
+    let mut out: Vec<Challenge> = Vec::new();
+    for element in unquoted_commas(v) {
+        let element = element.trim_matches(is_ows);
+        let (lead, rest) = split_token(element);
+        let after = rest.trim_start_matches(is_ows);
+        if lead.is_empty() {
+            continue;
+        }
+        if after.starts_with('=') {
+            if let (Some(c), Some(p)) = (out.last_mut(), param(element)) {
+                c.params.push(p);
+            }
+        } else if after.is_empty() || after.len() < rest.len() {
+            out.push(Challenge { scheme: lead, params: param(after).into_iter().collect() });
+        }
+    }
+    out
+}
+
+fn unquoted_commas(v: &str) -> Vec<&str> {
+    let (mut out, mut start, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
+    for (i, c) in v.char_indices() {
+        match (quoted, escaped, c) {
+            (true, true, _) => escaped = false,
+            (true, false, '\\') => escaped = true,
+            (_, _, '"') => quoted = !quoted,
+            (false, _, ',') => {
+                out.push(&v[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&v[start..]);
+    out
+}
+
+fn is_ows(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn is_tchar(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
+}
+
+fn split_token(s: &str) -> (&str, &str) {
+    s.split_at(s.find(|c| !is_tchar(c)).unwrap_or(s.len()))
+}
+
+fn param(s: &str) -> Option<(&str, String)> {
+    let (name, rest) = split_token(s);
+    let v = rest.trim_start_matches(is_ows).strip_prefix('=')?.trim_start_matches(is_ows);
+    if name.is_empty() {
+        return None;
+    }
+    let Some(quoted) = v.strip_prefix('"') else {
+        let run = &v[..v.find(is_ows).unwrap_or(v.len())];
+        return (!run.is_empty()).then(|| (name, run.to_string()));
+    };
+    let (mut out, mut chars) = (String::new(), quoted.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next()?),
+            '"' => return Some((name, out)),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 pub(super) fn trim_ows(v: &[u8]) -> &[u8] {
     let ows = |b: &u8| *b == b' ' || *b == b'\t';
     let start = v.iter().position(|b| !ows(b)).unwrap_or(v.len());
@@ -576,6 +668,75 @@ mod tests {
         assert_eq!(header_indices(&h.headers, "authorization").collect::<Vec<_>>(), vec![0, 2]);
         assert_eq!(header(&h.headers, "Authorization"), Some(&b"a"[..]));
         assert_eq!(header_count(&h.headers, "x-api-key"), 0);
+    }
+
+    fn challenged(values: &[&str]) -> Option<Option<String>> {
+        let headers: Vec<Header> = values.iter().map(|v| Header { name: "WWW-Authenticate".into(), value: v.as_bytes().to_vec() }).collect();
+        insufficient_scope(&headers)
+    }
+
+    #[test]
+    fn an_insufficient_scope_challenge_is_read_with_its_scope() {
+        let scope = |s: &str| Some(Some(s.to_string()));
+        assert_eq!(challenged(&[r#"Bearer realm="x", error="insufficient_scope", scope="a b""#]), scope("a b"));
+        assert_eq!(challenged(&["Bearer error=insufficient_scope, scope=read"]), scope("read"), "unquoted");
+        assert_eq!(challenged(&[r#"bEARER ERROR = "insufficient_scope" , Scope="a\"b""#]), scope("a\"b"), "any case, spaces, escapes");
+        assert_eq!(challenged(&[r#"Bearer error="insufficient_scope""#]), Some(None), "no scope");
+        assert_eq!(
+            challenged(&[r#"Bearer error="insufficient_scope", scope="a", resource_metadata="https://h/.well-known/oauth-protected-resource""#]),
+            scope("a")
+        );
+        assert_eq!(challenged(&["Bearer error=insufficient_scope, scope=read:org"]), scope("read:org"), "unquoted, past a colon");
+    }
+
+    #[test]
+    fn params_come_in_any_order_and_a_bad_one_is_skipped() {
+        let scope = |s: &str| Some(Some(s.to_string()));
+        let metadata = "resource_metadata=https://h/.well-known/oauth-protected-resource";
+        assert_eq!(challenged(&[&format!("Bearer error=insufficient_scope, {metadata}, scope=a")]), scope("a"));
+        assert_eq!(challenged(&[&format!("Bearer {metadata}, error=\"insufficient_scope\", scope=\"a\"")]), scope("a"), "an unquoted URL first");
+        assert_eq!(challenged(&[r#"Bearer realm="x, error=insufficient_scope"#]), None, "an unclosed quote holds the rest");
+        assert_eq!(challenged(&["Bearer realm=, error=insufficient_scope, scope==a"]), scope("=a"), "an empty value is skipped");
+        assert_eq!(challenged(&[r#"Bearer realm="\", error=insufficient_scope"#]), None, "an escaped quote leaves it open");
+        assert_eq!(challenged(&["Bearer realm=x, =y, error=insufficient_scope"]), Some(None), "a nameless param is skipped");
+        assert_eq!(challenged(&["Bearer realm=x y, error=insufficient_scope"]), Some(None), "trailing junk after a value");
+        assert_eq!(challenged(&[r#"Bearer error="insufficient_scope"x"#]), Some(None), "trailing junk after a quoted value");
+        assert_eq!(challenged(&[", Bearer error=insufficient_scope"]), Some(None), "an empty first element");
+        assert_eq!(challenged(&["Bearer realm=x, , error=insufficient_scope"]), Some(None), "an empty element between params");
+        assert_eq!(challenged(&["Bearer realm=x, \"junk\", error=insufficient_scope"]), Some(None), "a junk element");
+        let bytes = [Header { name: "www-authenticate".into(), value: b"Bearer error=insufficient_scope, scope=\xff".to_vec() }];
+        assert_eq!(insufficient_scope(&bytes), scope("\u{fffd}"), "read lossily");
+    }
+
+    #[test]
+    fn the_challenge_may_be_any_of_several_in_one_header_or_several_headers() {
+        let scope = Some(Some("s,t".to_string()));
+        assert_eq!(challenged(&[r#"Basic realm="a, b", Bearer error="insufficient_scope", scope="s,t""#]), scope);
+        assert_eq!(challenged(&[r#"Negotiate abc==, Bearer realm="r", error="insufficient_scope", scope="s,t""#]), scope, "after a token68");
+        assert_eq!(challenged(&["Basic realm=a", r#"Bearer error="insufficient_scope", scope="s,t""#]), scope);
+        assert_eq!(challenged(&["garbage \"", r#"Bearer error="insufficient_scope", scope="s,t""#]), scope, "a bad header spoils only itself");
+    }
+
+    #[test]
+    fn any_other_challenge_is_none() {
+        for values in [
+            &[r#"Bearer error="invalid_token", scope="a""#][..],
+            &[r#"Bearer error="INSUFFICIENT_SCOPE""#],
+            &[r#"Basic error="insufficient_scope""#],
+            &[r#"Bearer realm="x", Basic error="insufficient_scope""#],
+            &[r#"Bearer realm="x""#],
+            &["Bearer"],
+            &[r#"error="insufficient_scope""#],
+            &[r#"Bearer error="insufficient_scope"#],
+            &["Bearer error=insufficient scope"],
+            &["\"Bearer\" error=insufficient_scope"],
+            &[""],
+            &[],
+        ] {
+            assert_eq!(challenged(values), None, "{values:?}");
+        }
+        let other = [Header { name: "X-Authenticate".into(), value: br#"Bearer error="insufficient_scope""#.to_vec() }];
+        assert_eq!(insufficient_scope(&other), None);
     }
 
     #[test]

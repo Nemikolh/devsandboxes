@@ -332,7 +332,7 @@ fn ref_name(name: &[u8]) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-fn printable(bytes: &[u8]) -> String {
+pub(super) fn printable(bytes: &[u8]) -> String {
     const SHOWN: usize = 80;
     let s: String = String::from_utf8_lossy(&bytes[..bytes.len().min(SHOWN)])
         .chars()
