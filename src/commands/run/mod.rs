@@ -2763,6 +2763,169 @@ mod tests {
 
     #[cfg(unix)]
     #[test_utils::docker_test(helper)]
+    fn mcp_native_end_to_end_with_docker() -> Result<(), String> {
+        isolated("mcp_e2e_child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_e2e_child() {
+        use std::sync::Arc;
+
+        const TOKEN: &str = "lin_api_REALmock0123456789abcdef";
+        const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+        const HOST: &str = "mcp.linear.app";
+        const ANSWER: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#;
+        const METADATA: &str = r#"{"resource":"https://mcp.linear.app/mcp"}"#;
+        let Some(root) = isolated_root("mcp_e2e_child") else { return };
+        native::WIRE_NATIVES.with(|w| w.set(true));
+        let (repo, cfg) = (root.join("repo"), root.join("cfg"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let name = format!("mcp-e2e-{}", std::process::id());
+        std::fs::write(
+            cfg.join("Dockerfile"),
+            "FROM alpine:3.20\nRUN apk add --no-cache curl ca-certificates && adduser -D -u 1000 dev\nLABEL devsandbox.test=mcp-e2e\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join(CONFIG_FILE),
+            format!("[sandbox.{name}]\nfolder = \"../repo\"\nbuild.dockerfile = \"Dockerfile\"\nremoteUser = \"dev\"\n"),
+        )
+        .unwrap();
+
+        let data = State::path().unwrap().parent().unwrap().to_path_buf();
+        let args = crate::commands::login::Args {
+            credential: "mcp:linear".into(),
+            feature: None,
+            kind: None,
+            profiles: Vec::new(),
+            yes: true,
+            method: Some("paste".into()),
+            client_id: None,
+            owner: None,
+            broad: false,
+            orgs: Vec::new(),
+        };
+        let mut term = crate::commands::login::tests::Script::new(false, &[], Some(TOKEN));
+        let mut flows = crate::commands::login::tests::offline();
+        crate::commands::login::login_at(&data, &args, None, &mut term, &mut flows).unwrap();
+
+        let (mock_port, seen) = crate::broker::serve::tests::upstream_server(|head, _| {
+            let body = if head.starts_with("GET /.well-known/") { METADATA } else { ANSWER };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        });
+
+        let project = services::project_id(&cfg).unwrap();
+        let container = format!("{NAME_PREFIX}{name}");
+        let image = image::sandbox_image(&project, &name);
+        let features_image = image::features_image(&project, &name);
+        let cleanup = || {
+            crate::commands::rm::remove_container(&container, &project, &name);
+            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
+            let state = State::load().unwrap();
+            let info = state.instances.get(&name).expect("instance recorded");
+            let claim = info.claims.iter().find(|c| c.kind == "mcp:linear").expect("the native `mcp:linear` claim");
+            assert!(claim.listeners.is_empty(), "{claim:?}");
+            let intercept = info.intercept.clone().expect("an intercept side");
+            assert!(intercept.hosts.iter().any(|h| h == HOST), "{:?}", intercept.hosts);
+            assert_eq!(intercept.bundle, BUNDLE);
+            let ca = crate::credentials::ca::MemberCa::load_or_create(&data).unwrap();
+            let pem = ca.cert_pem().expect("the CA covers the native hosts").to_string();
+            assert_eq!(intercept.installed, Some(crate::credentials::trust::fingerprint(&pem)));
+
+            let mut roots = rustls::RootCertStore::empty();
+            let fixture_ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/broker/ca.pem");
+            use rustls::pki_types::pem::PemObject;
+            roots.add(rustls::pki_types::CertificateDer::from_pem_file(fixture_ca).unwrap()).unwrap();
+            let upstream = crate::broker::upstream::Upstream::new(roots, None, Default::default()).unwrap();
+            let service = crate::broker::serve::Service::new(State::path().unwrap(), Ok(upstream))
+                .unwrap()
+                .with_private_host(HOST, &format!("localhost:{mock_port}"));
+            let bridge = crate::devsbd::bridge::spawn_brokered(&name, info, Arc::new(service)).unwrap();
+            assert_eq!(bridge.outcome(std::time::Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
+
+            let script = r#"env | sort | grep -E '^(HTTPS?_PROXY|https?_proxy|NO_PROXY|no_proxy|NODE_[A-Z_]+|DENO_CERT|REQUESTS_CA_BUNDLE|AWS_CA_BUNDLE|SSL_CERT_FILE)=';
+                init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}';
+                for i in $(seq 50); do bare=$(curl -sS -X POST https://mcp.linear.app/mcp -H 'content-type: application/json' -d "$init" -w ' %{http_code}' 2>&1) && break; sleep 0.2; done;
+                echo "bare=$bare";
+                echo "stale=$(curl -sS -X POST https://mcp.linear.app/mcp -H 'content-type: application/json' -H 'Authorization: Bearer sandbox-stale-token' -d "$init" -w ' %{http_code}' 2>&1)";
+                echo "token=$(curl -sS -X POST https://mcp.linear.app/token -d 'grant_type=authorization_code&code=c' -w ' %{http_code}' 2>&1)";
+                echo "metadata=$(curl -sS https://mcp.linear.app/.well-known/oauth-protected-resource/mcp -w ' %{http_code}' 2>&1)""#;
+            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
+            let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            let lines: Vec<&str> = out.lines().collect();
+            let proxy = format!("http://127.0.0.1:{}", intercept.port);
+            for want in [
+                format!("HTTPS_PROXY={proxy}"),
+                format!("https_proxy={proxy}"),
+                "NODE_USE_ENV_PROXY=1".into(),
+                format!("NODE_EXTRA_CA_CERTS={BUNDLE}"),
+                format!("DENO_CERT={BUNDLE}"),
+                format!("REQUESTS_CA_BUNDLE={BUNDLE}"),
+                format!("AWS_CA_BUNDLE={BUNDLE}"),
+                format!("bare={ANSWER} 200"),
+                format!("stale={ANSWER} 200"),
+                format!("metadata={METADATA} 200"),
+            ] {
+                assert!(lines.contains(&want.as_str()), "{want} missing:\n{out}");
+            }
+            let token = lines.iter().find_map(|l| l.strip_prefix("token=")).expect("the /token line");
+            let (body, status) = token.rsplit_once(' ').unwrap();
+            assert_eq!(status, "400", "{out}");
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["error"], "unauthorized_client", "{body}");
+            assert!(body["error_description"].as_str().unwrap().contains("`POST /token` on `mcp.linear.app` is an auth route"), "{body}");
+
+            let auth = |head: &str| -> Vec<String> {
+                head.lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.trim().to_string())
+                    .collect()
+            };
+            let seen = seen.lock().unwrap();
+            let heads: Vec<&str> = seen.iter().map(|(h, _)| h.as_str()).collect();
+            let posts: Vec<&str> = heads.iter().copied().filter(|h| h.starts_with("POST /mcp ")).collect();
+            assert_eq!(posts.len(), 2, "{heads:?}");
+            for head in &posts {
+                assert_eq!(auth(head), [format!("Bearer {TOKEN}")], "{head}");
+            }
+            let [metadata] = &heads.iter().copied().filter(|h| h.starts_with("GET /.well-known/")).collect::<Vec<_>>()[..] else {
+                panic!("{heads:?}")
+            };
+            assert!(auth(metadata).is_empty(), "{metadata}");
+            assert_eq!(heads.len(), 3, "`/token` never reaches the upstream: {heads:?}");
+            for head in &heads {
+                assert!(!head.contains("sandbox-stale-token") && !head.contains(&claim.phantom), "{head}");
+            }
+
+            let incarnation = info.incarnation.clone().expect("an incarnation");
+            let file = crate::credentials::replaced::path(&data);
+            let mut kinds = Vec::new();
+            for _ in 0..50 {
+                let replaced = crate::credentials::replaced::load(&file).unwrap();
+                kinds = replaced.kinds_of(&info.instance_id, &incarnation).into_iter().map(String::from).collect();
+                if !kinds.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert_eq!(kinds, ["mcp:linear"]);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("sandbox-stale-token") && !text.contains(TOKEN), "{text}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test_utils::docker_test(helper)]
     fn package_cache_end_to_end_with_docker() -> Result<(), String> {
         use std::net::ToSocketAddrs;
         let reachable = std::thread::spawn(|| {

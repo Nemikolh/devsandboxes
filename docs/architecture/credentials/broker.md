@@ -2070,3 +2070,14 @@ volume; a phantom file filled from the home's login is
 `a_codex_instance_starts_logged_in_from_the_homes_chatgpt_login_with_docker`'s,
 over the codex fixture: an `auth.json` Codex's parse accepts, owned by
 the exec user, holding only phantoms.
+`commands::run::tests::mcp_native_end_to_end_with_docker` runs the
+native `mcp:linear` claim on a sandbox with no feature (the test's
+thread sets `commands::run::native::WIRE_NATIVES`, as test builds
+otherwise wire no natives): `mcp:linear` logged in by paste, `run`
+setting the proxy and CA env and the member CA covering
+`mcp.linear.app`, and curl in the sandbox calling the vendor's URL. A
+`POST /mcp` with no `Authorization` and one with a sandbox token both
+reach the mock with only the host's token, the second recorded in
+`replaced.json` for the instance's incarnation; `POST /token` is the
+broker's refusal, never reaching the mock; the protected-resource
+metadata `GET` reaches it uninjected.

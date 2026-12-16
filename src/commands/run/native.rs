@@ -6,7 +6,8 @@
 //! (they share the intercept), and `access.<kind>.enabled` overrides per
 //! kind only what the sandbox could live with. The decision is pure over
 //! [`Input`]; the host reads behind it are injectable, and test builds
-//! answer no helper so in-process runs never wire the test-only kind.
+//! answer no helper so in-process runs never wire the test-only kind,
+//! unless the test's thread sets [`WIRE_NATIVES`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -178,14 +179,17 @@ pub(super) fn gather<'a>(dir: &Path, sandbox: &Sandbox<'a, '_>) -> Input<'a> {
     host_input(dir, sandbox, data, || injected(crate::runtime::backend().name(), |k| std::env::var(k).ok(), read))
 }
 
-#[cfg(not(test))]
-fn helper() -> bool {
-    cfg!(unix) && crate::devsbd::embedded()
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WIRE_NATIVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
 fn helper() -> bool {
-    false
+    #[cfg(test)]
+    if !WIRE_NATIVES.with(std::cell::Cell::get) {
+        return false;
+    }
+    cfg!(unix) && crate::devsbd::embedded()
 }
 
 #[cfg(unix)]
