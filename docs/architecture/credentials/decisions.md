@@ -9,8 +9,9 @@ ship in devsandbox, how a sandbox's own login is brokered, why a placed
 sandbox's home is the member that placed it, where its logins run,
 which of its calls that member decides, how
 permission requests outlive their daemon, where a secret is stored,
-which WebSockets the broker switches, and how a push's refs are asked
-and refused, each with why and what was rejected.
+which WebSockets the broker switches, how a push's refs are asked
+and refused, and which calls carrying no phantom are injected, each
+with why and what was rejected.
 
 The aim: for a developer working locally, a supply-chain attack in a
 sandbox can't destroy them. Some leakage and bounded damage are
@@ -269,7 +270,8 @@ their hash) asks for it as scope `other`; `deny` refuses it in the
 claim's shape, HTTP routes and GraphQL operations alike. A repo-fenced
 claim refuses such routes either way. A call with no phantom in an
 inject slot is decided before scopes and still goes upstream
-uninjected: a user's own key passes. A provider claim's `never` names
+uninjected: a user's own key passes (a built-in's bare call is the
+exception, [Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes)). A provider claim's `never` names
 the routes on its model host that mint or hand out a credential
 (`anthropic`'s `create_api_key`; `chatgpt`'s `switch-workspace-token`
 and remote control enrollment): refused as `never` whatever the scope
@@ -1133,3 +1135,35 @@ that doesn't parse to receive-pack's grammar.
 - Code: `broker::presence::reads_push`, `broker::presence::push`,
   `broker::serve::push_body`, `broker::serve::Service::refuse_push`,
   `broker::receive_pack::parse`, `broker::receive_pack::report`
+
+## Bare calls on a claim's resource routes
+
+A built-in claim may pin `bare` routes (`GET`, `POST` or `DELETE`, none
+of them `never`, on an `intercept` claim with exactly one `header`
+slot). A call to one sending none of the claim's slots counts as
+carrying the instance's phantom: it is decided as a phantom call is,
+from the scopes and `other` to the placer's relay, and injected with
+the header added. With no credential resolved (or a placed instance's
+claim `none` or with no state yet) it goes upstream uninjected, as it came, the upstream's
+`401` included (a `private` upstream's is the broker's, as for any
+uninjected call). A slot sent with
+anything but the phantom makes the call no bare one, and another
+claim's or instance's phantom in any slot is still a `leak`, checked
+first.
+
+- Why: MCP clients start OAuth only on a `401` from the server, so
+  answering before it moves every agent onto the host's login with no
+  agent config, and an agent with no host login keeps its own. It is
+  safe: the phantom sits in the sandbox's env or files, readable by
+  every process there, so a bare call gains nothing a process in the
+  sandbox can't already get; the instance is known from its connection
+  (`Service::open_intercept`), not a token; a browser's call is still
+  refused (`broker::guard::refuse_browser`); and built-ins only, so no
+  feature can make a host inject on calls carrying nothing.
+- Rejected: a phantom in each agent's MCP config (Claude Code's
+  `headers`, Codex's `bearer_token_env_var`): it is per agent, and a
+  repo's checked-in `.mcp.json` lacks it; a devsandbox MCP gateway on a
+  loopback URL, which rewrites every agent's config.
+- Code: `credentials::claim::Pinned::bare`, `broker::policy::steps`,
+  `broker::policy::bare_slot`, `broker::policy::inject`,
+  `broker::policy::Phantom::Bare`

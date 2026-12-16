@@ -36,6 +36,27 @@ pub(crate) fn github() -> claim::Claim {
     claim::parse("github", &v).unwrap()
 }
 
+pub(crate) const MCP_HOST: &str = "mcp.example.com";
+
+pub(crate) fn mcp() -> claim::Claim {
+    let v = serde_json::json!({
+        "upstreams": [MCP_HOST],
+        "mode": "intercept",
+        "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
+        "login": [{ "method": "paste" }],
+        "scopes": { "mcp": ["POST /mcp", "GET /mcp"] },
+        "other": "deny",
+        "bare": ["POST /mcp", "GET /mcp", "DELETE /mcp"],
+    });
+    claim::parse_test_builtin("mcp-example", &v).unwrap()
+}
+
+pub(crate) fn mcp_home(claim: &claim::Claim) -> Home {
+    let mut e = Entry::new("mcp-example", Some(vec!["work".into()]));
+    e.approve(Version::of(claim));
+    Home::from([("mcp-example-work".to_string(), e)])
+}
+
 pub(crate) fn intercept_state(github: claim::Claim) -> State {
     let mut state = State::default();
     state.instances.insert("web-1".into(), instance("web-1", claims(&[sentry(), github.clone()], &[OWN, GH])));
@@ -96,7 +117,7 @@ impl Sources for Src {
         Ok(self.home.clone())
     }
     fn access(&self, _: &Instance, kind: &str) -> Result<Option<Access>> {
-        assert!(["sentry", "github"].contains(&kind), "{kind}");
+        assert!(["sentry", "github", "mcp-example"].contains(&kind), "{kind}");
         Ok(self.access.clone())
     }
 }
@@ -2346,4 +2367,88 @@ fn a_pushs_tags_and_deletions_are_asked_each_by_its_ref() {
     injected(&pushed(&Granted(&src, vec![tag.clone(), deletion]), Some(&moved)));
     refused(&pushed(&Kept(&src, vec![kept(DENIED, &tag, Kind::Deny)]), Some(&moved)), "denied for this instance");
     assert_eq!(refused(&pushed(&src, None), "its commands unread").status, 500);
+}
+
+fn to_mcp(state: &State, src: &dyn Sources, method: &str, path: &str, extra: &str) -> Outcome {
+    exchange_at(state, src, method, MCP_HOST, path, extra)
+}
+
+#[test]
+fn a_bare_call_on_a_bare_route_is_injected_as_if_it_carried_the_phantom() {
+    let claim = mcp();
+    let state = state_with(claim.clone());
+    let src = Src { home: mcp_home(&claim), access: None };
+    let header = Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() };
+    for (method, path) in [("POST", "/mcp"), ("GET", "/mcp"), ("POST", "/mcp?session=1")] {
+        let o = to_mcp(&state, &src, method, path, "");
+        let i = injected(&o);
+        assert_eq!((i.credential.as_str(), &i.slot), ("mcp-example-work", &header), "{method} {path}");
+        assert_eq!((o.context.phantom, o.context.scope.as_deref()), (Some(Phantom::Bare), Some("mcp")), "{method} {path}");
+    }
+    let o = to_mcp(&state, &src, "POST", "/mcp", &bearer(OWN));
+    assert_eq!((injected(&o).credential.as_str(), o.context.phantom), ("mcp-example-work", Some(Phantom::Own)));
+
+    let o = to_mcp(&state, &src, "GET", "/.well-known/oauth-protected-resource/mcp", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "not a bare route: {:?}", o.action);
+    assert_eq!(o.context.phantom, None);
+    for extra in [bearer("a-real-token-of-the-users"), "Authorization: Basic dTpw\r\n".into()] {
+        let o = to_mcp(&state, &src, "POST", "/mcp", &extra);
+        assert!(matches!(o.action, Action::Uninjected { private: false }), "a sent slot isn't bare: {extra}: {:?}", o.action);
+        assert_eq!(o.context.phantom, None);
+    }
+
+    let o = to_mcp(&state, &src, "DELETE", "/mcp", "");
+    refused(&o, "`DELETE /mcp` is in no scope of the `mcp-example` claim (scope `other`), and the claim denies");
+    assert_eq!(o.context.phantom, Some(Phantom::Bare));
+
+    let o = to_mcp(&state, &src, "POST", "/mcp", &bearer(OTHER_CLAIM));
+    assert_eq!((refused(&o, "the `anth` claim's phantom was sent").verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
+    let o = to_mcp(&state, &src, "POST", "/mcp", &format!("X-Api-Key: {OTHER_CLAIM}\r\n"));
+    assert_eq!((refused(&o, "the `anth` claim's phantom was sent").verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
+    let o = to_mcp(&state, &src, "POST", "/mcp", &bearer(FOREIGN));
+    assert_eq!((refused(&o, "another instance's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+}
+
+#[test]
+fn a_bare_call_with_no_credential_goes_uninjected_and_the_other_refusals_apply() {
+    let claim = mcp();
+    let state = state_with(claim.clone());
+    let none = Src { home: Home::default(), access: None };
+    let o = to_mcp(&state, &none, "POST", "/mcp", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "{:?}", o.action);
+    assert_eq!((o.context.phantom, o.context.credential.as_deref()), (Some(Phantom::Bare), None));
+    refused(&to_mcp(&state, &none, "POST", "/mcp", &bearer(OWN)), "no `mcp-example` credential granted to profile `work`");
+
+    let mut private = claim.clone();
+    private.pinned.upstreams[0].private = true;
+    let o = to_mcp(&state_with(private), &none, "POST", "/mcp", "");
+    assert!(matches!(o.action, Action::Uninjected { private: true }), "{:?}", o.action);
+
+    let unapproved = Src { home: Home::from([("mcp-example-work".to_string(), Entry::new("mcp-example", Some(vec!["work".into()])))]), access: None };
+    refused(&to_mcp(&state, &unapproved, "POST", "/mcp", ""), "isn't approved for credential `mcp-example-work`");
+    let narrowed = Src { home: mcp_home(&claim), access: Some(Access { scopes: vec!["other.x".into()], ..Access::default() }) };
+    refused(&to_mcp(&state, &narrowed, "POST", "/mcp", ""), "scope `mcp` isn't in `access.mcp-example.scopes`");
+}
+
+#[test]
+fn a_placed_claims_bare_call_goes_to_its_placer_when_granted_and_uninjected_when_not() {
+    use crate::credentials::instance::ClaimState;
+    let placed = |s: ClaimState| {
+        let mut state = state_with(mcp());
+        state.instances.get_mut("web-1").unwrap().claims.iter_mut().for_each(|c| c.state = Some(s));
+        state
+    };
+    let o = to_mcp(&placed(ClaimState::Granted), &NoHome, "POST", "/mcp", "");
+    assert!(matches!(o.action, Action::Relay), "{:?}", o.action);
+    assert_eq!(o.context.phantom, Some(Phantom::Bare));
+    let o = to_mcp(&placed(ClaimState::None), &NoHome, "POST", "/mcp", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "{:?}", o.action);
+    assert_eq!(o.context.phantom, Some(Phantom::Bare));
+    let o = to_mcp(&placed(ClaimState::None), &NoHome, "GET", "/.well-known/oauth-protected-resource/mcp", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "{:?}", o.action);
+
+    let mut unanswered = state_with(mcp());
+    unanswered.instances.get_mut("web-1").unwrap().placement = Some("P-0123456789AB".into());
+    let o = to_mcp(&unanswered, &NoHome, "POST", "/mcp", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "no state yet: {:?}", o.action);
 }

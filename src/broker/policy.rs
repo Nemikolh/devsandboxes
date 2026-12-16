@@ -78,6 +78,7 @@ pub struct Call<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phantom {
     Own,
+    Bare,
     OtherClaim,
     Foreign,
 }
@@ -86,6 +87,7 @@ impl Phantom {
     pub fn marker(self) -> &'static str {
         match self {
             Phantom::Own => "own",
+            Phantom::Bare => "bare",
             Phantom::OtherClaim => "other-claim",
             Phantom::Foreign => "foreign",
         }
@@ -340,21 +342,29 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     }
     route::check_path(path).map_err(|why| Refusal::new(400, "refused", why))?;
 
+    let private = own_claim.upstreams.iter().any(|u| u.host == upstream && u.private);
     let slot = match phantom_slot(head, inst, own, &own_claim, state, &to, cx)? {
         Some(found) => found,
-        None => {
-            let private = own_claim.upstreams.iter().any(|u| u.host == upstream && u.private);
-            return Ok(Action::Uninjected { private });
-        }
+        None => match bare_slot(head, &own_claim) {
+            Some(slot) => {
+                cx.phantom = Some(Phantom::Bare);
+                slot
+            }
+            None => return Ok(Action::Uninjected { private }),
+        },
     };
 
     let kind = own.kind.as_str();
     if let Some(state) = placed(inst, own) {
+        if cx.phantom == Some(Phantom::Bare) && state == ClaimState::None {
+            return Ok(Action::Uninjected { private });
+        }
         return on_placer(call.header, kind, state);
     }
     let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
     let (name, entry) = match resolved(&home, kind, &access, profile)? {
+        None if cx.phantom == Some(Phantom::Bare) => return Ok(Action::Uninjected { private }),
         None => {
             let to = match (&access.credential, profile) {
                 (Some(named), _) => format!("named `{named}` (`access.{kind}.credential`)"),
@@ -1272,6 +1282,13 @@ fn phantom_slot(
     }))
 }
 
+fn bare_slot(head: &RequestHead, claim: &Pinned) -> Option<Slot> {
+    let [slot @ Slot::Header { .. }] = claim.inject.as_slice() else { return None };
+    let path = head.target.path();
+    let on_route = claim.bare.iter().any(|r| route::is(r, &head.method, path));
+    (on_route && slot_count(head, slot) == 0).then(|| slot.clone())
+}
+
 pub fn pass_route<'c>(claim: &'c Pinned, upstream: &str, head: &RequestHead) -> Option<&'c claim::Upstream> {
     let path = head.target.path();
     let passes = |r: &claim::Route| {
@@ -1440,12 +1457,14 @@ fn query_values<'a>(target: &'a str, param: &'a str) -> impl Iterator<Item = &'a
         })
 }
 
-pub fn inject(headers: &mut [super::head::Header], path: &mut String, slot: &Slot, token: &str) {
+pub fn inject(headers: &mut Vec<super::head::Header>, path: &mut String, slot: &Slot, token: &str) {
     match slot {
         Slot::Header { name, format } => {
+            let value = format.replace(claim::TOKEN, token).into_bytes();
             let first = header_indices(headers, name).next();
-            if let Some(i) = first {
-                headers[i].value = format.replace(claim::TOKEN, token).into_bytes();
+            match first {
+                Some(i) => headers[i].value = value,
+                None => headers.push(super::head::Header { name: name.clone(), value }),
             }
         }
         Slot::Basic { username } => {

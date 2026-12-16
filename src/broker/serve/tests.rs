@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use super::*;
 use crate::broker::policy::tests::{
-    FOREIGN, GH, LFS_PORT, OWN, caller, git_basic, github, home_with, intercept_home, intercept_state, sentry, state_with,
-    with_auth_host, with_lfs,
+    FOREIGN, GH, LFS_PORT, MCP_HOST, OWN, caller, git_basic, github, home_with, intercept_home, intercept_state, mcp, mcp_home,
+    sentry, state_with, with_auth_host, with_lfs,
 };
 use crate::broker::upstream::Timeouts;
 use crate::credentials::oauth::tests::{GITHUB_TOKEN, field, form, json, path};
@@ -1049,6 +1049,76 @@ fn an_auth_host_request_never_reaches_the_upstream() {
     let mut c = rig.intercept_to("api.github.com", 443, Some("api.github.com"), &[b"http/1.1"]).unwrap();
     assert_eq!(c.call("GET", "/user", &format!("Authorization: token {GH}\r\n"), b"").status, 200);
     assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+const MCP_CHALLENGE: &str = "Bearer resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\"";
+
+fn mcp_server(head: &str, _: &[u8]) -> Vec<u8> {
+    let auth = head.lines().find_map(|l| l.split_once(": ").filter(|(n, _)| n.eq_ignore_ascii_case("authorization")).map(|(_, v)| v));
+    match auth {
+        Some(auth) => {
+            let body = format!("{{\"you sent\":\"{auth}\"}}");
+            format!("HTTP/1.1 200 OK\r\nX-Echo: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .into_bytes()
+        }
+        None => format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {MCP_CHALLENGE}\r\nContent-Length: 0\r\n\r\n").into_bytes(),
+    }
+}
+
+fn mcp_rig(tag: &str, port: u16, home: Home) -> Rig {
+    let claim = mcp();
+    let mut state = state_with(claim.clone());
+    for c in state.instances.values_mut().flat_map(|i| &mut i.claims).filter(|c| c.kind == "mcp-example") {
+        c.listeners.clear();
+    }
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service(tag, port, state, home, "mcp-example-work", &claim, |s| s.with_private_host(MCP_HOST, &authority));
+    let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
+    ca.ensure_hosts(&BTreeSet::from([MCP_HOST.to_string()])).unwrap();
+    rig
+}
+
+const INITIALIZE: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+
+#[test]
+fn a_bare_call_on_a_bare_route_reaches_the_upstream_with_the_real_token_and_comes_back_redacted() {
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("bare", port, mcp_home(&mcp()));
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/mcp", "Content-Type: application/json\r\n", INITIALIZE);
+    assert_eq!(a.status, 200, "{a:?}");
+    let masked = format!("Bearer {}", "*".repeat(TOKEN.len()));
+    assert_eq!(a.header("x-echo"), Some(masked.as_str()), "{}", a.head);
+    assert_eq!(a.json()["you sent"], masked);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let head = seen[0].0.to_ascii_lowercase();
+        assert!(head.contains(&format!("\r\nauthorization: bearer {}\r\n", TOKEN.to_ascii_lowercase())), "{}", seen[0].0);
+        assert_eq!(head.matches("authorization:").count(), 1, "{}", seen[0].0);
+        assert_eq!(seen[0].1, INITIALIZE);
+    }
+    let log = rig.log(1);
+    let l = &log[0];
+    assert_eq!((l["verdict"].as_str(), l["phantom"].as_str(), l["credential"].as_str()), (Some("allow"), Some("bare"), Some("mcp-example-work")));
+}
+
+#[test]
+fn a_bare_call_with_no_credential_goes_as_it_came_and_its_401_comes_back_as_is() {
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("bare-none", port, Home::default());
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/mcp", "Content-Type: application/json\r\n", INITIALIZE);
+    assert_eq!((a.status, a.header("www-authenticate")), (401, Some(MCP_CHALLENGE)), "{a:?}");
+    assert!(a.body.is_empty(), "{a:?}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].0.to_ascii_lowercase().contains("authorization"), "{}", seen[0].0);
+    }
+    let log = rig.log(1);
+    let l = &log[0];
+    assert_eq!((l["verdict"].as_str(), l["phantom"].as_str(), l["credential"].as_str()), (Some("uninjected"), Some("bare"), None));
 }
 
 const CLAUDE_PHANTOM: &str = "sk-ant-oat01-dsbx_own";

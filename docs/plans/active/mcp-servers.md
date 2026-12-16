@@ -158,9 +158,11 @@ As npm's native claim (*Native claims*):
   scope the server asked for.
 
 Refusals use the `mcp` shape, unused today (`claim::Refusal::Mcp`,
-`broker::refusal::Refusal::body`). It answers `"id": null`; it should
-echo the request's JSON-RPC id so the client matches the error to its
-call.
+`broker::refusal::Refusal::body`). Its `"id": null` stays: on a
+non-2xx answer an MCP client (the TypeScript SDK's transport) reports
+the HTTP status and body text rather than matching a JSON-RPC id, so
+the broker never reads a request's body for it (checked per client in
+step 4).
 
 ## Login on the host
 
@@ -268,18 +270,19 @@ here.
 
 ## Rollout (proposed)
 
-1. Claim contract: bare injection, foreign tokens replaced while
-   granted (recorded for `run`'s warning), auth routes on a resource
-   host, `resource` in the browser
-   login and refresh, the `mcp` shape echoing the id.
-2. Login: the client metadata document on the site, dynamic
-   registration with the registration stored, `paste`.
+1. Claim contract and broker: bare injection, foreign tokens replaced
+   while granted, auth routes on a resource host, an injected call's
+   `insufficient_scope` answered by a refusal.
+2. Login: `resource` in the browser login and refresh, the client
+   metadata document on the site, dynamic registration with the
+   registration stored, `paste`.
 3. Native wiring: the `builtin::NATIVE` npm-registry's step 1
    describes, shipped here; npm, later, reuses it and the auth routes.
 4. `mcp-linear` and `mcp-notion`, each checked against Claude Code,
    zidane and `mcp-remote`: recorded calls per agent as in
    `tests/fixtures/agents/`, plus docker tests with each agent's proxy
-   and CA use, and each agent's store in `run`'s warning. Then Codex,
+   and CA use; the broker's record of replaced tokens and `run`'s
+   warning, with each agent's store. Then Codex,
    once both work: whether its MCP client
    honors `HTTPS_PROXY` and the system store, and if not, the
    `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a proxy setting in its

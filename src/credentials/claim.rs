@@ -47,7 +47,7 @@ pub const GRAPHQL_PATH: &str = "/graphql";
 const FIELDS: &[&str] = &[
     "upstreams", "mode", "inject", "phantom", "git", "baseUrl", "rewrite", "login", "check",
     "checkShows", "mint", "scopes", "never", "other", "presence", "hold", "refusal", "fence", "ca", "lfs",
-    "tokens", "orgs", "note", "brokered", "browserRefused", "websocket",
+    "tokens", "orgs", "note", "brokered", "browserRefused", "websocket", "bare",
 ];
 
 const MAX_NOTE: usize = 1024;
@@ -128,6 +128,8 @@ pub struct Pinned {
     pub browser_refused: Option<BrowserRefused>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub websocket: Vec<Route>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bare: Vec<Route>,
     #[serde(skip)]
     pub note: Option<String>,
 }
@@ -639,6 +641,11 @@ pub(super) fn parse_builtin(kind: &str, value: &Value) -> Result<Claim> {
     parse_claim(kind, value, true)
 }
 
+#[cfg(test)]
+pub(crate) fn parse_test_builtin(kind: &str, value: &Value) -> Result<Claim> {
+    parse_builtin(kind, value)
+}
+
 const WIRING_FIELDS: &[&str] = &["phantom", "ca", "git", "baseUrl"];
 const BUILTIN_WIRING: &[&str] = &["phantom", "ca"];
 
@@ -682,6 +689,9 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     }
     if !builtin && obj.contains_key("brokered") {
         bail!("`brokered` is for a built-in claim: the provider login devsandbox brokers");
+    }
+    if !builtin && obj.contains_key("bare") {
+        bail!("`bare` is for a built-in claim: a call without the phantom is injected only on routes devsandbox ships");
     }
     if !builtin && obj.contains_key("browserRefused") {
         bail!("`browserRefused` is for a built-in claim: the provider's browser login devsandbox refuses from a sandbox");
@@ -728,6 +738,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     let scopes = scopes(field(obj, "scopes")?.unwrap_or_default())?;
     let never = never(field(obj, "never")?.unwrap_or_default(), &scopes)?;
     let websocket = websocket(field(obj, "websocket")?.unwrap_or_default(), mode, &scopes)?;
+    let bare = bare(field(obj, "bare")?.unwrap_or_default(), mode, &inject, &never)?;
     let other: Other = field(obj, "other")?.unwrap_or_default();
     check_graphql_path(&scopes, &never)?;
     let presence = presence(field(obj, "presence")?.unwrap_or_default())?;
@@ -777,6 +788,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
             brokered,
             browser_refused,
             websocket,
+            bare,
             note,
         },
         wiring: Wiring { phantom, base_url, ca, git },
@@ -891,7 +903,6 @@ struct RawSlot {
     query: Option<String>,
 }
 
-const RESERVED_HEADERS: &[&str] = &["host", "content-length", "transfer-encoding", "connection"];
 
 fn inject(raw: Vec<RawSlot>) -> Result<Vec<Slot>> {
     if raw.len() > MAX_INJECT {
@@ -916,7 +927,7 @@ fn one_slot(raw: RawSlot) -> Result<Slot> {
                 bail!("`{name}` isn't a header name");
             }
             let name = name.to_ascii_lowercase();
-            if RESERVED_HEADERS.contains(&name.as_str()) {
+            if crate::broker::upstream::RESERVED.contains(&name.as_str()) {
                 bail!("`{name}` can't take a token");
             }
             if format.matches(TOKEN).count() != 1 {
@@ -1537,6 +1548,35 @@ fn websocket(raw: Vec<String>, mode: Mode, scopes: &BTreeMap<String, Scope>) -> 
     Ok(out)
 }
 
+fn bare(raw: Vec<String>, mode: Mode, inject: &[Slot], never: &[Route]) -> Result<Vec<Route>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if mode != Mode::Intercept {
+        bail!("`bare` is only for `intercept` mode: the broker knows the instance from its intercepted connection");
+    }
+    if !matches!(inject, [Slot::Header { .. }]) {
+        bail!("`bare` needs `inject` to be exactly one `header` slot: a bare call gets that header added");
+    }
+    let mut out = Vec::new();
+    for (i, raw) in raw.iter().enumerate() {
+        let at = || format!("`bare[{i}]`");
+        let route = Route::parse(raw).with_context(at)?;
+        if !matches!(route, Route::Http { method: Method::Get | Method::Post | Method::Delete, .. }) {
+            bail!("{}: `{route}` isn't a `GET`, `POST` or `DELETE`", at());
+        }
+        if out.contains(&route) {
+            bail!("{}: `{route}` is listed twice", at());
+        }
+        if never.contains(&route) {
+            bail!("{}: `{route}` is a `never` route too", at());
+        }
+        out.push(route);
+    }
+    out.sort();
+    Ok(out)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPresence {
@@ -2065,6 +2105,7 @@ mod tests {
             (json!([{ "header": "Authorization", "format": "{token} {token}" }]), "must hold `{token}` once"),
             (json!([{ "header": "Bad Header", "format": "{token}" }]), "isn't a header name"),
             (json!([{ "header": "Host", "format": "{token}" }]), "`host` can't take a token"),
+            (json!([{ "header": "Proxy-Authorization", "format": "{token}" }]), "`proxy-authorization` can't take a token"),
             (json!([{ "header": "a", "format": "{token}\r\nx: y" }]), "control character"),
             (json!([{ "header": "a", "format": "{token}", "basic": "u" }]), "exactly one of"),
             (json!([{}]), "exactly one of"),
@@ -3057,6 +3098,65 @@ mod tests {
             assert_err_of("example", with_ws(ws.clone()), want);
         }
         assert_err(cli_with("websocket", json!(["GET /api/0/"])), &["`websocket` is only for `intercept` mode"]);
+    }
+
+    fn with_bare(bare: Value) -> Value {
+        let mut v = with_auth_host();
+        v.as_object_mut().unwrap().remove("phantom");
+        v["never"] = json!(["POST /admin"]);
+        if !bare.is_null() {
+            v["bare"] = bare;
+        }
+        v
+    }
+
+    #[test]
+    fn bare_routes_are_pinned_get_post_or_delete_routes_of_a_builtin_with_one_header_slot() {
+        let without = parse_builtin("example", &with_bare(Value::Null)).unwrap();
+        assert!(without.pinned.bare.is_empty() && !without.canonical().contains("bare"), "absent: the canonical form doesn't change");
+        let c = parse_builtin("example", &with_bare(json!(["DELETE /mcp", "POST /mcp/{org}", "GET /mcp"]))).unwrap();
+        let routes: Vec<String> = c.pinned.bare.iter().map(Route::to_string).collect();
+        assert_eq!(routes, ["GET /mcp", "POST /mcp/{org}", "DELETE /mcp"], "sorted");
+        assert!(c.canonical().contains(r#""bare":["GET /mcp","POST /mcp/{org}","DELETE /mcp"]"#), "{}", c.canonical());
+        assert_ne!(c.version(), without.version());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        let other_order = parse_builtin("example", &with_bare(json!(["GET /mcp", "DELETE /mcp", "POST /mcp/{org}"]))).unwrap();
+        assert_eq!(other_order.version(), c.version(), "order means nothing");
+
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        for (bare, want) in [
+            (json!(["HEAD /mcp"]), "`bare[0]`: `HEAD /mcp` isn't a `GET`, `POST` or `DELETE`"),
+            (json!(["PUT /mcp"]), "`bare[0]`: `PUT /mcp` isn't a `GET`, `POST` or `DELETE`"),
+            (json!(["graphql query"]), "`bare[0]`: `graphql query` isn't a `GET`, `POST` or `DELETE`"),
+            (json!(["POST /mcp", "POST /mcp"]), "`bare[1]`: `POST /mcp` is listed twice"),
+            (json!(["POST /admin"]), "`bare[0]`: `POST /admin` is a `never` route too"),
+            (json!("POST /mcp"), "`bare`"),
+        ] {
+            let e = err(with_bare(bare.clone()));
+            assert!(e.contains(want), "{bare}: {want:?} not in {e:?}");
+        }
+        for inject in [
+            json!([]),
+            json!([{ "basic": "x" }]),
+            json!([{ "query": "key" }]),
+            json!([{ "header": "Authorization", "format": "Bearer {token}" }, { "header": "x-api-key", "format": "{token}" }]),
+        ] {
+            let mut v = with_bare(json!(["POST /mcp"]));
+            v["inject"] = inject.clone();
+            if inject == json!([]) {
+                v.as_object_mut().unwrap().remove("login");
+            }
+            assert!(err(v).contains("`bare` needs `inject` to be exactly one `header` slot"), "{inject}");
+        }
+        let one_header = [Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }];
+        let e = format!("{:#}", bare(vec!["POST /mcp".into()], Mode::BaseUrl, &one_header, &[]).unwrap_err());
+        assert!(e.contains("`bare` is only for `intercept` mode"), "{e}");
+
+        let mut feature = with_auth_host();
+        feature["bare"] = json!(["POST /mcp"]);
+        assert_err_of("example", feature, "`bare` is for a built-in claim");
+        let e = format!("{:#}", parse("anthropic", &json!({ "bare": ["POST /mcp"] })).unwrap_err());
+        assert!(e.contains("`bare` isn't a feature's to set on the built-in `anthropic` claim"), "{e}");
     }
 
     #[test]

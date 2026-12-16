@@ -726,7 +726,7 @@ impl Service {
             }
             Action::Uninjected { private: false } => {
                 line.verdict = "uninjected".into();
-                self.forward(&head, header, Via::Bare, &cx, pre, conn, &mut line)
+                self.forward(&head, header, Via::Uninjected, &cx, pre, conn, &mut line)
             }
             Action::Outside { slot, private } => {
                 line.verdict = "outside".into();
@@ -1368,7 +1368,7 @@ impl Service {
         line: &mut Line,
     ) -> io::Result<bool> {
         let (inject, strip, introspection) = match via {
-            Via::Bare => (None, None, None),
+            Via::Uninjected => (None, None, None),
             Via::Inject(inj, fresh, introspection) => (Some((inj, fresh)), None, introspection),
             Via::Stripped(slot, private) => (None, Some((slot, private)), None),
         };
@@ -2152,7 +2152,7 @@ enum Redeemed {
 }
 
 enum Via<'a> {
-    Bare,
+    Uninjected,
     Inject(&'a Injection, Fresh, Option<&'a BTreeSet<String>>),
     Stripped(&'a Slot, bool),
 }
@@ -2212,7 +2212,7 @@ impl Target<'_> {
         let mut path = path.clone();
         let mut headers = Vec::new();
         match &inj.slot {
-            Slot::Header { name, .. } => headers.push(Header { name: name.clone(), value: Vec::new() }),
+            Slot::Header { .. } => {}
             Slot::Basic { .. } => headers.push(Header { name: "Authorization".into(), value: Vec::new() }),
             Slot::Query { param } => {
                 path.push(if path.contains('?') { '&' } else { '?' });

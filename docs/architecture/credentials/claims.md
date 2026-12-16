@@ -55,6 +55,7 @@ in the container and the container could ignore anyway (`Wiring`).
 | `note` | pinned | built-ins only: one line `devsandbox login` says about the provider |
 | `brokered`, `browserRefused` | pinned | built-ins only: the client's own OAuth flow the broker brokers, and the browser login it refuses ([providers](providers.md#the-fields-a-built-in-uses)) |
 | `websocket` | pinned | `intercept` mode: the `GET` routes a client may switch to a WebSocket ([broker](broker.md#websockets)) |
+| `bare` | pinned | built-ins only, `intercept` mode with exactly one `header` slot: the `GET`, `POST` and `DELETE` routes (none of them `never`) where a call sending no slot counts as carrying the instance's phantom, the header added ([broker](broker.md#policy)) |
 
 ## Rules
 
@@ -67,7 +68,8 @@ in the container and the container could ignore anyway (`Wiring`).
   brokered login, `{accessToken}` (`{baseUrl}` only in `base-url` mode),
   and a header slot's `format` holds `{token}` once; `tokens` names at
   least one of its parts, each prefix up to 32 letters, digits, `_` and
-  `-`; `base-url` mode needs `baseUrl` and `intercept` refuses it.
+  `-`; `base-url` mode needs `baseUrl` and `intercept` refuses it;
+  `bare` needs exactly one `header` slot.
 - **Routes**: `METHOD /path`, `graphql query` (every query) or `graphql
   mutation <name>` (one top-level mutation field); a claim with GraphQL
   routes lists no HTTP route on `/graphql`. A route is in one scope or in
