@@ -55,7 +55,7 @@ in the container and the container could ignore anyway (`Wiring`).
 | `note` | pinned | built-ins only: one line `devsandbox login` says about the provider |
 | `brokered`, `browserRefused` | pinned | built-ins only: the client's own OAuth flow the broker brokers, and the browser login it refuses ([providers](providers.md#the-fields-a-built-in-uses)) |
 | `websocket` | pinned | `intercept` mode: the `GET` routes a client may switch to a WebSocket ([broker](broker.md#websockets)) |
-| `bare` | pinned | built-ins only, `intercept` mode with exactly one `header` slot: the `GET`, `POST` and `DELETE` routes (none of them `never`) where a call sending no slot counts as carrying the instance's phantom, the header added ([broker](broker.md#policy)) |
+| `bare` | pinned | built-ins only, `intercept` mode with exactly one `header` slot: the `GET`, `POST` and `DELETE` routes (none of them `never`) where a call sending no slot counts as carrying the instance's phantom, the header added, and one sending the slot with anything but the phantom has its value replaced when the call is injected ([broker](broker.md#policy)) |
 
 ## Rules
 

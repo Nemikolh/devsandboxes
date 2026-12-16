@@ -153,7 +153,7 @@ sent over `CRED`'s `state` (`Instance::placer_access`,
 
 `policy::decide` is pure over the instance records, the head and a
 `Sources` (the home and the instance's config `access`, read on demand,
-only for a call carrying the phantom or a bare one, step 4). First refusal answers:
+only for a call carrying the phantom, a bare or a replaced one, step 4). First refusal answers:
 
 1. **Instance known**: a `state.toml` record under the caller's key with
    the caller's `instance_id`, carrying claims.
@@ -233,17 +233,22 @@ only for a call carrying the phantom or a bare one, step 4). First refusal answe
    takes the steps below as a phantom call does, marked `bare`; on an
    injection `policy::inject` adds the header. The leak check above
    runs first, so another claim's or instance's phantom in any slot is
-   still a `leak`. A slot sent with anything but the phantom (the user's
-   own token, another auth scheme) makes the call no bare one: it goes
-   uninjected. An uninjected
+   still a `leak`. On such a route a **replaced** call, its header
+   slot sent once with anything but the phantom (the user's own token
+   from a login in the sandbox, another auth scheme, a value not in the
+   slot's `format`), is decided as a bare one, marked `replaced`; on an
+   injection `policy::inject` overwrites the header's value, so the
+   sandbox's token never goes upstream while a credential is granted.
+   Off those routes such a call goes uninjected. An uninjected
    call to an upstream the claim marks `private` gets a bare `401` from
    the broker and is never dialed; a git smart-HTTP call's carries
    `WWW-Authenticate: Basic`, since git's curl sends the credential
    helper's answer only to a challenge. A placed instance's claim
    (`policy::placed`: its record carries a placement id, or the claim a
-   state) stops here with its phantom found in a slot, or on a bare call
-   (`policy::on_placer`), a bare call under a `none` claim (or no state
-   yet) going upstream uninjected as a local one with no credential does:
+   state) stops here with its phantom found in a slot, or on a bare or
+   replaced call (`policy::on_placer`), such a call under a `none` claim
+   (or no state yet) going upstream uninjected as a local one with no
+   credential does:
    what follows needs its home, the member that placed it. Under a
    `granted` claim an intercepted call is `Action::Relay`, sent to that
    member, which decides it again ([Placed instances](#placed-instances));
@@ -254,8 +259,9 @@ only for a call carrying the phantom or a bare one, step 4). First refusal answe
    keeps too, though a placed instance's logins never reach policy here).
 5. **Credential**: `home::resolve` with `access.<kind>.credential` and the
    instance's profile; none names `devsandbox login <kind>`, but for a
-   bare call, which then goes upstream **uninjected**, as it came, so a
-   client's own login (its `401` relayed as is) works without one.
+   bare or replaced call, which then goes upstream **uninjected**, as it
+   came, so a client's own login (its `401` relayed as is, then its own
+   token) works without one.
 6. **Approved version**: the claim's version must be one the credential
    approved (`Entry::approved_claim`), else a refusal naming
    `devsandbox access approve <credential>`. A built-in claim
@@ -1533,7 +1539,7 @@ handles and their `access.log`. Its worker's broker keeps none of it
   `413` there and never sent), after the head is read, the WebSocket,
   browser and `Host` guards passed and `state.toml` read; every call
   policy decides `Action::Relay`, a call carrying a `granted` claim's
-  phantom in one of its inject slots, or a bare one ([Policy](#policy), step 4), an LFS
+  phantom in one of its inject slots, or a bare or replaced one ([Policy](#policy), step 4), an LFS
   batch included; and every request on its LFS listener, after the
   browser and `Host` guards and the listener check
   (`Service::lfs_request`, [git](git.md#lfs)). For a
@@ -1947,8 +1953,8 @@ take it past 10 MiB (`MAX_BYTES`). Fields: `time` (RFC 3339 UTC),
 (`allow`, `uninjected`, `outside`, `refused`, `pending`, `denied`,
 `leak`, `error`, `relayed` for a placed instance's login or credentialed
 call sent to its placer ([Placed instances](#placed-instances)); for kind `packages`, a [cache host](#cache-hosts)'s
-request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `bare`, `other-claim`,
-`foreign`), `refreshed: true` when the call renewed the token, and for a
+request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `bare`, `replaced`,
+`other-claim`, `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
 `always`, `deny`, `timeout`, `drain`), and for a push `refs`: the refs
 its presence asks named; a `packages` line also carries `ms` (from its

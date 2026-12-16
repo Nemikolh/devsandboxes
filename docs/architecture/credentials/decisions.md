@@ -270,8 +270,8 @@ their hash) asks for it as scope `other`; `deny` refuses it in the
 claim's shape, HTTP routes and GraphQL operations alike. A repo-fenced
 claim refuses such routes either way. A call with no phantom in an
 inject slot is decided before scopes and still goes upstream
-uninjected: a user's own key passes (a built-in's bare call is the
-exception, [Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes)). A provider claim's `never` names
+uninjected: a user's own key passes (a built-in's bare and replaced
+calls are the exception, [Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes)). A provider claim's `never` names
 the routes on its model host that mint or hand out a credential
 (`anthropic`'s `create_api_key`; `chatgpt`'s `switch-workspace-token`
 and remote control enrollment): refused as `never` whatever the scope
@@ -1146,10 +1146,12 @@ from the scopes and `other` to the placer's relay, and injected with
 the header added. With no credential resolved (or a placed instance's
 claim `none` or with no state yet) it goes upstream uninjected, as it came, the upstream's
 `401` included (a `private` upstream's is the broker's, as for any
-uninjected call). A slot sent with
-anything but the phantom makes the call no bare one, and another
-claim's or instance's phantom in any slot is still a `leak`, checked
-first.
+uninjected call). A call to one sending the header slot once with
+anything but the phantom (a token, another auth scheme) is replaced:
+decided as a bare call, its header overwritten on injection, and with
+no credential resolved it goes as it came, its token untouched. Another
+claim's or instance's phantom (or the claim's minted refresh phantom)
+in any slot is still a `leak`, checked first.
 
 - Why: MCP clients start OAuth only on a `401` from the server, so
   answering before it moves every agent onto the host's login with no
@@ -1160,10 +1162,16 @@ first.
   (`Service::open_intercept`), not a token; a browser's call is still
   refused (`broker::guard::refuse_browser`); and built-ins only, so no
   feature can make a host inject on calls carrying nothing.
+- Why replaced: such a token is an agent's login from the sandbox
+  before the host login; replacing it moves that agent onto the host's
+  credential without touching its store. It matches refusing auth
+  routes while granted: the host login is the one the user chose.
 - Rejected: a phantom in each agent's MCP config (Claude Code's
   `headers`, Codex's `bearer_token_env_var`): it is per agent, and a
   repo's checked-in `.mcp.json` lacks it; a devsandbox MCP gateway on a
-  loopback URL, which rewrites every agent's config.
+  loopback URL, which rewrites every agent's config; forwarding a
+  foreign token as the user's own, which keeps the sandbox login in use
+  and refreshed there until the user finds and deletes it.
 - Code: `credentials::claim::Pinned::bare`, `broker::policy::steps`,
   `broker::policy::bare_slot`, `broker::policy::inject`,
-  `broker::policy::Phantom::Bare`
+  `broker::policy::Phantom::Bare`, `broker::policy::Phantom::Replaced`

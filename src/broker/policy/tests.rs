@@ -2393,8 +2393,7 @@ fn a_bare_call_on_a_bare_route_is_injected_as_if_it_carried_the_phantom() {
     assert_eq!(o.context.phantom, None);
     for extra in [bearer("a-real-token-of-the-users"), "Authorization: Basic dTpw\r\n".into()] {
         let o = to_mcp(&state, &src, "POST", "/mcp", &extra);
-        assert!(matches!(o.action, Action::Uninjected { private: false }), "a sent slot isn't bare: {extra}: {:?}", o.action);
-        assert_eq!(o.context.phantom, None);
+        assert_eq!(o.context.phantom, Some(Phantom::Replaced), "a sent slot isn't bare: {extra}");
     }
 
     let o = to_mcp(&state, &src, "DELETE", "/mcp", "");
@@ -2450,5 +2449,65 @@ fn a_placed_claims_bare_call_goes_to_its_placer_when_granted_and_uninjected_when
     let mut unanswered = state_with(mcp());
     unanswered.instances.get_mut("web-1").unwrap().placement = Some("P-0123456789AB".into());
     let o = to_mcp(&unanswered, &NoHome, "POST", "/mcp", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "no state yet: {:?}", o.action);
+}
+
+#[test]
+fn a_foreign_token_on_a_bare_route_is_replaced_by_the_granted_credential() {
+    let claim = mcp();
+    let state = state_with(claim.clone());
+    let src = Src { home: mcp_home(&claim), access: None };
+    let header = Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() };
+    for extra in [bearer("sandbox-own-token"), "Authorization: Basic dTpw\r\n".into()] {
+        let o = to_mcp(&state, &src, "POST", "/mcp", &extra);
+        let i = injected(&o);
+        assert_eq!((i.credential.as_str(), &i.slot), ("mcp-example-work", &header), "{extra}");
+        assert_eq!((o.context.phantom, o.context.scope.as_deref()), (Some(Phantom::Replaced), Some("mcp")), "{extra}");
+    }
+    let o = to_mcp(&state, &src, "POST", "/mcp", &bearer(OWN));
+    assert_eq!((injected(&o).credential.as_str(), o.context.phantom), ("mcp-example-work", Some(Phantom::Own)));
+
+    let none = Src { home: Home::default(), access: None };
+    let o = to_mcp(&state, &none, "POST", "/mcp", &bearer("sandbox-own-token"));
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "{:?}", o.action);
+    assert_eq!((o.context.phantom, o.context.credential.as_deref()), (Some(Phantom::Replaced), None));
+
+    let o = to_mcp(&state, &src, "GET", "/.well-known/oauth-protected-resource/mcp", &bearer("sandbox-own-token"));
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "not a bare route: {:?}", o.action);
+    assert_eq!(o.context.phantom, None);
+
+    let o = to_mcp(&state, &src, "POST", "/mcp", &bearer(OTHER_CLAIM));
+    assert_eq!((refused(&o, "the `anth` claim's phantom was sent").verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
+    let o = to_mcp(&state, &src, "POST", "/mcp", &bearer(FOREIGN));
+    assert_eq!((refused(&o, "another instance's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+    let twice = format!("{}{}", bearer("sandbox-own-token"), bearer("another"));
+    assert_eq!(refused(&to_mcp(&state, &src, "POST", "/mcp", &twice), "sent more than once").status, 400);
+
+    let mut minted = state_with(claim.clone());
+    let own = &mut minted.instances.get_mut("web-1").unwrap().claims[0];
+    own.minted.insert(crate::credentials::instance::REFRESH_TOKEN.into(), "dsbx_mcp_refresh".into());
+    let o = to_mcp(&minted, &src, "POST", "/mcp", &bearer("dsbx_mcp_refresh"));
+    assert_eq!((refused(&o, "`refresh_token` phantom was sent").verdict, o.context.phantom), ("leak", Some(Phantom::Own)));
+}
+
+#[test]
+fn a_placed_claims_replaced_call_goes_to_its_placer_when_granted_and_uninjected_when_not() {
+    use crate::credentials::instance::ClaimState;
+    let placed = |s: ClaimState| {
+        let mut state = state_with(mcp());
+        state.instances.get_mut("web-1").unwrap().claims.iter_mut().for_each(|c| c.state = Some(s));
+        state
+    };
+    let extra = bearer("sandbox-own-token");
+    let o = to_mcp(&placed(ClaimState::Granted), &NoHome, "POST", "/mcp", &extra);
+    assert!(matches!(o.action, Action::Relay), "{:?}", o.action);
+    assert_eq!(o.context.phantom, Some(Phantom::Replaced));
+    let o = to_mcp(&placed(ClaimState::None), &NoHome, "POST", "/mcp", &extra);
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "{:?}", o.action);
+    assert_eq!(o.context.phantom, Some(Phantom::Replaced));
+
+    let mut unanswered = state_with(mcp());
+    unanswered.instances.get_mut("web-1").unwrap().placement = Some("P-0123456789AB".into());
+    let o = to_mcp(&unanswered, &NoHome, "POST", "/mcp", &extra);
     assert!(matches!(o.action, Action::Uninjected { private: false }), "no state yet: {:?}", o.action);
 }

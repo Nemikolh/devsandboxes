@@ -795,10 +795,10 @@ take the file past 10 MiB. Never a token or a phantom.
 | `incarnation` | the instance's, when its record has one |
 | `kind`, `credential`, `scope` | as far as policy got (`null` before) |
 | `method`, `route` | the request's, the path before injection, query dropped; empty for an intercepted connection closed before any request |
-| `verdict` | `allow` (injected), `uninjected`, `outside` (sent stripped, outside the repo fence), `refused`, `pending` (held, unanswered, or past the instance's cap of open requests), `denied`, `leak`, `error`, `relayed` (a placed instance's login, or call carrying a `granted` claim's phantom or bare, answered by the member that placed it) |
+| `verdict` | `allow` (injected), `uninjected`, `outside` (sent stripped, outside the repo fence), `refused`, `pending` (held, unanswered, or past the instance's cap of open requests), `denied`, `leak`, `error`, `relayed` (a placed instance's login, or call carrying a `granted` claim's phantom, bare or replaced, answered by the member that placed it) |
 | `reason` | a refusal's or failure's one line; a skipped `rewrite` |
 | `status` | what the tool got (the upstream's, or the broker's own); `0` when an intercepted connection was closed unanswered (not intercepted, no TLS, a failed handshake), or a refused push's pack couldn't be drained; `101` for a switched WebSocket, written when it opens |
-| `phantom` | whose phantom the call carried: `own`, `other-claim`, `foreign`; `bare` for a call to a claim's `bare` route sending none of its slots, decided as carrying its own; `null` for none |
+| `phantom` | whose phantom the call carried: `own`, `other-claim`, `foreign`; `bare` for a call to a claim's `bare` route sending none of its slots, decided as carrying its own; `replaced` for one sending its slot with anything but its phantom, decided as a bare one, the slot's value replaced on injection; `null` for none |
 | `refreshed` | `true` when the call renewed the credential's token; absent otherwise |
 | `request` | the permission request (`R-…`) the call was held on, or the one a refusal names (past the cap, a kept deny); absent otherwise |
 | `decided` | how the call's last hold ended: `once`, `instance`, `always`, `deny`, `timeout`, `drain` (released by a draining daemon); absent for a call never held |

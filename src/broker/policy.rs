@@ -79,6 +79,7 @@ pub struct Call<'a> {
 pub enum Phantom {
     Own,
     Bare,
+    Replaced,
     OtherClaim,
     Foreign,
 }
@@ -88,6 +89,7 @@ impl Phantom {
         match self {
             Phantom::Own => "own",
             Phantom::Bare => "bare",
+            Phantom::Replaced => "replaced",
             Phantom::OtherClaim => "other-claim",
             Phantom::Foreign => "foreign",
         }
@@ -346,8 +348,8 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let slot = match phantom_slot(head, inst, own, &own_claim, state, &to, cx)? {
         Some(found) => found,
         None => match bare_slot(head, &own_claim) {
-            Some(slot) => {
-                cx.phantom = Some(Phantom::Bare);
+            Some((slot, phantom)) => {
+                cx.phantom = Some(phantom);
                 slot
             }
             None => return Ok(Action::Uninjected { private }),
@@ -356,7 +358,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
 
     let kind = own.kind.as_str();
     if let Some(state) = placed(inst, own) {
-        if cx.phantom == Some(Phantom::Bare) && state == ClaimState::None {
+        if stands_in(cx) && state == ClaimState::None {
             return Ok(Action::Uninjected { private });
         }
         return on_placer(call.header, kind, state);
@@ -364,7 +366,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
     let (name, entry) = match resolved(&home, kind, &access, profile)? {
-        None if cx.phantom == Some(Phantom::Bare) => return Ok(Action::Uninjected { private }),
+        None if stands_in(cx) => return Ok(Action::Uninjected { private }),
         None => {
             let to = match (&access.credential, profile) {
                 (Some(named), _) => format!("named `{named}` (`access.{kind}.credential`)"),
@@ -1282,11 +1284,21 @@ fn phantom_slot(
     }))
 }
 
-fn bare_slot(head: &RequestHead, claim: &Pinned) -> Option<Slot> {
+fn bare_slot(head: &RequestHead, claim: &Pinned) -> Option<(Slot, Phantom)> {
     let [slot @ Slot::Header { .. }] = claim.inject.as_slice() else { return None };
     let path = head.target.path();
-    let on_route = claim.bare.iter().any(|r| route::is(r, &head.method, path));
-    (on_route && slot_count(head, slot) == 0).then(|| slot.clone())
+    if !claim.bare.iter().any(|r| route::is(r, &head.method, path)) {
+        return None;
+    }
+    match slot_count(head, slot) {
+        0 => Some((slot.clone(), Phantom::Bare)),
+        1 => Some((slot.clone(), Phantom::Replaced)),
+        _ => None,
+    }
+}
+
+fn stands_in(cx: &Context) -> bool {
+    matches!(cx.phantom, Some(Phantom::Bare | Phantom::Replaced))
 }
 
 pub fn pass_route<'c>(claim: &'c Pinned, upstream: &str, head: &RequestHead) -> Option<&'c claim::Upstream> {

@@ -1121,6 +1121,26 @@ fn a_bare_call_with_no_credential_goes_as_it_came_and_its_401_comes_back_as_is()
     assert_eq!((l["verdict"].as_str(), l["phantom"].as_str(), l["credential"].as_str()), (Some("uninjected"), Some("bare"), None));
 }
 
+#[test]
+fn a_sandbox_token_on_a_bare_route_is_replaced_by_the_real_one() {
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("replaced", port, mcp_home(&mcp()));
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/mcp", "Authorization: Bearer sandbox-own-token\r\nContent-Type: application/json\r\n", INITIALIZE);
+    assert_eq!(a.status, 200, "{a:?}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let head = seen[0].0.to_ascii_lowercase();
+        assert!(head.contains(&format!("\r\nauthorization: bearer {}\r\n", TOKEN.to_ascii_lowercase())), "{}", seen[0].0);
+        assert_eq!(head.matches("authorization:").count(), 1, "{}", seen[0].0);
+        assert!(!head.contains("sandbox-own-token"), "{}", seen[0].0);
+    }
+    let log = rig.log(1);
+    let l = &log[0];
+    assert_eq!((l["verdict"].as_str(), l["phantom"].as_str(), l["credential"].as_str()), (Some("allow"), Some("replaced"), Some("mcp-example-work")));
+}
+
 const CLAUDE_PHANTOM: &str = "sk-ant-oat01-dsbx_own";
 const REAL_ACCESS: &str = "sk-ant-oat01-REALaccess";
 const REAL_REFRESH: &str = "sk-ant-ort01-REALrefresh";
