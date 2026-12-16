@@ -263,9 +263,12 @@ here.
 3. Native wiring: the `builtin::NATIVE` npm-registry's step 1
    describes, shipped here; npm, later, reuses it and the auth routes.
 4. `mcp-linear` and `mcp-notion`, each checked against Claude Code,
-   Codex, zidane and `mcp-remote`: recorded calls per agent as in
+   zidane and `mcp-remote`: recorded calls per agent as in
    `tests/fixtures/agents/`, plus docker tests with each agent's proxy
-   and CA use.
+   and CA use. Then Codex, once both work: whether its MCP client
+   honors `HTTPS_PROXY` and the system store, and if not, the
+   `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a proxy setting in its
+   config, set by devsandbox for every sandbox.
 5. The rest of the dynamic-registration servers.
 6. The registered-app servers (Slack, GitHub, Asana, Figma, Vercel),
    with a user-supplied app or a pasted token.
@@ -280,9 +283,9 @@ and the status limitation on MCP logins goes.
 - **In-sandbox stores**: replaced tokens stay in each agent's store,
   unused. Say how to drop them per agent, or have `run` warn when one
   exists?
-- **Registered-app servers**: a devsandbox-registered app with the code
-  exchange behind a devsandbox service would spare users their own app,
-  but puts a service in the path. Likely rejected.
-- **Codex**: whether its MCP client honors `HTTPS_PROXY` and the system
-  store. If not, the `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a
-  proxy setting in its config, set by devsandbox for every sandbox.
+
+## Parked
+
+- A devsandbox-registered app for the registered-app servers, its code
+  exchange behind a devsandbox service: spares users their own app, but
+  puts a service in the path.
