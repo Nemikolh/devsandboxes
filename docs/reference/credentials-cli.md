@@ -38,9 +38,18 @@ devsandbox access forget <folder> <repo>
 ## Names and kinds
 
 A credential has a name (`sentry-work`, `check_name`:
-`[a-z0-9][a-z0-9_-]*`, at most 64 bytes) and serves one claim kind
-(`sentry`, `claim::check_kind`). A feature's claim and a config's
-`access.<kind>` name the kind; `credentials.toml` and
+`[a-z0-9][a-z0-9_-]*`, optionally after `mcp:`, at most 64 bytes) and
+serves one claim kind (`sentry`, `claim::check_kind`:
+`[a-z][a-z0-9-]*`, optionally after `mcp:`, at most 32 bytes). The
+`mcp:` namespace is devsandbox's built-in MCP claims' (`mcp:linear`); a
+feature's claim in it is refused, and a name in it must be of an `mcp:`
+kind (`check_name_of`; `linear-acme` of kind `mcp:linear` is fine,
+`mcp:work` of kind `sentry` isn't). Names and kinds are keys in the
+home's files and a config, never a path or an env var: TOML quotes an
+`mcp:` key (`toml_key`), `[sandbox.web.access."mcp:linear"]`,
+`["mcp:linear"]` in `credentials.toml`, and the broker's hints print it
+so. A feature's claim and
+a config's `access.<kind>` name the kind; `credentials.toml` and
 `access.<kind>.credential` name the credential, so one host can hold one
 credential per Sentry org, each granted to its own profiles. A built-in
 claim's kind (`anthropic`, `chatgpt`, [providers](../architecture/credentials/providers.md))
@@ -92,7 +101,7 @@ segment: a built-in's phantom prefix;
 exactly a phantom some instance holds in `state.toml`, a minted refresh
 or id phantom included; or exactly a
 minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`
-then 24 base62 characters; a real token sharing a feature's prefix, as
+(an `mcp:` kind's `:` written `_`) then 24 base62 characters; a real token sharing a feature's prefix, as
 Sentry's `sntrys_` org tokens do, passes) is refused as a sandbox's placeholder,
 before the claim's `tokens.accept` check (`anthropic`: `sk-ant-oat`, so
 an `sk-ant-api…` key is refused).

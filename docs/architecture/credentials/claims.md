@@ -24,6 +24,9 @@ Code: `src/credentials/claim.rs` (`parse`, `parse_all`,
 `credentials` is an object keyed by the credential's kind (`sentry`,
 `github`), the kind a config's `access.<kind>` and the home's
 credentials name ([credentials CLI](../../reference/credentials-cli.md#names-and-kinds)).
+A kind in the `mcp:` namespace (`claim::MCP_NAMESPACE`) is a built-in
+MCP claim's: `parse_claim` refuses a feature's own claim of that kind;
+a feature wiring a built-in one is as any built-in's.
 Each claim splits in two: the pinned part, which the home approves and
 binds the secret to (`Pinned`), and the wiring, which devsandbox sets up
 in the container and the container could ignore anyway (`Wiring`).

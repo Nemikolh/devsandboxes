@@ -123,7 +123,8 @@ a built-in's phantom prefix (`sk-ant-oat01-dsbx_`, which no real token
 has), it equals a phantom any instance holds in `state.toml` (any kind,
 minted ones included),
 or it is exactly a minted phantom's shape, the `--feature` claim's
-`phantom.prefix` or the default `dsbx_<kind>_` followed by 24 base62
+`phantom.prefix` or the default `dsbx_<kind>_` (`instance::phantom_head`,
+an `mcp:` kind's `:` written `_`, as a token holds no `:`) followed by 24 base62
 characters and nothing else. A feature's prefix alone never refuses a
 value: it mimics the real token's prefix on purpose (sentry-cli's
 `sntrys_` is Sentry's org token's), so a

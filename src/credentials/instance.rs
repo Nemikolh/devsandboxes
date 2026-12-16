@@ -351,7 +351,7 @@ pub fn phantom_head(claim: &Claim) -> String {
 fn head(prefix: Option<&String>, kind: &str) -> String {
     match prefix {
         Some(prefix) => prefix.clone(),
-        None => format!("dsbx_{kind}_"),
+        None => format!("dsbx_{}_", kind.replace(':', "_")),
     }
 }
 
@@ -368,7 +368,7 @@ pub fn looks_like_phantom(value: &str, heads: &[String], known: &[String]) -> bo
     let minted = |head: &str| minted_by(head, value);
     let builtin = super::builtin::all().iter().filter_map(|c| c.pinned.prefix.as_deref()).any(|p| value.starts_with(p));
     let default = value.strip_prefix("dsbx_").and_then(|rest| rest.rsplit_once('_')).is_some_and(|(kind, _)| {
-        claim::check_kind(kind).is_ok() && minted(&format!("dsbx_{kind}_"))
+        claim::check_kind(&kind.replacen('_', ":", 1)).is_ok() && minted(&format!("dsbx_{kind}_"))
     });
     builtin || default || known.iter().any(|k| k == value) || heads.iter().any(|h| !h.is_empty() && minted(h))
 }
@@ -1129,6 +1129,9 @@ pub(crate) mod tests {
         assert!(p.starts_with(anthropic.pinned.prefix.as_deref().unwrap()) && looks_like_phantom(&p, &[], &[]), "{p}");
         let p = mint_brokered("x", None).unwrap();
         assert!(p.starts_with("dsbx_x_") && looks_like_phantom(&p, &[], &[]), "{p}");
+        let p = mint_brokered("mcp:linear", None).unwrap();
+        assert!(p.starts_with("dsbx_mcp_linear_") && looks_like_phantom(&p, &[], &[]), "{p}");
+        assert!(!looks_like_phantom(&p.replace("dsbx_mcp_", "dsbx_foo_"), &[], &[]), "only the `mcp:` namespace maps back");
 
         let mut rec = plan(&sel(&[("./s".into(), sentry_cli())]), &[], None, None, None, &[], counter()).unwrap().claims;
         rec[0].minted.insert(REFRESH_TOKEN.into(), "sntrys_refresh".into());

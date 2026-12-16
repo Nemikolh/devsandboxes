@@ -1068,7 +1068,7 @@ fn mcp_server(head: &str, _: &[u8]) -> Vec<u8> {
 fn mcp_rig(tag: &str, port: u16, home: Home) -> Rig {
     let claim = mcp();
     let mut state = state_with(claim.clone());
-    for c in state.instances.values_mut().flat_map(|i| &mut i.claims).filter(|c| c.kind == "mcp-example") {
+    for c in state.instances.values_mut().flat_map(|i| &mut i.claims).filter(|c| c.kind == "mcp:example") {
         c.listeners.clear();
     }
     let authority = format!("localhost:{port}");

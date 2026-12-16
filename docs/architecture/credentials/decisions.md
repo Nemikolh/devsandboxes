@@ -10,8 +10,8 @@ sandbox's home is the member that placed it, where its logins run,
 which of its calls that member decides, how
 permission requests outlive their daemon, where a secret is stored,
 which WebSockets the broker switches, how a push's refs are asked
-and refused, and which calls carrying no phantom are injected, each
-with why and what was rejected.
+and refused, which calls carrying no phantom are injected, and which
+names are devsandbox's own, each with why and what was rejected.
 
 The aim: for a developer working locally, a supply-chain attack in a
 sandbox can't destroy them. Some leakage and bounded damage are
@@ -87,15 +87,14 @@ the secret to a claim's pinned part, versioned by that part's hash.
   devsandbox release); a CLI shim with an argv policy (misses git, SDKs
   and `gh api`); the feature artifact's digest as the version; gh
   extensions, `gh copilot` and `gh codespace` under gh's claim (other
-  upstreams, outside it); MCP servers' tokens at home (a login on the
-  home, `devsandbox login mcp:<name> --url`, a phantom bearer, the
-  server's host intercepted; a brokered MCP login from the sandbox;
-  per-tool scopes): a credential name or kind can't hold `:`
-  (`credentials::check_name`, `claim::check_kind`), one claim per kind
-  allows one server per instance, and a claim whose upstreams come from
-  a login, not its pinned JSON, is a rework of the claim contract; a
-  leaked MCP token is that server's account, leakage the user accepts;
-  the agents' side in devsandbox (client code reading the refusal
+  upstreams, outside it); any MCP server's token at home by its URL (a
+  login on the home naming the URL, a phantom bearer, the server's host
+  intercepted; a brokered MCP login from the sandbox; per-tool scopes):
+  one claim per kind allows one server per instance, and a claim whose
+  upstreams come from a login, not its pinned JSON, is a rework of the
+  claim contract, so MCP servers come as built-in claims, one per
+  server ([The `mcp:` namespace](#the-mcp-namespace),
+  [mcp-servers](../../plans/active/mcp-servers.md)); the agents' side in devsandbox (client code reading the refusal
   object, a skill teaching it, never asking for a secret): the
   refusal's reason and `do`, in the tool's own error shape, already say
   what to do, and agent features ship their own skills.
@@ -1208,3 +1207,28 @@ in any slot is still a `leak`, checked first.
 - Code: `credentials::claim::Pinned::bare`, `broker::policy::steps`,
   `broker::policy::bare_slot`, `broker::policy::inject`,
   `broker::policy::Phantom::Bare`, `broker::policy::Phantom::Replaced`
+
+## The `mcp:` namespace
+
+Kinds and credential names take one namespace, `mcp:` (`mcp:linear`).
+Only a built-in claim may have an `mcp:` kind: a feature's claim with
+one is refused (`claim::parse_claim`), while a feature may still wire a
+built-in one. A credential with an `mcp:` name must be of an `mcp:` kind
+(`credentials::check_name_of`, at `login` and at `credentials.toml`'s
+load); a plain name may be of any kind. A default phantom start writes
+the `:` as `_` (`dsbx_mcp_linear_`), and `looks_like_phantom` maps it
+back.
+
+- Why: `devsandbox login mcp:linear` names the server as the user
+  thinks of it, and reserving the namespace keeps a feature from
+  claiming an MCP server's kind; its hosts are guarded as every
+  built-in's, by the upstream-owner check in `claim::parse`. An `mcp:`
+  name of another kind would read as an MCP server's credential while
+  being something else. Names are keys in the home's files only, never
+  a path or an env var, so a `:` is safe there; a phantom can't carry
+  one (Basic auth's user part, git URLs, a bearer's token68).
+- Rejected: `mcp-linear` (reads as any kind, and a feature could take
+  it); any `<namespace>:` (nothing but MCP servers needs one).
+- Code: `credentials::claim::check_kind`, `credentials::claim::MCP_NAMESPACE`,
+  `credentials::check_name`, `credentials::check_name_of`,
+  `credentials::toml_key`, `credentials::instance::looks_like_phantom`

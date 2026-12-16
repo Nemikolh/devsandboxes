@@ -145,6 +145,7 @@ impl Entry {
     fn check(&self, name: &str) -> Result<()> {
         super::check_name(name)?;
         super::claim::check_kind(&self.kind).context("`kind`")?;
+        super::check_name_of(name, &self.kind)?;
         for p in self.profiles.iter().flatten() {
             crate::config::check_profile_name(p).context("`profiles`")?;
         }
@@ -399,7 +400,7 @@ pub fn resolve<'a>(
         return match home.get_key_value(name) {
             None => Ok(None),
             Some((_, e)) if e.kind != kind => {
-                bail!("`access.{kind}.credential` names `{name}`, a `{}` credential", e.kind)
+                bail!("`access.{}.credential` names `{name}`, a `{}` credential", super::toml_key(kind), e.kind)
             }
             Some((n, e)) => Ok(Some((n.as_str(), e))),
         };
@@ -415,8 +416,9 @@ pub fn resolve<'a>(
         _ => {
             let names: Vec<String> = found.iter().map(|(n, _)| format!("`{n}`")).collect();
             bail!(
-                "credentials {} are all `{kind}` credentials granted here: name one in `access.{kind}.credential`",
-                names.join(", ")
+                "credentials {} are all `{kind}` credentials granted here: name one in `access.{}.credential`",
+                names.join(", "),
+                super::toml_key(kind)
             )
         }
     }
@@ -541,6 +543,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_mcp_credential_round_trips_quoted() {
+        let v = serde_json::json!({
+            "upstreams": ["mcp.linear.app"],
+            "mode": "intercept",
+            "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
+            "login": [{ "method": "paste" }],
+        });
+        let linear = claim::parse_test_builtin("mcp:linear", &v).unwrap();
+        let mut entry = Entry::new("mcp:linear", None);
+        assert!(entry.approve(Version::of(&linear)));
+        let home = Home::from([("mcp:linear".to_string(), entry)]);
+        let text = serialize(&home).unwrap();
+        assert!(text.starts_with("[\"mcp:linear\"]\nkind = \"mcp:linear\"\n"), "{text}");
+        assert_eq!(parse(&text).unwrap(), home);
+    }
+
+    #[test]
     fn fields_and_sources_are_checked() {
         assert_eq!(parse("").unwrap(), Home::new());
         let min = parse("[sentry-work]\nkind = \"sentry\"\n").unwrap();
@@ -553,6 +572,7 @@ pub(crate) mod tests {
             ("[x]\nsource = \"file\"\n", "kind"),
             ("[x]\nkind = \"Sentry\"\n", "the kind must be"),
             ("[X]\nkind = \"sentry\"\n", "credential name"),
+            ("[\"mcp:work\"]\nkind = \"sentry\"\n", "a name in the `mcp:` namespace is for an `mcp:` kind"),
             ("[x]\nkind = \"sentry\"\nprofiles = [\"Work\"]\n", "profile name"),
             ("[x]\nkind = \"github\"\nas = [\"bot\"]\n", "`as`"),
             ("[x]\nkind = \"github\"\nexpires_at = \"soon\"\n", "`expires_at`"),

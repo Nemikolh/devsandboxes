@@ -1413,12 +1413,13 @@ impl Config {
             }
         }
         for (kind, access) in properties.access.iter_mut().flatten() {
-            crate::credentials::claim::check_kind(kind).with_context(|| format!("sandbox `{name}`: `access.{kind}`"))?;
+            let key = crate::credentials::toml_key(kind);
+            crate::credentials::claim::check_kind(kind).with_context(|| format!("sandbox `{name}`: `access.{key}`"))?;
             if let Some(c) = &access.credential {
-                crate::credentials::check_name(c).with_context(|| format!("sandbox `{name}`: `access.{kind}.credential`"))?;
+                crate::credentials::check_name(c).with_context(|| format!("sandbox `{name}`: `access.{key}.credential`"))?;
             }
             if let Some(a) = &access.as_ {
-                crate::credentials::claim::TokenKind::parse(a).with_context(|| format!("sandbox `{name}`: `access.{kind}.as`"))?;
+                crate::credentials::claim::TokenKind::parse(a).with_context(|| format!("sandbox `{name}`: `access.{key}.as`"))?;
             }
             for list in [&mut access.scopes, &mut access.ask, &mut access.repos, &mut access.branches, &mut access.orgs] {
                 let mut seen = std::collections::BTreeSet::new();
@@ -2328,6 +2329,13 @@ folder = "../web"
         let plain = config.resolve_sandbox("plain").unwrap();
         assert_eq!(plain.properties.access.as_ref().unwrap()["sentry"].scopes, ["issues.read"]);
 
+        let mcp = Config::parse(
+            "[sandbox.web]\nfolder = \"../web\"\n\n[sandbox.web.access.\"mcp:linear\"]\ncredential = \"mcp:linear-work\"\n",
+        )
+        .unwrap();
+        let mcp = mcp.resolve_sandbox("web").unwrap();
+        assert_eq!(mcp.properties.access.as_ref().unwrap()["mcp:linear"].credential.as_deref(), Some("mcp:linear-work"));
+
         let bare = Config::parse("[sandbox.web]\nfolder = \"../web\"\n").unwrap();
         assert_eq!(bare.resolve_sandbox("web").unwrap().config_hash, web.config_hash);
         assert_eq!(config.resolved_table("web").unwrap().1, web.config_hash);
@@ -2335,6 +2343,7 @@ folder = "../web"
         for (bad, wants) in [
             ("[sandbox.s.access.sentry]\nscope = [\"x\"]\n", "scope"),
             ("[sandbox.s.access.Sentry]\n", "the kind must be"),
+            ("[sandbox.s.access.\"foo:bar\"]\n", "the kind must be"),
             ("[sandbox.s.access.sentry]\ncredential = \"a.b\"\n", "credential name"),
             ("[sandbox.s.access.github]\nas = \"bot\"\n", "`user` or `app`"),
         ] {

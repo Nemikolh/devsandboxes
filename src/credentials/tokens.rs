@@ -37,7 +37,7 @@ pub fn pick(
     let declared = claim.map(|t| t.as_.as_slice()).unwrap_or_default();
     if declared.is_empty() {
         if let Some(w) = wanted {
-            bail!("`access.{kind}.as = \"{}\"`: the `{kind}` claim declares no token kinds", w.as_str());
+            bail!("`access.{}.as = \"{}\"`: the `{kind}` claim declares no token kinds", super::toml_key(kind), w.as_str());
         }
         return Ok(None);
     }

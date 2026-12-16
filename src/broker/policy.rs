@@ -35,6 +35,7 @@ use crate::credentials::home::{self, Home};
 use crate::credentials::instance::{self, ClaimState, InstanceClaim};
 use crate::credentials::jwt;
 use crate::credentials::store::Record;
+use crate::credentials::toml_key;
 use crate::devsbd::bridge::Caller;
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
@@ -373,7 +374,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         None if stands_in(cx) => return Ok(Action::Uninjected { private }),
         None => {
             let to = match (&access.credential, profile) {
-                (Some(named), _) => format!("named `{named}` (`access.{kind}.credential`)"),
+                (Some(named), _) => format!("named `{named}` (`access.{}.credential`)", toml_key(kind)),
                 (None, Some(p)) => format!("granted to profile `{p}`"),
                 (None, None) => "granted to instances without a profile".to_string(),
             };
@@ -591,11 +592,12 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     for Need { scope, .. } in needed.iter().filter(|n| !n.other) {
         if entry.max.as_ref().is_some_and(|max| !max.contains(scope)) {
             return Err(Refusal::refused(format!("scope `{scope}` isn't granted by credential `{name}` (its `max`)"))
-                .todo(format!("add `{scope}` to `max` of [{name}] in credentials.toml")));
+                .todo(format!("add `{scope}` to `max` of [{}] in credentials.toml", toml_key(name))));
         }
         if !access.scopes.is_empty() && !access.scopes.contains(scope) {
-            return Err(Refusal::refused(format!("scope `{scope}` isn't in `access.{kind}.scopes`"))
-                .todo(format!("add `{scope}` to `access.{kind}.scopes` in the sandbox's config")));
+            let key = toml_key(kind);
+            return Err(Refusal::refused(format!("scope `{scope}` isn't in `access.{key}.scopes`"))
+                .todo(format!("add `{scope}` to `access.{key}.scopes` in the sandbox's config")));
         }
     }
     let lfs = match (call.header, &approved.lfs) {
@@ -610,7 +612,8 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let asked = |n: &Need| n.other || access.ask.contains(&n.scope);
     if let Some(Need { scope, .. }) = needed.iter().find(|n| asked(n) && n.repo_less && !n.other) {
         return Err(Refusal::refused(format!(
-            "scope `{scope}` is in `access.{kind}.ask`, but `{call_route}` names no repo, so it's never asked"
+            "scope `{scope}` is in `access.{}.ask`, but `{call_route}` names no repo, so it's never asked",
+            toml_key(kind)
         )));
     }
     let key_of = |scope: &str, repo: &Option<String>, presence: Option<PresenceAt>| AskKey {
@@ -852,7 +855,7 @@ fn exchange(
         None => {
             let name = access.credential.clone().unwrap_or_else(|| kind.to_string());
             cx.credential = Some(name.clone());
-            let instead = format!("or name another in `access.{kind}.credential`");
+            let instead = format!("or name another in `access.{}.credential`", toml_key(kind));
             match home.get(&name) {
                 Some(e) if e.kind != kind => {
                     return Err(Refusal::refused(format!(
@@ -864,7 +867,8 @@ fn exchange(
                     let to = profile.map_or("instances without a profile".to_string(), |p| format!("profile `{p}`"));
                     return Err(Refusal::refused(format!(
                         "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which exists and isn't granted to {to}: \
-                         grant it (`profiles` of [{name}] in credentials.toml) {instead}"
+                         grant it (`profiles` of [{}] in credentials.toml) {instead}",
+                        toml_key(&name)
                     )));
                 }
                 None => (name, None),
@@ -929,19 +933,19 @@ fn check_org(
 ) -> Result<(), Refusal> {
     if credential.is_empty() {
         return Err(Refusal::refused(format!("`{call_route}` names an org, and credential `{name}` names no orgs"))
-            .todo(format!("add the orgs it may reach to `orgs` of [{name}] in credentials.toml")));
+            .todo(format!("add the orgs it may reach to `orgs` of [{}] in credentials.toml", toml_key(name))));
     }
     match orgs::place(value, credential, allowed, id_of) {
         orgs::Place::In => Ok(()),
-        orgs::Place::NotInConfig(org) => Err(Refusal::refused(format!("org `{org}` isn't in `access.{kind}.orgs`"))
-            .todo(format!("add `{org}` to `access.{kind}.orgs` in the sandbox's config"))),
+        orgs::Place::NotInConfig(org) => Err(Refusal::refused(format!("org `{org}` isn't in `access.{}.orgs`", toml_key(kind)))
+            .todo(format!("add `{org}` to `access.{}.orgs` in the sandbox's config", toml_key(kind)))),
         orgs::Place::Out if orgs::is_id(value) => Err(Refusal::refused(format!(
             "org id `{value}` is none of the orgs credential `{name}` may reach"
         ))
-        .todo(format!("add the org's slug to `orgs` of [{name}] in credentials.toml"))),
+        .todo(format!("add the org's slug to `orgs` of [{}] in credentials.toml", toml_key(name)))),
         orgs::Place::Out => {
             Err(Refusal::refused(format!("org `{value}` is outside the orgs credential `{name}` may reach"))
-                .todo(format!("add `{value}` to `orgs` of [{name}] in credentials.toml")))
+                .todo(format!("add `{value}` to `orgs` of [{}] in credentials.toml", toml_key(name))))
         }
     }
 }
@@ -1320,7 +1324,7 @@ pub fn fence_for<'a>(
 }
 
 pub fn repos_todo(repo: &str, kind: &str) -> String {
-    format!("add `{repo}` to `access.{kind}.repos` in the sandbox's config")
+    format!("add `{repo}` to `access.{}.repos` in the sandbox's config", toml_key(kind))
 }
 
 fn phantom_slot(

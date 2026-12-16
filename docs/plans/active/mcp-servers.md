@@ -15,7 +15,7 @@ flows and the native claims of [npm-registry](npm-registry.md).
   MCP client) uses a listed server with its token on the host only. The
   agent's MCP config names the vendor's own URL, unchanged: no agent,
   feature or checked-in `.mcp.json` needs devsandbox-specific config.
-- One host login per server and profile (`devsandbox login mcp-linear`)
+- One host login per server and profile (`devsandbox login mcp:linear`)
   reaches every sandbox the profile grants, with no rebuild.
 - With no host login, an agent's MCP use is as today (its own OAuth, its
   token in the sandbox).
@@ -37,8 +37,10 @@ tokens (Linear, Notion, Slack, Atlassian), at least as wide as gh's.
 The rejection's reasons, against built-in claims, one per server:
 
 - a credential name or kind can't hold `:`
-  (`credentials::check_name`, `claim::check_kind`): the kinds are
-  `mcp-<server>` (`mcp-linear`, `mcp-notion`);
+  (`credentials::check_name`, `claim::check_kind`): both accept one
+  namespace, `mcp:`, so the kinds are `mcp:<server>` (`mcp:linear`,
+  `mcp:notion`) and `devsandbox login mcp:linear` names one. Names
+  are keys in the home's files only, never a path or an env var;
 - one claim per kind allows one server per instance
   (`credentials::instance::select`): one kind per server;
 - upstreams from a login rework the claim contract: each server's hosts,
@@ -152,7 +154,7 @@ As npm's native claim (*Native claims*):
   becomes the broker's refusal naming the fix;
 - injected and answered `401` (a revoked grant, Notion's `invalid_grant`
   on a refresh): `Renewer::after_401`, then a refusal naming
-  `devsandbox login mcp-<server>`, never the bare `401`, which would
+  `devsandbox login mcp:<server>`, never the bare `401`, which would
   start an in-sandbox login into refused auth routes;
 - `403` with `insufficient_scope`: a refusal naming the login with the
   scope the server asked for.
@@ -166,7 +168,7 @@ step 4).
 
 ## Login on the host
 
-`devsandbox login mcp-<server> [--profile p]`, following the MCP
+`devsandbox login mcp:<server> [--profile p]`, following the MCP
 authorization spec (revision 2026-07-28): protected resource metadata
 (RFC 9728), authorization server metadata (RFC 8414), registration
 (pre-registered, then Client ID Metadata Documents, then dynamic client
@@ -178,16 +180,20 @@ redirect) covers the flow. It lacks:
 
 - `resource`, pinned per server, on authorize, token and refresh
   requests;
-- registration: a client metadata document on `devsandboxes.com` (the
-  site), with loopback redirects, and dynamic registration for servers
-  without it. The registered `client_id` (and secret) is stored with the
-  credential and reused for refresh;
+- registration: dynamic registration, once per login with the
+  listener's exact loopback redirect, since servers such as Cloudflare's
+  `workers-oauth-provider` match redirect URIs exactly. The registered
+  `client_id` (and secret) is stored with the credential and reused for
+  refresh. A client metadata document on `devsandboxes.com` waits for a
+  server that needs it (step 6): every first-tier server takes dynamic
+  registration, and the document's loopback redirect rules are unclear;
 - endpoints pinned, not discovered: the login fetches the live metadata
   only to check it still names the pinned endpoints, and fails naming a
   devsandbox upgrade when a server has moved;
-- `paste` for servers that take a static bearer (Linear API key, GitHub
-  PAT, Stripe and Cloudflare keys, Atlassian service key), for users who
-  want a narrower key than an OAuth grant.
+Servers that take a static bearer (Linear API key, GitHub PAT, Stripe
+and Cloudflare keys, Atlassian service key) list `paste` in their
+claim's `login`, as `anthropic` does, for users who want a narrower key
+than an OAuth grant: nothing to build.
 
 Refresh is the existing `Renewer` (`credentials::oauth::refresh`). Its
 one refresher per credential, under the store's lock, is what Notion's
@@ -201,19 +207,19 @@ unconfirmed.
 
 | kind | resource | auth server | registration | static bearer |
 |---|---|---|---|---|
-| `mcp-linear` | `mcp.linear.app` `/mcp` (`/mcp/readonly`) | same host | DCR, CIMD | API key |
-| `mcp-notion` | `mcp.notion.com` `/mcp` | same host | DCR, CIMD | ? |
-| `mcp-sentry` | `mcp.sentry.dev` `/mcp`, `/mcp/{org}[/{project}]` | same host | DCR, CIMD | ? |
-| `mcp-atlassian` | `mcp.atlassian.com` `/v2/mcp` | `auth.atlassian.com` | DCR | service key, API token (Basic) |
-| `mcp-cloudflare` | `mcp.cloudflare.com` `/mcp`, `*.mcp.cloudflare.com` | same host | DCR | API token |
-| `mcp-stripe` | `mcp.stripe.com` | `access.stripe.com` | DCR | API key |
-| `mcp-intercom` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp` | same host | DCR | token |
-| `mcp-paypal` | `mcp.paypal.com` `/http` | same host | DCR | token |
-| `mcp-slack` | `mcp.slack.com` `/mcp` | `slack.com` | registered app, confidential | ? |
-| `mcp-github` | `api.githubcopilot.com` `/mcp/` | `github.com/login/oauth` | registered app | PAT |
-| `mcp-asana` | `mcp.asana.com` `/v2/mcp` | `app.asana.com` | registered app, confidential | ? |
-| `mcp-figma` | `mcp.figma.com` `/mcp` | `api.figma.com` | catalog only? | ? |
-| `mcp-vercel` | `mcp.vercel.com` | `vercel.com` | CIMD or reviewed client | none |
+| `mcp:linear` | `mcp.linear.app` `/mcp` (`/mcp/readonly`) | same host | DCR, CIMD | API key |
+| `mcp:notion` | `mcp.notion.com` `/mcp` | same host | DCR, CIMD | ? |
+| `mcp:sentry` | `mcp.sentry.dev` `/mcp`, `/mcp/{org}[/{project}]` | same host | DCR, CIMD | ? |
+| `mcp:atlassian` | `mcp.atlassian.com` `/v2/mcp` | `auth.atlassian.com` | DCR | service key, API token (Basic) |
+| `mcp:cloudflare` | `mcp.cloudflare.com` `/mcp`, `*.mcp.cloudflare.com` | same host | DCR | API token |
+| `mcp:stripe` | `mcp.stripe.com` | `access.stripe.com` | DCR | API key |
+| `mcp:intercom` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp` | same host | DCR | token |
+| `mcp:paypal` | `mcp.paypal.com` `/http` | same host | DCR | token |
+| `mcp:slack` | `mcp.slack.com` `/mcp` | `slack.com` | registered app, confidential | ? |
+| `mcp:github` | `api.githubcopilot.com` `/mcp/` | `github.com/login/oauth` | registered app | PAT |
+| `mcp:asana` | `mcp.asana.com` `/v2/mcp` | `app.asana.com` | registered app, confidential | ? |
+| `mcp:figma` | `mcp.figma.com` `/mcp` | `api.figma.com` | catalog only? | ? |
+| `mcp:vercel` | `mcp.vercel.com` | `vercel.com` | CIMD or reviewed client | none |
 
 What shapes the claims:
 
@@ -221,7 +227,7 @@ What shapes the claims:
   path-scoped (`/.well-known/oauth-protected-resource/<path>`).
 - A Linear token covers one workspace, and Sentry's paths pin an org or
   a project, so two workspaces are two credentials, picked by
-  `access.mcp.<server>.credential` as npm's `access.npm.credential`.
+  `access."mcp:<server>".credential` as npm's `access.npm.credential`.
 - Slack, Asana and GitHub need a registered app, and Slack's and Asana's
   are confidential clients. A secret shipped in an open-source binary
   isn't one, so there the user brings an app (`--client-id`,
@@ -229,7 +235,7 @@ What shapes the claims:
   server takes one.
 - Atlassian's `/v1` endpoints move to v2 tools on 2027-03-01; only `/v2`
   is pinned.
-- `mcp-github` is its own kind, not the `github` claim, whose repo
+- `mcp:github` is its own kind, not the `github` claim, whose repo
   fences can't read a JSON-RPC body.
 
 ## Which sandboxes
@@ -239,7 +245,7 @@ skip conditions (*When `run` wires it*: not unix, no helper, a proxy
 from any layer, …) but without its image condition, since MCP clients
 aren't tied to an image fact. Every listed server's host is wired in
 every such sandbox, credential or not. Grants follow the profile
-(`Entry::profiles`); `access.mcp.<server>.enabled = false` opts a
+(`Entry::profiles`); `access."mcp:<server>".enabled = false` opts a
 sandbox out.
 
 - Why: a login after `run` then needs no rebuild or `start`. The cost,
@@ -256,7 +262,7 @@ still serves them. `other: deny`. No per-tool fence: the tools are the
 server's API and the token is the user's. Later, one of these:
 
 - a per-tool policy read from JSON-RPC `tools/call`
-  (`access.mcp.<server>.tools`);
+  (`access."mcp:<server>".tools`);
 - presence asks on writes;
 - a vendor's read-only resource (Linear's `/mcp/readonly`, GitHub's
   `/readonly`) chosen with a pinned `rewrite`.
@@ -273,12 +279,12 @@ here.
 1. Claim contract and broker: bare injection, foreign tokens replaced
    while granted, auth routes on a resource host, an injected call's
    `insufficient_scope` answered by a refusal.
-2. Login: `resource` in the browser login and refresh, the client
-   metadata document on the site, dynamic registration with the
-   registration stored, `paste`.
+2. Login: `mcp:` names, `resource` in the browser login and refresh,
+   dynamic registration with the registration stored, the pinned
+   endpoints checked against the server's metadata.
 3. Native wiring: the `builtin::NATIVE` npm-registry's step 1
    describes, shipped here; npm, later, reuses it and the auth routes.
-4. `mcp-linear` and `mcp-notion`, each checked against Claude Code,
+4. `mcp:linear` and `mcp:notion`, each checked against Claude Code,
    zidane and `mcp-remote`: recorded calls per agent as in
    `tests/fixtures/agents/`, plus docker tests with each agent's proxy
    and CA use; the broker's record of replaced tokens and `run`'s
@@ -289,7 +295,8 @@ here.
    config, set by devsandbox for every sandbox.
 5. The rest of the dynamic-registration servers.
 6. The registered-app servers (Slack, GitHub, Asana, Figma, Vercel),
-   with a user-supplied app or a pasted token.
+   with a user-supplied app or a pasted token, and the client metadata
+   document for servers that take only that.
 7. A server off the list, by URL: config-supplied upstreams, the same
    change npm-registry's step 11 needs.
 

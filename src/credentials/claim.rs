@@ -40,6 +40,7 @@ const MAX_INJECT: usize = 2;
 pub const MAX_HOLD_SECS: u32 = 3600;
 const MAX_TEMPLATE: usize = 64 * 1024;
 const MAX_KIND: usize = 32;
+pub const MCP_NAMESPACE: &str = "mcp:";
 const MAX_PREFIX: usize = 32;
 pub const OTHER_SCOPE: &str = "other";
 pub const GRAPHQL_PATH: &str = "/graphql";
@@ -607,12 +608,15 @@ fn parse_all(feature: &str, credentials: &Value) -> Result<Vec<Claim>> {
 }
 
 pub fn check_kind(kind: &str) -> Result<()> {
-    if kind.is_empty()
-        || kind.len() > MAX_KIND
-        || !kind.starts_with(|c: char| c.is_ascii_lowercase())
-        || !kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    let part = kind.strip_prefix(MCP_NAMESPACE).unwrap_or(kind);
+    if kind.len() > MAX_KIND
+        || !part.starts_with(|c: char| c.is_ascii_lowercase())
+        || !part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        bail!("the kind must be lowercase letters, digits and `-`, starting with a letter");
+        bail!(
+            "the kind must be lowercase letters, digits and `-`, starting with a letter, optionally after `{MCP_NAMESPACE}`, \
+             at most {MAX_KIND} bytes"
+        );
     }
     Ok(())
 }
@@ -680,6 +684,9 @@ fn wire_builtin(builtin: &Claim, value: &Value) -> Result<Claim> {
 
 fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     check_kind(kind)?;
+    if !builtin && kind.starts_with(MCP_NAMESPACE) {
+        bail!("the `{MCP_NAMESPACE}` kinds are devsandbox's own, for its built-in MCP claims");
+    }
     let Some(obj) = value.as_object() else {
         bail!("must be an object");
     };
@@ -2104,6 +2111,27 @@ mod tests {
             cli_with("refusal", json!({ "shape": "git", "field": "x" })),
             &["`refusal`", "unknown field `field`"],
         );
+    }
+
+    #[test]
+    fn the_mcp_namespace_is_for_builtin_claims_only() {
+        for good in ["mcp:linear", "mcp:linear-work", "mcp", &format!("mcp:{}", "x".repeat(28))] {
+            check_kind(good).unwrap();
+        }
+        let long = format!("mcp:{}", "x".repeat(29));
+        for bad in ["mcp:", "mcp:Linear", "mcp:-x", "foo:bar", "mcp:a:b", ":x", "mcp:mcp:x", &long] {
+            assert!(check_kind(bad).is_err(), "{bad}");
+        }
+        let customizations = json!({ "devsandbox": { "credentials": { "mcp:x": cli_value() } } });
+        let e = format!("{:#}", from_customizations("f", Some(&customizations)).unwrap_err());
+        assert!(e.contains("credential `mcp:x`: the `mcp:` kinds are devsandbox's own"), "{e}");
+        let builtin = json!({
+            "upstreams": ["mcp.example.com"],
+            "mode": "intercept",
+            "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
+            "login": [{ "method": "paste" }],
+        });
+        assert_eq!(parse_test_builtin("mcp:x", &builtin).unwrap().kind, "mcp:x");
     }
 
     #[test]

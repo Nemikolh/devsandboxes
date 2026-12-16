@@ -601,6 +601,9 @@ pub(crate) fn login_at(
 ) -> Result<String> {
     let name = args.credential.as_str();
     crate::credentials::check_name(name)?;
+    if let Some(k) = &args.kind {
+        crate::credentials::check_name_of(name, k)?;
+    }
     for p in &args.profiles {
         crate::config::check_profile_name(p)?;
     }
@@ -653,6 +656,7 @@ pub(crate) fn login_at(
     {
         bail!("credential `{name}` is a `{kind}` credential, not `{k}`");
     }
+    crate::credentials::check_name_of(name, &kind)?;
 
     let deciding = match (&candidate, existing.as_ref().and_then(Entry::latest_approved)) {
         (Some(c), _) => c,
@@ -1308,6 +1312,20 @@ pub(crate) mod tests {
         let mut term = Script::new(false, &[], Some("tok-2"));
         assert!(login_at(&data, &args("anthropic"), None, &mut term).unwrap().ends_with("secret replaced"));
         assert_eq!(home::load(&home::path(&data)).unwrap()["anthropic"].kind, "sentry");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn an_mcp_name_is_refused_for_another_kind() {
+        let data = temp("mcp-name");
+        let want = "credential `mcp:work`: a name in the `mcp:` namespace is for an `mcp:` kind, not `sentry`";
+        let sentry_kind = Args { kind: Some("sentry".into()), yes: true, ..args("mcp:work") };
+        let err = format!("{:#}", login_at(&data, &sentry_kind, None, &mut Script::new(false, &[], Some("tok"))).unwrap_err());
+        assert!(err.contains(want), "{err}");
+        let from_feature = Args { yes: true, ..args("mcp:work") };
+        let err = format!("{:#}", login_at(&data, &from_feature, Some(vec![sentry()]), &mut Script::new(false, &[], Some("tok"))).unwrap_err());
+        assert!(err.contains(want), "{err}");
+        assert!(home::load(&home::path(&data)).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&data);
     }
 
