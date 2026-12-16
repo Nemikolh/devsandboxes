@@ -335,6 +335,10 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         }
         return Err(auth_host_refusal(upstream, &own.kind, own_claim.browser_refused.as_ref()));
     }
+    if let Some(matched) = auth_route(&own_claim, call.header, call.head) {
+        cx.shape = Some(Shape::Oauth {});
+        return on_auth_route(call.head, matched, upstream, inst, own, &own_claim, state, sources, &to, cx);
+    }
 
     let head = call.head;
     let path = head.target.path();
@@ -700,6 +704,69 @@ fn auth_host_refusal(upstream: &str, kind: &str, browser_refused: Option<&Browse
         )
         .todo(r.hint.clone()),
     }
+}
+
+fn auth_route(claim: &Pinned, header: &ProxyHeader, head: &RequestHead) -> Option<route::Match> {
+    let ProxyHeader::Intercept { host, .. } = header else { return None };
+    let up = claim.upstreams.iter().find(|u| u.host == *host && !u.auth)?;
+    up.auth_routes
+        .iter()
+        .map(|r| route::match_route(r, &head.method, head.target.path()))
+        .find(|m| *m != route::Match::No)
+}
+
+#[allow(clippy::too_many_arguments, reason = "step 2's inputs for a call on a resource host's auth route, decided before the steps after it")]
+fn on_auth_route(
+    head: &RequestHead,
+    matched: route::Match,
+    upstream: &str,
+    inst: &Instance,
+    own: &InstanceClaim,
+    own_claim: &Pinned,
+    state: &State,
+    sources: &dyn Sources,
+    to: &str,
+    cx: &mut Context,
+) -> Result<Action, Refusal> {
+    let kind = own.kind.as_str();
+    let path = head.target.path();
+    let call_route = format!("{} {}", head.method, route::path_only(path));
+    leaked(head, inst, own, own_claim, state, to, cx).map_err(|leak| Refusal { status: 400, ..leak })?;
+    if own_claim.inject.iter().any(|s| slot_values(head, s).iter().any(|v| jwt::marker(v) == own.phantom)) {
+        cx.phantom = Some(Phantom::Own);
+        return Err(Refusal::new(
+            400,
+            "leak",
+            format!("the `{kind}` claim's phantom was sent to `{call_route}` on `{upstream}`, an auth route: it goes without one"),
+        ));
+    }
+    if let route::Match::Refused(why) = matched {
+        return Err(Refusal::new(400, "refused", why));
+    }
+    let refused = |why: String| Refusal::new(400, "refused", format!("`{call_route}` on `{upstream}` is an auth route of the `{kind}` claim: {why}"));
+    let granted = |todo: String| {
+        refused("no login or token exchange from the sandbox goes through while a credential is granted, log in on the home".into())
+            .todo(todo)
+    };
+    match placed(inst, own) {
+        Some(ClaimState::Granted) => return Err(granted(format!("devsandbox login {kind} {ON_PLACER}"))),
+        Some(ClaimState::None) => {}
+        None => {
+            let unresolved = |r: Refusal| Refusal {
+                reason: format!("`{call_route}` on `{upstream}` is an auth route of the `{kind}` claim, refused while its credential can't be resolved: {}", r.reason),
+                ..r
+            };
+            let (access, home) = read_sources(sources, inst, own).map_err(unresolved)?;
+            let found = resolved(&home, kind, &access, inst.profile.as_deref()).map_err(|r| unresolved(Refusal { status: 400, ..r }))?;
+            if let Some((name, _)) = found {
+                cx.credential = Some(name.to_string());
+                return Err(granted(format!("devsandbox login {kind}")));
+            }
+        }
+    }
+    route::check_path(path).map_err(|why| Refusal::new(400, "refused", why))?;
+    let private = own_claim.upstreams.iter().any(|u| u.host == upstream && u.private);
+    Ok(Action::Uninjected { private })
 }
 
 fn no_lfs_listener(kind: &str, for_placement: bool) -> Refusal {

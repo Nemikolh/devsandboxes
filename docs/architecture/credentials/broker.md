@@ -200,6 +200,26 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    `brokered` must name the same endpoint. These refusals take OAuth's
    shape. Only those bare `pass` requests and the exchange reach an auth
    host, never with a credential.
+   **Auth route**: a call to another upstream of the claim matching one
+   of its `authRoutes` (`Upstream::auth_routes`, a built-in's own OAuth
+   endpoints on a resource host; `policy::auth_route`, by method and
+   path as any route, an encoded `/` in a variable's segment a `400`)
+   is decided here too, in OAuth's shape (`policy::on_auth_route`).
+   Another claim's or instance's phantom in a slot is a `leak`, and so
+   is the claim's own phantom in any of its slots, credential or not,
+   each a `400`. Then it is refused, a `400` naming the route and
+   `devsandbox login <kind>`, while a credential is granted: step 5's
+   `home::resolve` finds one, or for a placed instance its claim is
+   `granted` (naming the login on that member; this host's home is
+   never read). It is refused too when that can't be told: the home or
+   the config can't be read (`503`), or `resolve` fails (several
+   credentials granted, `400`). With none granted (a placed claim
+   `none` or with no state yet) it goes upstream **uninjected**, as it
+   came, after the strict path (step 3), so a client's own login runs
+   as it would without devsandbox. The serve loop treats it as any
+   call, never relaying it to a placer as an auth host's login; its own
+   refusals there (a malformed head, the browser and `Host` guards, a
+   WebSocket) take the claim's shape, not OAuth's.
 3. **Strict path** (`route::check_path`): a dot-segment (`.`, `..`), an
    encoded dot (`%2e` in any case, anywhere) or an empty segment (`//`)
    anywhere in the path is a `400`, for every call, phantom or not, so no
@@ -322,7 +342,7 @@ log context: kind, credential, scope, whose phantom, the instance's
 listeners (none in intercept mode), the outside repo and the refusal
 shape (the approved copy's once read, else the instance's; git's for any
 git smart-HTTP request, `route::git_service`, so git prints the reason;
-OAuth's for an auth host's).
+OAuth's for an auth host's or an auth route's).
 
 ### Route matching
 
@@ -1935,9 +1955,10 @@ nests) beside a `devsandbox` object (`verdict`, `credential`, `scope`,
 (`error`: `unauthorized_client`, `server_error` for a `5xx`, or the
 refusal's own `oauth_error`, `access_denied` for a denied login;
 `error_description` the reason), the shape every auth host refusal
-takes. No shape: `json` with `message`. `403`
+takes and every refusal policy makes on an auth route (the serve loop's
+own there, before policy, keep the claim's). No shape: `json` with `message`. `403`
 for policy refusals, held calls' refusals and leaks, `400` for
-malformed requests, strict paths and auth hosts (a leak there too, and
+malformed requests, strict paths, auth hosts and auth routes (a leak there too, and
 a brokered exchange's refusals but a drained login's `403`), `503` when a file
 can't be read or a token endpoint can't be reached, `502` for a failed
 upstream.

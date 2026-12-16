@@ -40,7 +40,7 @@ pub(crate) const MCP_HOST: &str = "mcp.example.com";
 
 pub(crate) fn mcp() -> claim::Claim {
     let v = serde_json::json!({
-        "upstreams": [MCP_HOST],
+        "upstreams": [{ "host": MCP_HOST, "authRoutes": ["GET /authorize", "POST /token", "POST /register", "POST /register/{client}"] }],
         "mode": "intercept",
         "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
         "login": [{ "method": "paste" }],
@@ -2510,4 +2510,148 @@ fn a_placed_claims_replaced_call_goes_to_its_placer_when_granted_and_uninjected_
     unanswered.instances.get_mut("web-1").unwrap().placement = Some("P-0123456789AB".into());
     let o = to_mcp(&unanswered, &NoHome, "POST", "/mcp", &extra);
     assert!(matches!(o.action, Action::Uninjected { private: false }), "no state yet: {:?}", o.action);
+}
+
+struct UnreadableHome;
+
+impl Sources for UnreadableHome {
+    fn home(&self) -> Result<Home> {
+        anyhow::bail!("cannot read credentials.toml: denied")
+    }
+    fn access(&self, _: &Instance, _: &str) -> Result<Option<Access>> {
+        Ok(None)
+    }
+}
+
+struct UnreadableConfig(Home);
+
+impl Sources for UnreadableConfig {
+    fn home(&self) -> Result<Home> {
+        Ok(self.0.clone())
+    }
+    fn access(&self, _: &Instance, _: &str) -> Result<Option<Access>> {
+        anyhow::bail!("devsandboxes.toml: denied")
+    }
+}
+
+#[track_caller]
+fn auth_route_refused(o: &Outcome, wants: &str) -> Refusal {
+    let r = refused(o, wants);
+    assert_eq!((r.status, &o.context.shape), (400, &Some(Shape::Oauth {})), "{r:?}");
+    r
+}
+
+#[test]
+fn an_auth_route_of_a_resource_host_is_refused_while_a_credential_is_granted_or_unresolved() {
+    let claim = mcp();
+    let state = state_with(claim.clone());
+    let src = Src { home: mcp_home(&claim), access: None };
+    for (method, path) in [("POST", "/token"), ("GET", "/authorize?x=1"), ("POST", "/register")] {
+        let o = to_mcp(&state, &src, method, path, "Content-Length: 2\r\n");
+        let r = auth_route_refused(&o, &format!("`{method} {}` on `{MCP_HOST}` is an auth route of the `mcp-example` claim", route::path_only(path)));
+        assert_eq!((r.verdict, r.todo.as_deref()), ("refused", Some("devsandbox login mcp-example")), "{method} {path}");
+        assert_eq!((o.context.phantom, o.context.credential.as_deref()), (None, Some("mcp-example-work")), "{method} {path}");
+    }
+
+    let unrecorded = Home::from([("mcp-example-work".to_string(), Entry::new("mcp-example", Some(vec!["work".into()])))]);
+    let o = to_mcp(&state, &Src { home: unrecorded, access: None }, "POST", "/token", "");
+    auth_route_refused(&o, "while a credential is granted");
+
+    let o = to_mcp(&state, &UnreadableHome, "POST", "/token", "");
+    let r = refused(&o, "refused while its credential can't be resolved: cannot read credentials.toml: denied");
+    assert_eq!((r.status, &o.context.shape), (503, &Some(Shape::Oauth {})), "{r:?}");
+    for home in [mcp_home(&claim), Home::default()] {
+        let o = to_mcp(&state, &UnreadableConfig(home), "POST", "/token", "");
+        let r = refused(&o, "refused while its credential can't be resolved: cannot read the instance's config: devsandboxes.toml: denied");
+        assert_eq!((r.status, &o.context.shape), (503, &Some(Shape::Oauth {})), "{r:?}");
+    }
+
+    let mut two = mcp_home(&claim);
+    two.insert("mcp-example-play".into(), two["mcp-example-work"].clone());
+    let o = to_mcp(&state, &Src { home: two, access: None }, "POST", "/token", "");
+    auth_route_refused(&o, "refused while its credential can't be resolved");
+}
+
+#[test]
+fn an_auth_route_of_a_resource_host_goes_as_it_came_with_no_credential_granted() {
+    let claim = mcp();
+    let state = state_with(claim.clone());
+    let mut play = Entry::new("mcp-example", Some(vec!["play".into()]));
+    play.approve(Version::of(&claim));
+    let elsewhere = Home::from([("mcp-example-play".to_string(), play)]);
+    for src in [Src { home: Home::default(), access: None }, Src { home: elsewhere, access: None }] {
+        for (method, path) in [("POST", "/token"), ("GET", "/authorize?client_id=c&state=s"), ("POST", "/register")] {
+            let o = to_mcp(&state, &src, method, path, "Content-Length: 2\r\n");
+            assert!(matches!(o.action, Action::Uninjected { private: false }), "{method} {path}: {:?}", o.action);
+            assert_eq!((o.context.phantom, o.context.credential.as_deref()), (None, None));
+        }
+        let o = to_mcp(&state, &src, "POST", "/token", &bearer("sandbox-own-token"));
+        assert!(matches!(o.action, Action::Uninjected { private: false }), "a token not the phantom: {:?}", o.action);
+    }
+    let none = Src { home: Home::default(), access: None };
+    let mut private = claim.clone();
+    private.pinned.upstreams[0].private = true;
+    let o = to_mcp(&state_with(private), &none, "POST", "/token", "");
+    assert!(matches!(o.action, Action::Uninjected { private: true }), "{:?}", o.action);
+
+    let o = to_mcp(&state, &none, "POST", "/register/abc", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "a `{{var}}` auth route: {:?}", o.action);
+    for (path, why) in [("/register/a%2Fb", "encoded"), ("/register/..", "dot-segment"), ("/register/%2e%2e", "encoded dot")] {
+        auth_route_refused(&to_mcp(&state, &none, "POST", path, ""), why);
+    }
+    let src = Src { home: mcp_home(&claim), access: None };
+    auth_route_refused(&to_mcp(&state, &src, "POST", "/register/abc", ""), "while a credential is granted");
+}
+
+#[test]
+fn the_phantom_on_an_auth_route_is_a_leak_whatever_the_grant() {
+    let claim = mcp();
+    let state = state_with(claim.clone());
+    for src in [Src { home: mcp_home(&claim), access: None }, Src { home: Home::default(), access: None }] {
+        let o = to_mcp(&state, &src, "POST", "/register", &bearer(OWN));
+        let r = auth_route_refused(&o, "the `mcp-example` claim's phantom was sent to `POST /register` on `mcp.example.com`, an auth route");
+        assert_eq!((r.verdict, o.context.phantom), ("leak", Some(Phantom::Own)));
+        let o = to_mcp(&state, &src, "POST", "/token", &bearer(OTHER_CLAIM));
+        assert_eq!((auth_route_refused(&o, "the `anth` claim's phantom was sent").verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
+        let o = to_mcp(&state, &src, "POST", "/token", &bearer(FOREIGN));
+        assert_eq!((auth_route_refused(&o, "another instance's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)));
+    }
+}
+
+#[test]
+fn a_placed_claims_auth_route_is_refused_when_granted_and_goes_as_it_came_when_not() {
+    use crate::credentials::instance::ClaimState;
+    let placed = |s: ClaimState| {
+        let mut state = state_with(mcp());
+        state.instances.get_mut("web-1").unwrap().claims.iter_mut().for_each(|c| c.state = Some(s));
+        state
+    };
+    let o = to_mcp(&placed(ClaimState::Granted), &NoHome, "POST", "/token", "");
+    let r = auth_route_refused(&o, "while a credential is granted");
+    assert_eq!(r.todo.as_deref(), Some("devsandbox login mcp-example on the member that placed this sandbox"));
+    let o = to_mcp(&placed(ClaimState::None), &NoHome, "POST", "/token", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "{:?}", o.action);
+    let o = to_mcp(&placed(ClaimState::None), &NoHome, "POST", "/register", &bearer(OWN));
+    assert_eq!(auth_route_refused(&o, "an auth route").verdict, "leak");
+
+    let mut unanswered = state_with(mcp());
+    unanswered.instances.get_mut("web-1").unwrap().placement = Some("P-0123456789AB".into());
+    let o = to_mcp(&unanswered, &NoHome, "POST", "/token", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "no state yet: {:?}", o.action);
+}
+
+#[test]
+fn off_its_auth_routes_a_resource_host_is_decided_as_before() {
+    let claim = mcp();
+    let state = state_with(claim.clone());
+    let src = Src { home: mcp_home(&claim), access: None };
+    let o = to_mcp(&state, &src, "POST", "/mcp", "");
+    assert_eq!((injected(&o).credential.as_str(), o.context.phantom), ("mcp-example-work", Some(Phantom::Bare)));
+    for path in ["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"] {
+        let o = to_mcp(&state, &src, "GET", path, "");
+        assert!(matches!(o.action, Action::Uninjected { private: false }), "{path}: {:?}", o.action);
+        assert_eq!(o.context.shape, None, "{path}");
+    }
+    let o = to_mcp(&state, &src, "GET", "/token", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "another method: {:?}", o.action);
 }

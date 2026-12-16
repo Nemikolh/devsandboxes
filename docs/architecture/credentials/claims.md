@@ -30,7 +30,7 @@ in the container and the container could ignore anyway (`Wiring`).
 
 | field | part | says |
 |---|---|---|
-| `upstreams` | pinned | the hosts the credential is for; one may be `private` (on the LAN, [broker](broker.md#the-call)); on an `intercept` claim, `auth` ones (a provider's login and token hosts, never a `git` host) are refused every request but the `GET`/`HEAD` routes their `pass` lists (the auth-host check of [broker](broker.md#policy)) |
+| `upstreams` | pinned | the hosts the credential is for; one may be `private` (on the LAN, [broker](broker.md#the-call)); on an `intercept` claim, `auth` ones (a provider's login and token hosts, never a `git` host) are refused every request but the `GET`/`HEAD` routes their `pass` lists (the auth-host check of [broker](broker.md#policy)); on a built-in's other upstreams, `authRoutes` lists the HTTP routes a resource host serves its own OAuth on (`POST /token`, `GET /authorize`, `{var}` allowed), refused while a credential is granted and passed uninjected without one ([broker](broker.md#policy)) |
 | `mode` | pinned | `base-url` (plain HTTP to a loopback listener) or `intercept` (`HTTPS_PROXY` and the member CA) |
 | `inject` | pinned | where the token goes: a header with its `format`, basic auth with a username, or a query parameter; at most two slots, the one holding the phantom taken |
 | `phantom` | wiring, but `prefix` | env vars and files from templates in the remote user's home that hold the phantom; `prefix`, pinned, when the client reads its mode from the token's |
@@ -69,7 +69,9 @@ in the container and the container could ignore anyway (`Wiring`).
   and a header slot's `format` holds `{token}` once; `tokens` names at
   least one of its parts, each prefix up to 32 letters, digits, `_` and
   `-`; `base-url` mode needs `baseUrl` and `intercept` refuses it;
-  `bare` needs exactly one `header` slot.
+  `bare` needs exactly one `header` slot; `authRoutes` sit only on a
+  non-`auth` upstream of an `intercept` claim, with no query and no
+  `{repo}`, none of them a `bare` route, a `never` route or a scope's.
 - **Routes**: `METHOD /path`, `graphql query` (every query) or `graphql
   mutation <name>` (one top-level mutation field); a claim with GraphQL
   routes lists no HTTP route on `/graphql`. A route is in one scope or in

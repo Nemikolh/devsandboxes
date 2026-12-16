@@ -223,6 +223,18 @@ itself with the real handle behind the instance's phantom one
 with any other token, or a poll with any other handle, is refused the
 same way.
 
+The rule reaches a host the claim shares with its resource routes
+through the upstream's pinned `authRoutes` (built-ins only): a call on
+one is decided before the strict path and the phantom's slot, refused
+the same way while a credential is granted to the instance (a placed
+one's claim `granted`) or while that can't be told (the home or config
+unreadable, a `503`; several credentials granted, a `400`), and
+forwarded uninjected,
+as it came, with none granted. The claim's own phantom there is a
+`leak` whatever the grant, as are other claims' and instances'. The
+protected-resource and authorization-server metadata `GET`s are no
+auth routes and pass as any phantom-less call.
+
 - Why: a token exchange carries no phantom in an inject slot, so before
   this it went upstream uninjected, and a code redeemed there put a real
   token in the sandbox. Refusing the host, not a list of its routes,
@@ -242,6 +254,18 @@ same way.
   ever holds phantom handles, codes and verifiers. A revoke from the
   sandbox has no such pair and stays closed, as does whatever a provider
   adds.
+- Why auth routes: Linear, Notion, Sentry and other MCP servers serve
+  `/authorize`, `/token` and `/register` on the MCP host itself, so
+  marking the host `auth` would refuse the resource routes too. While
+  a credential is granted, the host login is the one the user chose,
+  and a code redeemed from the sandbox would put a second, real token
+  there. With none granted nothing is brokered on that host, so
+  forwarding keeps what holds without devsandbox: the client's own
+  login. This doesn't reopen what *Deny by default* rejected (refusing
+  phantom-less calls blocks the user's own key on a shared host): only
+  built-in claims carry `authRoutes`, the routes pinned in devsandbox's
+  own claim for hosts whose login devsandbox brokers, and only while a
+  credential is granted.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
   (the sandbox would hold redeemable tokens); refusing in the claim's own
   shape (an Anthropic or JSON error from a token endpoint is one no OAuth
@@ -256,9 +280,16 @@ same way.
   moves the state; devsandbox seeds no client's state, though an agent
   feature owning its client may, the risk then the feature's); `pass`
   routes with a `{var}`, a query, a body or a
-  phantom (each could carry a grant).
-- Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`, `broker::policy::steps`,
-  `broker::policy::is_auth_host`, `broker::policy::auth_host_refusal`, `broker::policy::Action::Exchange`,
+  phantom (each could carry a grant); auth routes on a feature's claim
+  (a feature could refuse the user's own login on any host it names);
+  forwarding an auth route while the home can't be read (an unreadable
+  file would open a login the grant closes); an auth route with a query
+  constraint (a call dropping or repeating the parameter would miss it
+  and go uninjected).
+- Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`,
+  `credentials::claim::Upstream::auth_routes`, `broker::policy::steps`,
+  `broker::policy::is_auth_host`, `broker::policy::auth_host_refusal`,
+  `broker::policy::auth_route`, `broker::policy::on_auth_route`, `broker::policy::Action::Exchange`,
   `broker::serve::Service::request`, `broker::exchange::check`, `credentials::claim::Brokered::endpoint`,
   `broker::refusal::Refusal::body`
 
@@ -271,7 +302,9 @@ claim's shape, HTTP routes and GraphQL operations alike. A repo-fenced
 claim refuses such routes either way. A call with no phantom in an
 inject slot is decided before scopes and still goes upstream
 uninjected: a user's own key passes (a built-in's bare and replaced
-calls are the exception, [Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes)). A provider claim's `never` names
+calls are the exception, [Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes),
+and so are its auth routes while a credential is granted,
+[Auth hosts fail closed](#auth-hosts-fail-closed)). A provider claim's `never` names
 the routes on its model host that mint or hand out a credential
 (`anthropic`'s `create_api_key`; `chatgpt`'s `switch-workspace-token`
 and remote control enrollment): refused as `never` whatever the scope

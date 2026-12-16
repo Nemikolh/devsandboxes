@@ -299,6 +299,8 @@ pub struct Upstream {
     pub auth: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass: Vec<Route>,
+    #[serde(default, rename = "authRoutes", skip_serializing_if = "Vec::is_empty")]
+    pub auth_routes: Vec<Route>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -702,7 +704,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
 
     let mode: Mode = required(obj, "mode")?;
     let raw_upstreams: Vec<RawUpstream> = required(obj, "upstreams")?;
-    let upstreams = upstreams(raw_upstreams, mode)?;
+    let upstreams = upstreams(raw_upstreams, mode, builtin)?;
     let first_upstream = upstreams[0].host.clone();
 
     let inject = inject(field(obj, "inject")?.unwrap_or_default())?;
@@ -739,6 +741,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     let never = never(field(obj, "never")?.unwrap_or_default(), &scopes)?;
     let websocket = websocket(field(obj, "websocket")?.unwrap_or_default(), mode, &scopes)?;
     let bare = bare(field(obj, "bare")?.unwrap_or_default(), mode, &inject, &never)?;
+    check_auth_routes(&upstreams, &scopes, &never, &bare)?;
     let other: Other = field(obj, "other")?.unwrap_or_default();
     check_graphql_path(&scopes, &never)?;
     let presence = presence(field(obj, "presence")?.unwrap_or_default())?;
@@ -846,17 +849,19 @@ struct RawUpstreamEntry {
     auth: bool,
     #[serde(default)]
     pass: Vec<String>,
+    #[serde(default, rename = "authRoutes")]
+    auth_routes: Vec<String>,
 }
 
-fn upstreams(raw: Vec<RawUpstream>, mode: Mode) -> Result<Vec<Upstream>> {
+fn upstreams(raw: Vec<RawUpstream>, mode: Mode, builtin: bool) -> Result<Vec<Upstream>> {
     if raw.is_empty() {
         bail!("`upstreams` must name at least one host");
     }
     let mut out: Vec<Upstream> = Vec::new();
     for (i, entry) in raw.into_iter().enumerate() {
-        let (host, private, auth, raw_pass) = match entry {
-            RawUpstream::Host(host) => (host, false, false, Vec::new()),
-            RawUpstream::Entry(e) => (e.host, e.private, e.auth, e.pass),
+        let (host, private, auth, raw_pass, raw_auth_routes) = match entry {
+            RawUpstream::Host(host) => (host, false, false, Vec::new(), Vec::new()),
+            RawUpstream::Entry(e) => (e.host, e.private, e.auth, e.pass, e.auth_routes),
         };
         check_host(&host).with_context(|| format!("`upstreams[{i}]`"))?;
         if out.iter().any(|u| u.host == host) {
@@ -869,7 +874,8 @@ fn upstreams(raw: Vec<RawUpstream>, mode: Mode) -> Result<Vec<Upstream>> {
             bail!("`upstreams[{i}].pass`: only an `auth` upstream names pass-through routes; the others go by `scopes`");
         }
         let pass = pass(&raw_pass).with_context(|| format!("`upstreams[{i}].pass`"))?;
-        out.push(Upstream { host, private, auth, pass });
+        let auth_routes = auth_routes(&raw_auth_routes, mode, auth, builtin, i)?;
+        out.push(Upstream { host, private, auth, pass, auth_routes });
     }
     if out.iter().filter(|u| u.private).count() > 1 {
         bail!("`upstreams`: at most one upstream is `private`");
@@ -892,6 +898,62 @@ fn pass(raw: &[String]) -> Result<Vec<Route>> {
     }
     out.sort();
     Ok(out)
+}
+
+fn auth_routes(raw: &[String], mode: Mode, auth: bool, builtin: bool, upstream: usize) -> Result<Vec<Route>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let field = format!("upstreams[{upstream}].authRoutes");
+    let at = format!("`{field}`");
+    if !builtin {
+        bail!("{at} is for a built-in claim: only routes devsandbox ships are refused while a credential is granted");
+    }
+    if mode != Mode::Intercept {
+        bail!("{at} is only for `intercept` mode, as an auth host is");
+    }
+    if auth {
+        bail!("{at}: an `auth` upstream refuses every request already; auth routes are a resource host's");
+    }
+    let mut out = Vec::new();
+    for (i, s) in raw.iter().enumerate() {
+        let at = || format!("`{field}[{i}]`");
+        let route = Route::parse(s).with_context(at)?;
+        match &route {
+            Route::Http { path, .. } if path.contains('?') => {
+                bail!("{}: `{route}` has a query: a call that drops or repeats the parameter would miss it", at())
+            }
+            Route::Http { .. } if route.vars().contains(&"repo") => {
+                bail!("{}: `{route}` takes `{{repo}}`, which names a repo fence's repo, not an auth endpoint", at())
+            }
+            Route::Http { .. } => {}
+            _ => bail!("{}: `{route}` isn't an HTTP route", at()),
+        }
+        if out.contains(&route) {
+            bail!("{}: `{route}` is listed twice", at());
+        }
+        out.push(route);
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn check_auth_routes(upstreams: &[Upstream], scopes: &BTreeMap<String, Scope>, never: &[Route], bare: &[Route]) -> Result<()> {
+    for (i, u) in upstreams.iter().enumerate() {
+        for route in &u.auth_routes {
+            let at = || format!("`upstreams[{i}].authRoutes`: `{route}`");
+            if bare.contains(route) {
+                bail!("{} is a `bare` route too", at());
+            }
+            if never.contains(route) {
+                bail!("{} is a `never` route too", at());
+            }
+            if let Some((name, _)) = scopes.iter().find(|(_, s)| s.routes.contains(route)) {
+                bail!("{} is in scope `{name}` too: an auth route is decided before scopes", at());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -3157,6 +3219,66 @@ mod tests {
         assert_err_of("example", feature, "`bare` is for a built-in claim");
         let e = format!("{:#}", parse("anthropic", &json!({ "bare": ["POST /mcp"] })).unwrap_err());
         assert!(e.contains("`bare` isn't a feature's to set on the built-in `anthropic` claim"), "{e}");
+    }
+
+    fn with_auth_routes(routes: Value) -> Value {
+        let mut v = with_bare(json!(["POST /mcp"]));
+        v["scopes"] = json!({ "mcp": ["POST /mcp"] });
+        if !routes.is_null() {
+            v["upstreams"][0] = json!({ "host": "api.example.com", "authRoutes": routes });
+        }
+        v
+    }
+
+    #[test]
+    fn auth_routes_are_pinned_http_routes_of_a_builtins_resource_host() {
+        let without = parse_builtin("example", &with_auth_routes(Value::Null)).unwrap();
+        assert!(!without.canonical().contains("authRoutes"), "absent: the canonical form doesn't change");
+        let empty = parse_builtin("example", &with_auth_routes(json!([]))).unwrap();
+        assert_eq!(empty.version(), without.version(), "empty is absent");
+        let c = parse_builtin("example", &with_auth_routes(json!(["POST /token", "GET /authorize", "POST /register/{client}"]))).unwrap();
+        let routes: Vec<String> = c.pinned.upstreams[0].auth_routes.iter().map(Route::to_string).collect();
+        assert_eq!(routes, ["GET /authorize", "POST /register/{client}", "POST /token"], "sorted");
+        assert!(
+            c.canonical().contains(r#"{"host":"api.example.com","private":false,"authRoutes":["GET /authorize","POST /register/{client}","POST /token"]}"#),
+            "{}",
+            c.canonical()
+        );
+        assert_ne!(c.version(), without.version(), "auth routes are pinned");
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        let other_order = parse_builtin("example", &with_auth_routes(json!(["GET /authorize", "POST /register/{client}", "POST /token"]))).unwrap();
+        assert_eq!(other_order.version(), c.version(), "order means nothing");
+
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        for (routes, want) in [
+            (json!(["POST /token", "POST /token"]), "`upstreams[0].authRoutes[1]`: `POST /token` is listed twice"),
+            (json!(["graphql query"]), "`upstreams[0].authRoutes[0]`: `graphql query` isn't an HTTP route"),
+            (json!(["GET /authorize?response_type=code"]), "`upstreams[0].authRoutes[0]`: `GET /authorize?response_type=code` has a query"),
+            (json!(["POST /token", "POST /{repo}/token"]), "`upstreams[0].authRoutes[1]`: `POST /{repo}/token` takes `{repo}`"),
+            (json!(["token"]), "`upstreams[0].authRoutes[0]`"),
+            (json!(["POST /mcp"]), "`upstreams[0].authRoutes`: `POST /mcp` is a `bare` route too"),
+            (json!(["POST /admin"]), "`upstreams[0].authRoutes`: `POST /admin` is a `never` route too"),
+            (json!("POST /token"), "`upstreams`"),
+        ] {
+            let e = err(with_auth_routes(routes.clone()));
+            assert!(e.contains(want), "{routes}: {want:?} not in {e:?}");
+        }
+        let mut scoped = with_auth_routes(json!(["GET /authorize"]));
+        scoped["scopes"]["login"] = json!(["GET /authorize"]);
+        assert!(err(scoped).contains("`upstreams[0].authRoutes`: `GET /authorize` is in scope `login` too"));
+
+        let mut on_auth = with_auth_routes(Value::Null);
+        on_auth["upstreams"][1]["authRoutes"] = json!(["POST /token"]);
+        assert!(err(on_auth).contains("`upstreams[1].authRoutes`: an `auth` upstream refuses every request already"));
+        let mut with_pass = with_auth_routes(json!(["GET /authorize"]));
+        with_pass["upstreams"][0]["pass"] = json!(["GET /authorize"]);
+        assert!(err(with_pass).contains("`upstreams[0].pass`: only an `auth` upstream names pass-through routes"), "a pass route is an auth host's");
+        let e = format!("{:#}", auth_routes(&["POST /token".into()], Mode::BaseUrl, false, true, 0).unwrap_err());
+        assert!(e.contains("`upstreams[0].authRoutes` is only for `intercept` mode"), "{e}");
+
+        let mut feature = with_auth_host();
+        feature["upstreams"][0] = json!({ "host": "api.example.com", "authRoutes": ["POST /token"] });
+        assert_err_of("example", feature, "`upstreams[0].authRoutes` is for a built-in claim");
     }
 
     #[test]

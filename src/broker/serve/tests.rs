@@ -1141,6 +1141,34 @@ fn a_sandbox_token_on_a_bare_route_is_replaced_by_the_real_one() {
     assert_eq!((l["verdict"].as_str(), l["phantom"].as_str(), l["credential"].as_str()), (Some("allow"), Some("replaced"), Some("mcp-example-work")));
 }
 
+#[test]
+fn an_auth_route_of_a_resource_host_is_the_brokers_refusal_while_granted_and_the_upstreams_without() {
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("auth-route", port, mcp_home(&mcp()));
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/token", "Content-Type: application/x-www-form-urlencoded\r\n", b"grant_type=authorization_code&code=c");
+    assert_eq!(a.status, 400, "{a:?}");
+    let body = a.json();
+    assert_eq!(body["error"], "unauthorized_client", "{body}");
+    assert!(body["error_description"].as_str().unwrap().contains("`POST /token` on `mcp.example.com` is an auth route"), "{body}");
+    assert!(seen.lock().unwrap().is_empty(), "never reaches the upstream");
+    let log = rig.log(1);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["credential"].as_str()), (Some("refused"), Some("mcp-example-work")));
+
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("auth-route-none", port, Home::default());
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/token", "Content-Type: application/x-www-form-urlencoded\r\n", b"grant_type=authorization_code&code=c");
+    assert_eq!(a.status, 401, "the upstream's answer: {a:?}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, b"grant_type=authorization_code&code=c");
+    }
+    let log = rig.log(1);
+    assert_eq!((log[0]["verdict"].as_str(), log[0]["credential"].as_str()), (Some("uninjected"), None));
+}
+
 const CLAUDE_PHANTOM: &str = "sk-ant-oat01-dsbx_own";
 const REAL_ACCESS: &str = "sk-ant-oat01-REALaccess";
 const REAL_REFRESH: &str = "sk-ant-ort01-REALrefresh";

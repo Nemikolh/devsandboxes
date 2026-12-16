@@ -572,6 +572,11 @@ is frozen: no new work on it.
 - MCP servers an agent runs in the sandbox keep their own logins there:
   only the agents' model logins go through the broker.
   → [plan](plans/active/mcp-servers.md)
+- An auth route on a resource host (`authRoutes`) matches the path as
+  written: a spelling it doesn't match (`/token/`, `%74oken`) goes
+  uninjected while a credential is granted, so a sandbox can still run
+  its own login there; nothing of the host's credential reaches it.
+  → `broker::policy::auth_route`
 - A Console login brokered from Claude Code isn't usable: its API key
   comes from `create_api_key`, a `never` route of the `anthropic` claim;
   only a claude.ai login is.
