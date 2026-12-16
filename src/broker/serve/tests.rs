@@ -182,6 +182,7 @@ impl Rig {
             token_url: format!("https://127.0.0.1:{port}/token"),
             client_id: "Iv1.c".into(),
             scope: None,
+            resource: None,
             body: Default::default(),
             id_claims: None,
         };
@@ -1505,6 +1506,7 @@ fn login_record(rig: &Rig, port: u16, refresh: &str, expires_at: u64) {
         token_url: format!("https://127.0.0.1:{port}{TOKEN_PATH}"),
         client_id: CLAUDE_CLIENT.into(),
         scope: Some("user:inference".into()),
+        resource: None,
         body: crate::credentials::claim::Body::Json,
         id_claims: None,
     };

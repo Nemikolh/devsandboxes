@@ -1058,6 +1058,7 @@ pub(crate) mod tests {
             token_url: "https://auth.openai.com/oauth/token".into(),
             client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
             scope: None,
+            resource: None,
             body: crate::credentials::claim::Body::Json,
             id_claims: Some(IdClaims { header, claims }),
         };
@@ -1182,6 +1183,7 @@ pub(crate) mod tests {
             token_url: "https://auth.openai.com/oauth/token".into(),
             client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
             scope: None,
+            resource: None,
             body: crate::credentials::claim::Body::Json,
             id_claims: Some(IdClaims { header, claims }),
         };

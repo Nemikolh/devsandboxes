@@ -481,10 +481,10 @@ fn obtain(
             let mut ui = TermUi { term, open: &mut *flows.open };
             Ok(Record::OAuth(device::login(&http, &at, &mut *flows.clock, &mut ui)?))
         }
-        Login::Browser { client_id, authorize_url, token_url, scope, .. } => {
+        Login::Browser { client_id, authorize_url, token_url, scope, resource, .. } => {
             let http = (flows.http)()?;
             let client_id = client(client_id);
-            let at = browser::Endpoints { client_id: &client_id, authorize_url, token_url, scope: scope.as_deref() };
+            let at = browser::Endpoints { client_id: &client_id, authorize_url, token_url, scope: scope.as_deref(), resource: resource.as_deref() };
             let mut ui = TermUi { term, open: &mut *flows.open };
             Ok(Record::OAuth(browser::login(&http, &at, flows.browser_timeout, &mut *flows.clock, &mut ui)?))
         }
@@ -1442,6 +1442,7 @@ pub(crate) mod tests {
             authorize_url: "https://github.example/login/oauth/authorize".into(),
             token_url: format!("https://127.0.0.1:{port}/token"),
             scope: None,
+            resource: None,
             broad: false,
         }
     }
@@ -2113,6 +2114,40 @@ pub(crate) mod tests {
         let Some(Record::OAuth(rec)) = Store::in_data(&data).get("gh").unwrap() else { panic!("an OAuth record") };
         assert_eq!((rec.access_token.expose(), rec.client_id.as_str()), ("ghu_live", "Iv1.claims"));
         assert_eq!(rec.refresh_token.unwrap().expose(), "ghr_live");
+        assert_eq!(rec.resource, None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_browser_logins_resource_reaches_the_provider_and_the_record() {
+        use crate::credentials::oauth::tests::{browser_opener, code_provider, field, form};
+        const RESOURCE: &str = "https://mcp.example.com/mcp";
+        let challenge = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (port, seen) = code_provider(challenge.clone());
+        let data = temp("browser-resource");
+        let mut mcp = other("github");
+        let Login::Browser { client_id, authorize_url, token_url, scope, broad, .. } = browser(port) else { unreachable!() };
+        mcp.pinned.login = vec![Login::Browser { client_id, authorize_url, token_url, scope, resource: Some(RESOURCE.into()), broad }];
+        let a = Args { yes: true, ..args("mcp") };
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut open = browser_opener(challenge);
+        let log = opened.clone();
+        let mut f = flows(
+            move |url: &str| {
+                log.lock().unwrap().push(url.to_string());
+                open(url)
+            },
+            Box::new(oauth::SystemClock::new()),
+        );
+        super::login_at(&data, &a, Some(vec![mcp]), &mut Script::new(true, &[], None), &mut f).unwrap();
+
+        let opened = opened.lock().unwrap();
+        let query = oauth::form_decode(opened[0].split_once('?').unwrap().1);
+        assert_eq!(query.iter().find(|(k, _)| k == "resource").map(|(_, v)| v.as_str()), Some(RESOURCE), "{}", opened[0]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(field(&form(&seen[0].1), "resource"), Some(RESOURCE));
+        let Some(Record::OAuth(rec)) = Store::in_data(&data).get("mcp").unwrap() else { panic!("an OAuth record") };
+        assert_eq!(rec.resource.as_deref(), Some(RESOURCE));
         let _ = std::fs::remove_dir_all(&data);
     }
 }

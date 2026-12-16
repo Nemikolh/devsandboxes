@@ -370,6 +370,8 @@ pub enum Login {
         token_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         broad: bool,
     },
@@ -1480,11 +1482,17 @@ fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>, part
                 check_https_url(device_url).with_context(|| format!("{}: `deviceUrl`", at()))?;
                 check_https_url(token_url).with_context(|| format!("{}: `tokenUrl`", at()))?;
             }
-            Login::Browser { client_id, authorize_url, token_url, scope, .. } => {
+            Login::Browser { client_id, authorize_url, token_url, scope, resource, .. } => {
                 client_id.as_deref().map(check_client_id).transpose().with_context(at)?;
                 scope.as_deref().map(check_scope).transpose().with_context(at)?;
                 check_https_url(authorize_url).with_context(|| format!("{}: `authorizeUrl`", at()))?;
                 check_https_url(token_url).with_context(|| format!("{}: `tokenUrl`", at()))?;
+                if let Some(r) = resource {
+                    check_https_url(r).with_context(|| format!("{}: `resource`", at()))?;
+                    if r.contains('#') {
+                        bail!("{}: `resource` `{r}` has a fragment", at());
+                    }
+                }
             }
             Login::GithubAppManifest {} => {}
             Login::OpenaiDevice { page } => {
@@ -2358,6 +2366,19 @@ mod tests {
         let browser = json!([{ "method": "browser", "authorizeUrl": "https://github.com/login/oauth/authorize", "tokenUrl": "https://github.com/login/oauth/access_token", "scope": "repo", "broad": true }]);
         let c = parse("sentry", &broad(browser, json!({ "broad": ["gho_"] }))).unwrap();
         assert!(matches!(&c.pinned.login[..], [Login::Browser { client_id: None, broad: true, .. }]), "the client id may be the home's");
+        assert!(!c.canonical().contains("resource"), "an absent resource stays absent in the pinned claim");
+
+        let resourced = |resource: &str| {
+            cli_with("login", json!([{ "method": "browser", "authorizeUrl": "https://mcp.linear.app/authorize", "tokenUrl": "https://mcp.linear.app/token", "resource": resource }]))
+        };
+        let c = parse("sentry", &resourced("https://mcp.linear.app/mcp")).unwrap();
+        assert!(matches!(&c.pinned.login[..], [Login::Browser { resource: Some(r), .. }] if r == "https://mcp.linear.app/mcp"));
+        assert!(c.canonical().contains(r#""resource":"https://mcp.linear.app/mcp""#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        assert_err(resourced("http://mcp.linear.app/mcp"), &["`login[0]`: `resource`", "isn't an https URL"]);
+        assert_err(resourced("https://mcp.linear.app/mcp#x"), &["`login[0]`: `resource`", "has a fragment"]);
+        assert_err(cli_with("login", json!([device(json!({ "resource": "https://mcp.linear.app/mcp" }))])), &["unknown field `resource`"]);
+        assert_err(cli_with("login", json!([{ "method": "paste", "resource": "https://mcp.linear.app/mcp" }])), &["unknown field `resource`"]);
 
         let paste = |create: Value| cli_with("login", json!([{ "method": "paste", "create": create }]));
         let c = parse("sentry", &paste(json!({ "url": "https://github.com/settings/personal-access-tokens/new" }))).unwrap();

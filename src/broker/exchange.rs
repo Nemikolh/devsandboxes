@@ -521,6 +521,7 @@ mod tests {
             token_url: "https://auth.example.com/token".into(),
             client_id: CLIENT.into(),
             scope: scope.map(str::to_string),
+            resource: None,
             body: Body::Json,
             id_claims,
         }

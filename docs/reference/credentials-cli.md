@@ -259,14 +259,14 @@ The claim's `tokens` and `login` fields `login` reads (validated by
 - `login[]`: `{"method": "paste", "hint"?, "create"?}`,
   `{"method": "device", "clientId"?, "deviceUrl", "tokenUrl", "scope"?,
   "broad"?}`, `{"method": "browser", "clientId"?, "authorizeUrl",
-  "tokenUrl", "scope"?, "broad"?}`, `{"method": "github-app-manifest"}`,
-  and, a built-in's only, `{"method": "openai-device", "page"}`: it needs
+  "tokenUrl", "scope"?, "resource"?, "broad"?}`,
+  `{"method": "github-app-manifest"}`, and, a built-in's only, `{"method": "openai-device", "page"}`: it needs
   the claim's `brokered.device`, its `page` (the sign-in page shown) is
   https on one of the claim's `auth` upstreams with no query or fragment,
   and it isn't listed with a narrow `device` login.
   A method once, or twice as a broad and a narrow one; a `broad` login
   needs `tokens.broad`; `scope` is RFC 6749 scope tokens separated by
-  single spaces.
+  single spaces; `resource` (RFC 8707) an https URL with no fragment.
 
 An accepted secret is then checked (`check_token`) when the claim has a
 `check` route: that `GET`/`HEAD` on the claim's first upstream (as
@@ -688,6 +688,7 @@ refresh_token = "ghr_…"       # these four optional: as the provider sent them
 expires_at = 1795000000       # unix seconds
 refresh_expires_at = 1810000000
 scope = "…"
+resource = "https://…"        # optional: a browser login's `resource`, sent again at refresh
 token_url = "https://github.com/login/oauth/access_token"
 client_id = "Iv1.…"           # the claim's, or `--client-id`'s
 body = "json"                 # optional: the refresh's encoding, a form when absent (a brokered login and an `openai-device` one store their claim's)

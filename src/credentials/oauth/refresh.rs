@@ -28,6 +28,7 @@ pub fn due(t: &OAuthToken, now: u64) -> bool {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "one per refresh, returned and dropped: boxing buys nothing")]
 pub enum Refreshed {
     Token(OAuthToken),
     Refused(String),
@@ -42,7 +43,8 @@ pub fn refresh(http: &Http, t: &OAuthToken, now: u64) -> Refreshed {
     let Some(rt) = &t.refresh_token else {
         return Refreshed::Refused("no refresh token was issued".into());
     };
-    let fields = [("grant_type", "refresh_token"), ("refresh_token", rt.expose()), ("client_id", t.client_id.as_str())];
+    let mut fields = vec![("grant_type", "refresh_token"), ("refresh_token", rt.expose()), ("client_id", t.client_id.as_str())];
+    fields.extend(t.resource.as_deref().map(|r| ("resource", r)));
     let masked = |text: String| {
         let mut bytes = text.into_bytes();
         Secrets::new([t.access_token.expose(), rt.expose()].map(|s| s.as_bytes().to_vec())).mask(&mut bytes);
@@ -65,6 +67,7 @@ pub fn renewed(old: &OAuthToken, set: TokenSet, now: u64) -> OAuthToken {
         new.refresh_expires_at = old.refresh_expires_at;
     }
     new.scope = scope;
+    new.resource = old.resource.clone();
     new.body = old.body;
     new.id_claims = new.id_claims.or_else(|| old.id_claims.clone());
     new
@@ -219,6 +222,7 @@ mod tests {
             token_url: token_url.into(),
             client_id: "Iv1.c".into(),
             scope: Some("repo".into()),
+            resource: None,
             body: Body::Form,
             id_claims: None,
         }
@@ -346,9 +350,14 @@ mod tests {
         t.body = Body::Json;
         let Refreshed::Token(new) = refresh(&http, &t, UNIX) else { panic!() };
         assert_eq!(new.body, Body::Json, "kept for the next renewal");
+        assert_eq!(new.resource, None);
         t.body = Body::Form;
+        t.resource = Some("https://mcp.example.com/mcp".into());
         let Refreshed::Token(new) = refresh(&http, &t, UNIX) else { panic!() };
-        assert_eq!(new.body, Body::Form);
+        assert_eq!((new.body, new.resource.as_deref()), (Body::Form, Some("https://mcp.example.com/mcp")));
+        t.body = Body::Json;
+        let Refreshed::Token(new) = refresh(&http, &t, UNIX) else { panic!() };
+        assert_eq!((new.body, new.resource.as_deref()), (Body::Json, Some("https://mcp.example.com/mcp")));
 
         let seen = seen.lock().unwrap();
         let content_type = |head: &str| head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-type: ").map(str::to_owned));
@@ -361,8 +370,19 @@ mod tests {
         assert_eq!(content_type(&seen[1].0).as_deref(), Some("application/x-www-form-urlencoded"));
         let f = form(&seen[1].1);
         assert_eq!(
-            (field(&f, "grant_type"), field(&f, "refresh_token"), field(&f, "client_id")),
-            (Some("refresh_token"), Some("sk-ant-ort01-old"), Some("Iv1.c"))
+            (field(&f, "grant_type"), field(&f, "refresh_token"), field(&f, "client_id"), field(&f, "resource")),
+            (Some("refresh_token"), Some("sk-ant-ort01-old"), Some("Iv1.c"), Some("https://mcp.example.com/mcp"))
+        );
+        assert_eq!(content_type(&seen[2].0).as_deref(), Some("application/json"));
+        let sent: serde_json::Value = serde_json::from_slice(&seen[2].1).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "grant_type": "refresh_token",
+                "refresh_token": "sk-ant-ort01-old",
+                "client_id": "Iv1.c",
+                "resource": "https://mcp.example.com/mcp"
+            })
         );
     }
 

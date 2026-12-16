@@ -1153,6 +1153,7 @@ mod tests {
             token_url: "https://github.com/login/oauth/access_token".into(),
             client_id: "Iv1.abc".into(),
             scope: None,
+            resource: None,
             body: Default::default(),
             id_claims: None,
         })

@@ -296,6 +296,7 @@ mod tests {
                 token_url: "https://github.com/login/oauth/access_token".into(),
                 client_id: "Iv1.c".into(),
                 scope: None,
+                resource: None,
                 body: Default::default(),
                 id_claims: None,
             })
@@ -320,6 +321,7 @@ mod tests {
                 token_url: "https://platform.claude.com/v1/oauth/token".into(),
                 client_id: "c".into(),
                 scope: None,
+                resource: None,
                 body: Default::default(),
                 id_claims: None,
             })

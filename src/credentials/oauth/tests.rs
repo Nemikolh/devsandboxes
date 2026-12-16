@@ -450,15 +450,17 @@ fn callbacks_count_only_with_this_state() {
 
 #[test]
 fn authorize_urls() {
-    let u = browser::authorize_url("https://github.com/login/oauth/authorize", "Iv1.c", None, "http://127.0.0.1:9/callback", "s", "ch");
+    let u = browser::authorize_url("https://github.com/login/oauth/authorize", "Iv1.c", None, None, "http://127.0.0.1:9/callback", "s", "ch");
     assert_eq!(
         u,
         "https://github.com/login/oauth/authorize?response_type=code&client_id=Iv1.c&\
          redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&state=s&code_challenge=ch&code_challenge_method=S256"
     );
-    assert!(browser::authorize_url("https://x/a?prompt=consent", "c", None, "r", "s", "ch").starts_with("https://x/a?prompt=consent&response_type=code&"));
-    let u = browser::authorize_url("https://x/a", "c", Some("repo read:org"), "r", "s", "ch");
+    assert!(browser::authorize_url("https://x/a?prompt=consent", "c", None, None, "r", "s", "ch").starts_with("https://x/a?prompt=consent&response_type=code&"));
+    let u = browser::authorize_url("https://x/a", "c", Some("repo read:org"), None, "r", "s", "ch");
     assert!(u.ends_with("&code_challenge_method=S256&scope=repo%20read%3Aorg"), "{u}");
+    let u = browser::authorize_url("https://x/a", "c", None, Some("https://mcp.example.com/mcp"), "r", "s", "ch");
+    assert!(u.ends_with("&code_challenge_method=S256&resource=https%3A%2F%2Fmcp.example.com%2Fmcp"), "{u}");
 }
 
 pub(crate) fn browser_opener(challenge: Arc<Mutex<Option<String>>>) -> impl FnMut(&str) + Send + 'static {
@@ -507,6 +509,7 @@ fn browser_login_end_to_end() {
         authorize_url: "https://github.example/login/oauth/authorize",
         token_url: &format!("https://127.0.0.1:{port}/token"),
         scope: None,
+        resource: Some("https://mcp.example.com/mcp"),
     };
     struct Browser<F>(F, String);
     impl<F: FnMut(&str)> Ui for Browser<F> {
@@ -520,7 +523,9 @@ fn browser_login_end_to_end() {
     let mut ui = Browser(browser_opener(challenge), String::new());
     let rec = browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).unwrap();
     assert_eq!((rec.access_token.expose(), rec.client_id.as_str()), ("ghu_live", "Iv1.c"));
+    assert_eq!(rec.resource.as_deref(), Some("https://mcp.example.com/mcp"));
     assert!(ui.1.contains("visit:\n  https://github.example/login/oauth/authorize?response_type=code&"), "{}", ui.1);
+    assert!(ui.1.contains("&resource=https%3A%2F%2Fmcp.example.com%2Fmcp"), "{}", ui.1);
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
@@ -528,11 +533,12 @@ fn browser_login_end_to_end() {
     assert!(field(&f, "redirect_uri").unwrap().starts_with("http://127.0.0.1:"));
     assert!(field(&f, "redirect_uri").unwrap().ends_with("/callback"));
     assert_eq!(field(&f, "client_id"), Some("Iv1.c"));
+    assert_eq!(field(&f, "resource"), Some("https://mcp.example.com/mcp"));
 }
 
 #[test]
 fn browser_login_times_out_and_takes_a_denial() {
-    let at = browser::Endpoints { client_id: "c", authorize_url: "https://x/a", token_url: "https://x/t", scope: None };
+    let at = browser::Endpoints { client_id: "c", authorize_url: "https://x/a", token_url: "https://x/t", scope: None, resource: None };
     let mut ui = Seen { shown: String::new(), opened: Vec::new() };
     let err = browser::login(&http(), &at, Duration::from_millis(200), &mut SystemClock::new(), &mut ui).err().unwrap();
     assert!(err.to_string().contains("no login callback within"), "{err}");

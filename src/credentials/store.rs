@@ -51,6 +51,7 @@ impl fmt::Debug for Secret {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant, reason = "one record per credential, read and dropped: boxing buys nothing")]
 pub enum Record {
     Static { token: Secret },
     #[serde(rename = "oauth")]
@@ -71,6 +72,8 @@ pub struct OAuthToken {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     #[serde(default, skip_serializing_if = "Body::is_form")]
     pub body: Body,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +273,7 @@ mod tests {
             token_url: "https://github.com/login/oauth/access_token".into(),
             client_id: "Iv1.abc".into(),
             scope: None,
+            resource: None,
             body: Default::default(),
             id_claims: None,
         }
@@ -296,6 +300,18 @@ mod tests {
         assert!(text.contains("body = \"json\"\n"), "{text}");
         assert_eq!(store.get("claude").unwrap(), Some(Record::OAuth(json)));
         assert!(!text.contains("id_claims"), "absent, not written: {text}");
+        assert_eq!(
+            toml::to_string(&oauth()).unwrap(),
+            "access_token = \"ghu_access\"\nrefresh_token = \"ghr_refresh\"\nexpires_at = 1800000000\nrefresh_expires_at = 1815000000\n\
+             token_url = \"https://github.com/login/oauth/access_token\"\nclient_id = \"Iv1.abc\"\n",
+            "no `resource`, not written"
+        );
+
+        let mcp = OAuthToken { resource: Some("https://mcp.linear.app/mcp".into()), ..oauth() };
+        store.put("linear", &Record::OAuth(mcp.clone())).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("resource = \"https://mcp.linear.app/mcp\"\n"), "{text}");
+        assert_eq!(store.get("linear").unwrap(), Some(Record::OAuth(mcp)));
 
         let claims = r#"{"email":"me@example.com","nothing":null,"list":[1,"a"]}"#;
         let codex = OAuthToken { id_claims: Some(IdClaims { header: r#"{"alg":"RS256"}"#.into(), claims: claims.into() }), ..oauth() };

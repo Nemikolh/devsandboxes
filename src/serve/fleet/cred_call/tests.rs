@@ -578,6 +578,7 @@ fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
         token_url: "https://platform.claude.com/v1/oauth/token".into(),
         client_id: CLIENT.into(),
         scope: Some("user:inference".into()),
+        resource: None,
         body: crate::credentials::claim::Body::Json,
         id_claims: None,
     };

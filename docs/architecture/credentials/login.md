@@ -95,15 +95,16 @@ Authorization code with PKCE `S256` (RFC 7636) and a loopback redirect
 `state` and verifier (`random`, base64url), and opens `authorize_url`:
 the claim's `authorizeUrl` with `response_type=code`, `client_id`,
 `redirect_uri=http://127.0.0.1:<port>/callback`, `state`,
-`code_challenge`, `code_challenge_method=S256` and the login's `scope`
-when the claim gives one. Each request to the
+`code_challenge`, `code_challenge_method=S256`, and the login's `scope`
+and `resource` (RFC 8707: the https URL of the server the token is
+for, no fragment) when the claim gives them. Each request to the
 listener (`broker::head::read_head`) goes through `callback`: only a `GET`
 of `/callback` whose one `state` is this login's (compared in constant
 time) counts; anything else (another path, method or state, a parameter
 given twice, no code) gets a 4xx and the wait goes on. A matching `error`
 ends the login as denied; a code is exchanged at `tokenUrl` with the
-`redirect_uri`, `client_id` and `code_verifier`. No callback within
-`TIMEOUT` (5 minutes) ends it.
+`redirect_uri`, `client_id`, `code_verifier` and the `resource` when
+set. No callback within `TIMEOUT` (5 minutes) ends it.
 
 ## A paste login's token page
 
@@ -194,7 +195,8 @@ token, its `exp`), the scope granted, an `id_token`'s header and claims when it
 is a JWT (`id_claims`, below), and what a refresh needs: `token_url` and the
 `client_id` used (`--client-id`'s, else the claim's; a claim may name
 none, leaving the app to the home, and then `login` requires
-`--client-id`), and the `body` encoding its refresh is posted in (`form`,
+`--client-id`), the browser login's `resource`, sent again at each
+refresh, and the `body` encoding its refresh is posted in (`form`,
 the default and not written, for the device and browser logins'
 records; an `openai-device` login's is a brokered one's: `brokered.token`,
 `clientId` and refresh encoding, `json` for `chatgpt`, so the home
