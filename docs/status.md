@@ -30,8 +30,9 @@ limitation means editing this file in the same commit.
   `insufficient_scope` refusals) and the host login (`mcp:` names,
   `resource`, a client registered per login, the pinned endpoints
   checked), and native claims wired by `run` with no feature (none
-  listed yet). Next: their skip conditions and
-  `access.<kind>.enabled` (rollout step 3). → [plan](plans/active/mcp-servers.md)
+  listed yet), with their skip conditions and `access.<kind>.enabled`.
+  Next: `mcp:linear` and `mcp:notion`, checked per agent (rollout
+  step 4). → [plan](plans/active/mcp-servers.md)
 
 ## Planned
 
@@ -766,6 +767,11 @@ is frozen: no new work on it.
   → [images and features](architecture/instances/images-and-features.md#credential-claims),
   [ca](architecture/credentials/ca.md#trust-in-containers);
   `credentials::instance::plan`, `commands::run::claims::wire`
+- A placed instance gets no native claim: `run` skips devsandbox's own
+  wiring there with a note, `access.<kind>.enabled = true` included
+  (a feature wiring the kind still sends its claim to the placer).
+  → [images and features](architecture/instances/images-and-features.md#credential-claims);
+  `commands::run::native::skip`
 - Permission requests: on a claim with `presence` ref forms (gh's), a
   signed push (`git push --signed`, a `push-cert`) is refused, so is a
   push of more than 10,000 refs or a command list over 4 MiB (a large

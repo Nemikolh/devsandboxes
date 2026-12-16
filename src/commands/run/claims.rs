@@ -16,14 +16,15 @@
 //! `ask`) fails with `NeedsApproval` so the verb client asks on its own
 //! terminal and resends. A claim with no credential here is wired anyway,
 //! so a later `login` works without a rebuild; a native one no feature
-//! wires warns nothing then, nor fails the run on a broken credential. A placed instance's
-//! claims are answered by its placer (`wire_placed`), never a home here.
+//! wires warns nothing then, nor fails the run on a broken credential. A
+//! placed instance's claims go to its placer's home (`wire_placed`).
 
 use std::path::Path;
 
 use anyhow::Result;
 
 use crate::config::{parse_shorthand, SandboxProperties};
+use crate::credentials::claim::Claim;
 use crate::credentials::instance::{self, Intercept, InstanceClaim, Mount, NATIVE_WIRING, Selected};
 use crate::runtime::backend;
 use crate::state::Instance;
@@ -536,7 +537,7 @@ fn held(_: &Selected, _: Option<&str>) -> instance::Held {
 }
 
 #[cfg(unix)]
-pub(crate) fn found_at(props: &SandboxProperties, root: &Path, natives: bool) -> Result<instance::Found> {
+pub(crate) fn found_at(props: &SandboxProperties, root: &Path) -> Result<instance::Found> {
     use anyhow::Context;
     let enabled = super::image::enabled_features(props, |reference, source| {
         crate::features::resolve(source, root).with_context(|| format!("fetching feature `{reference}`"))
@@ -545,28 +546,16 @@ pub(crate) fn found_at(props: &SandboxProperties, root: &Path, natives: bool) ->
     for (reference, feature) in enabled {
         found.extend(feature?.metadata.credentials.iter().map(|c| (reference.clone(), c.clone())));
     }
-    Ok(add_native(found, natives))
+    Ok(found)
 }
 
-pub(crate) fn with_native(found: instance::Found) -> instance::Found {
-    add_native(found, wires_natives())
+pub(super) fn with_native(found: instance::Found, props: &SandboxProperties, input: &super::native::Input) -> instance::Found {
+    add_native(found, super::native::wired(input, props.access.as_ref()))
 }
 
-fn add_native(mut found: instance::Found, wired: bool) -> instance::Found {
-    if wired {
-        found.extend(crate::credentials::builtin::native().map(|c| (NATIVE_WIRING.to_string(), c.clone())));
-    }
+fn add_native(mut found: instance::Found, natives: impl IntoIterator<Item = &'static Claim>) -> instance::Found {
+    found.extend(natives.into_iter().map(|c| (NATIVE_WIRING.to_string(), c.clone())));
     found
-}
-
-#[cfg(not(test))]
-pub(crate) fn wires_natives() -> bool {
-    cfg!(unix) && crate::devsbd::embedded()
-}
-
-#[cfg(test)]
-pub(crate) fn wires_natives() -> bool {
-    tests::WIRES_NATIVES.get()
 }
 
 #[cfg(unix)]
@@ -665,14 +654,7 @@ pub(crate) fn check_credentials_for(
     asked: Option<&Asked>,
 ) -> Result<Vec<Option<String>>> {
     use crate::credentials::home;
-    let creds = match home::load(path) {
-        Ok(creds) => creds,
-        Err(e) if kept.iter().all(native_only) => {
-            kept.iter().for_each(|s| wired_without(s, &e));
-            return Ok(vec![None; kept.len()]);
-        }
-        Err(e) => return Err(e),
-    };
+    let creds = home::load(path)?;
     use crate::credentials::{claim::TokenKind, tokens};
     let mut check = |s: &Selected| -> Result<Option<String>> {
         let (claim, label) = (&s.claim, features_label(&s.features(), &s.claim.kind));
@@ -763,7 +745,7 @@ pub(super) fn approve_before_build(
     if crate::worker_policy::fleet_root_of(&data, dir)?.is_some() {
         return Ok(());
     }
-    let found = found_at(props, dir, wires_natives())?;
+    let found = found_at(props, dir)?;
     if found.is_empty() {
         return Ok(());
     }
@@ -887,11 +869,8 @@ pub(super) fn warn_foreign_files(container: &str, claims: &[InstanceClaim]) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::credentials::builtin::native as all_natives;
     use crate::credentials::instance::sel;
-
-    thread_local! {
-        pub(super) static WIRES_NATIVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
 
     fn props_of(toml: &str) -> SandboxProperties {
         crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\n{toml}")).unwrap().resolve_sandbox("s").unwrap().properties
@@ -900,34 +879,42 @@ pub(crate) mod tests {
     #[test]
     fn natives_are_added_after_the_features_claims_only_where_run_wires_them() {
         let sentry = vec![("./s".to_string(), crate::credentials::home::tests::sentry())];
-        assert_eq!(add_native(sentry.clone(), false), sentry);
-        let added = add_native(sentry.clone(), true);
+        assert_eq!(add_native(sentry.clone(), []), sentry);
+        let added = add_native(sentry.clone(), all_natives());
         let labels: Vec<(&str, &str)> = added.iter().map(|(l, c)| (l.as_str(), c.kind.as_str())).collect();
         assert_eq!(labels, [("./s", "sentry"), (NATIVE_WIRING, "native-test")]);
         assert_eq!(added[1].1, crate::credentials::builtin::tests::native_claim());
 
-        assert!(with_native(Vec::new()).is_empty(), "test runs wire no native kind unless a test asks");
-        WIRES_NATIVES.set(true);
-        assert_eq!(with_native(Vec::new()).len(), 1);
-        WIRES_NATIVES.set(false);
+        let input = |helper, enabled: &str| {
+            let props = props_of(enabled);
+            let input = super::super::native::Input {
+                helper,
+                placed: false,
+                home: None,
+                intercepted: false,
+                layers: Vec::new(),
+                remote: Vec::new(),
+                injected: None,
+            };
+            with_native(Vec::new(), &props, &input).len()
+        };
+        assert_eq!(input(true, ""), 1);
+        assert_eq!(input(false, ""), 0);
+        assert_eq!(input(true, "[sandbox.s.access.native-test]\nenabled = false\n"), 0, "opted out");
         #[cfg(unix)]
         {
-            let labels = |natives| {
-                let found = found_at(&props_of(""), Path::new("/nonexistent"), natives).unwrap();
-                found.into_iter().map(|(l, _)| l).collect::<Vec<_>>()
-            };
-            assert_eq!(labels(true), [NATIVE_WIRING], "asked for, as the placer does whatever it would wire itself");
-            assert!(labels(false).is_empty());
+            let found = found_at(&props_of(""), Path::new("/nonexistent")).unwrap();
+            assert!(found.is_empty(), "the features' claims only, never a native one: {found:?}");
         }
     }
 
     #[test]
     fn a_skipped_native_claim_no_feature_wires_warns_nothing() {
-        let natives = instance::select(add_native(Vec::new(), true)).unwrap();
+        let natives = instance::select(add_native(Vec::new(), all_natives())).unwrap();
         let ((), lines) = crate::commands::run::notes::capture(|| skipped(&natives, "isn't brokered here"));
         assert!(lines.is_empty(), "{lines:?}");
         let wired = crate::credentials::claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
-        let joined = instance::select(add_native(vec![("./agent".into(), wired)], true)).unwrap();
+        let joined = instance::select(add_native(vec![("./agent".into(), wired)], all_natives())).unwrap();
         let ((), lines) = crate::commands::run::notes::capture(|| skipped(&joined, "isn't brokered here"));
         assert_eq!(
             lines,
@@ -947,7 +934,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn natives_only() -> Vec<Selected> {
-        instance::select(add_native(Vec::new(), true)).unwrap()
+        instance::select(add_native(Vec::new(), all_natives())).unwrap()
     }
 
     #[cfg(unix)]
@@ -1034,18 +1021,17 @@ pub(crate) mod tests {
         let err = check_credentials_at(&path, &props_of(""), None, &sentry, Unapproved::Refuse, None, &mut no_term()).unwrap_err();
         assert!(err.to_string().contains("are all `sentry` credentials granted here"), "{err}");
         let wired = crate::credentials::claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
-        let joined = instance::select(add_native(vec![("./agent".into(), wired)], true)).unwrap();
+        let joined = instance::select(add_native(vec![("./agent".into(), wired)], all_natives())).unwrap();
         assert!(joined.len() == 1 && joined[0].native() && joined[0].wired_by_feature());
         let err = check_credentials_at(&path, &props_of(""), None, &joined, Unapproved::Refuse, None, &mut no_term()).unwrap_err();
         assert!(err.to_string().contains("are all `native-test` credentials granted here"), "a feature wiring the kind fails like any built-in: {err}");
 
         std::fs::write(&path, "not = [toml").unwrap();
-        let (got, lines) = check(&props_of(""));
-        assert_eq!(got, [None], "an unreadable home: wired with none");
-        warned(&lines, "invalid");
+        let unreadable = check_credentials_at(&path, &props_of(""), None, &natives, Unapproved::Refuse, None, &mut no_term());
+        assert!(unreadable.is_err(), "`native::skip` keeps natives off an unreadable home, so reaching it fails");
         let mut both = sentry.clone();
         both.extend(natives.iter().cloned());
-        assert!(check_credentials_at(&path, &props_of(""), None, &both, Unapproved::Refuse, None, &mut no_term()).is_err(), "a feature claim beside it still fails");
+        assert!(check_credentials_at(&path, &props_of(""), None, &both, Unapproved::Refuse, None, &mut no_term()).is_err(), "a feature claim beside it fails");
         assert!(check_credentials_at(&path, &props_of(""), None, &joined, Unapproved::Refuse, None, &mut no_term()).is_err(), "and so does a jointly wired one");
         let (approved, lines) = crate::commands::run::notes::capture(|| approve_pending(&path, &props_of(""), None, &natives, Unapproved::Refuse, None, &mut no_term()));
         assert!(approved.is_ok() && lines.is_empty(), "nothing to approve before the build reads no home: {approved:?} {lines:?}");
@@ -1060,7 +1046,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("dsv-run-claims-native-count-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = home::path(&dir);
-        let natives = add_native(Vec::new(), true);
+        let natives = add_native(Vec::new(), all_natives());
         let counts = |found: &instance::Found| has_claims_at(|| Ok(path.clone()), &props_of(""), None, found);
         assert!(!counts(&Vec::new()));
         assert!(!counts(&natives), "nobody logged in: no new warnings");

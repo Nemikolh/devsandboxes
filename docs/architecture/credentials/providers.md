@@ -31,10 +31,10 @@ panicking; `builtin::tests::every_builtin_parses` fails on it, so one
 never ships. `is_builtin` answers from the file list, parsed or not.
 
 `builtin::NATIVE` lists the built-ins `run` wires itself in every
-sandbox, with no feature (`builtin::native`; *How a claim reaches an
+sandbox it can, with no feature (`builtin::native`; *How a claim reaches an
 instance* in [claims](claims.md#how-a-claim-reaches-an-instance)). A
-test build adds one test-only kind to `SOURCES` and `NATIVE`,
-`native-test`, an intercept claim on `native.example.com` with `bare`
+test build adds one test-only kind to both lists (`TEST_SOURCES`,
+`TEST_NATIVE`), `native-test`, an intercept claim on `native.example.com` with `bare`
 routes.
 
 ## The fields a built-in uses

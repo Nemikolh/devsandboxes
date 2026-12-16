@@ -218,7 +218,7 @@ pub struct SandboxProperties {
     /// `access.<kind>`: what this sandbox asks of the home's credential of
     /// that claim kind (docs/architecture/credentials/broker.md, *Policy*).
     /// Policy the broker reads per call from the host's config, baked into
-    /// nothing, so excluded from `config_hash`.
+    /// nothing, so excluded from `config_hash`, but for [`Access::enabled`].
     pub access: Option<BTreeMap<String, Access>>,
     /// The host agent's keys the relay offers while a git-host claim
     /// applies (docs/architecture/helper/ssh-agent.md, *Key filtering*);
@@ -360,6 +360,11 @@ pub struct Access {
     /// what the home offers (`credentials::tokens::pick`).
     #[serde(rename = "as")]
     pub as_: Option<String>,
+    /// For a native claim's kind only: `false` keeps devsandbox's own wiring
+    /// of it off; `true` wires it past the conditions under which `run`
+    /// would skip it for changing the sandbox's own proxy or CA settings.
+    /// Changes the container, so it alone of `access` is in `config_hash`.
+    pub enabled: Option<bool>,
 }
 
 /// One `ssh-keys` entry: `{ key, destinations, signing-only }`.
@@ -1421,6 +1426,16 @@ impl Config {
             if let Some(a) = &access.as_ {
                 crate::credentials::claim::TokenKind::parse(a).with_context(|| format!("sandbox `{name}`: `access.{key}.as`"))?;
             }
+            if access.enabled.is_some() && !crate::credentials::builtin::native().any(|c| c.kind == *kind) {
+                let natives: Vec<String> = crate::credentials::builtin::native().map(|c| format!("`{}`", c.kind)).collect();
+                match natives.is_empty() {
+                    true => bail!("sandbox `{name}`: `access.{key}.enabled`: {}", crate::NOT_SUPPORTED_YET),
+                    false => bail!(
+                        "sandbox `{name}`: `access.{key}.enabled`: only devsandbox's native claims take it ({})",
+                        natives.join(", ")
+                    ),
+                }
+            }
             for list in [&mut access.scopes, &mut access.ask, &mut access.repos, &mut access.branches, &mut access.orgs] {
                 let mut seen = std::collections::BTreeSet::new();
                 list.retain(|s| seen.insert(s.clone()));
@@ -1656,7 +1671,9 @@ fn sandbox_hash(table: &Table) -> String {
     table.remove("inbox");
     table.remove("forwardPorts");
     table.remove("profiles");
-    table.remove("access");
+    if let Some(enabled) = table.remove("access").as_ref().and_then(access_enabled) {
+        table.insert("access".into(), enabled);
+    }
     table.remove("ssh-keys");
     table.remove("git-guard");
     drop_checkout(&mut table, "bind");
@@ -1665,6 +1682,18 @@ fn sandbox_hash(table: &Table) -> String {
         normalize_folders(folders, &checkout);
     }
     config_hash(&table)
+}
+
+fn access_enabled(access: &toml::Value) -> Option<toml::Value> {
+    let kept: Table = access
+        .as_table()?
+        .iter()
+        .filter_map(|(kind, a)| {
+            let enabled = a.get("enabled")?.clone();
+            Some((kind.clone(), toml::Value::Table(Table::from_iter([("enabled".to_string(), enabled)]))))
+        })
+        .collect();
+    (!kept.is_empty()).then_some(toml::Value::Table(kept))
 }
 
 fn normalize_folders(folders: &mut Table, sandbox_checkout: &str) {
@@ -2353,6 +2382,31 @@ folder = "../web"
             };
             assert!(err.contains(wants), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn access_enabled_takes_only_a_native_kind_and_is_config_drift() {
+        let hash = |body: &str| sandbox_hash_of(body);
+        let bare = hash("");
+        let on = hash("[sandbox.app.access.native-test]\nenabled = true\n");
+        let off = hash("[sandbox.app.access.native-test]\nenabled = false\n");
+        assert!(bare != on && on != off && bare != off, "each value of `enabled` is drift");
+        assert_eq!(hash("[sandbox.app.access.native-test]\nenabled = true\ncredential = \"n\"\n"), on, "the rest of `access` isn't");
+        assert_eq!(hash("[sandbox.app.access.native-test]\ncredential = \"n\"\n"), bare);
+
+        let config = Config::parse(
+            "[template.base.access.native-test]\nenabled = true\n\n[sandbox.app]\nextends = \"base\"\nfolder = \"../app\"\n\n\
+             [sandbox.app.access.native-test]\nenabled = false\n",
+        )
+        .unwrap();
+        let app = config.resolve_sandbox("app").unwrap();
+        assert_eq!(app.properties.access.as_ref().unwrap()["native-test"].enabled, Some(false), "the sandbox's wins");
+        assert_eq!(app.config_hash, off);
+
+        let err = format!("{:#}", Config::parse("[sandbox.s.access.sentry]\nenabled = true\n").unwrap().resolve_sandbox("s").unwrap_err());
+        assert_eq!(err, "sandbox `s`: `access.sentry.enabled`: only devsandbox's native claims take it (`native-test`)");
+        let err = format!("{:#}", Config::parse("[sandbox.s.access.\"mcp:linear\"]\nenabled = false\n").unwrap().resolve_sandbox("s").unwrap_err());
+        assert!(err.contains("`access.\"mcp:linear\".enabled`"), "{err}");
     }
 
     #[test]

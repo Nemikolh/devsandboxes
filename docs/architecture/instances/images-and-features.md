@@ -262,15 +262,47 @@ What a feature's claim (`credentials::claim`; the contract is
 turns into on the instance, in `materialize` once the identity plan is
 known (`claims::wire`, the pure parts in `credentials::instance`):
 
-- **Native claims** (`claims::with_native`): on unix with an embedded
-  helper, `run` adds each built-in `credentials::builtin::native` lists
-  to the features' claims with no feature, under the reserved wiring
-  label `instance::NATIVE_WIRING` (`devsandbox`, which no feature
-  reference can be: every one holds a `/`). It is wired whatever the
-  home holds, and recorded `InstanceClaim::native`. A feature naming
-  the kind joins its wiring as for any built-in. Messages word the
-  label as "devsandbox's `<kind>` wiring" (`instance::wiring_label`).
-  Why: [decisions](../credentials/decisions.md#native-claims).
+- **Native claims** (`claims::with_native`): `run` adds each built-in
+  `credentials::builtin::native` lists to the features' claims with no
+  feature, under the reserved wiring label `instance::NATIVE_WIRING`
+  (`devsandbox`, which no feature reference can be: every one holds a
+  `/`), unless `native::skip` answers a condition, the first that holds
+  of:
+  - hard: not unix or no embedded helper; a placed instance (a
+    placement id, or a config root under the fleet dir,
+    `worker_policy::fleet_root_of`); a `credentials.toml` that exists
+    but can't be read or parsed (`home::load`), or no data dir to find
+    it in;
+  - soft, checked only while no feature's `intercept` claim and no
+    cache host already gives the instance the shared proxy port
+    (`native::intercepted`): a proxy variable
+    (`instance::PROXY_VARS`, `NODE_USE_ENV_PROXY`) or one of
+    `instance::CA_VARS` set non-empty in the image `ENV`,
+    `containerEnv` or `--env` (the wiring would replace it), or set to
+    anything in `remoteEnv` (it goes around the wiring on every exec);
+    or a proxy the runtime injects (`native::injected`): for docker,
+    the client config's `proxies` (`$DOCKER_CONFIG/config.json`, else
+    `~/.docker/config.json`), the entry of the daemon host, else
+    `default`, with any of `httpProxy`, `httpsProxy`, `allProxy`,
+    `noProxy` non-empty; the daemon host is `DOCKER_HOST`, else the
+    active context's endpoint (`DOCKER_CONTEXT`, else the config's
+    `currentContext`, read from `contexts/meta/`), else the default
+    socket, as docker's CLI resolves it. For podman, any of
+    `http_proxy`, `https_proxy`, `ftp_proxy`, `no_proxy` (either
+    case) non-empty in devsandbox's own env, which podman passes in.
+
+  A condition drops every native kind at once (they share the
+  intercept); `access.<kind>.enabled` decides per kind (`native::wired`):
+  `false` never adds it, `true` adds it past a soft condition with a
+  warning naming it, and past a hard one never (a warning says why). A
+  skip is noted once per run, naming the condition and
+  `access.<kind>.enabled`, but for not unix or no helper, which is
+  silent. A native claim added is wired whatever the home holds, and
+  recorded `InstanceClaim::native`. A feature naming the kind joins its
+  wiring as for any built-in, and keeps its claim when the native
+  wiring is skipped. Messages word the label as "devsandbox's `<kind>`
+  wiring" (`instance::wiring_label`). Why:
+  [decisions](../credentials/decisions.md#native-claims).
 - **Which apply** (`instance::select`, into `instance::Selected`): a
   second feature claiming a kind another feature claims is refused,
   naming both, and so is a second `intercept` claim of an upstream
@@ -285,8 +317,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   another member (its config root under the fleet dir,
   `worker_policy::fleet_root_of`) its base-URL claims are skipped with a
   warning, and so is every claim when the run carries no placement id
-  (`Instance::placement`, `run --placement`). A native claim no feature
-  wires is skipped there without a warning (`claims::skipped`).
+  (`Instance::placement`, `run --placement`). No native wiring is added
+  there (`native::skip`); a feature wiring a native kind keeps its
+  claim, handled as above.
 - **A placed instance's claims** (`claims::wire_placed`): its home is the
   member that placed it, so the worker reads no home of its own. It plans
   phantoms and ports as below, then sends that member its claims over
@@ -319,7 +352,7 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   while the tool can log in itself now (`claims::no_credential`). A
   native claim no feature wires warns nothing with no credential, and
   every other failure here (several granted, `credentials.toml`
-  unreadable or unwritable, `access.<kind>.as` refused) is a warning:
+  unwritable, `access.<kind>.as` refused) is a warning:
   it is wired with no credential and the run goes on, where a feature's
   claim fails the run. Its credential counts toward the claims clause of
   the global-cache and shared-bind warnings only when the home resolves
@@ -342,9 +375,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
 - **Approval before the build** (`claims::approve_before_build`):
   `materialize` settles every unapproved version as above before
   `initializeCommand`, the services and the image, reading the claims
-  from the features' metadata and the native claims `run` wires
-  (`claims::found_at`; a placer reads it with every native claim, since
-  the worker decides which it wires), so a refusal or a question comes
+  from the features' metadata (`claims::found_at`, which a placer reads
+  too, so it refuses a native wiring a member sends like any claim no
+  wiring there names), so a refusal or a question comes
   before the long wait. It skips the claims with no
   credential and the built-ins silently, and a placed instance
   entirely: the wiring later warns, records or asks the placer, and finds

@@ -67,7 +67,10 @@ A fourth table, `[profiles.*]`, is typed at parse.
   (`credentials::claim::check_kind`) into `Access`; its lists are
   deduplicated after merge and `credential` must be a credential name
   (`credentials::check_name`;
-  [credentials CLI](../reference/credentials-cli.md)).
+  [credentials CLI](../reference/credentials-cli.md)); `enabled` is
+  refused on a kind `credentials::builtin::native` doesn't list, naming
+  the native kinds, or as not supported yet while it lists none
+  (`NOT_SUPPORTED_YET`).
 - **Profiles**: `[profiles.*]` deserialize into `Profile` (no fields yet,
   `deny_unknown_fields`); `Config::validate`, run by both parsers, checks
   their names.
@@ -161,9 +164,11 @@ config ([rebuild and drift](instances/rebuild-and-drift.md)):
   `BTreeMap`, so key-sorted and stable) minus `autostart`, `dispatcher`,
   `inbox`, `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys`
   and `git-guard`, and minus each `folders` entry's `git-guard` (they apply
-  without recreating the container). A `checkout` that restates what it
-  inherits (`bind` on the sandbox, the sandbox's on a `folders` entry) is
-  dropped, and `folders` entries that only restate the default
+  without recreating the container). Of `access`, each kind's `enabled`
+  stays (`config::access_enabled`): it decides whether `run` wires a
+  native claim, which the container's env and trust carry. A `checkout`
+  that restates what it inherits (`bind` on the sandbox, the sandbox's on
+  a `folders` entry) is dropped, and `folders` entries that only restate the default
   (`{ path = "x" }`, `worktree = "auto"`) are normalized to `"x"`, so
   spelling either way isn't drift.
 - Service `config_hash`: the raw `[services.<name>]` table.

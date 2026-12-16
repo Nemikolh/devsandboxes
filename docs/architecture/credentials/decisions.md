@@ -417,29 +417,60 @@ endpoints from one copy.
 ## Native claims
 
 devsandbox wires its own built-ins listed in `builtin::NATIVE` in every
-sandbox `run` creates on unix with an embedded helper, credential or
-not, with no feature: a native claim is a
-[built-in](#built-in-provider-claims) whose wiring is devsandbox's own
-(`instance::NATIVE_WIRING`, a label no feature reference can take), and
-a feature naming the kind joins it as any built-in wiring does. A later
-`devsandbox login` reaches it with no rebuild or `start`. While no
-feature wires the kind, `run` warns nothing with no credential or when
-it skips the claim, and a broken credential (several granted,
-`credentials.toml` unreadable or unwritable, `access.<kind>.as`
-refused) is a warning, the claim wired with none, never a failed run;
-a feature wiring it fails the run as for any built-in.
+sandbox `run` creates, credential or not, with no feature, unless
+wiring them can't work or would change what the sandbox sets: a native
+claim is a [built-in](#built-in-provider-claims) whose wiring is
+devsandbox's own (`instance::NATIVE_WIRING`, a label no feature
+reference can take), and a feature naming the kind joins it as any
+built-in wiring does. A later `devsandbox login` reaches it with no
+rebuild or `start`. While no feature wires the kind, `run` warns
+nothing with no credential, and a broken credential (several granted,
+`credentials.toml` unwritable, `access.<kind>.as` refused) is a
+warning, the claim wired with none, never a failed run; a feature
+wiring it fails the run as for any built-in.
+
+`run` skips every native wiring at once (they share the intercept) on
+the first of these that holds, and notes it once, naming the condition
+and `access.<kind>.enabled`:
+
+- hard, which `access.<kind>.enabled = true` doesn't pass: not unix or
+  no embedded helper (nothing would serve the proxy port; silent, as it
+  would be noted everywhere); a placed instance (not wired there yet);
+  a `credentials.toml` that exists but can't be read or parsed, or no
+  data dir to find it in (the broker fails closed on it, so the kind's
+  auth routes would be refused where the sandbox's own login works
+  today);
+- soft, which `enabled = true` passes with a warning: a proxy or CA
+  variable the wiring sets (`HTTPS_PROXY` and the other proxy
+  variables, `NODE_USE_ENV_PROXY`, which makes Node read `HTTP_PROXY`,
+  `instance::CA_VARS`) already set non-empty in the image `ENV`,
+  `containerEnv` or `--env` (an empty one sets nothing to replace), or
+  set at all in `remoteEnv` (every exec gets it over the wiring's, so
+  it goes around the wiring), or a proxy the runtime injects (docker's
+  client config `proxies` for the active daemon host, which docker's
+  CLI turns into the container's proxy variables; the proxy variables
+  podman passes from its own env by default). These
+  hold only while nothing else gives the instance the proxy: with a
+  feature's `intercept` claim or a cache host, the intercept env is set
+  anyway and native wiring changes nothing more.
+
+`enabled = false` keeps a kind off with no note.
 
 - Why: an MCP server needs no feature, and its login comes later; the
   broker resolves the credential per call, so wiring without one costs
   nothing but routing the listed hosts through the broker. A sandbox
-  that never uses the kind mustn't warn or fail over it; a feature
-  wiring the kind says the sandbox does use it.
+  that never uses the kind mustn't warn or fail over it, nor lose its
+  own proxy, CA or login over it; a feature wiring the kind says the
+  sandbox does use it.
 - Rejected: a feature per server (every sandbox config edited, a
   feature release per server); wiring only once the home holds a
   credential (a `start` after each login); failing the run on a broken
   credential as for a feature's claim (the run may have nothing to do
-  with the kind).
-- Code: `credentials::builtin::native`, `commands::run::claims::with_native`,
+  with the kind); wiring regardless of the conditions, which would
+  silently replace a sandbox's own proxy or CA settings, or refuse its
+  in-sandbox login behind an unreadable home.
+- Code: `credentials::builtin::native`, `commands::run::native::skip`,
+  `commands::run::native::wired`, `commands::run::claims::with_native`,
   `commands::run::claims::check_credentials_for`,
   `commands::run::claims::has_claims`, `credentials::instance::wiring_label`,
   `credentials::instance::InstanceClaim::native`

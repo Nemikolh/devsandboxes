@@ -36,6 +36,7 @@ mod identity;
 mod image;
 mod lifecycle;
 mod mounts;
+mod native;
 pub(crate) mod notes;
 mod origin;
 pub(crate) mod profile;
@@ -834,7 +835,20 @@ pub(crate) fn materialize(
     let run_volumes: Vec<String> =
         std::iter::once(format!("{}:{workspace}", source.display())).chain(extra_mounts.iter().cloned()).collect();
     let all_binds = binds::binds_of(&run_volumes, &mounts);
-    let found = claims::with_native(feature.claims);
+    let cache_hosts = props.cache_hosts();
+    let native_input = native::gather(
+        dir,
+        &native::Sandbox {
+            placement: placement.as_deref(),
+            found: &feature.claims,
+            cache_hosts: &cache_hosts,
+            image_env: &facts.env,
+            container_env: &container_env.sandbox,
+            run_env: &run_env,
+            remote_env: props.remote_env.as_ref(),
+        },
+    );
+    let found = claims::with_native(feature.claims, props, &native_input);
     let has_claims = claims::has_claims(props, profile.as_deref(), &found);
     for (name, source) in &caches.global {
         notes::warn(global_cache_warning(instance, name, source, has_claims));

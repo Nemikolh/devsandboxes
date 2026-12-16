@@ -239,7 +239,7 @@ pub fn answer(
         .and_then(|c| c.resolve_sandbox(&entry.sandbox))
         .map_err(|e| format!("{e:#}"))?
         .properties;
-    let own = claims::found_at(&props, &entry.root, true).and_then(instance::select).map_err(|e| format!("{e:#}"))?;
+    let own = claims::found_at(&props, &entry.root).and_then(instance::select).map_err(|e| format!("{e:#}"))?;
     let mut taken = taken_phantoms(&entries, placement, at.state)?;
     let mut answers: Vec<Option<ClaimAnswer>> = vec![None; wire.claims.len()];
     let mut accepted: Vec<(usize, Selected)> = Vec::new();
@@ -679,16 +679,13 @@ mod tests {
     }
 
     #[test]
-    fn a_native_claim_the_worker_sends_is_accepted_alone_or_joined_with_a_features_wiring() {
+    fn a_native_wiring_from_a_member_is_refused_and_a_features_wiring_of_the_kind_is_not() {
         use crate::credentials::builtin::tests::native_claim;
         let p = Placed::new("native");
         let native = || (instance::NATIVE_WIRING.to_string(), native_claim());
-        assert!(!claims::wires_natives(), "the placer accepts natives whatever its own run would wire");
         let alone = p.answer(&wire_of(vec![native()])).unwrap();
-        assert_eq!((alone.claims[0].state, &alone.claims[0].why), (ClaimState::None, &None), "{alone:?}");
-        assert!(alone.notes.is_empty(), "no credential, nothing warned: {:?}", alone.notes);
-        let kept = p.kept();
-        assert!(kept[0].native && kept[0].builtin && kept[0].features == [instance::NATIVE_WIRING], "{kept:?}");
+        assert_eq!(refused_claim(&alone, 0), "no feature and no devsandbox wiring here wires the `native-test` claim", "a worker never wires natives on a placed instance");
+        assert!(p.kept().is_empty());
 
         let root = p.data.join("root");
         std::fs::create_dir_all(root.join("agent")).unwrap();
@@ -701,13 +698,13 @@ mod tests {
         let toml = std::fs::read_to_string(root.join("devsandboxes.toml")).unwrap() + "\"./agent\" = true\n";
         std::fs::write(root.join("devsandboxes.toml"), toml).unwrap();
         let wired = claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
-        let joined = p.answer(&wire_of(vec![("./agent".into(), wired), native()])).unwrap();
-        assert_eq!(joined.claims[0].why, None, "{joined:?}");
-        assert_eq!(p.kept()[0].features, ["./agent", instance::NATIVE_WIRING]);
-        assert_eq!(
-            refused_claim(&p.answer(&wire_of(vec![native()])).unwrap(), 0),
-            "the `native-test` claim is wired by feature `./agent` and devsandbox's `native-test` wiring here"
-        );
+        let joined = p.answer(&wire_of(vec![("./agent".into(), wired.clone()), native()])).unwrap();
+        assert_eq!(refused_claim(&joined, 0), "the `native-test` claim is wired by feature `./agent` here");
+        assert_eq!(refused_claim(&p.answer(&wire_of(vec![native()])).unwrap(), 0), "the `native-test` claim is wired by feature `./agent` here");
+        let feature_only = p.answer(&wire_of(vec![("./agent".into(), wired)])).unwrap();
+        assert_eq!((feature_only.claims[0].state, &feature_only.claims[0].why), (ClaimState::None, &None), "{feature_only:?}");
+        let kept = p.kept();
+        assert!(!kept[0].native && kept[0].builtin && kept[0].features == ["./agent"], "{kept:?}");
     }
 
     #[test]
