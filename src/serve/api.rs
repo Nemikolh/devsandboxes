@@ -27,7 +27,7 @@ use super::forwards::{AddRequest, Added, ForwardRow, Removed};
 use crate::broker::asks::{self, Registry};
 use crate::devsbd::rpc::Obj;
 use crate::config_identity::ops as identity_ops;
-use crate::inbox::wire::{self, Addr, resolve};
+use crate::inbox::wire::{self, ThreadAddress, resolve};
 use crate::inbox::{Inbox, Kind, Op, View, ops};
 use crate::web_devices::devices::{Device, Devices, InvalidName};
 use crate::web_devices::pairing::{DecideError, DecideOutcome, Decision, Pairings, Refused, WaitOutcome};
@@ -90,17 +90,17 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "inbox.threads.list" => threads_list(parse(params)?, ctx),
         "inbox.thread.get" => thread_get(parse(params)?, ctx),
         "inbox.thread.markRead" => {
-            let addr: Addr = parse(params)?;
+            let addr: ThreadAddress = parse(params)?;
             mutate(ctx, |inbox| Ok(vec![Op::MarkRead(resolve(inbox, &addr)?.id)]))
         }
         "inbox.thread.act" => act(parse(params)?, ctx),
         "inbox.thread.reply" => reply(parse(params)?, ctx),
         "inbox.thread.done" => {
-            let addr: Addr = parse(params)?;
+            let addr: ThreadAddress = parse(params)?;
             mutate(ctx, |inbox| wire::decide_done(inbox, &addr))
         }
         "inbox.thread.reopen" => {
-            let addr: Addr = parse(params)?;
+            let addr: ThreadAddress = parse(params)?;
             mutate(ctx, |inbox| wire::decide_reopen(inbox, &addr))
         }
         "inbox.form.saveDraft" => form_save_draft(parse(params)?, ctx),
@@ -367,7 +367,7 @@ fn threads_list(p: ListParams, ctx: &Ctx) -> Answer {
     serde_json::to_value(wire::summaries(&inbox, view)).map_err(|e| ApiError::internal(e.into()))
 }
 
-fn thread_get(addr: Addr, ctx: &Ctx) -> Answer {
+fn thread_get(addr: ThreadAddress, ctx: &Ctx) -> Answer {
     let inbox = load(ctx)?;
     let t = resolve(&inbox, &addr)?;
     serde_json::to_value(ThreadDetail::of(t)).map_err(|e| ApiError::internal(e.into()))
@@ -376,7 +376,7 @@ fn thread_get(addr: Addr, ctx: &Ctx) -> Answer {
 #[derive(Deserialize)]
 struct ActParams {
     #[serde(flatten)]
-    addr: Addr,
+    addr: ThreadAddress,
     action: String,
 }
 
@@ -387,7 +387,7 @@ fn act(p: ActParams, ctx: &Ctx) -> Answer {
 #[derive(Deserialize)]
 struct ReplyParams {
     #[serde(flatten)]
-    addr: Addr,
+    addr: ThreadAddress,
     text: String,
 }
 
@@ -398,7 +398,7 @@ fn reply(p: ReplyParams, ctx: &Ctx) -> Answer {
 #[derive(Deserialize)]
 struct FormParams {
     #[serde(flatten)]
-    addr: Addr,
+    addr: ThreadAddress,
     /// The message holding the form (the owner's id for it).
     message: String,
     /// Answers by question id: a subset for a draft, any subset for a
@@ -420,7 +420,7 @@ struct DismissParams {
     #[serde(default)]
     all: bool,
     #[serde(flatten)]
-    addr: Addr,
+    addr: ThreadAddress,
 }
 
 fn dismiss(p: DismissParams, ctx: &Ctx) -> Answer {
@@ -3423,14 +3423,14 @@ mod tests {
             summary: summary(),
             link: None,
             child: None,
-            compose: Some(ComposeView { placeholder: None, hint: None }),
+            compose: Some(ThreadCompose { placeholder: None, hint: None }),
             actions: vec![],
             feed: vec![],
             notes: vec![],
             events_pending: 0,
         };
-        let action = ActionView { id: "go".into(), label: "Go".into(), done: false, host: None, sends_event: true };
-        let note = NoteView { id: 1, level: "info", msg: "m".into(), link: None, at: 1 };
+        let action = ThreadAction { id: "go".into(), label: "Go".into(), done: false, host: None, sends_event: true };
+        let note = ThreadNote { id: 1, level: "info", msg: "m".into(), link: None, at: 1 };
         let row = ForwardRow {
             id: 1,
             dir: "/cfg".into(),
@@ -3461,7 +3461,7 @@ mod tests {
         let cases: [(&str, Value); 13] = [
             ("ThreadSummary", v(&summary())),
             ("ThreadDetail", v(&detail)),
-            ("ThreadCompose", v(&ComposeView { placeholder: None, hint: None })),
+            ("ThreadCompose", v(&ThreadCompose { placeholder: None, hint: None })),
             ("ThreadAction", v(&action)),
             ("ThreadNote", v(&note)),
             ("ForwardRow", v(&row)),
@@ -3476,15 +3476,15 @@ mod tests {
         for (iface, value) in &cases {
             assert_matches(iface, value);
         }
-        assert_matches("MessageField", &v(&FieldView { label: "Head".into(), value: "36b1".into() }));
-        let blocks = vec![BlockView::Markdown { text: "t".into() }];
+        assert_matches("MessageField", &v(&MessageField { label: "Head".into(), value: "36b1".into() }));
+        let blocks = vec![MessageBlock::Markdown { text: "t".into() }];
         let variants: [(&str, Value); 6] = [
             ("FeedMessage", v(&FeedItemView::Message { seq: 1, at: 1, id: "m".into(), blocks, edited: false, withdrawn: false })),
             ("FeedReply", v(&FeedItemView::Reply { seq: 1, at: 1, text: "t".into() })),
             ("FeedAction", v(&FeedItemView::Action { seq: 1, at: 1, action: "go".into(), label: "Go".into() })),
             ("FeedMarker", v(&FeedItemView::Marker { seq: 1, at: 1, marker: "done", from: None, to: None })),
-            ("MarkdownBlock", v(&BlockView::Markdown { text: "t".into() })),
-            ("FieldsBlock", v(&BlockView::Fields { items: vec![FieldView { label: "l".into(), value: "v".into() }] })),
+            ("MarkdownBlock", v(&MessageBlock::Markdown { text: "t".into() })),
+            ("FieldsBlock", v(&MessageBlock::Fields { items: vec![MessageField { label: "l".into(), value: "v".into() }] })),
         ];
         for (iface, value) in &variants {
             assert_variant(iface, value);
@@ -3496,10 +3496,10 @@ mod tests {
             ..open.clone()
         };
         let example = form::tests::example();
-        let questions: Vec<Value> = example.questions.iter().chain(&mixed.questions).map(|q| v(&QuestionView::of(q))).collect();
+        let questions: Vec<Value> = example.questions.iter().chain(&mixed.questions).map(|q| v(&FormQuestion::of(q))).collect();
         let forms: Vec<(&str, Value)> = [
-            ("FormBlock", v(&BlockView::of(&Block::Form(mixed.clone()), Some(&open)))),
-            ("FormBlock", v(&BlockView::of(&Block::Form(mixed.clone()), Some(&submitted)))),
+            ("FormBlock", v(&MessageBlock::of(&Block::Form(mixed.clone()), Some(&open)))),
+            ("FormBlock", v(&MessageBlock::of(&Block::Form(mixed.clone()), Some(&submitted)))),
             ("FeedSubmission", v(&FeedItemView::Submission { seq: 1, at: 1, message: "m".into(), form: "f".into(), answers: json!({}) })),
         ]
         .into_iter()

@@ -16,8 +16,6 @@ use super::form::{self, ChoiceDefault, FormError, QuestionKind};
 use super::thread::HostVerb;
 use super::{Block, FeedItem, FormRecord, GuardAnswer, Inbox, ItemKind, Kind, Marker, Op, Thread, feed, ops};
 
-/// An error answer: a stable machine `code` (docs/reference/api.md, *Errors*) and a
-/// human message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     pub code: &'static str,
@@ -131,25 +129,25 @@ pub struct ThreadDetail {
     /// Key of the dispatcher child the thread is about.
     pub child: Option<String>,
     /// Present when the thread takes free-text replies.
-    pub compose: Option<ComposeView>,
-    pub actions: Vec<ActionView>,
+    pub compose: Option<ThreadCompose>,
+    pub actions: Vec<ThreadAction>,
     /// An owner thread's feed, oldest first (first-insert order).
     pub feed: Vec<FeedItemView>,
     /// A notify thread's records, newest first (the first is the head).
-    pub notes: Vec<NoteView>,
+    pub notes: Vec<ThreadNote>,
     /// Events the owner hasn't acked yet.
     pub events_pending: usize,
 }
 
 #[derive(Debug, Serialize)]
-pub struct ComposeView {
+pub struct ThreadCompose {
     pub placeholder: Option<String>,
     /// What sending does now, one line under the box.
     pub hint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct ActionView {
+pub struct ThreadAction {
     pub id: String,
     pub label: String,
     /// Pressing it sets the thread done.
@@ -163,32 +161,22 @@ pub struct ActionView {
     pub sends_event: bool,
 }
 
-/// One feed item, tagged by `type`. `seq` is the arrival order across the
-/// whole Inbox, `at` unix seconds of first insert. The client that made a
-/// user item is the store's, not the wire's.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum FeedItemView {
-    /// From the owner.
-    Message { seq: u64, at: u64, id: String, blocks: Vec<BlockView>, edited: bool, withdrawn: bool },
+    Message { seq: u64, at: u64, id: String, blocks: Vec<MessageBlock>, edited: bool, withdrawn: bool },
     Reply { seq: u64, at: u64, text: String },
     Action { seq: u64, at: u64, action: String, label: String },
-    /// The user submitted form `form` of message `message`: every question's
-    /// answer (`null`: an optional one left unanswered).
     Submission { seq: u64, at: u64, message: String, form: String, answers: Value },
-    /// `marker`: `done` | `reopen` (the user's; no `from`/`to`), `state` |
-    /// `status` (the owner's change, `from` -> `to`), or `gone` (a guard
-    /// thread's set-aside item no longer exists, so nothing is left to
-    /// answer; no `from`/`to`).
     Marker { seq: u64, at: u64, marker: &'static str, from: Option<String>, to: Option<String> },
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum BlockView {
+pub enum MessageBlock {
     Markdown { text: String },
     /// A compact key/value list, in order.
-    Fields { items: Vec<FieldView> },
+    Fields { items: Vec<MessageField> },
     /// Questions for the user. `state` is `open` | `submitted` |
     /// `withdrawn`; `draft` the saved partial answers of an open form;
     /// `answers` every question's answer once submitted, else `null`.
@@ -196,7 +184,7 @@ pub enum BlockView {
         id: String,
         title: Option<String>,
         submit: String,
-        questions: Vec<QuestionView>,
+        questions: Vec<FormQuestion>,
         state: &'static str,
         draft: Value,
         answers: Option<Value>,
@@ -205,7 +193,7 @@ pub enum BlockView {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum QuestionView {
+pub enum FormQuestion {
     /// `default`: an option id, ids when `multiple`, or `null`.
     Choice {
         id: String,
@@ -253,12 +241,12 @@ pub struct OptionView {
     pub description: Option<String>,
 }
 
-impl BlockView {
+impl MessageBlock {
     pub(crate) fn of(b: &Block, record: Option<&FormRecord>) -> Self {
         match b {
-            Block::Markdown { text } => BlockView::Markdown { text: text.clone() },
-            Block::Fields { items } => BlockView::Fields {
-                items: items.iter().map(|f| FieldView { label: f.label.clone(), value: f.value.clone() }).collect(),
+            Block::Markdown { text } => MessageBlock::Markdown { text: text.clone() },
+            Block::Fields { items } => MessageBlock::Fields {
+                items: items.iter().map(|f| MessageField { label: f.label.clone(), value: f.value.clone() }).collect(),
             },
             Block::Form(f) => {
                 let (state, draft, answers) = match record.map(|r| (&r.state, &r.draft)) {
@@ -268,11 +256,11 @@ impl BlockView {
                     Some((state, draft)) => (state.as_str(), form::partial_json(draft), None),
                     None => ("open", json!({}), None),
                 };
-                BlockView::Form {
+                MessageBlock::Form {
                     id: f.id.clone(),
                     title: f.title.clone(),
                     submit: f.submit.clone(),
-                    questions: f.questions.iter().map(QuestionView::of).collect(),
+                    questions: f.questions.iter().map(FormQuestion::of).collect(),
                     state,
                     draft,
                     answers,
@@ -282,12 +270,12 @@ impl BlockView {
     }
 }
 
-impl QuestionView {
+impl FormQuestion {
     pub(crate) fn of(q: &form::Question) -> Self {
         let (id, label, context, required) = (q.id.clone(), q.label.clone(), q.context.clone(), q.required);
         let (under, when) = (q.under.clone(), q.when.clone());
         match &q.kind {
-            QuestionKind::Choice { options, multiple, default } => QuestionView::Choice {
+            QuestionKind::Choice { options, multiple, default } => FormQuestion::Choice {
                 id,
                 label,
                 context,
@@ -304,7 +292,7 @@ impl QuestionView {
                     ChoiceDefault::Many(os) => json!(os),
                 }),
             },
-            QuestionKind::Text { placeholder, default, multiline, max } => QuestionView::Text {
+            QuestionKind::Text { placeholder, default, multiline, max } => FormQuestion::Text {
                 id,
                 label,
                 context,
@@ -317,14 +305,14 @@ impl QuestionView {
                 max: *max,
             },
             QuestionKind::Confirm { yes, no, default } => {
-                QuestionView::Confirm { id, label, context, required, under, when, yes: yes.clone(), no: no.clone(), default: *default }
+                FormQuestion::Confirm { id, label, context, required, under, when, yes: yes.clone(), no: no.clone(), default: *default }
             }
         }
     }
 }
 
 #[derive(Debug, Serialize)]
-pub struct FieldView {
+pub struct MessageField {
     pub label: String,
     pub value: String,
 }
@@ -337,7 +325,7 @@ impl FeedItemView {
                 seq,
                 at,
                 id: id.clone(),
-                blocks: blocks.iter().map(|b| BlockView::of(b, form.as_ref())).collect(),
+                blocks: blocks.iter().map(|b| MessageBlock::of(b, form.as_ref())).collect(),
                 edited: *edited,
                 withdrawn: *withdrawn,
             },
@@ -370,7 +358,7 @@ impl FeedItemView {
 }
 
 #[derive(Debug, Serialize)]
-pub struct NoteView {
+pub struct ThreadNote {
     pub id: u64,
     pub level: &'static str,
     pub msg: String,
@@ -430,12 +418,12 @@ impl ThreadDetail {
             compose: t
                 .compose
                 .as_ref()
-                .map(|c| ComposeView { placeholder: c.placeholder.clone(), hint: c.hint.clone() }),
+                .map(|c| ThreadCompose { placeholder: c.placeholder.clone(), hint: c.hint.clone() }),
             actions: match t.kind {
                 Kind::Guard if !t.is_guard_item() => Vec::new(),
                 Kind::Guard => GuardAnswer::ALL
                     .iter()
-                    .map(|a| ActionView {
+                    .map(|a| ThreadAction {
                         id: a.id().into(),
                         label: a.label().into(),
                         done: true,
@@ -446,7 +434,7 @@ impl ThreadDetail {
                 _ => t
                     .actions
                     .iter()
-                    .map(|a| ActionView {
+                    .map(|a| ThreadAction {
                         id: a.id.clone(),
                         label: a.label.clone(),
                         done: a.done,
@@ -459,7 +447,7 @@ impl ThreadDetail {
             notes: t
                 .notes
                 .iter()
-                .map(|n| NoteView {
+                .map(|n| ThreadNote {
                     id: n.id,
                     level: n.record.level.as_str(),
                     msg: n.record.msg.clone(),
@@ -481,7 +469,7 @@ pub fn summaries(inbox: &Inbox, view: super::View) -> Vec<ThreadSummary> {
 /// How every `inbox.thread.*` names its thread: `{"thread": id}`, or
 /// `{"owner": <instance name or id>, "key": …}` for a dispatcher thread.
 #[derive(Debug, Default, Deserialize)]
-pub struct Addr {
+pub struct ThreadAddress {
     #[serde(default)]
     pub thread: Option<u64>,
     #[serde(default)]
@@ -490,7 +478,7 @@ pub struct Addr {
     pub key: Option<String>,
 }
 
-impl Addr {
+impl ThreadAddress {
     pub fn id(id: u64) -> Self {
         Self { thread: Some(id), ..Self::default() }
     }
@@ -501,7 +489,7 @@ impl Addr {
     }
 }
 
-pub fn resolve<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError> {
+pub fn resolve<'a>(inbox: &'a Inbox, addr: &ThreadAddress) -> Result<&'a Thread, ApiError> {
     let id = match (addr.thread, &addr.owner, &addr.key) {
         (Some(id), None, None) => Some(id),
         (None, Some(owner), Some(key)) => ops::thread_id(inbox, owner, key).or_else(|| {
@@ -522,7 +510,7 @@ pub fn resolve<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError
     })
 }
 
-pub fn user_target<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiError> {
+pub fn user_target<'a>(inbox: &'a Inbox, addr: &ThreadAddress) -> Result<&'a Thread, ApiError> {
     let t = resolve(inbox, addr)?;
     match t.kind {
         Kind::Thread => {}
@@ -537,15 +525,15 @@ pub fn user_target<'a>(inbox: &'a Inbox, addr: &Addr) -> Result<&'a Thread, ApiE
     Ok(t)
 }
 
-pub fn decide_done(inbox: &Inbox, addr: &Addr) -> Result<Vec<Op>, ApiError> {
+pub fn decide_done(inbox: &Inbox, addr: &ThreadAddress) -> Result<Vec<Op>, ApiError> {
     Ok(vec![Op::MarkDone(user_target(inbox, addr)?.id)])
 }
 
-pub fn decide_reopen(inbox: &Inbox, addr: &Addr) -> Result<Vec<Op>, ApiError> {
+pub fn decide_reopen(inbox: &Inbox, addr: &ThreadAddress) -> Result<Vec<Op>, ApiError> {
     Ok(vec![Op::Reopen(user_target(inbox, addr)?.id)])
 }
 
-pub fn decide_act(inbox: &Inbox, addr: &Addr, action: &str) -> Result<Vec<Op>, ApiError> {
+pub fn decide_act(inbox: &Inbox, addr: &ThreadAddress, action: &str) -> Result<Vec<Op>, ApiError> {
     let t = user_target(inbox, addr)?;
     let Some(a) = t.actions.iter().find(|a| a.id == action) else {
         return Err(ApiError::not_found(format!("thread {} has no action `{action}`", t.id)));
@@ -560,7 +548,7 @@ pub fn decide_act(inbox: &Inbox, addr: &Addr, action: &str) -> Result<Vec<Op>, A
     Ok(vec![Op::Act { thread: t.id, action: a.id.clone() }])
 }
 
-pub fn decide_reply(inbox: &Inbox, addr: &Addr, text: &str) -> Result<Vec<Op>, ApiError> {
+pub fn decide_reply(inbox: &Inbox, addr: &ThreadAddress, text: &str) -> Result<Vec<Op>, ApiError> {
     if text.trim().is_empty() {
         return Err(ApiError::invalid("empty reply"));
     }
@@ -573,7 +561,7 @@ pub fn decide_reply(inbox: &Inbox, addr: &Addr, text: &str) -> Result<Vec<Op>, A
 
 fn form_target<'a>(
     inbox: &'a Inbox,
-    addr: &Addr,
+    addr: &ThreadAddress,
     message: &str,
     answers: &serde_json::Map<String, Value>,
 ) -> Result<(&'a Thread, &'a form::Form, &'a FormRecord, std::collections::BTreeMap<String, form::Answer>), ApiError> {
@@ -594,7 +582,7 @@ fn form_error(e: FormError) -> ApiError {
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the daemon (unix) uses it"))]
 pub fn decide_save_draft(
     inbox: &Inbox,
-    addr: &Addr,
+    addr: &ThreadAddress,
     message: &str,
     answers: &serde_json::Map<String, Value>,
 ) -> Result<Vec<Op>, ApiError> {
@@ -605,7 +593,7 @@ pub fn decide_save_draft(
 
 pub fn decide_submit(
     inbox: &Inbox,
-    addr: &Addr,
+    addr: &ThreadAddress,
     message: &str,
     answers: &serde_json::Map<String, Value>,
 ) -> Result<Vec<Op>, ApiError> {
@@ -627,7 +615,7 @@ mod tests {
     }
 
     fn by_name(inbox: &Inbox) -> Result<u64, ApiError> {
-        let addr = Addr { owner: Some("web".into()), key: Some("pr-1".into()), ..Addr::default() };
+        let addr = ThreadAddress { owner: Some("web".into()), key: Some("pr-1".into()), ..ThreadAddress::default() };
         resolve(inbox, &addr).map(|t| t.id)
     }
 
@@ -654,9 +642,9 @@ mod tests {
         inbox.push("a-id".into(), "web".into(), record, true);
         let notify = inbox.threads.iter().find(|t| t.kind == Kind::Notify).unwrap().id;
 
-        assert_eq!(decide_done(&inbox, &Addr::id(live)), Ok(vec![Op::MarkDone(live)]));
-        assert_eq!(decide_done(&inbox, &Addr::id(archived)).unwrap_err().code, "denied");
-        assert_eq!(decide_done(&inbox, &Addr::id(notify)).unwrap_err().code, "invalid");
+        assert_eq!(decide_done(&inbox, &ThreadAddress::id(live)), Ok(vec![Op::MarkDone(live)]));
+        assert_eq!(decide_done(&inbox, &ThreadAddress::id(archived)).unwrap_err().code, "denied");
+        assert_eq!(decide_done(&inbox, &ThreadAddress::id(notify)).unwrap_err().code, "invalid");
     }
 
     #[test]
@@ -679,7 +667,7 @@ mod tests {
         };
         inbox.put("a-id", "web", 1, body);
         let id = inbox.threads[0].id;
-        assert_eq!(decide_act(&inbox, &Addr::id(id), "logs").unwrap_err().code, "invalid");
-        assert_eq!(decide_act(&inbox, &Addr::id(id), "go"), Ok(vec![Op::Act { thread: id, action: "go".into() }]));
+        assert_eq!(decide_act(&inbox, &ThreadAddress::id(id), "logs").unwrap_err().code, "invalid");
+        assert_eq!(decide_act(&inbox, &ThreadAddress::id(id), "go"), Ok(vec![Op::Act { thread: id, action: "go".into() }]));
     }
 }

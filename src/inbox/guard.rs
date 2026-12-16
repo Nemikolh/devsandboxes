@@ -457,10 +457,10 @@ mod tests {
 
     #[test]
     fn every_user_op_check_refuses_it_naming_the_guard_commands() {
-        use crate::inbox::wire::{self, Addr};
+        use crate::inbox::wire::{self, ThreadAddress};
         let mut inbox = Inbox::default();
         inbox.guard_put("web-id", "web", 1, ask("G-1"));
-        let at = Addr::id(inbox.threads[0].id);
+        let at = ThreadAddress::id(inbox.threads[0].id);
         let refusals = [
             wire::decide_act(&inbox, &at, "keep"),
             wire::decide_done(&inbox, &at),

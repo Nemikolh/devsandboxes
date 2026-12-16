@@ -8,7 +8,7 @@ method, or changing a `decide_*` check. Method and JSON details:
 [inbox-cli.md](../../reference/inbox-cli.md).
 
 Code: `src/inbox/view.rs` (`View`), `src/inbox/wire.rs` (`ThreadSummary`,
-`ThreadDetail`, `FeedItemView`, `NoteView`, `summaries`, `Addr`,
+`ThreadDetail`, `FeedItemView`, `ThreadNote`, `summaries`, `ThreadAddress`,
 `resolve`, `user_target`, `decide_*`, `ApiError`), `src/inbox/clock.rs`,
 `src/serve/api.rs` (`call`, `mutate`, `dismiss`, `notify_mark_read`,
 `audit_client`), `src/serve/daemon.rs` (`watch`, `inbox.changed`,
@@ -46,8 +46,8 @@ newest first, and `events_pending`.
 
 ## Addressing
 
-`Addr` is `{thread: id}` or `{owner, key}` (both together, or neither, is
-`invalid`). `resolve` matches `owner` as an instance id first
+`ThreadAddress` is `{thread: id}` or `{owner, key}` (both together, or
+neither, is `invalid`). `resolve` matches `owner` as an instance id first
 (`ops::thread_id`), then as `owner_name` among owner threads (a removed
 instance's archived threads keep their name; a live thread wins, then the
 most recently changed); both match owner threads only, so a guard thread

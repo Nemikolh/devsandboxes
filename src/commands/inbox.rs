@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use crate::commands::Envelope;
-use crate::inbox::wire::{self, Addr, ApiError, BlockView, FeedItemView, QuestionView, ThreadDetail, ThreadSummary};
+use crate::inbox::wire::{self, ApiError, FeedItemView, FormQuestion, MessageBlock, ThreadAddress, ThreadDetail, ThreadSummary};
 use crate::inbox::{Inbox, Op, View, ops, store};
 use crate::render::{table, Cell};
 use crate::style::{Role, Style};
@@ -49,10 +49,10 @@ impl ThreadArg {
 
 fn locate(inbox: &Inbox, state: Option<&State>, arg: &ThreadArg) -> Result<u64, ApiError> {
     let (owner, key) = match arg {
-        ThreadArg::Id(id) => return wire::resolve(inbox, &Addr::id(*id)).map(|t| t.id),
+        ThreadArg::Id(id) => return wire::resolve(inbox, &ThreadAddress::id(*id)).map(|t| t.id),
         ThreadArg::Key { owner, key } => (owner, key),
     };
-    let by = |owner: &str| Addr { owner: Some(owner.into()), key: Some(key.clone()), ..Addr::default() };
+    let by = |owner: &str| ThreadAddress { owner: Some(owner.into()), key: Some(key.clone()), ..ThreadAddress::default() };
     let instance_id = state.and_then(|s| {
         let k = super::resolve_instance_noninteractive(s, owner).ok()?;
         s.instances.get(&k).map(|i| i.instance_id.clone())
@@ -284,15 +284,15 @@ fn render_item(out: &mut String, item: &FeedItemView, s: &ThreadSummary, age: &d
     }
 }
 
-fn render_block(out: &mut String, b: &BlockView, thread: u64, message: &str) {
+fn render_block(out: &mut String, b: &MessageBlock, thread: u64, message: &str) {
     match b {
-        BlockView::Markdown { text } => indent(out, text, 4),
-        BlockView::Fields { items } => {
+        MessageBlock::Markdown { text } => indent(out, text, 4),
+        MessageBlock::Fields { items } => {
             for f in items {
                 indent(out, &format!("{}: {}", f.label, f.value), 4);
             }
         }
-        BlockView::Form { id, title, submit, questions, state, draft, answers } => {
+        MessageBlock::Form { id, title, submit, questions, state, draft, answers } => {
             let name = title.as_deref().unwrap_or(submit);
             indent(out, &format!("form {id}: {name} ({state})"), 4);
             for q in questions {
@@ -305,22 +305,22 @@ fn render_block(out: &mut String, b: &BlockView, thread: u64, message: &str) {
     }
 }
 
-fn render_question(out: &mut String, q: &QuestionView, draft: &Value, answers: Option<&Value>) {
+fn render_question(out: &mut String, q: &FormQuestion, draft: &Value, answers: Option<&Value>) {
     let (under, when) = match q {
-        QuestionView::Choice { under, when, .. } | QuestionView::Text { under, when, .. } | QuestionView::Confirm { under, when, .. } => {
+        FormQuestion::Choice { under, when, .. } | FormQuestion::Text { under, when, .. } | FormQuestion::Confirm { under, when, .. } => {
             (under, when)
         }
     };
     let (id, label, context, required, default, detail) = match q {
-        QuestionView::Choice { id, label, context, required, options, multiple, default, .. } => {
+        FormQuestion::Choice { id, label, context, required, options, multiple, default, .. } => {
             let opts: Vec<String> = options.iter().map(|o| format!("{} = {}", o.id, o.label)).collect();
             let which = if *multiple { "any of" } else { "one of" };
             (id, label, context, *required, default.clone(), Some(format!("{which}: {}", opts.join(", "))))
         }
-        QuestionView::Text { id, label, context, required, default, .. } => {
+        FormQuestion::Text { id, label, context, required, default, .. } => {
             (id, label, context, *required, default.clone().map(Value::String), None)
         }
-        QuestionView::Confirm { id, label, context, required, yes, no, default, .. } => {
+        FormQuestion::Confirm { id, label, context, required, yes, no, default, .. } => {
             let detail = match (yes, no) {
                 (None, None) => "true | false".to_string(),
                 (yes, no) => format!("true = {}, false = {}", yes.as_deref().unwrap_or("yes"), no.as_deref().unwrap_or("no")),
@@ -395,7 +395,7 @@ impl Mutation {
         p
     }
 
-    fn decide(&self, inbox: &Inbox, addr: &Addr) -> Result<Vec<Op>, ApiError> {
+    fn decide(&self, inbox: &Inbox, addr: &ThreadAddress) -> Result<Vec<Op>, ApiError> {
         match self {
             Mutation::Reply(text) => wire::decide_reply(inbox, addr, text),
             Mutation::Act(action) => wire::decide_act(inbox, addr, action),
@@ -431,7 +431,7 @@ pub fn mutate(arg: &ThreadArg, m: Mutation) -> Result<()> {
 }
 
 fn apply_local(path: &Path, thread: u64, m: &Mutation) -> Result<Result<(), ApiError>> {
-    ops::apply_if(path, "cli", |inbox| m.decide(inbox, &Addr::id(thread)))
+    ops::apply_if(path, "cli", |inbox| m.decide(inbox, &ThreadAddress::id(thread)))
 }
 
 #[cfg(unix)]
@@ -582,7 +582,7 @@ mod tests {
             Mutation::Submit { message: "nope".into(), answers: answers(json!({})) },
         ];
         for m in &cases {
-            let cli = m.decide(&inbox, &Addr::id(id));
+            let cli = m.decide(&inbox, &ThreadAddress::id(id));
             let copy = store_path(&format!("agree-copy-{}", m.method()));
             std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
             std::fs::copy(&path, &copy).unwrap();
@@ -606,7 +606,7 @@ mod tests {
                 _ => panic!("{m:?}: cli {cli:?} vs api {api:?}"),
             }
         }
-        assert!(matches!(Mutation::Reply("hi".into()).decide(&inbox, &Addr::id(id)).unwrap()[..], [Op::Reply { .. }]));
+        assert!(matches!(Mutation::Reply("hi".into()).decide(&inbox, &ThreadAddress::id(id)).unwrap()[..], [Op::Reply { .. }]));
     }
 
     fn strip_id(mut v: Value) -> Value {
@@ -727,7 +727,7 @@ mod tests {
     fn a_follow_up_names_what_it_follows() {
         let f = form::tests::example();
         let mut out = String::new();
-        render_question(&mut out, &QuestionView::of(&f.questions[1]), &json!({}), None);
+        render_question(&mut out, &FormQuestion::of(&f.questions[1]), &json!({}), None);
         assert!(out.starts_with("      c-3726888733-text: Reply · only if c-3726888733 = post\n"), "{out}");
     }
 
