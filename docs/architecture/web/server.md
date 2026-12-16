@@ -252,7 +252,8 @@ Only a browser that is one of the daemon's paired devices gets past it
   (`WHOIS_TIMEOUT`), one at a time: a pairing that finds one running
   takes the User-Agent's name without waiting, so no flood of pairings
   runs a flood of subprocesses. `whois_name`
-  takes `Node.Hostinfo.Hostname`, else `Node.ComputedName`, without
+  takes `Node.Hostinfo.Hostname`, else (missing, or `localhost`, as iOS
+  reports it) `Node.ComputedName`, the admin console's name, without
   control or invisible formatting characters, trimmed, at most
   `NODE_NAME_CHARS` (40) characters, so the whole fits a device name;
   any failure is no node name. A forged `X-Forwarded-For` picks the

@@ -95,7 +95,8 @@ pub fn whois_name(json: &str) -> Option<String> {
         (!kept.is_empty()).then(|| kept.to_string())
     };
     let node = &whois["Node"];
-    [&node["Hostinfo"]["Hostname"], &node["ComputedName"]].into_iter().filter_map(Value::as_str).find_map(clean)
+    let hostname = node["Hostinfo"]["Hostname"].as_str().filter(|h| !h.trim().eq_ignore_ascii_case("localhost"));
+    hostname.into_iter().chain(node["ComputedName"].as_str()).find_map(clean)
 }
 
 pub fn find(path: Option<&OsStr>, app: Option<&Path>, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -322,6 +323,9 @@ pub(crate) mod tests {
         assert_eq!(whois_name(&whois("  ", "sams-macbook-pro")).as_deref(), Some("sams-macbook-pro"));
         assert_eq!(whois_name(&whois("\u{7}\u{202e}", " sams-iphone ")).as_deref(), Some("sams-iphone"));
         assert_eq!(whois_name(r#"{"Node": {"ComputedName": "sams-iphone"}}"#).as_deref(), Some("sams-iphone"));
+        let iphone = json!({"Node": {"Name": "iphone182.taile89ee6.ts.net.", "ComputedName": "iphone182", "ComputedNameWithHost": "iphone182 (localhost)", "Hostinfo": {"Hostname": "localhost", "OS": "iOS"}}});
+        assert_eq!(whois_name(&iphone.to_string()).as_deref(), Some("iphone182"), "iOS reports localhost: the admin console's name instead");
+        assert_eq!(whois_name(&whois(" LocalHost ", "pixel-8")).as_deref(), Some("pixel-8"));
         assert_eq!(whois_name(&whois(" Sam’s\n iPhone\u{200b} ", "x")).as_deref(), Some("Sam’s iPhone"));
         let long = whois_name(&whois(&"é".repeat(100), "x")).unwrap();
         assert_eq!(long, "é".repeat(NODE_NAME_CHARS));
