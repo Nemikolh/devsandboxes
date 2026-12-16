@@ -263,7 +263,8 @@ The claim's `tokens` and `login` fields `login` reads (validated by
 - `login[]`: `{"method": "paste", "hint"?, "create"?}`,
   `{"method": "device", "clientId"?, "deviceUrl", "tokenUrl", "scope"?,
   "broad"?}`, `{"method": "browser", "clientId"?, "authorizeUrl",
-  "tokenUrl", "registerUrl"?, "scope"?, "resource"?, "broad"?}`,
+  "tokenUrl", "registerUrl"?, "scope"?, "resource"?, "metadata"?,
+  "broad"?}`,
   `{"method": "github-app-manifest"}`, and, a built-in's only, `{"method": "openai-device", "page"}`: it needs
   the claim's `brokered.device`, its `page` (the sign-in page shown) is
   https on one of the claim's `auth` upstreams with no query or fragment,
@@ -272,7 +273,10 @@ The claim's `tokens` and `login` fields `login` reads (validated by
   needs `tokens.broad`; `scope` is RFC 6749 scope tokens separated by
   single spaces; `resource` (RFC 8707) an https URL with no fragment;
   `registerUrl` (RFC 7591's registration endpoint) an https URL, never
-  with `clientId`.
+  with `clientId`; `metadata` (the server's RFC 9728 protected resource
+  metadata, which the login checks still names the pinned endpoints:
+  [login](../architecture/credentials/login.md#browser)) an https URL,
+  only with `resource`.
 
 An accepted secret is then checked (`check_token`) when the claim has a
 `check` route: that `GET`/`HEAD` on the claim's first upstream (as

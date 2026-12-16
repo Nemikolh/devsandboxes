@@ -207,6 +207,10 @@ impl Upstream {
         self.timeouts.idle
     }
 
+    pub fn within(&self, timeouts: Timeouts) -> Upstream {
+        Upstream { timeouts, pool: Arc::default(), ..self.clone() }
+    }
+
     pub fn send(&self, req: Request<'_>) -> io::Result<Response> {
         self.call(req, false)
     }

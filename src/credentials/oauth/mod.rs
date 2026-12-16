@@ -12,6 +12,7 @@
 
 pub mod browser;
 pub mod device;
+pub mod metadata;
 pub mod openai_device;
 pub mod refresh;
 
@@ -23,7 +24,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::broker::head::{self, Header};
-use crate::broker::upstream::{Body, Request, Upstream};
+use crate::broker::upstream::{Body, Request, Timeouts, Upstream};
 use crate::credentials::claim;
 use crate::credentials::jwt::{self, base64url};
 use crate::credentials::store::{IdClaims, OAuthToken, Secret};
@@ -197,6 +198,10 @@ impl Http {
 
     pub fn new(upstream: Upstream) -> Http {
         Http { upstream, private: false }
+    }
+
+    pub fn within(&self, timeouts: Timeouts) -> Http {
+        Http { upstream: self.upstream.within(timeouts), private: self.private }
     }
 
     #[cfg(test)]

@@ -536,6 +536,7 @@ fn browser_login_end_to_end() {
         token_url: &format!("https://127.0.0.1:{port}/token"),
         scope: None,
         resource: Some("https://mcp.example.com/mcp"),
+        metadata: None,
     };
     let mut ui = Browser(browser_opener(challenge), String::new());
     let rec = browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).unwrap();
@@ -609,6 +610,7 @@ fn browser_login_registers_its_client_for_the_listeners_redirect() {
         token_url: &token_url,
         scope: Some("read"),
         resource: None,
+        metadata: None,
     };
     let opened = Arc::new(Mutex::new(Vec::new()));
     let (log, mut open) = (opened.clone(), browser_opener(challenge));
@@ -657,6 +659,7 @@ fn a_refused_exchange_never_carries_the_code_verifier_or_client_secret_on() {
         token_url: &token_url,
         scope: None,
         resource: None,
+        metadata: None,
     };
     let mut ui = Browser(browser_opener(challenge), String::new());
     let err = format!("{:#}", browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).err().unwrap());
@@ -686,6 +689,7 @@ fn a_refused_registration_ends_the_login_before_the_browser() {
             token_url: &token_url,
             scope: None,
             resource: None,
+            metadata: None,
         };
         let mut ui = Seen { shown: String::new(), opened: Vec::new() };
         let err = format!("{:#}", browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).err().unwrap());
@@ -698,7 +702,14 @@ fn a_refused_registration_ends_the_login_before_the_browser() {
 
 #[test]
 fn browser_login_times_out_and_takes_a_denial() {
-    let at = browser::Endpoints { client: browser::Client::Fixed("c"), authorize_url: "https://x/a", token_url: "https://x/t", scope: None, resource: None };
+    let at = browser::Endpoints {
+        client: browser::Client::Fixed("c"),
+        authorize_url: "https://x/a",
+        token_url: "https://x/t",
+        scope: None,
+        resource: None,
+        metadata: None,
+    };
     let mut ui = Seen { shown: String::new(), opened: Vec::new() };
     let err = browser::login(&http(), &at, Duration::from_millis(200), &mut SystemClock::new(), &mut ui).err().unwrap();
     assert!(err.to_string().contains("no login callback within"), "{err}");
@@ -720,4 +731,397 @@ fn browser_login_times_out_and_takes_a_denial() {
     }
     let err = browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut Deny).err().unwrap();
     assert!(err.to_string().contains("denied at the provider: access_denied"), "{err}");
+}
+
+const RESOURCE: &str = "https://mcp.example.com/mcp";
+const PRM: &str = "/.well-known/oauth-protected-resource/mcp";
+const RFC8414: &str = "/.well-known/oauth-authorization-server";
+
+fn base(head: &str) -> String {
+    let host = head.split("\r\n").find_map(|l| l.strip_prefix("Host: ")).unwrap();
+    format!("https://{host}")
+}
+
+fn resource_doc(issuer: &str) -> serde_json::Value {
+    serde_json::json!({ "resource": RESOURCE, "authorization_servers": [issuer], "bearer_methods_supported": ["header"] })
+}
+
+fn server_doc(issuer: &str, base: &str) -> serde_json::Value {
+    serde_json::json!({
+        "issuer": issuer,
+        "authorization_endpoint": "https://mcp.example.com/authorize",
+        "token_endpoint": format!("{base}/token"),
+        "registration_endpoint": format!("{base}/register"),
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["plain", "S256"],
+    })
+}
+
+type Docs = fn(&str, &str) -> Option<Vec<u8>>;
+
+fn served(base: &str, path: &str) -> Option<Vec<u8>> {
+    match path {
+        PRM => Some(json(200, &resource_doc(base).to_string())),
+        RFC8414 => Some(json(200, &server_doc(base, base).to_string())),
+        _ => None,
+    }
+}
+
+fn metadata_provider(
+    challenge: Arc<Mutex<Option<String>>>,
+    docs: impl Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync + 'static,
+) -> (u16, crate::broker::serve::tests::Seen) {
+    crate::broker::serve::tests::upstream_server(move |head, body| {
+        docs(&base(head), path(head)).unwrap_or_else(|| match path(head) {
+            "/register" => json(201, ISSUED),
+            _ => code_answer(&challenge, head, body),
+        })
+    })
+}
+
+fn checked_login(port: u16, metadata: &str, ui: &mut dyn Ui) -> Result<OAuthToken> {
+    let (token_url, register_url) = registered_endpoints(port);
+    let at = browser::Endpoints {
+        client: browser::Client::Register(&register_url),
+        authorize_url: "https://mcp.example.com/authorize",
+        token_url: &token_url,
+        scope: None,
+        resource: Some(RESOURCE),
+        metadata: Some(metadata),
+    };
+    browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), ui)
+}
+
+fn paths(seen: &crate::broker::serve::tests::Seen) -> Vec<String> {
+    seen.lock().unwrap().iter().map(|(head, _)| path(head).to_string()).collect()
+}
+
+#[test]
+fn a_browser_login_checks_its_pinned_endpoints_against_the_servers_metadata() {
+    let challenge = Arc::new(Mutex::new(None));
+    let (port, seen) = metadata_provider(challenge.clone(), served);
+    let mut ui = Browser(browser_opener(challenge), String::new());
+    let rec = checked_login(port, &format!("https://127.0.0.1:{port}{PRM}"), &mut ui).unwrap();
+    assert_eq!((rec.client_id.as_str(), rec.resource.as_deref()), ("dyn-client", Some(RESOURCE)));
+    assert!(!ui.1.contains("warning"), "{}", ui.1);
+    assert_eq!(paths(&seen), [PRM, RFC8414, "/register", "/token"], "checked before the registration");
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].0.starts_with("GET ") && seen[0].0.contains("\r\nAccept: application/json\r\n"), "{}", seen[0].0);
+}
+
+const OPENID: &str = "/.well-known/openid-configuration";
+
+fn edited(
+    openid: bool,
+    doc: &'static str,
+    key: &'static str,
+    value: serde_json::Value,
+) -> impl Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync + 'static {
+    move |base, path| {
+        let (which, mut body) = match path {
+            PRM => (PRM, resource_doc(base)),
+            RFC8414 if openid => return Some(json(404, "{}")),
+            RFC8414 => (RFC8414, server_doc(base, base)),
+            OPENID if openid => (RFC8414, server_doc(base, base)),
+            _ => return None,
+        };
+        if which == doc {
+            let fields = body.as_object_mut().unwrap();
+            match &value {
+                serde_json::Value::Null => fields.remove(key),
+                v => {
+                    let host = base.strip_prefix("https://").unwrap();
+                    fields.insert(key.into(), serde_json::from_str(&v.to_string().replace("{host}", host)).unwrap())
+                }
+            };
+        }
+        Some(json(200, &body.to_string()))
+    }
+}
+
+fn refused_login(docs: impl Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync + 'static) -> (String, Vec<String>) {
+    let (port, seen) = metadata_provider(Arc::default(), docs);
+    let mut ui = Seen { shown: String::new(), opened: Vec::new() };
+    let err = format!("{:#}", checked_login(port, &format!("https://127.0.0.1:{port}{PRM}"), &mut ui).err().unwrap());
+    assert!(ui.opened.is_empty() && ui.shown.is_empty(), "no browser: {err}");
+    let paths = paths(&seen);
+    assert!(!paths.iter().any(|p| p == "/register" || p == "/token"), "{err}: {paths:?}");
+    (err, paths)
+}
+
+#[test]
+fn a_server_naming_other_endpoints_ends_the_login_before_the_browser() {
+    use serde_json::{Value, json};
+    for (openid, doc, key, value, wants) in [
+        (
+            false,
+            RFC8414,
+            "authorization_endpoint",
+            json!("https://evil.example/authorize"),
+            "`authorization_endpoint` is `https://evil.example/authorize` there, the claim pins `https://mcp.example.com/authorize`",
+        ),
+        (false, RFC8414, "token_endpoint", json!("https://evil.example/token"), "`token_endpoint` is `https://evil.example/token` there, the claim pins `https://127.0.0.1:"),
+        (false, RFC8414, "registration_endpoint", Value::Null, "`registration_endpoint` is absent there, the claim pins `https://127.0.0.1:"),
+        (false, RFC8414, "code_challenge_methods_supported", json!(["plain"]), "`code_challenge_methods_supported` lacks `S256`"),
+        (false, RFC8414, "code_challenge_methods_supported", Value::Null, "`code_challenge_methods_supported` lacks `S256`"),
+        (false, PRM, "resource", json!("https://mcp.example.com/other\n"), "`resource` is `https://mcp.example.com/other\\n` there, the claim pins `https://mcp.example.com/mcp`"),
+        (true, RFC8414, "token_endpoint", json!("https://evil.example/token"), "`token_endpoint` is `https://evil.example/token` there"),
+        (true, RFC8414, "code_challenge_methods_supported", json!(["plain"]), "`code_challenge_methods_supported` lacks `S256`"),
+    ] {
+        let (err, paths) = refused_login(edited(openid, doc, key, value));
+        assert!(err.contains(wants), "{key}: {err}");
+        assert!(err.contains("disagrees with this devsandbox's claim") && err.ends_with("out of date with the server: upgrade devsandbox"), "{err}");
+        assert_eq!(paths.iter().any(|p| p == OPENID), openid, "{paths:?}");
+    }
+
+    let long = format!("https://mcp.example.com/{}", "a".repeat(500));
+    let (err, _) = refused_login(edited(false, PRM, "resource", json!(long)));
+    assert!(err.contains(&format!("`{}…` there", &long[..200])) && !err.contains(&long[..201]), "{err}");
+}
+
+#[test]
+fn a_malformed_server_document_ends_the_login_without_asking_for_an_upgrade() {
+    use serde_json::{Value, json};
+    for (doc, key, value, wants) in [
+        (RFC8414, "issuer", json!("https://evil.example"), "`issuer` is `https://evil.example`, `authorization_servers[0]` names `https://127.0.0.1:"),
+        (RFC8414, "issuer", Value::Null, "`issuer` is absent"),
+        (RFC8414, "token_endpoint", Value::Null, "`token_endpoint` is absent"),
+        (RFC8414, "authorization_endpoint", json!(5), "`authorization_endpoint` isn't a string"),
+        (RFC8414, "code_challenge_methods_supported", json!("S256"), "`code_challenge_methods_supported` isn't a list of strings"),
+        (PRM, "resource", json!(5), "`resource` isn't a string"),
+        (PRM, "authorization_servers", Value::Null, "`authorization_servers` is absent"),
+        (PRM, "authorization_servers", json!([]), "`authorization_servers` is empty"),
+    ] {
+        let (err, _) = refused_login(edited(false, doc, key, value));
+        assert!(err.contains(&format!("{PRM}) is malformed: {wants}")), "{key}: {err}");
+        assert!(!err.contains("upgrade"), "{err}");
+    }
+}
+
+#[test]
+fn an_issuer_that_isnt_an_https_url_is_never_fetched() {
+    use serde_json::json;
+    for (issuer, wants) in [
+        ("http://{host}", "isn't an https URL"),
+        ("https://{host}/?tenant=1", "has a query or fragment"),
+        ("https://{host}/a b", "holds whitespace or a control character"),
+    ] {
+        let (err, paths) = refused_login(edited(false, PRM, "authorization_servers", json!([issuer])));
+        assert!(err.contains("is malformed: `authorization_servers[0]` `") && err.contains(wants), "{err}");
+        assert_eq!(paths, [PRM], "nothing fetched for the issuer");
+    }
+}
+
+#[test]
+fn an_issuer_with_a_path_is_looked_up_by_path_insertion_then_openid_discovery() {
+    let challenge = Arc::new(Mutex::new(None));
+    let (port, seen) = metadata_provider(challenge.clone(), |base, path| {
+        let issuer = format!("{base}/tenant");
+        match path {
+            PRM => Some(json(200, &resource_doc(&issuer).to_string())),
+            "/.well-known/oauth-authorization-server/tenant" => Some(json(404, "{}")),
+            "/tenant/.well-known/openid-configuration" => Some(json(200, &server_doc(&issuer, base).to_string())),
+            _ => None,
+        }
+    });
+    let mut ui = Browser(browser_opener(challenge), String::new());
+    checked_login(port, &format!("https://127.0.0.1:{port}{PRM}"), &mut ui).unwrap();
+    assert!(!ui.1.contains("warning"), "{}", ui.1);
+    let want = [PRM, "/.well-known/oauth-authorization-server/tenant", "/tenant/.well-known/openid-configuration", "/register", "/token"];
+    assert_eq!(paths(&seen), want);
+}
+
+#[test]
+fn an_issuers_scheme_is_matched_in_any_case() {
+    let challenge = Arc::new(Mutex::new(None));
+    let (port, seen) = metadata_provider(challenge.clone(), |base, path| {
+        let issuer = base.replace("https://", "HTTPS://");
+        match path {
+            PRM => Some(json(200, &resource_doc(&issuer).to_string())),
+            RFC8414 => Some(json(200, &server_doc(&issuer, base).to_string())),
+            _ => None,
+        }
+    });
+    let mut ui = Browser(browser_opener(challenge), String::new());
+    checked_login(port, &format!("https://127.0.0.1:{port}{PRM}"), &mut ui).unwrap();
+    assert!(!ui.1.contains("warning"), "{}", ui.1);
+    assert_eq!(paths(&seen), [PRM, RFC8414, "/register", "/token"]);
+}
+
+#[test]
+fn an_openid_configuration_listing_no_pkce_methods_warns_and_the_login_goes_on() {
+    let challenge = Arc::new(Mutex::new(None));
+    let (port, seen) = metadata_provider(challenge.clone(), edited(true, RFC8414, "code_challenge_methods_supported", serde_json::Value::Null));
+    let mut ui = Browser(browser_opener(challenge), String::new());
+    checked_login(port, &format!("https://127.0.0.1:{port}{PRM}"), &mut ui).unwrap();
+    assert!(
+        ui.1.starts_with(
+            "warning: the server's OpenID configuration lists no `code_challenge_methods_supported`, so PKCE `S256` is unconfirmed; \
+             logging in with the claim's endpoints\n"
+        ),
+        "{}",
+        ui.1
+    );
+    assert_eq!(paths(&seen), [PRM, RFC8414, OPENID, "/register", "/token"]);
+}
+
+#[test]
+fn unreadable_metadata_warns_and_the_login_goes_on_with_the_pinned_endpoints() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let unread = [PRM, "/register", "/token"].as_slice();
+    let after_rfc8414 = [PRM, RFC8414, "/register", "/token"].as_slice();
+    let cases: [(Docs, &str, &[&str]); 7] = [
+        (|_, p| (p == PRM).then(|| json(500, "{}")), "answered 500", unread),
+        (|_, p| (p == PRM).then(|| json(200, "<html>sekrit</html>")), "/.well-known/oauth-protected-resource/mcp's reply isn't a JSON object", unread),
+        (
+            |_, p| (p == PRM).then(|| b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()),
+            "answered 302",
+            unread,
+        ),
+        (
+            |b, p| if p == RFC8414 || p == OPENID { Some(json(404, "{}")) } else { served(b, p) },
+            "/.well-known/openid-configuration answered 404",
+            &[PRM, RFC8414, OPENID, "/register", "/token"],
+        ),
+        (|b, p| if p == RFC8414 { Some(json(403, "{}")) } else { served(b, p) }, "/.well-known/oauth-authorization-server answered 403", after_rfc8414),
+        (|b, p| if p == RFC8414 { Some(json(500, "{}")) } else { served(b, p) }, "/.well-known/oauth-authorization-server answered 500", after_rfc8414),
+        (|b, p| if p == RFC8414 { Some(json(200, "[1]")) } else { served(b, p) }, "/.well-known/oauth-authorization-server's reply isn't a JSON object", after_rfc8414),
+    ];
+    for (docs, wants, fetched) in cases {
+        let challenge = Arc::new(Mutex::new(None));
+        let (port, seen) = metadata_provider(challenge.clone(), docs);
+        let mut ui = Browser(browser_opener(challenge), String::new());
+        checked_login(port, &format!("https://127.0.0.1:{port}{PRM}"), &mut ui).unwrap();
+        assert!(ui.1.starts_with("warning: cannot read the server's OAuth metadata, logging in with the claim's endpoints: "), "{}", ui.1);
+        assert!(ui.1.contains(wants) && !ui.1.contains("sekrit"), "{wants}: {}", ui.1);
+        assert_eq!(paths(&seen), fetched, "{wants}: no OpenID fallback but on a 404");
+    }
+
+    let challenge = Arc::new(Mutex::new(None));
+    let (port, _) = metadata_provider(challenge.clone(), served);
+    let mut ui = Browser(browser_opener(challenge), String::new());
+    checked_login(port, &format!("https://127.0.0.1:{closed}{PRM}"), &mut ui).unwrap();
+    let wants = format!("warning: cannot read the server's OAuth metadata, logging in with the claim's endpoints: cannot read https://127.0.0.1:{closed}{PRM}: ");
+    assert!(ui.1.starts_with(&wants), "{}", ui.1);
+}
+
+#[test]
+fn a_metadata_server_that_never_answers_warns_within_the_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let _held: Vec<_> = listener.incoming().collect();
+    });
+    let pinned = metadata::Pinned { resource: RESOURCE, authorize_url: "https://mcp.example.com/authorize", token_url: "https://x/token", register_url: None };
+    let mut ui = Seen { shown: String::new(), opened: Vec::new() };
+    let started = std::time::Instant::now();
+    metadata::check(&http(), &format!("https://127.0.0.1:{port}{PRM}"), &pinned, Duration::from_millis(300), &mut ui).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    let wants = format!("warning: cannot read the server's OAuth metadata, logging in with the claim's endpoints: cannot read https://127.0.0.1:{port}{PRM}: ");
+    assert!(ui.shown.starts_with(&wants), "{}", ui.shown);
+    assert_eq!(metadata::TIMEOUT, Duration::from_secs(10));
+}
+
+#[test]
+fn the_lookup_urls_insert_the_issuers_path_or_say_whats_wrong() {
+    use super::metadata::lookup_urls;
+    let ok = |rfc8414: &str, openid: &str| Ok((rfc8414.to_string(), openid.to_string()));
+    let root = ok("https://mcp.linear.app/.well-known/oauth-authorization-server", "https://mcp.linear.app/.well-known/openid-configuration");
+    assert_eq!(lookup_urls("https://mcp.linear.app"), root);
+    assert_eq!(lookup_urls("https://mcp.linear.app/"), root);
+    assert_eq!(lookup_urls("HTTPS://mcp.linear.app"), root, "the scheme in any case");
+    assert_eq!(
+        lookup_urls("https://github.com/login/oauth"),
+        ok("https://github.com/.well-known/oauth-authorization-server/login/oauth", "https://github.com/login/oauth/.well-known/openid-configuration")
+    );
+    assert_eq!(
+        lookup_urls("https://auth.example:8443/t/"),
+        ok("https://auth.example:8443/.well-known/oauth-authorization-server/t", "https://auth.example:8443/t/.well-known/openid-configuration")
+    );
+    for (issuer, why) in [
+        ("http://mcp.linear.app", "isn't an https URL"),
+        ("https:/x", "isn't an https URL"),
+        ("https://x/?a=1", "has a query or fragment"),
+        ("https://x/#f", "has a query or fragment"),
+        ("https:///path", "has no host"),
+        ("https://x/a b", "holds whitespace or a control character"),
+        ("https://x/\u{1b}", "holds whitespace or a control character"),
+    ] {
+        assert_eq!(lookup_urls(issuer), Err(why), "{issuer}");
+    }
+}
+
+#[test]
+fn server_strings_are_escaped_then_cut_when_echoed() {
+    use super::metadata::{MAX_ECHO, echo};
+    assert_eq!(echo("a\nb"), "a\\nb");
+    assert_eq!(echo(&"é".repeat(MAX_ECHO)), "é".repeat(MAX_ECHO));
+    assert_eq!(echo(&"é".repeat(MAX_ECHO + 1)), format!("{}…", "é".repeat(MAX_ECHO)));
+    assert_eq!(echo(&format!("{}\n", "a".repeat(MAX_ECHO - 1))), format!("{}\\…", "a".repeat(MAX_ECHO - 1)), "cut after escaping");
+}
+
+#[test]
+fn the_metadata_documents_are_read_field_by_field() {
+    use super::metadata::{Pinned, Problem, check_server, issuer};
+    let map = |v: serde_json::Value| v.as_object().unwrap().clone();
+    let doc = map(serde_json::json!({ "resource": RESOURCE, "authorization_servers": ["https://as.example", "https://other.example"] }));
+    assert_eq!(issuer(&doc, RESOURCE), Ok("https://as.example".to_string()), "the first");
+    fn differs<T>(what: &str) -> std::result::Result<T, Problem> {
+        Err(Problem::Differs(what.to_string()))
+    }
+    fn malformed<T>(what: &str) -> std::result::Result<T, Problem> {
+        Err(Problem::Malformed(what.to_string()))
+    }
+    assert_eq!(
+        issuer(&doc, "https://mcp.example.com/x"),
+        differs("`resource` is `https://mcp.example.com/mcp` there, the claim pins `https://mcp.example.com/x`")
+    );
+    assert_eq!(issuer(&map(serde_json::json!({ "authorization_servers": ["https://as.example"] })), RESOURCE), malformed("`resource` is absent"));
+    let servers = |s: serde_json::Value| issuer(&map(serde_json::json!({ "resource": RESOURCE, "authorization_servers": s })), RESOURCE);
+    assert_eq!(servers(serde_json::json!("https://as.example")), malformed("`authorization_servers` isn't a list"));
+    assert_eq!(servers(serde_json::json!([1])), malformed("`authorization_servers[0]` isn't a string"));
+
+    let server = map(server_doc("https://as.example", "https://as.example"));
+    let pinned = |register_url| Pinned {
+        resource: RESOURCE,
+        authorize_url: "https://mcp.example.com/authorize",
+        token_url: "https://as.example/token",
+        register_url,
+    };
+    assert_eq!(check_server(&server, "https://as.example", &pinned(Some("https://as.example/register")), false), Ok(None));
+    assert_eq!(
+        check_server(&server, "https://as.example/", &pinned(None), false),
+        malformed("`issuer` is `https://as.example`, `authorization_servers[0]` names `https://as.example/`")
+    );
+    assert_eq!(
+        check_server(&server, "https://as.example", &pinned(Some("https://as.example/reg")), false),
+        differs("`registration_endpoint` is `https://as.example/register` there, the claim pins `https://as.example/reg`")
+    );
+    let mut unregistered = server.clone();
+    unregistered.remove("registration_endpoint");
+    assert_eq!(check_server(&unregistered, "https://as.example", &pinned(None), false), Ok(None), "no registration, none checked");
+
+    let mut unlisted = server.clone();
+    unlisted.remove("code_challenge_methods_supported");
+    let lacks = differs("`code_challenge_methods_supported` lacks `S256`, which the login sends");
+    assert_eq!(check_server(&unlisted, "https://as.example", &pinned(None), false), lacks, "RFC 8414: no list is no PKCE");
+    assert!(matches!(check_server(&unlisted, "https://as.example", &pinned(None), true), Ok(Some(w)) if w.contains("unconfirmed")), "OpenID: unknown");
+    unlisted.insert("code_challenge_methods_supported".into(), serde_json::json!(["plain"]));
+    assert_eq!(check_server(&unlisted, "https://as.example", &pinned(None), true), lacks, "an explicit list without it fails either way");
+}
+
+#[test]
+fn a_browser_login_with_metadata_but_no_resource_is_refused() {
+    let at = browser::Endpoints {
+        client: browser::Client::Fixed("c"),
+        authorize_url: "https://x/a",
+        token_url: "https://x/t",
+        scope: None,
+        resource: None,
+        metadata: Some("https://x/.well-known/oauth-protected-resource"),
+    };
+    let mut ui = Seen { shown: String::new(), opened: Vec::new() };
+    let err = browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).err().unwrap();
+    assert!(err.to_string().contains("`metadata` without `resource`"), "{err}");
+    assert!(ui.opened.is_empty() && ui.shown.is_empty());
 }

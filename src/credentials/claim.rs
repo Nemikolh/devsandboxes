@@ -374,6 +374,8 @@ pub enum Login {
         scope: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resource: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         broad: bool,
     },
@@ -1484,7 +1486,7 @@ fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>, part
                 check_https_url(device_url).with_context(|| format!("{}: `deviceUrl`", at()))?;
                 check_https_url(token_url).with_context(|| format!("{}: `tokenUrl`", at()))?;
             }
-            Login::Browser { client_id, authorize_url, token_url, register_url, scope, resource, .. } => {
+            Login::Browser { client_id, authorize_url, token_url, register_url, scope, resource, metadata, .. } => {
                 client_id.as_deref().map(check_client_id).transpose().with_context(at)?;
                 scope.as_deref().map(check_scope).transpose().with_context(at)?;
                 check_https_url(authorize_url).with_context(|| format!("{}: `authorizeUrl`", at()))?;
@@ -1499,6 +1501,12 @@ fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>, part
                     check_https_url(r).with_context(|| format!("{}: `resource`", at()))?;
                     if r.contains('#') {
                         bail!("{}: `resource` `{r}` has a fragment", at());
+                    }
+                }
+                if let Some(m) = metadata {
+                    check_https_url(m).with_context(|| format!("{}: `metadata`", at()))?;
+                    if resource.is_none() {
+                        bail!("{}: `metadata` without `resource`: the document describes the login's resource", at());
                     }
                 }
             }
@@ -2404,6 +2412,20 @@ mod tests {
         );
         assert_err(registered(json!({ "registerUrl": "http://mcp.linear.app/register" })), &["`login[0]`: `registerUrl`", "isn't an https URL"]);
         assert_err(cli_with("login", json!([device(json!({ "registerUrl": "https://mcp.linear.app/register" }))])), &["unknown field `registerUrl`"]);
+
+        const METADATA: &str = "https://mcp.sentry.dev/.well-known/oauth-protected-resource/mcp";
+        let c = parse("sentry", &registered(json!({ "resource": "https://mcp.sentry.dev/mcp", "metadata": METADATA }))).unwrap();
+        assert!(matches!(&c.pinned.login[..], [Login::Browser { metadata: Some(m), .. }] if m == METADATA));
+        assert!(c.canonical().contains(&format!(r#""metadata":"{METADATA}""#)), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        let without = parse("sentry", &registered(json!({ "resource": "https://mcp.sentry.dev/mcp" }))).unwrap();
+        assert!(!without.canonical().contains("metadata"), "absent, not written: versions without it unchanged");
+        assert_err(registered(json!({ "metadata": METADATA })), &["`login[0]`: `metadata` without `resource`"]);
+        assert_err(
+            registered(json!({ "resource": "https://mcp.sentry.dev/mcp", "metadata": "http://mcp.sentry.dev/.well-known/oauth-protected-resource/mcp" })),
+            &["`login[0]`: `metadata`", "isn't an https URL"],
+        );
+        assert_err(cli_with("login", json!([device(json!({ "metadata": METADATA }))])), &["unknown field `metadata`"]);
 
         let paste = |create: Value| cli_with("login", json!([{ "method": "paste", "create": create }]));
         let c = parse("sentry", &paste(json!({ "url": "https://github.com/settings/personal-access-tokens/new" }))).unwrap();

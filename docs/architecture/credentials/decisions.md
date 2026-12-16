@@ -11,8 +11,9 @@ which of its calls that member decides, how
 permission requests outlive their daemon, where a secret is stored,
 which WebSockets the broker switches, how a push's refs are asked
 and refused, which calls carrying no phantom are injected, which
-names are devsandbox's own, and how a login with no client registers
-one, each with why and what was rejected.
+names are devsandbox's own, how a login with no client registers
+one, and why a login checks its pinned endpoints rather than
+discovering them, each with why and what was rejected.
 
 The aim: for a developer working locally, a supply-chain attack in a
 sandbox can't destroy them. Some leakage and bounded damage are
@@ -1255,3 +1256,34 @@ both `registerUrl` and `clientId`.
 - Code: `credentials::oauth::browser::register`,
   `credentials::oauth::browser::Client`, `credentials::store::OAuthToken`,
   `credentials::oauth::refresh::refresh`, `credentials::claim::Login::Browser`
+
+## Endpoints pinned, checked against the server
+
+A browser login's endpoints are the claim's (`authorizeUrl`,
+`tokenUrl`, `registerUrl`); a claim giving `metadata` has the login
+only check them against the server's live OAuth metadata (RFC 9728,
+then RFC 8414 or OpenID discovery) before registering or opening the
+browser. A document that answers but names other endpoints, another
+`resource`, or no PKCE `S256`, ends the login, asking for a devsandbox
+upgrade; a malformed one ends it as malformed, with no upgrade asked.
+One that can't be read within a short timeout (10 s per call) is a
+warning, as is an OpenID configuration listing no PKCE methods, and
+the login goes on with the pinned endpoints.
+
+- Why: the claim stays the authority, under its version and its
+  approval; a server that moved needs a devsandbox release, not a
+  silent switch to wherever its metadata points. A malformed document
+  is the server's fault, which a release doesn't fix. An unreadable
+  document only warns, since the pinned endpoints may still work, and
+  the short timeout keeps a hanging `/.well-known/` from stalling the
+  login for the broker's 300 s idle bound. OIDC Discovery doesn't make
+  a missing `code_challenge_methods_supported` mean no PKCE, as RFC
+  8414 does, so there it only warns.
+- Rejected: discovering the endpoints at login (the upstreams would
+  come from the server, the rework *Claims in feature metadata*
+  rejects); failing on an unreadable document (an outage of
+  `/.well-known/` would block logins the pinned endpoints can still
+  do).
+- Code: `credentials::oauth::metadata::check`,
+  `credentials::oauth::metadata::check_server`,
+  `credentials::oauth::browser::login`, `credentials::claim::Login::Browser`

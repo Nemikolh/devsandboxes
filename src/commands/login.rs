@@ -481,14 +481,21 @@ fn obtain(
             let mut ui = TermUi { term, open: &mut *flows.open };
             Ok(Record::OAuth(device::login(&http, &at, &mut *flows.clock, &mut ui)?))
         }
-        Login::Browser { client_id, authorize_url, token_url, register_url, scope, resource, .. } => {
+        Login::Browser { client_id, authorize_url, token_url, register_url, scope, resource, metadata, .. } => {
             let http = (flows.http)()?;
             let client = match (args.client_id.as_ref().or(client_id.as_ref()), register_url) {
                 (Some(id), _) => browser::Client::Fixed(id),
                 (None, Some(url)) => browser::Client::Register(url),
                 (None, None) => unreachable!("choose requires --client-id when the claim has none"),
             };
-            let at = browser::Endpoints { client, authorize_url, token_url, scope: scope.as_deref(), resource: resource.as_deref() };
+            let at = browser::Endpoints {
+                client,
+                authorize_url,
+                token_url,
+                scope: scope.as_deref(),
+                resource: resource.as_deref(),
+                metadata: metadata.as_deref(),
+            };
             let mut ui = TermUi { term, open: &mut *flows.open };
             Ok(Record::OAuth(browser::login(&http, &at, flows.browser_timeout, &mut *flows.clock, &mut ui)?))
         }
@@ -1448,6 +1455,7 @@ pub(crate) mod tests {
             register_url: None,
             scope: None,
             resource: None,
+            metadata: None,
             broad: false,
         }
     }
@@ -2132,7 +2140,7 @@ pub(crate) mod tests {
         let data = temp("browser-resource");
         let mut mcp = other("github");
         let Login::Browser { client_id, authorize_url, token_url, scope, broad, .. } = browser(port) else { unreachable!() };
-        mcp.pinned.login = vec![Login::Browser { client_id, authorize_url, token_url, register_url: None, scope, resource: Some(RESOURCE.into()), broad }];
+        mcp.pinned.login = vec![Login::Browser { client_id, authorize_url, token_url, register_url: None, scope, resource: Some(RESOURCE.into()), metadata: None, broad }];
         let a = Args { yes: true, ..args("mcp") };
         let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut open = browser_opener(challenge);
@@ -2159,7 +2167,7 @@ pub(crate) mod tests {
     fn registering(port: u16) -> Login {
         let Login::Browser { authorize_url, token_url, scope, broad, .. } = browser(port) else { unreachable!() };
         let register_url = Some(format!("https://127.0.0.1:{port}/register"));
-        Login::Browser { client_id: None, authorize_url, token_url, register_url, scope, resource: None, broad }
+        Login::Browser { client_id: None, authorize_url, token_url, register_url, scope, resource: None, metadata: None, broad }
     }
 
     #[test]
@@ -2175,7 +2183,7 @@ pub(crate) mod tests {
     #[test]
     fn a_browser_login_naming_no_app_and_no_register_url_needs_a_client_id() {
         let Login::Browser { authorize_url, token_url, scope, broad, .. } = browser(1) else { unreachable!() };
-        let home_browser = Login::Browser { client_id: None, authorize_url, token_url, register_url: None, scope, resource: None, broad };
+        let home_browser = Login::Browser { client_id: None, authorize_url, token_url, register_url: None, scope, resource: None, metadata: None, broad };
         let paste = Login::Paste { hint: None, create: None };
         let logins = [paste, home_browser.clone()];
         assert_eq!(method_name(choose(&logins, None, false, false, true, true, "k").unwrap()), "paste", "skipped without one");

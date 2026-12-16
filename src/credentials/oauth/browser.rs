@@ -10,6 +10,10 @@
 //! kept in the record for its refreshes
 //! (docs/architecture/credentials/decisions.md, *A client registered per
 //! login*).
+//!
+//! A login whose claim gives `metadata` first checks the server still names
+//! the pinned endpoints ([`super::metadata`]), before registering or
+//! opening the browser.
 
 use std::io::{BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
@@ -18,7 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::{Clock, Http, Reply, Ui, error, fields, form_decode, form_encode, pkce_challenge, random, text};
+use super::{Clock, Http, Reply, Ui, error, fields, form_decode, form_encode, metadata, pkce_challenge, random, text};
 use crate::broker::head::{self, RequestHead};
 use crate::broker::redact::Secrets;
 use crate::credentials::claim;
@@ -154,6 +158,7 @@ pub struct Endpoints<'a> {
     pub token_url: &'a str,
     pub scope: Option<&'a str>,
     pub resource: Option<&'a str>,
+    pub metadata: Option<&'a str>,
 }
 
 pub fn login(
@@ -163,6 +168,17 @@ pub fn login(
     clock: &mut dyn Clock,
     ui: &mut dyn Ui,
 ) -> Result<OAuthToken> {
+    if let Some(url) = at.metadata {
+        let Some(resource) = at.resource else {
+            bail!("the claim's browser login gives `metadata` without `resource`: the document describes the login's resource");
+        };
+        let register_url = match at.client {
+            Client::Register(url) => Some(url),
+            Client::Fixed(_) => None,
+        };
+        let pinned = metadata::Pinned { resource, authorize_url: at.authorize_url, token_url: at.token_url, register_url };
+        metadata::check(http, url, &pinned, metadata::TIMEOUT, ui)?;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").context("cannot listen on 127.0.0.1 for the login callback")?;
     listener.set_nonblocking(true)?;
     let redirect = format!("http://127.0.0.1:{}{CALLBACK}", listener.local_addr()?.port());

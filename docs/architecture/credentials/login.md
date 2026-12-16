@@ -15,6 +15,8 @@ Code: `src/credentials/oauth/mod.rs` (`Http`, `parse_token_reply`,
 `parse_authorization`, `Poller`, `poll`), `src/credentials/oauth/browser.rs`
 (`login`, `Client`, `register`, `registration`, `parse_registration`,
 `authorize_url`, `callback`, `TIMEOUT`),
+`src/credentials/oauth/metadata.rs` (`check`, `verify`, `Pinned`,
+`issuer`, `lookup_urls`, `check_server`, `echo`, `TIMEOUT`),
 `src/credentials/oauth/openai_device.rs` (`login`, `Endpoints`,
 `parse_user_code`, `parse_poll`, `poll`, `TIMEOUT`),
 `src/credentials/store.rs` (`Record`, `OAuthToken`, `Store::renew`),
@@ -33,9 +35,10 @@ LAN or loopback. Requests are posts with `Accept: application/json`
 (GitHub answers a form otherwise; both are parsed) and a `User-Agent`,
 their bodies forms, but for OpenAI's device login's user-code and poll
 calls, which are JSON (its code exchange is a form, as Codex's). Replies
-past 64 KiB are refused. `Http::fetch` is the one other call:
-the check of a logged-in token (below), the only one whose address check
-may let a private address through, for a claim's `private` upstream.
+past 64 KiB are refused. `Http::fetch` makes the other calls: the
+browser login's metadata `GET`s (below) and the check of a logged-in
+token (below), the only one whose address check may let a private
+address through, for a claim's `private` upstream.
 
 `parse_token_reply` reads a token endpoint's answer: an `error` field is
 an `OAuthError` whatever the status (GitHub answers errors with a 200), a
@@ -128,6 +131,48 @@ naming the status and the server's error code and description
 bytes) and may carry a `client_secret`. The login then runs with that
 client, and the record keeps both for its refreshes
 ([decisions](decisions.md#a-client-registered-per-login)).
+
+A claim whose browser login gives `metadata` (the https URL of its
+server's protected resource metadata, RFC 9728, path-scoped as
+Sentry, GitHub and Atlassian publish it; only with `resource`) has
+the login check, first, that the server still names the pinned
+endpoints (`metadata::check`). It reads, with `Accept:
+application/json`, no redirect followed and each call bounded by
+`metadata::TIMEOUT` (10 s to connect and per read, `Http::within`):
+the `metadata` document, whose `resource` must be the claim's, its
+first `authorization_servers` entry the issuer; then the issuer's
+metadata (`lookup_urls`, which refuses an issuer that isn't https,
+scheme in any case, or has a query, a fragment, whitespace or no
+host, before any call: RFC 8414's
+`https://<host>/.well-known/oauth-authorization-server` with the
+issuer's path appended, a trailing `/` dropped, and on a 404 only,
+OpenID discovery's `<issuer>/.well-known/openid-configuration`).
+`check_server` reads it: `issuer` exactly the issuer,
+`authorization_endpoint` the claim's `authorizeUrl`, `token_endpoint`
+its `tokenUrl`, `registration_endpoint` its `registerUrl` when the
+login registers, and `code_challenge_methods_supported` holding
+`S256`.
+
+- A pinned value the server names otherwise (`registration_endpoint`
+  or RFC 8414's `code_challenge_methods_supported` absent included, or
+  a list without `S256`) ends the login before any registration or
+  browser, nothing stored, naming the field, the server's value and
+  the pinned one, and saying the claim is out of date: upgrade
+  devsandbox.
+- A malformed document (a required field absent or of the wrong type,
+  an `issuer` other than the one `authorization_servers` names, an
+  issuer `lookup_urls` refuses) ends it too, saying the server's
+  metadata is malformed.
+- An OpenID configuration without `code_challenge_methods_supported`
+  (OIDC Discovery doesn't make its absence mean no PKCE) is a warning.
+- A document that can't be read (a failed or timed-out call, a status
+  but a 2xx, the 404 fallback aside, a body that isn't a JSON object)
+  is a warning.
+
+After a warning the login goes on with the pinned endpoints
+([decisions](decisions.md#endpoints-pinned-checked-against-the-server)).
+Server strings in these messages are escaped (`printable`) and cut to
+`MAX_ECHO` (200) characters (`echo`).
 
 ## A paste login's token page
 

@@ -27,8 +27,9 @@ limitation means editing this file in the same commit.
   (Linear, Notion first), their tokens on the host and spent by the
   broker for every agent, with no agent config. Built: the claim
   contract (`bare` routes, replaced tokens, `authRoutes`,
-  `insufficient_scope` refusals). Next: the host login (rollout step
-  2). → [plan](plans/active/mcp-servers.md)
+  `insufficient_scope` refusals) and the host login (`mcp:` names,
+  `resource`, a client registered per login, the pinned endpoints
+  checked). Next: native wiring (rollout step 3). → [plan](plans/active/mcp-servers.md)
 
 ## Planned
 
