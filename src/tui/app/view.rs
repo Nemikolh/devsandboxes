@@ -77,6 +77,8 @@ Devices tab (browsers paired with the web dashboard)
               y/n: devices pair again on the new address)
   S           stop it, after a y/n
   c           its QR code, full size (esc/q/enter close)
+  click       an address: open it in the browser (copied where there is
+              no desktop to open it on)
   enter       on a request: its pairing modal (as :pair)
   r           rename the selected device (prefills :device-rename)
   d           revoke the selected device, after a y/n; on a request:

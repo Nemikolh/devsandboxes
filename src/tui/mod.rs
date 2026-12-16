@@ -186,17 +186,17 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
         }
 
         terminal.draw(|frame| ui::draw(frame, &app))?;
-        if let Some(text) = app.take_clipboard() {
+        if let Some((text, note)) = app.take_copy() {
             let sent = clipboard::cap(&text);
             let mut out = io::stdout();
             out.write_all(&clipboard::osc52(sent, std::env::var_os("TMUX").is_some()))?;
             out.flush()?;
             copy_on_host(sent.as_bytes());
             let n = sent.chars().count();
-            app.status = Some(if sent.len() < text.len() {
-                format!("copied {n} chars (cut at 1 MiB)")
-            } else {
-                format!("copied {n} chars")
+            app.status = Some(match note {
+                Some(note) => note,
+                None if sent.len() < text.len() => format!("copied {n} chars (cut at 1 MiB)"),
+                None => format!("copied {n} chars"),
             });
         }
         if let Some(hint) = app.take_selected_hint() {
@@ -305,6 +305,12 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 app.status = Some(status);
             }
         }
+        if let Some(url) = app.take_pending_link() {
+            match link_action(std::env::consts::OS, |k| std::env::var_os(k), &url) {
+                LinkAction::Open(argv) => codes.push(spawn_link(url, argv)),
+                LinkAction::Copy(why) => app.copy_link(url, why),
+            }
+        }
         if let Some((id, answer)) = app.take_pending_guard() {
             codes.push(spawn_guard_answer(id, answer));
         }
@@ -411,6 +417,10 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
             }
             Ok(OpDone::Guard { id, outcome }) => {
                 app.guard_answered(&id, outcome);
+                false
+            }
+            Ok(OpDone::Link { url, opened }) => {
+                app.link_opened(url, opened);
                 false
             }
             Err(TryRecvError::Empty) => true,
@@ -802,6 +812,34 @@ fn open_link(link: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LinkAction {
+    Open(Vec<String>),
+    Copy(String),
+}
+
+fn link_action(os: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>, url: &str) -> LinkAction {
+    match crate::open::opener_argv(os, url) {
+        None => LinkAction::Copy(format!("no opener on {os}")),
+        Some(_) if !crate::open::has_display(os, env) => LinkAction::Copy("no display here to open it".into()),
+        Some(argv) => LinkAction::Open(argv),
+    }
+}
+
+fn spawn_link(url: String, argv: Vec<String>) -> Receiver<OpDone> {
+    use std::process::{Command, Stdio};
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let spawned = Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let opened = spawned.as_ref().map(|_| ()).map_err(|e| format!("cannot run `{}`: {e}", argv[0]));
+        let _ = tx.send(OpDone::Link { url, opened });
+        if let Ok(mut child) = spawned {
+            let _ = child.wait();
+        }
+    });
+    rx
+}
+
 fn copy_on_host(text: &[u8]) {
     use std::process::{Command, Stdio};
     let Some((cmd, args)) = clipboard::host_helper(std::env::consts::OS, |k| std::env::var(k).ok()) else {
@@ -824,6 +862,7 @@ enum OpDone {
     Status(String),
     LeakRefused { instance: String, goto: Option<Goto>, note: Option<String>, exposed: bool },
     Guard { id: String, outcome: std::result::Result<String, app::GuardRefusal> },
+    Link { url: String, opened: std::result::Result<(), String> },
 }
 
 fn spawn_guard_answer(id: String, answer: inbox::GuardAnswer) -> Receiver<OpDone> {
@@ -859,6 +898,23 @@ mod tests {
             base: base.map(String::from),
             place: false,
         }
+    }
+
+    #[test]
+    fn a_link_opens_where_there_is_a_desktop_and_is_copied_elsewhere() {
+        use std::ffi::OsString;
+        let url = "http://192.168.1.23:7690/";
+        let with = |vars: &'static [(&'static str, &'static str)]| {
+            move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v))
+        };
+        let open = |cmd: &str| LinkAction::Open(vec![cmd.into(), url.into()]);
+        assert_eq!(link_action("macos", with(&[]), url), open("open"));
+        assert_eq!(link_action("linux", with(&[("DISPLAY", ":0")]), url), open("xdg-open"));
+        assert_eq!(link_action("linux", with(&[("WAYLAND_DISPLAY", "wayland-0")]), url), open("xdg-open"));
+        let no_display = LinkAction::Copy("no display here to open it".into());
+        assert_eq!(link_action("linux", with(&[]), url), no_display);
+        assert_eq!(link_action("linux", with(&[("DISPLAY", ""), ("XAUTHORITY", "/x")]), url), no_display);
+        assert_eq!(link_action("freebsd", with(&[("DISPLAY", ":0")]), url), LinkAction::Copy("no opener on freebsd".into()));
     }
 
     #[test]

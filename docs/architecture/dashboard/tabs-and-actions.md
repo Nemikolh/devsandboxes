@@ -139,13 +139,17 @@ always listed. Each keeps its own selected row.
   install` writes it (`serve::install::unit_installed`, checked by the
   worker with each status; an OS without a service manager counts as
   installed), that the web dashboard lives as long as the daemon and
-  `devsandbox serve install` keeps it after a reboot. On, with a network
+  `devsandbox serve install` keeps it after a reboot. While on, each
+  address is underlined and a click opens it in the browser, or copies
+  it where there is no desktop to open it on
+  ([selection.md](selection.md#routing)); the off line's address is no
+  link. The panel is selectable (`RegionId::WebServer`). On, with a network
   or tailnet address (`network_url`, `App::web_qr_url`), the panel says
   `c shows the QR code`, and `c` opens `Modal::Qr`: that address drawn
   as a QR code (`qr::cells`, low error correction, each cell a 2×2 grid
   of sub-pixels drawn with the quadrant glyphs (`qr::glyph`), indexed
   black 0 on white 15, a 2-module border) centered with the address
-  under it. Each module is `sub_cols` by `sub_rows` sub-pixels
+  under it, a link as in the panel. Each module is `sub_cols` by `sub_rows` sub-pixels
   (`qr::Scale`, 1 to 6 by 1 to 4): `qr::scale` picks, among the sizes
   that fit the screen, the smallest drawing whose module is within a
   tenth of square for the cell aspect the event loop reads from the

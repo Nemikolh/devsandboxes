@@ -28,6 +28,7 @@ pub enum RegionId {
     PortsTable,
     MachinesTable,
     DevicesTable,
+    WebServer,
     InboxList,
     InboxHeader,
     InboxThread,

@@ -26,6 +26,7 @@ mod devices;
 mod forms;
 mod identity;
 mod inbox;
+mod links;
 mod procs;
 mod selection;
 mod terminal;
@@ -188,7 +189,10 @@ pub struct App {
     candidate: Option<Candidate>,
     regions: RefCell<Vec<Region>>,
     extract_requested: Cell<Option<Extract>>,
-    clipboard: RefCell<Option<String>>,
+    clipboard: RefCell<Option<(String, Option<String>)>>,
+    links: RefCell<Vec<(Rect, String)>>,
+    link_press: Option<(String, (u16, u16))>,
+    pending_link: Option<String>,
     measured: Cell<Option<(usize, RegionId)>>,
     pub settings: Settings,
     settings_dirty: bool,
@@ -270,6 +274,9 @@ impl App {
             regions: RefCell::new(Vec::new()),
             extract_requested: Cell::new(None),
             clipboard: RefCell::new(None),
+            links: RefCell::new(Vec::new()),
+            link_press: None,
+            pending_link: None,
             measured: Cell::new(None),
             settings: Settings::default(),
             settings_dirty: false,
@@ -533,6 +540,7 @@ impl App {
 
     pub fn on_mouse(&mut self, ev: &MouseEvent, area: Rect) {
         let modal = std::mem::discriminant(&self.modal);
+        self.link_mouse(ev);
         if !self.selection_mouse(ev) {
             self.route_mouse(ev, area);
             if ev.kind == MouseEventKind::Down(MouseButton::Left) {

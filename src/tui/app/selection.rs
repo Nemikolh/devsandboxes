@@ -140,12 +140,17 @@ impl App {
 
     pub fn set_clipboard(&self, text: String) {
         if !text.trim().is_empty() {
-            *self.clipboard.borrow_mut() = Some(text);
+            *self.clipboard.borrow_mut() = Some((text, None));
         }
     }
 
-    pub fn take_clipboard(&mut self) -> Option<String> {
+    pub fn take_copy(&mut self) -> Option<(String, Option<String>)> {
         self.clipboard.get_mut().take()
+    }
+
+    #[cfg(test)]
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.take_copy().map(|(text, _)| text)
     }
 
     pub(super) fn selection_mouse(&mut self, ev: &MouseEvent) -> bool {

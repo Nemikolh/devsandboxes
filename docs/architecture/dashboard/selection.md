@@ -10,6 +10,8 @@ Code: `src/tui/select.rs` (`RegionId`, `Source`, `Region`, `Pos`,
 (`selection_mouse`, `selection_press`, `selection_key`, `is_copy_key`,
 `copy_key_intercepted`, `Extract`, the renderer hooks `clear_regions` /
 `add_region` / `add_rows_region` / `add_terminal_region`),
+`src/tui/app/links.rs` (`link_mouse`, `add_link`, `take_pending_link`,
+`link_opened`, `copy_link`, and `take_copy` in `selection.rs`),
 `src/tui/clipboard.rs` (`osc52`, `osc52_base64`, `cap`, `MAX_COPY`,
 `MAX_COPY_BASE64`), `src/tui/settings.rs`, `src/tui/mod.rs` (the event
 loop's clipboard writes), `src/tui/ui.rs` (`selectable` and the other
@@ -28,7 +30,8 @@ borders included).
 
 Each draw registers the selectable panes of that frame (`App::regions`, a
 `RefCell` since drawing borrows `App` immutably), one per `RegionId`:
-the instances tree, Detail, services table and detail, ports table, machines table, Inbox
+the instances tree, Detail, services table and detail, ports table, machines table,
+the Web dashboard panel, Inbox
 list, thread header and feed, terminal body, config modal panes, text
 modals. A press is hit-tested against what is on screen. A `Region`'s
 `Source` says where its text comes from:
@@ -54,7 +57,28 @@ While no drag-selection is live it consumes nothing, so a press is still a
 click everywhere; `selection_press` then runs after the other handlers,
 clears the old selection and records a candidate, unless the press grabbed
 a divider or went to a mouse-tracking terminal child
-([terminal.md](terminal.md#mouse)). `esc` clears a selection (except in a
+([terminal.md](terminal.md#mouse)).
+
+Links are hit-tested the same way: the draw records each link's cells
+(`add_link`, through `ui::record_links`, which finds the link's text,
+underlined, starting a row at the area's left edge in the frame just
+drawn: a link wrapped over several rows is clickable on each, and the
+same address inside other text, such as an error, is not). A modal
+clears the links under it. `App::link_mouse` runs before selection: a
+press on a link with no command line open, then a release on the same
+link with no drag off the pressed cell, is a click; an `http://` or
+`https://` link (`inbox::is_url`) is queued (`take_pending_link`,
+status `opening <url>…`), anything else only gets a status line. A drag
+still selects. The event loop (`tui/mod.rs`, `link_action`) spawns the
+system opener (`open::opener_argv`) on a background thread and reports
+`opened <url>` once it has started (`App::link_opened`), without waiting
+for it: xdg-open may run the browser in the foreground. With no opener
+for the OS, no display (`open::has_display`), or an opener that cannot
+be run, it copies the link as a selection would ([OSC 52](#osc-52)),
+status `copied <url>: <why>` (`App::copy_link`; the note travels with
+the clipboard text, `take_copy`). Mouse capture keeps the outer terminal from
+opening links itself, and its mouse reports carry no cmd modifier, so a
+plain click is the gesture. `esc` clears a selection (except in a
 focused shell, which owns `esc`), as do a press elsewhere, a tab switch, a
 modal opening or closing, a terminal tab change, and a thread change.
 

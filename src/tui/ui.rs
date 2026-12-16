@@ -48,6 +48,7 @@ const SELECTION: Color = Color::Rgb(0, 215, 135);
 
 pub fn draw(frame: &mut Frame, app: &App) {
     app.clear_regions();
+    app.clear_links();
     let bottom = if app.prompt.is_some() { 2 } else { 1 };
     let [tab_area, content_area, bottom_area] = Layout::vertical([
         Constraint::Length(1),
@@ -66,6 +67,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if !matches!(app.modal, Modal::None) {
         app.clear_regions();
+        app.clear_links();
     }
     match &app.modal {
         Modal::None => {}
@@ -75,7 +77,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Modal::BuildLog(view) => draw_build_log_modal(frame, app, view),
         Modal::Confirm(view) => draw_confirm_modal(frame, view),
         Modal::Pairing(view) => draw_pairing_modal(frame, view),
-        Modal::Qr(url) => draw_qr_modal(frame, url, app.cell_aspect),
+        Modal::Qr(url) => draw_qr_modal(frame, app, url),
     }
 
     let extract = app.take_extract_request();
@@ -698,7 +700,9 @@ fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
         let qr_hint = app.web_qr_url().is_some();
         let height = web_panel_height(top, &server, qr_hint);
         let [server_area, list] = Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(top);
-        draw_web_server(frame, &server, qr_hint, server_area, panel_focused);
+        let urls = app.web_server.as_ref().filter(|s| s.enabled).map_or(&[][..], |s| &s.urls[..]);
+        draw_web_server(frame, app, &server, urls, qr_hint, server_area);
+        selectable(app, RegionId::WebServer, server_area);
         list
     };
     let rows = app.device_rows();
@@ -730,19 +734,21 @@ fn web_panel_height(area: Rect, lines: &[String], qr_hint: bool) -> u16 {
     (text + 2).min(area.height)
 }
 
-fn draw_web_server(frame: &mut Frame, lines: &[String], qr_hint: bool, area: Rect, term_focused: bool) {
+fn draw_web_server(frame: &mut Frame, app: &App, lines: &[String], urls: &[String], qr_hint: bool, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(dash_border_style(term_focused))
+        .border_style(dash_border_style(app.focus == Focus::Terminal))
         .title("Web dashboard");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let dim = Style::default().add_modifier(Modifier::DIM);
+    let link_of = |l: &str| urls.iter().find(|u| l.strip_prefix(u.as_str()).is_some_and(|rest| rest.starts_with("  "))).cloned();
     let mut text: Vec<Line> = lines
         .iter()
         .enumerate()
-        .map(|(i, l)| match i {
-            0 => Line::from(Span::styled(l.clone(), Style::default().add_modifier(Modifier::BOLD))),
+        .map(|(i, l)| match (i, link_of(l)) {
+            (0, _) => Line::from(Span::styled(l.clone(), Style::default().add_modifier(Modifier::BOLD))),
+            (_, Some(url)) => Line::from(vec![link_span(&url), Span::raw(l[url.len()..].to_string())]),
             _ if l == crate::tui::app::BOOT_NOTE => Line::from(Span::styled(l.clone(), dim)),
             _ => Line::from(l.clone()),
         })
@@ -751,6 +757,42 @@ fn draw_web_server(frame: &mut Frame, lines: &[String], qr_hint: bool, area: Rec
         text.push(Line::from(Span::styled(QR_ON_KEY, dim)));
     }
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+    let shown: Vec<String> = lines.iter().skip(1).filter_map(|l| link_of(l)).collect();
+    record_links(app, frame.buffer_mut(), inner, &shown);
+}
+
+fn link_span(url: &str) -> Span<'static> {
+    Span::styled(url.to_string(), Style::default().add_modifier(Modifier::UNDERLINED))
+}
+
+fn link_cells(buf: &ratatui::buffer::Buffer, x: u16, y: u16, part: &[char]) -> bool {
+    part.iter().zip(x..).all(|(c, x)| {
+        let cell = &buf[(x, y)];
+        cell.modifier.contains(Modifier::UNDERLINED) && cell.symbol().chars().eq([*c])
+    })
+}
+
+fn record_links(app: &App, buf: &ratatui::buffer::Buffer, area: Rect, urls: &[String]) {
+    let width = usize::from(area.width);
+    let at = |x: u16, y: u16, part: &[char]| link_cells(buf, x, y, part);
+    let mut y = area.y;
+    for url in urls {
+        let chars: Vec<char> = url.chars().collect();
+        if chars.is_empty() || width == 0 {
+            continue;
+        }
+        let head = &chars[..chars.len().min(width)];
+        let Some(top) = (y..area.bottom()).find(|&row| at(area.x, row, head)) else { continue };
+        app.add_link(Rect::new(area.x, top, head.len() as u16, 1), url);
+        y = top + 1;
+        for part in chars[head.len()..].chunks(width) {
+            if y >= area.bottom() || !at(area.x, y, part) {
+                break;
+            }
+            app.add_link(Rect::new(area.x, y, part.len() as u16, 1), url);
+            y += 1;
+        }
+    }
 }
 
 fn draw_devices_empty(frame: &mut Frame, area: Rect, term_focused: bool) {
@@ -2602,7 +2644,8 @@ fn pairing_field(digits: &str) -> String {
     cells.into_iter().collect()
 }
 
-fn draw_qr_modal(frame: &mut Frame, url: &str, aspect: Option<f32>) {
+fn draw_qr_modal(frame: &mut Frame, app: &App, url: &str) {
+    let aspect = app.cell_aspect;
     let full = frame.area();
     let room = (full.width.saturating_sub(4), full.height.saturating_sub(3));
     let cells = super::qr::modules(url)
@@ -2613,7 +2656,7 @@ fn draw_qr_modal(frame: &mut Frame, url: &str, aspect: Option<f32>) {
         Some(cells) => super::qr::lines(cells),
         None => vec![Line::from("enlarge the terminal for the QR code").style(Style::default().add_modifier(Modifier::DIM))],
     };
-    lines.push(Line::from(url.to_string()));
+    lines.push(Line::from(link_span(url)));
     let widest = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     let width = widest.saturating_add(4).min(full.width);
     let height = (lines.len() as u16).saturating_add(2).min(full.height);
@@ -2627,8 +2670,18 @@ fn draw_qr_modal(frame: &mut Frame, url: &str, aspect: Option<f32>) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(ACCENT))
         .title(" Web dashboard ");
+    let inner = block.inner(area);
     frame.render_widget(ratatui::widgets::Clear, area);
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center).block(block), area);
+    let row = inner.bottom().saturating_sub(1);
+    let buf = frame.buffer_mut();
+    let first: Vec<char> = url.chars().take(1).collect();
+    if inner.height > 0
+        && let Some(x) = (inner.x..inner.right()).find(|&x| link_cells(buf, x, row, &first))
+    {
+        let url_row = Rect { x, y: row, width: inner.right() - x, height: 1 };
+        record_links(app, buf, url_row, &[url.to_string()]);
+    }
 }
 
 fn draw_pairing_modal(frame: &mut Frame, view: &PairingModal) {
@@ -3536,6 +3589,54 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
     }
 
     #[test]
+    fn a_wrapped_link_is_clickable_on_every_row_it_takes() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let url = "http://192.168.1.23:7690/";
+        let area = Rect::new(0, 0, 10, 6);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let line = Line::from(vec![link_span(url), Span::raw("  this machine")]);
+        let text = Paragraph::new(vec![Line::from("running"), line]).wrap(Wrap { trim: false });
+        ratatui::widgets::Widget::render(text, area, &mut buf);
+        let mut app = App::new(PathBuf::from("/tmp"));
+        record_links(&app, &buf, area, &[url.to_string()]);
+        let mut click = |x: u16, y: u16| {
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                app.on_mouse(&MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }, area);
+            }
+            app.take_pending_link()
+        };
+        for (x, y) in [(0, 1), (9, 2), (4, 3)] {
+            assert_eq!(click(x, y).as_deref(), Some(url), "({x}, {y})");
+        }
+        assert_eq!(click(5, 3), None, "past its last character");
+        assert_eq!(click(0, 0), None);
+    }
+
+    #[test]
+    fn an_address_wrapped_to_a_row_start_in_the_state_line_is_no_link() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let url = "http://192.168.1.23:7690/";
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let state = Line::from(format!("restarting (2), cannot bind {url} · S stops it"));
+        let line = Line::from(vec![link_span(url), Span::raw("  network")]);
+        let text = Paragraph::new(vec![state, line]).wrap(Wrap { trim: false });
+        ratatui::widgets::Widget::render(text, area, &mut buf);
+        assert_eq!(buf[(0, 1)].symbol(), "h", "the error's address starts row 1");
+        let mut app = App::new(PathBuf::from("/tmp"));
+        record_links(&app, &buf, area, &[url.to_string()]);
+        let mut click = |x: u16, y: u16| {
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                app.on_mouse(&MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }, area);
+            }
+            app.take_pending_link()
+        };
+        assert_eq!(click(0, 1), None);
+        let y = (2..6).find(|&y| buf[(0, y)].symbol() == "h").unwrap();
+        assert_eq!(click(0, y).as_deref(), Some(url));
+    }
+
+    #[test]
     fn the_devices_tab_shows_the_web_server_and_its_qr_code() {
         use crate::serve::api::{WebReachChoice, WebStatus};
         let mut app = phase_app(vec![("web", running(), None)]);
@@ -3566,6 +3667,9 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(off.contains("Web dashboard") && off.contains("off · s starts the web dashboard on http://192.168.1.23:7690/"), "{off}");
         assert!(!off.contains('▀') && !off.contains("serve install") && !off.contains("c shows the QR code"), "{off}");
         assert!(off.find("off · s starts").unwrap() < off.find("No paired devices").unwrap(), "{off}");
+        let buf = draw_buffer(&app, 160, 40);
+        let (x, y) = find_cell(&rows_of(&buf), "http://192.168.1.23:7690/ (plain");
+        assert!(!buf[(x, y)].modifier.contains(Modifier::UNDERLINED), "an off server's address is no link");
         assert!(off.contains("s start web · e web reach · S stop web"), "{off}");
         app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('s')));
         let picker = render(&app, 160, 40);
@@ -3580,6 +3684,11 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(!on.contains('▀') && on.contains("c shows the QR code"), "the panel never draws the code: {on}");
         assert!(on.contains("`devsandbox serve install` keeps it running"), "{on}");
         assert!(on.lines().next().unwrap().contains("Devices"), "{on}");
+        let buf = draw_buffer(&app, 160, 40);
+        let (x, y) = find_cell(&rows_of(&buf), "http://192.168.1.23:7690/  your network");
+        let underlined = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::UNDERLINED);
+        assert!((x..x + 25).all(|x| underlined(x, y)), "the address is a link");
+        assert!(!(x + 25..x + 40).any(|x| underlined(x, y)), "its label isn't");
 
         let small = render(&app, 80, 24);
         assert!(!small.contains('▀') && small.contains("c shows the QR code"), "{small}");
@@ -3590,6 +3699,9 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert_eq!((w, h), (29, 15), "{modal}");
         let url = modal.lines().position(|l| l.contains("http://192.168.1.23:7690/") && !l.contains("your network")).unwrap();
         assert_eq!(url as u16, top + h, "the url under the code: {modal}");
+        let buf = draw_buffer(&app, 80, 24);
+        let (x, y) = find_cell(&rows_of(&buf), "http://192.168.1.23:7690/");
+        assert!((x..x + 25).all(|x| buf[(x, y)].modifier.contains(Modifier::UNDERLINED)), "{modal}");
         assert!(modal.contains("esc/q/enter close"), "{modal}");
         let tiny = render(&app, 40, 12);
         assert!(qr_box(&draw_buffer(&app, 40, 12)).is_none() && tiny.contains("enlarge the terminal for the QR code"), "{tiny}");
