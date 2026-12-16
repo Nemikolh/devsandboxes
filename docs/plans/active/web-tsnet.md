@@ -127,16 +127,31 @@ dashboard's door. The tailnet policy (admin console, *Access controls*)
 can narrow that before a request ever reaches `serve-web`. It is a second
 layer: the 6-digit code stays the only way in, whatever the policy.
 
+A policy only allows; nothing in it denies. A grant added next to the
+default allow-all rule narrows nothing:
+
+```json
+{"grants": [{"src": ["*"], "dst": ["*"], "ip": ["*"]}]}
+```
+
+So each recommendation below **replaces** that rule, and that changes
+what every device in the tailnet reaches, not just the dashboard: the
+user keeps (or adds) grants for the rest of their tailnet, none of them
+covering the node.
+
 The user-facing docs (step 4) recommend, in order of strictness:
 
 - **Your own devices only.** The node, logged in as the user, is one of
-  their devices, so `autogroup:self` keeps everyone else out:
+  their devices, so `autogroup:self` keeps everyone else out. As the
+  whole policy, each member reaches their own devices and nothing else:
 
   ```json
   {"grants": [{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}]}
   ```
 
-- **One phone, HTTPS only.** Name both in `hosts` and grant just that:
+- **One phone, HTTPS only.** Name both in `hosts` and grant just that.
+  The phone's grant is the node's only one; a broader grant covering the
+  node (`autogroup:self` above, or `*`) would let more in:
 
   ```json
   {
@@ -149,8 +164,10 @@ The user-facing docs (step 4) recommend, in order of strictness:
   node reports its own in `web.status`.)
 
 - **By tag**, for a node registered with an auth key carrying
-  `tag:devsandbox` (a tagged resource, owned by no user): grants with
-  `"dst": ["tag:devsandbox"]` and `"ip": ["tcp:443"]`.
+  `tag:devsandbox` (a tagged resource, owned by no user, so
+  `autogroup:self` never covers it): `tagOwners` lists who may apply the
+  tag, and grants with `"dst": ["tag:devsandbox"]` and `"ip": ["tcp:443"]`
+  name who reaches it.
 
 Never Funnel: the node doesn't enable it (*Security*), and a policy
 allowing it changes nothing.
