@@ -81,4 +81,5 @@ opened with caller `instance:<A>`, B on this host or another member.
   client goes: a turn in flight is cut, sessions resume from disk
   (`--resume`). Keeping it running needs a supervised process under
   `devsbd` that a stream attaches to, which a single-client stdio
-  protocol can't share between two clients.
+  protocol can't share between two clients
+  (`run.attach`, [explored](../explore/helper-rpc-methods.md#interactive-and-untracked-processes)).

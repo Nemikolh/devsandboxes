@@ -1,14 +1,18 @@
 # Helper RPC: host → in-container daemon requests
 
-Status: steps 4-7 planned (fleet step 4, their prerequisite, shipped).
-Steps 1-3 and 8 shipped: the `RPC` channel, the host's `HelperClient`,
-runs and sessions over RPC. They are described in
+Status: steps 4-5 planned, waiting on the orchestrator interface, which
+isn't planned yet ([order](#order-across-plans)). Steps 1-3 and 8
+shipped: the `RPC` channel, the host's `HelperClient`, runs and sessions
+over RPC. They are described in
 [protocol](../../architecture/helper/protocol.md#rpc),
 [in-container](../../architecture/helper/in-container.md#runs-over-rpc),
 [bridges](../../architecture/helper/bridges.md#host--container-requests)
 and [dispatchers](../../architecture/automations/dispatchers.md#ops), their
 rule in
 [Host → daemon RPC](../../architecture/helper/decisions.md#host--daemon-rpc).
+Steps 6-7 (worktree stand-ins, container → host `RPC`) and interactive or
+untracked processes moved to
+[helper-rpc-methods](../explore/helper-rpc-methods.md), not agreed.
 What follows is design for what isn't built.
 
 ## Problem
@@ -19,10 +23,12 @@ Runs are still owned by no one in the container:
   `/var/lib/devsandbox/runs/<id>/` plus a detached `devsbd run supervise`
   (`devsbd/src/runs.rs`); the daemon serves `run.*` but keeps no registry,
   nobody reports a run's end.
-- **The dispatcher polls through the host.** Its own `devsbd run
-  ls/logs/wait`, `logs --follow` and `wait` are loops of short `CONTROL`
+- **The dispatcher polls through the host.** The host reaches a child's
+  helper with one held `run.wait`/`run.logs` stream, but the dispatcher's
+  own `devsbd run wait` and `logs --follow` are loops of short `CONTROL`
   requests (`devsbd/src/ctl.rs` `wait_once`, `follow`). `serve` dying
-  mid-`wait` breaks the dispatcher's call though the run continues.
+  mid-`wait` ends the call with `EXIT_NO_HOST` (75) and the dispatcher
+  must reissue it, though the run continues.
 - **No resume.** A container restart leaves runs `lost`; nothing restarts
   them.
 - **No queue or gate.** Ops on a child are independent calls; limits or
@@ -32,42 +38,31 @@ Target: the daemon works like VS Code's extension host, a long-lived agent
 owning its container's processes and state, which the host talks to with
 messages. Helper binary size is best effort, not a hard limit.
 
-## Goals
+## Goal
 
-1. **Daemon-owned runs**: started, tracked, reported and restarted by the
-   daemon. Host death changes who listens, never what runs.
-2. **Interactive and untracked processes on the same wire shapes**
-   (`run.attach`, `proc.spawn`): PTY, resize, signals, stdin.
+**Daemon-owned runs**: started, tracked, reported and restarted by the
+daemon. Host death changes who listens, never what runs.
 
 ## Design
+
+Handlers are pure where possible (request → actions), like `dispatch.rs`
+and `runs.rs`, so they unit-test without a container.
 
 ### Envelope additions
 
 `meta` (`rpc::Call`) carries `caller` today; to add: `deadline`, and an
 `idempotency` key (a retried `run.start` doesn't run twice).
 
-### Methods not built
+### `run.start` additions
 
-| Method | Shape | Replaces |
-|---|---|---|
-| `run.start` additions | params: restart policy, `queue` key | — |
-| `run.attach` | live run I/O (`stdin`/`stdout`/`resize`/`signal`) | — (interactive runs) |
-| `proc.spawn` | untracked process, I/O + `exit`, optional PTY | lifecycle / `vscode-goto` exec (optional) |
-| `fs.write` | path, mode, owner, atomic; body in `stdin` | boot file, workspace file (optional) |
-| `worktrees.sync` | result: created/removed stand-ins | — (see below) |
+Params: a restart policy and a `queue` key.
 
-Handlers are pure where possible (request → actions), like `dispatch.rs`
-and `runs.rs`, so they unit-test without a container.
+### Queueing
 
-### Queueing and blocking
-
-- **Host policy** in `HelperClient`: e.g. no `proc.spawn` for
-  dispatcher-originated calls.
-- **Daemon: a scheduler.** `run.start` with a `queue` key ("agents") is
-  serialized/limited per key, the queue persisted in the runs dir. Queued
-  runs are `queued` (new state); `run.rm` of one just drops it.
-- The daemon is the final authority on what runs in its container; host
-  policy is about who may ask.
+The daemon is the final authority on what runs in its container: a
+scheduler. `run.start` with a `queue` key ("agents") is
+serialized/limited per key, the queue persisted in the runs dir. Queued
+runs are `queued` (new state); `run.rm` of one just drops it.
 
 ### Daemon-owned runs
 
@@ -92,22 +87,7 @@ and `runs.rs`, so they unit-test without a container.
 - **Host-independent**: `run.start` returns once the run is persisted and
   its supervisor spawned. `serve` dying drops only open `logs`/`wait`
   streams; clients reopen at the last offset and `devsbd run wait`
-  reconnects instead of failing.
-
-### Worktree stand-ins (`worktrees.sync`)
-
-Worktrees devsandbox didn't make stay unlocked, so `git worktree prune` in
-a container still deletes their records
-([worktrees](../../architecture/instances/worktrees.md)). The daemon finds
-repo `.git` dirs from `/proc/self/mountinfo` and keeps stub `.git` files at
-the other worktrees' recorded paths. `serve` calls it on bridge attach and
-when `run`/`rm` add or remove a worktree of a repo the container mounts. No
-watcher, no host file.
-
-### Container → host `RPC`
-
-The container may open `RPC` streams to the host with the same envelope,
-so `CONTROL` can migrate later.
+  reconnects instead of exiting 75.
 
 ## Steps
 
@@ -118,12 +98,6 @@ Each ships alone.
 5. **Restart policy**: `restart`/`max-restarts`/backoff, relaunch of
    `lost` runs at boot, `DEVSBD_RUN_ATTEMPT`, `resume-argv`; surfaced in
    `devsbd exec` flags and the control op.
-6. **`worktrees.sync`** (moot if clones replace worktrees, weighed in
-   [A clone per checkout](../../architecture/instances/decisions.md#a-clone-per-checkout)
-   and not planned).
-7. **Container → host `RPC`**, only if `CONTROL` migrates (the
-   [broker](../../architecture/credentials/broker.md) uses the
-   `HTTP_PROXY` channel instead).
 
 ## Order across plans
 
@@ -140,14 +114,8 @@ Each ships alone.
 
 ## Open questions
 
-- **PTY for `proc.spawn` / `run.attach`**: the helper already opens ptys
-  through `extern "C"` libc calls without a dependency
-  (`devsbd/src/sessions.rs`); `run.attach` in TTY mode and `proc.spawn`
-  with a PTY reuse that.
 - **Event delivery with no host attached**: reuse the notify outbox
   (persisted, acked; open-routing's `open` kind rides it too) or a
   separate run-events queue?
 - **Scheduler policy source**: per-call `queue` key only, or sandbox
   config (`[sandbox.*].runs.max-concurrent`) passed at `run`?
-- **Lifecycle commands via `proc.spawn`?** Central log and queue, but makes
-  `run` depend on `serve`. Probably not.

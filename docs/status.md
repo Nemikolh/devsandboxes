@@ -67,9 +67,9 @@ is frozen: no new work on it.
   scopes outside the read fence) are still cached. → [plan](plans/active/npm-registry.md)
 
 - **helper**: daemon-owned runs (registry, run-state events, a `queued`
-  state) with a restart policy, worktree stand-ins, container → host
-  `RPC` (helper-rpc steps 4-7; run events go to the orchestrator
-  interface, not the Inbox), in the order of
+  state) with a restart policy (helper-rpc steps 4-5; run events go to
+  the orchestrator interface, not the Inbox, so they wait on it), in the
+  order of
   [helper-rpc](plans/active/helper-rpc.md#order-across-plans).
   → [plan](plans/active/helper-rpc.md)
 - **machines**: the rest of the fleet, from fleet step 13: orchestrator
@@ -165,6 +165,10 @@ is frozen: no new work on it.
   printed while detached, an opt-in idle timeout, and printing the
   `exec --attach` line when a client is displaced.
   → [Exec sessions](architecture/helper/decisions.md#exec-sessions); `devsbd` `sessions.rs`
+- **helper**: interactive runs and untracked processes over `RPC`
+  (`run.attach`, `proc.spawn`, `fs.write`), worktree stand-ins against a
+  container's `git worktree prune`, container → host `RPC`.
+  → [explore](plans/explore/helper-rpc-methods.md)
 
 - **instances**: `checkout = "clone"` as the default, `"bind"` the
   opt-out. What must hold first: `devsandbox fetch` as quick as a commit
