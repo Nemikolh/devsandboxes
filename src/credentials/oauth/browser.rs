@@ -4,16 +4,25 @@
 //! the one callback carrying the `state` it sent; the code is then
 //! exchanged with the verifier, so a code caught on the way is useless.
 //! Needs a browser on this host: the redirect lands on its loopback.
+//!
+//! A login naming no client registers one first (RFC 7591, [`register`]),
+//! for that listener's exact redirect: the issued client and secret are
+//! kept in the record for its refreshes
+//! (docs/architecture/credentials/decisions.md, *A client registered per
+//! login*).
 
 use std::io::{BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
-use super::{Clock, Http, Reply, Ui, form_decode, form_encode, pkce_challenge, random};
+use super::{Clock, Http, Reply, Ui, error, fields, form_decode, form_encode, pkce_challenge, random, text};
 use crate::broker::head::{self, RequestHead};
-use crate::credentials::store::OAuthToken;
+use crate::broker::redact::Secrets;
+use crate::credentials::claim;
+use crate::credentials::store::{OAuthToken, Secret};
 
 pub const TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -89,8 +98,58 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+pub const MAX_CLIENT_ID: usize = 512;
+
+pub fn registration(redirect: &str, scope: Option<&str>) -> Value {
+    let mut body = json!({
+        "client_name": "devsandbox",
+        "redirect_uris": [redirect],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    });
+    if let Some(scope) = scope {
+        body["scope"] = scope.into();
+    }
+    body
+}
+
+#[derive(Debug)]
+pub struct Registered {
+    pub client_id: String,
+    pub client_secret: Option<Secret>,
+}
+
+pub fn parse_registration(status: u16, content_type: Option<&str>, body: &[u8]) -> Result<Registered> {
+    let map = fields(content_type, body).with_context(|| format!("the registration endpoint answered {status}"))?;
+    if let Some(e) = error(&map) {
+        bail!("the registration endpoint refused the client ({status}): {e}");
+    }
+    if !(200..300).contains(&status) {
+        bail!("the registration endpoint answered {status}");
+    }
+    let Some(client_id) = text(&map, "client_id") else {
+        bail!("the registration endpoint issued no `client_id`");
+    };
+    if client_id.len() > MAX_CLIENT_ID || client_id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("the registration endpoint issued a `client_id` over {MAX_CLIENT_ID} bytes or with whitespace");
+    }
+    Ok(Registered { client_id, client_secret: text(&map, "client_secret").map(Secret::new) })
+}
+
+pub fn register(http: &Http, url: &str, redirect: &str, scope: Option<&str>) -> Result<Registered> {
+    let body = serde_json::to_vec(&registration(redirect, scope)).expect("a JSON object serializes");
+    let (status, ct, reply) = http.post_encoded(url, claim::Body::Json, &body)?;
+    parse_registration(status, ct.as_deref(), &reply).with_context(|| format!("registering devsandbox at {url}"))
+}
+
+pub enum Client<'a> {
+    Fixed(&'a str),
+    Register(&'a str),
+}
+
 pub struct Endpoints<'a> {
-    pub client_id: &'a str,
+    pub client: Client<'a>,
     pub authorize_url: &'a str,
     pub token_url: &'a str,
     pub scope: Option<&'a str>,
@@ -107,9 +166,13 @@ pub fn login(
     let listener = TcpListener::bind("127.0.0.1:0").context("cannot listen on 127.0.0.1 for the login callback")?;
     listener.set_nonblocking(true)?;
     let redirect = format!("http://127.0.0.1:{}{CALLBACK}", listener.local_addr()?.port());
+    let client = match at.client {
+        Client::Fixed(id) => Registered { client_id: id.to_string(), client_secret: None },
+        Client::Register(url) => register(http, url, &redirect, at.scope)?,
+    };
     let state = random(32)?;
     let verifier = random(32)?;
-    let url = authorize_url(at.authorize_url, at.client_id, at.scope, at.resource, &redirect, &state, &pkce_challenge(&verifier));
+    let url = authorize_url(at.authorize_url, &client.client_id, at.scope, at.resource, &redirect, &state, &pkce_challenge(&verifier));
     ui.show(&format!("Opening your browser to log in; if it doesn't open, visit:\n  {url}\nwaiting…\n"));
     ui.open(&url);
 
@@ -118,13 +181,24 @@ pub fn login(
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
         ("redirect_uri", redirect.as_str()),
-        ("client_id", at.client_id),
+        ("client_id", client.client_id.as_str()),
         ("code_verifier", verifier.as_str()),
     ];
+    form.extend(client.client_secret.as_ref().map(|s| ("client_secret", s.expose())));
     form.extend(at.resource.map(|r| ("resource", r)));
-    match http.token(at.token_url, &form)? {
-        Reply::Token(t) => Ok(OAuthToken { resource: at.resource.map(str::to_string), ..t.into_record(at.token_url, at.client_id, clock.unix()) }),
-        Reply::Error(e) => bail!("the token endpoint refused the code: {e}"),
+    let reply = http.token(at.token_url, &form)?;
+    match reply {
+        Reply::Token(t) => Ok(OAuthToken {
+            client_secret: client.client_secret,
+            resource: at.resource.map(str::to_string),
+            ..t.into_record(at.token_url, &client.client_id, clock.unix())
+        }),
+        Reply::Error(e) => {
+            let mut why = e.to_string().into_bytes();
+            let secrets = [Some(code.as_str()), Some(verifier.as_str()), client.client_secret.as_ref().map(Secret::expose)];
+            Secrets::new(secrets.into_iter().flatten().map(|s| s.as_bytes().to_vec())).mask(&mut why);
+            bail!("the token endpoint refused the code: {}", String::from_utf8_lossy(&why))
+        }
     }
 }
 

@@ -44,10 +44,12 @@ pub fn refresh(http: &Http, t: &OAuthToken, now: u64) -> Refreshed {
         return Refreshed::Refused("no refresh token was issued".into());
     };
     let mut fields = vec![("grant_type", "refresh_token"), ("refresh_token", rt.expose()), ("client_id", t.client_id.as_str())];
+    fields.extend(t.client_secret.as_ref().map(|s| ("client_secret", s.expose())));
     fields.extend(t.resource.as_deref().map(|r| ("resource", r)));
     let masked = |text: String| {
         let mut bytes = text.into_bytes();
-        Secrets::new([t.access_token.expose(), rt.expose()].map(|s| s.as_bytes().to_vec())).mask(&mut bytes);
+        let secrets = [Some(&t.access_token), Some(rt), t.client_secret.as_ref()];
+        Secrets::new(secrets.into_iter().flatten().map(|s| s.expose().as_bytes().to_vec())).mask(&mut bytes);
         String::from_utf8_lossy(&bytes).into_owned()
     };
     match http.token_encoded(&t.token_url, t.body, &fields) {
@@ -67,6 +69,7 @@ pub fn renewed(old: &OAuthToken, set: TokenSet, now: u64) -> OAuthToken {
         new.refresh_expires_at = old.refresh_expires_at;
     }
     new.scope = scope;
+    new.client_secret = old.client_secret.clone();
     new.resource = old.resource.clone();
     new.body = old.body;
     new.id_claims = new.id_claims.or_else(|| old.id_claims.clone());
@@ -221,6 +224,7 @@ mod tests {
             refresh_expires_at: refresh.map(|_| UNIX + 1000),
             token_url: token_url.into(),
             client_id: "Iv1.c".into(),
+            client_secret: None,
             scope: Some("repo".into()),
             resource: None,
             body: Body::Form,
@@ -325,14 +329,17 @@ mod tests {
     #[test]
     fn a_providers_error_never_carries_the_records_tokens_on() {
         let (port, _) = crate::broker::serve::tests::upstream_server(|_, body| {
-            let rt = field(&form(body), "refresh_token").unwrap_or_default().to_string();
+            let f = form(body);
+            let rt = field(&f, "refresh_token").unwrap_or_default().to_string();
+            let secret = field(&f, "client_secret").unwrap_or_default();
             let code = if rt.ends_with("busy") { "temporarily_unavailable" } else { "invalid_grant" };
-            json(400, &format!(r#"{{"error":"{code}","error_description":"{rt} for ghu_REALaccess is bad, see t={rt}"}}"#))
+            json(400, &format!(r#"{{"error":"{code}","error_description":"{rt} for ghu_REALaccess is bad, see t={rt} {secret}"}}"#))
         });
         let url = format!("https://127.0.0.1:{port}/token");
         let http = http();
         for (rt, refused) in [("ghr_REALdead", true), ("ghr_REALbusy", false)] {
-            let why = match refresh(&http, &token("ghu_REALaccess", Some(rt), Some(UNIX), &url), UNIX) {
+            let t = OAuthToken { client_secret: Some(Secret::new("REALclientsecret".into())), ..token("ghu_REALaccess", Some(rt), Some(UNIX), &url) };
+            let why = match refresh(&http, &t, UNIX) {
                 Refreshed::Refused(why) if refused => why,
                 Refreshed::Unavailable(why) if !refused => why,
                 other => panic!("{rt}: {other:?}"),
@@ -384,6 +391,22 @@ mod tests {
                 "resource": "https://mcp.example.com/mcp"
             })
         );
+    }
+
+    #[test]
+    fn a_registered_clients_secret_is_sent_and_kept() {
+        let (port, seen) = crate::broker::serve::tests::upstream_server(|_, _| json(200, GITHUB_TOKEN));
+        let url = format!("https://127.0.0.1:{port}/token");
+        let t = OAuthToken { client_secret: Some(Secret::new("dyn-secret".into())), ..token("a", Some("r"), Some(UNIX), &url) };
+        let Refreshed::Token(new) = refresh(&http(), &t, UNIX) else { panic!() };
+        assert_eq!((new.client_id.as_str(), new.client_secret.as_ref().map(Secret::expose)), ("Iv1.c", Some("dyn-secret")));
+        assert_eq!(new.access_token.expose(), "ghu_live");
+        let f = form(&seen.lock().unwrap()[0].1);
+        assert_eq!((field(&f, "client_id"), field(&f, "client_secret")), (Some("Iv1.c"), Some("dyn-secret")));
+
+        let Refreshed::Token(new) = refresh(&http(), &token("a", Some("r"), Some(UNIX), &url), UNIX) else { panic!() };
+        assert_eq!(new.client_secret, None);
+        assert_eq!(field(&form(&seen.lock().unwrap()[1].1), "client_secret"), None, "none stored, none sent");
     }
 
     struct Rig {

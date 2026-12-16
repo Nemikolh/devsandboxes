@@ -488,16 +488,42 @@ pub(crate) fn browser_opener(challenge: Arc<Mutex<Option<String>>>) -> impl FnMu
     }
 }
 
+fn code_answer(challenge: &Mutex<Option<String>>, head: &str, body: &[u8]) -> Vec<u8> {
+    let f = form(body);
+    let verified = field(&f, "code_verifier").map(pkce_challenge) == *challenge.lock().unwrap();
+    match (path(head), field(&f, "grant_type"), field(&f, "code")) {
+        ("/token", Some("authorization_code"), Some("the-code")) if verified => json(200, GITHUB_TOKEN),
+        ("/token", ..) => json(400, r#"{"error":"invalid_grant"}"#),
+        _ => json(404, "{}"),
+    }
+}
+
 pub(crate) fn code_provider(challenge: Arc<Mutex<Option<String>>>) -> (u16, crate::broker::serve::tests::Seen) {
-    crate::broker::serve::tests::upstream_server(move |head, body| {
-        let f = form(body);
-        let verified = field(&f, "code_verifier").map(pkce_challenge) == *challenge.lock().unwrap();
-        match (path(head), field(&f, "grant_type"), field(&f, "code")) {
-            ("/token", Some("authorization_code"), Some("the-code")) if verified => json(200, GITHUB_TOKEN),
-            ("/token", ..) => json(400, r#"{"error":"invalid_grant"}"#),
-            _ => json(404, "{}"),
-        }
+    crate::broker::serve::tests::upstream_server(move |head, body| code_answer(&challenge, head, body))
+}
+
+pub(crate) const ISSUED: &str = r#"{"client_id":"dyn-client","client_secret":"REALclientsecret","client_secret_expires_at":0}"#;
+
+pub(crate) fn registering_provider(
+    challenge: Arc<Mutex<Option<String>>>,
+    status: u16,
+    issued: &'static str,
+) -> (u16, crate::broker::serve::tests::Seen) {
+    crate::broker::serve::tests::upstream_server(move |head, body| match path(head) {
+        "/register" => json(status, issued),
+        _ => code_answer(&challenge, head, body),
     })
+}
+
+struct Browser<F>(F, String);
+
+impl<F: FnMut(&str)> Ui for Browser<F> {
+    fn show(&mut self, text: &str) {
+        self.1.push_str(text);
+    }
+    fn open(&mut self, url: &str) {
+        (self.0)(url)
+    }
 }
 
 #[test]
@@ -505,21 +531,12 @@ fn browser_login_end_to_end() {
     let challenge = Arc::new(Mutex::new(None));
     let (port, seen) = code_provider(challenge.clone());
     let at = browser::Endpoints {
-        client_id: "Iv1.c",
+        client: browser::Client::Fixed("Iv1.c"),
         authorize_url: "https://github.example/login/oauth/authorize",
         token_url: &format!("https://127.0.0.1:{port}/token"),
         scope: None,
         resource: Some("https://mcp.example.com/mcp"),
     };
-    struct Browser<F>(F, String);
-    impl<F: FnMut(&str)> Ui for Browser<F> {
-        fn show(&mut self, text: &str) {
-            self.1.push_str(text);
-        }
-        fn open(&mut self, url: &str) {
-            (self.0)(url)
-        }
-    }
     let mut ui = Browser(browser_opener(challenge), String::new());
     let rec = browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).unwrap();
     assert_eq!((rec.access_token.expose(), rec.client_id.as_str()), ("ghu_live", "Iv1.c"));
@@ -533,12 +550,155 @@ fn browser_login_end_to_end() {
     assert!(field(&f, "redirect_uri").unwrap().starts_with("http://127.0.0.1:"));
     assert!(field(&f, "redirect_uri").unwrap().ends_with("/callback"));
     assert_eq!(field(&f, "client_id"), Some("Iv1.c"));
+    assert_eq!(field(&f, "client_secret"), None);
     assert_eq!(field(&f, "resource"), Some("https://mcp.example.com/mcp"));
+    assert_eq!(rec.client_secret, None);
+}
+
+#[test]
+fn the_registration_request_and_its_replies() {
+    let body = browser::registration("http://127.0.0.1:9/callback", None);
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "client_name": "devsandbox",
+            "redirect_uris": ["http://127.0.0.1:9/callback"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        })
+    );
+    assert_eq!(browser::registration("r", Some("read write"))["scope"], "read write");
+
+    let r = browser::parse_registration(201, JSON, ISSUED.as_bytes()).unwrap();
+    assert_eq!((r.client_id.as_str(), r.client_secret.unwrap().expose()), ("dyn-client", "REALclientsecret"));
+    let r = browser::parse_registration(200, JSON, br#"{"client_id":"public"}"#).unwrap();
+    assert_eq!((r.client_id.as_str(), r.client_secret.is_none()), ("public", true));
+
+    let long = format!(r#"{{"client_id":"{}"}}"#, "a".repeat(browser::MAX_CLIENT_ID + 1));
+    for (status, body, wants) in [
+        (
+            400,
+            &br#"{"error":"invalid_redirect_uri","error_description":"loopback\nonly"}"#[..],
+            "refused the client (400): invalid_redirect_uri (loopback\\nonly)",
+        ),
+        (500, br#"{"client_id":"sekrit"}"#, "the registration endpoint answered 500"),
+        (500, b"<html>sekrit</html>", "the registration endpoint answered 500"),
+        (201, br#"{"client_secret":"sekrit"}"#, "issued no `client_id`"),
+        (201, br#"{"client_id":"","client_secret":"sekrit"}"#, "issued no `client_id`"),
+        (201, br#"{"client_id":"a b","client_secret":"sekrit"}"#, "with whitespace"),
+        (201, long.as_bytes(), "over 512 bytes"),
+    ] {
+        let err = format!("{:#}", browser::parse_registration(status, JSON, body).err().unwrap());
+        assert!(err.contains(wants) && !err.contains("sekrit"), "{err}");
+    }
+}
+
+fn registered_endpoints(port: u16) -> (String, String) {
+    (format!("https://127.0.0.1:{port}/token"), format!("https://127.0.0.1:{port}/register"))
+}
+
+#[test]
+fn browser_login_registers_its_client_for_the_listeners_redirect() {
+    let challenge = Arc::new(Mutex::new(None));
+    let (port, seen) = registering_provider(challenge.clone(), 201, ISSUED);
+    let (token_url, register_url) = registered_endpoints(port);
+    let at = browser::Endpoints {
+        client: browser::Client::Register(&register_url),
+        authorize_url: "https://mcp.example.com/authorize",
+        token_url: &token_url,
+        scope: Some("read"),
+        resource: None,
+    };
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let (log, mut open) = (opened.clone(), browser_opener(challenge));
+    let mut ui = Browser(
+        move |url: &str| {
+            log.lock().unwrap().push(url.to_string());
+            open(url)
+        },
+        String::new(),
+    );
+    let rec = browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).unwrap();
+    assert_eq!((rec.client_id.as_str(), rec.client_secret.as_ref().unwrap().expose()), ("dyn-client", "REALclientsecret"));
+    assert!(!format!("{rec:?}").contains("REALclientsecret"), "masked in Debug");
+
+    let opened = opened.lock().unwrap();
+    let query = form_decode(opened[0].split_once('?').unwrap().1);
+    let redirect = field(&query, "redirect_uri").unwrap();
+    assert_eq!(field(&query, "client_id"), Some("dyn-client"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().map(|(head, _)| path(head)).collect::<Vec<_>>(), ["/register", "/token"]);
+    assert!(seen[0].0.to_ascii_lowercase().contains("\r\ncontent-type: application/json\r\n"), "{}", seen[0].0);
+    let sent: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+    assert_eq!(sent, browser::registration(redirect, Some("read")), "the listener's exact redirect");
+    let f = form(&seen[1].1);
+    assert_eq!(
+        (field(&f, "client_id"), field(&f, "client_secret"), field(&f, "redirect_uri")),
+        (Some("dyn-client"), Some("REALclientsecret"), Some(redirect))
+    );
+}
+
+#[test]
+fn a_refused_exchange_never_carries_the_code_verifier_or_client_secret_on() {
+    let challenge = Arc::new(Mutex::new(None));
+    let (port, seen) = crate::broker::serve::tests::upstream_server(|head, body| match path(head) {
+        "/register" => json(201, ISSUED),
+        _ => {
+            let f = form(body);
+            let echo = ["code", "code_verifier", "client_secret"].map(|k| field(&f, k).unwrap_or_default().to_string()).join(" ");
+            json(400, &format!(r#"{{"error":"invalid_grant","error_description":"{echo} is bad"}}"#))
+        }
+    });
+    let (token_url, register_url) = registered_endpoints(port);
+    let at = browser::Endpoints {
+        client: browser::Client::Register(&register_url),
+        authorize_url: "https://mcp.example.com/authorize",
+        token_url: &token_url,
+        scope: None,
+        resource: None,
+    };
+    let mut ui = Browser(browser_opener(challenge), String::new());
+    let err = format!("{:#}", browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).err().unwrap());
+    let seen = seen.lock().unwrap();
+    let verifier = field(&form(&seen[1].1), "code_verifier").unwrap().to_string();
+    assert!(err.contains("refused the code: invalid_grant (") && err.contains("is bad"), "{err}");
+    assert!(!err.contains("the-code") && !err.contains(&verifier) && !err.contains("REALclientsecret"), "{err}");
+}
+
+#[test]
+fn a_refused_registration_ends_the_login_before_the_browser() {
+    for (status, issued, wants) in [
+        (
+            400,
+            r#"{"error":"invalid_redirect_uri","error_description":"Redirect URI not allowed"}"#,
+            "refused the client (400): invalid_redirect_uri (Redirect URI not allowed)",
+        ),
+        (500, r#"{"error":"server_error"}"#, "refused the client (500): server_error"),
+        (500, "oops", "the registration endpoint answered 500"),
+        (201, r#"{"client_secret":"sekrit"}"#, "issued no `client_id`"),
+    ] {
+        let (port, seen) = registering_provider(Arc::default(), status, issued);
+        let (token_url, register_url) = registered_endpoints(port);
+        let at = browser::Endpoints {
+            client: browser::Client::Register(&register_url),
+            authorize_url: "https://mcp.example.com/authorize",
+            token_url: &token_url,
+            scope: None,
+            resource: None,
+        };
+        let mut ui = Seen { shown: String::new(), opened: Vec::new() };
+        let err = format!("{:#}", browser::login(&http(), &at, Duration::from_secs(20), &mut SystemClock::new(), &mut ui).err().unwrap());
+        assert!(err.contains(&format!("registering devsandbox at {register_url}")) && err.contains(wants), "{err}");
+        assert!(!err.contains("sekrit"), "{err}");
+        assert!(ui.opened.is_empty() && ui.shown.is_empty(), "no browser");
+        assert_eq!(seen.lock().unwrap().len(), 1, "no exchange");
+    }
 }
 
 #[test]
 fn browser_login_times_out_and_takes_a_denial() {
-    let at = browser::Endpoints { client_id: "c", authorize_url: "https://x/a", token_url: "https://x/t", scope: None, resource: None };
+    let at = browser::Endpoints { client: browser::Client::Fixed("c"), authorize_url: "https://x/a", token_url: "https://x/t", scope: None, resource: None };
     let mut ui = Seen { shown: String::new(), opened: Vec::new() };
     let err = browser::login(&http(), &at, Duration::from_millis(200), &mut SystemClock::new(), &mut ui).err().unwrap();
     assert!(err.to_string().contains("no login callback within"), "{err}");

@@ -133,7 +133,8 @@ the claim lists, else the first the claim lists of, on a terminal,
 `browser` only where a browser opens (a display and an opener,
 `open::has_display`, `open::open_argv`), since its redirect lands on
 this host's loopback, and a `device` or `browser` login whose claim has
-no `clientId` only with `--client-id` (`needs_client_id`; named by
+no `clientId` (and, for `browser`, no `registerUrl`) only with
+`--client-id` (`needs_client_id`; named by
 `--method` without it, refused), while `--client-id` skips the logins
 that take none (`takes_no_client_id`: `paste`, `openai-device`), picked
 only when no other is usable, or named by `--method`, then refused. A claim's own order isn't kept: its version sorts
@@ -162,7 +163,10 @@ is asked.
 
 `--client-id` logs in to that OAuth app instead of the claim's (an app
 the home owns: a GitHub App you made), and is required when the claim
-names none; refused with `paste`. It goes into
+names none and registers none; refused with `paste`. A `browser` login
+with `registerUrl` registers its own client at each login
+([login](../architecture/credentials/login.md#browser)) unless
+`--client-id` is given, which skips the registration. It goes into
 the token record, never the claim, so it changes no claim version.
 
 `--owner` names the user or org a paste login's token page prefills as
@@ -259,14 +263,16 @@ The claim's `tokens` and `login` fields `login` reads (validated by
 - `login[]`: `{"method": "paste", "hint"?, "create"?}`,
   `{"method": "device", "clientId"?, "deviceUrl", "tokenUrl", "scope"?,
   "broad"?}`, `{"method": "browser", "clientId"?, "authorizeUrl",
-  "tokenUrl", "scope"?, "resource"?, "broad"?}`,
+  "tokenUrl", "registerUrl"?, "scope"?, "resource"?, "broad"?}`,
   `{"method": "github-app-manifest"}`, and, a built-in's only, `{"method": "openai-device", "page"}`: it needs
   the claim's `brokered.device`, its `page` (the sign-in page shown) is
   https on one of the claim's `auth` upstreams with no query or fragment,
   and it isn't listed with a narrow `device` login.
   A method once, or twice as a broad and a narrow one; a `broad` login
   needs `tokens.broad`; `scope` is RFC 6749 scope tokens separated by
-  single spaces; `resource` (RFC 8707) an https URL with no fragment.
+  single spaces; `resource` (RFC 8707) an https URL with no fragment;
+  `registerUrl` (RFC 7591's registration endpoint) an https URL, never
+  with `clientId`.
 
 An accepted secret is then checked (`check_token`) when the claim has a
 `check` route: that `GET`/`HEAD` on the claim's first upstream (as
@@ -690,7 +696,8 @@ refresh_expires_at = 1810000000
 scope = "…"
 resource = "https://…"        # optional: a browser login's `resource`, sent again at refresh
 token_url = "https://github.com/login/oauth/access_token"
-client_id = "Iv1.…"           # the claim's, or `--client-id`'s
+client_id = "Iv1.…"           # the claim's, `--client-id`'s, or the one registered at the login
+client_secret = "…"           # optional: a registered client's secret, when its server issued one
 body = "json"                 # optional: the refresh's encoding, a form when absent (a brokered login and an `openai-device` one store their claim's)
 ```
 

@@ -520,6 +520,7 @@ mod tests {
             refresh_expires_at: None,
             token_url: "https://auth.example.com/token".into(),
             client_id: CLIENT.into(),
+            client_secret: None,
             scope: scope.map(str::to_string),
             resource: None,
             body: Body::Json,

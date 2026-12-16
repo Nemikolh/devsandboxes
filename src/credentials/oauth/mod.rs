@@ -87,6 +87,7 @@ impl TokenSet {
             refresh_expires_at: self.refresh_token_expires_in.map(|s| now.saturating_add(s)),
             token_url: token_url.to_string(),
             client_id: client_id.to_string(),
+            client_secret: None,
             scope: self.scope,
             resource: None,
             body: claim::Body::Form,

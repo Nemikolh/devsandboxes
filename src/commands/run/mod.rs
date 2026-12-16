@@ -2255,6 +2255,7 @@ mod tests {
             refresh_expires_at: None,
             token_url: "https://auth.openai.com/oauth/token".into(),
             client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+            client_secret: None,
             scope: None,
             resource: None,
             body: crate::credentials::claim::Body::Json,

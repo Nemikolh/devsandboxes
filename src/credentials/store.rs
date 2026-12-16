@@ -6,7 +6,8 @@
 //! Each credential's [`Record`] is a pasted token or the token set an OAuth
 //! login got, with what refreshing it takes (its token URL and the client
 //! id it was issued to, which may be the home's own rather than the
-//! claim's: `login --client-id`; the encoding its refresh is posted in).
+//! claim's: `login --client-id`, or registered at the login with its
+//! secret; the encoding its refresh is posted in).
 //!
 //! Written as `member.key` is: under the sibling lock, to a temp file
 //! created 0600 and renamed (`serve::locked_file::write_atomic_mode`), so
@@ -70,6 +71,8 @@ pub struct OAuthToken {
     pub refresh_expires_at: Option<u64>,
     pub token_url: String,
     pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +275,7 @@ mod tests {
             refresh_expires_at: Some(1_815_000_000),
             token_url: "https://github.com/login/oauth/access_token".into(),
             client_id: "Iv1.abc".into(),
+            client_secret: None,
             scope: None,
             resource: None,
             body: Default::default(),
@@ -304,7 +308,7 @@ mod tests {
             toml::to_string(&oauth()).unwrap(),
             "access_token = \"ghu_access\"\nrefresh_token = \"ghr_refresh\"\nexpires_at = 1800000000\nrefresh_expires_at = 1815000000\n\
              token_url = \"https://github.com/login/oauth/access_token\"\nclient_id = \"Iv1.abc\"\n",
-            "no `resource`, not written"
+            "no `client_secret` nor `resource`, not written"
         );
 
         let mcp = OAuthToken { resource: Some("https://mcp.linear.app/mcp".into()), ..oauth() };
@@ -312,6 +316,13 @@ mod tests {
         let text = std::fs::read_to_string(store.path()).unwrap();
         assert!(text.contains("resource = \"https://mcp.linear.app/mcp\"\n"), "{text}");
         assert_eq!(store.get("linear").unwrap(), Some(Record::OAuth(mcp)));
+
+        let registered = OAuthToken { client_id: "dyn-client".into(), client_secret: Some(Secret::new("dyn-secret".into())), ..oauth() };
+        store.put("notion", &Record::OAuth(registered.clone())).unwrap();
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(text.contains("client_id = \"dyn-client\"\nclient_secret = \"dyn-secret\"\n"), "{text}");
+        assert_eq!(store.get("notion").unwrap(), Some(Record::OAuth(registered.clone())));
+        assert!(!format!("{registered:?}").contains("dyn-secret"), "masked in Debug");
 
         let claims = r#"{"email":"me@example.com","nothing":null,"list":[1,"a"]}"#;
         let codex = OAuthToken { id_claims: Some(IdClaims { header: r#"{"alg":"RS256"}"#.into(), claims: claims.into() }), ..oauth() };

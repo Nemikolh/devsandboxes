@@ -1152,6 +1152,7 @@ mod tests {
             refresh_expires_at: Some(1_900_000_000),
             token_url: "https://github.com/login/oauth/access_token".into(),
             client_id: "Iv1.abc".into(),
+            client_secret: None,
             scope: None,
             resource: None,
             body: Default::default(),

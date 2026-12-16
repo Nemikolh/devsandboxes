@@ -13,7 +13,8 @@ Code: `src/credentials/oauth/mod.rs` (`Http`, `parse_token_reply`,
 `TokenSet`, `OAuthError`, `Ui`, `Clock`, `openable`, `form_encode`,
 `pkce_challenge`, `random`), `src/credentials/oauth/device.rs` (`login`,
 `parse_authorization`, `Poller`, `poll`), `src/credentials/oauth/browser.rs`
-(`login`, `authorize_url`, `callback`, `TIMEOUT`),
+(`login`, `Client`, `register`, `registration`, `parse_registration`,
+`authorize_url`, `callback`, `TIMEOUT`),
 `src/credentials/oauth/openai_device.rs` (`login`, `Endpoints`,
 `parse_user_code`, `parse_poll`, `poll`, `TIMEOUT`),
 `src/credentials/store.rs` (`Record`, `OAuthToken`, `Store::renew`),
@@ -91,7 +92,9 @@ itself; a local server in tests), so tests run the shipped claim.
 ## Browser
 
 Authorization code with PKCE `S256` (RFC 7636) and a loopback redirect
-(RFC 8252). `browser::login` binds `127.0.0.1:0`, makes a 32-byte random
+(RFC 8252). `browser::login` binds `127.0.0.1:0`, takes its client
+(`Client`: `--client-id`'s or the claim's `clientId`, else one it
+registers), makes a 32-byte random
 `state` and verifier (`random`, base64url), and opens `authorize_url`:
 the claim's `authorizeUrl` with `response_type=code`, `client_id`,
 `redirect_uri=http://127.0.0.1:<port>/callback`, `state`,
@@ -103,8 +106,28 @@ of `/callback` whose one `state` is this login's (compared in constant
 time) counts; anything else (another path, method or state, a parameter
 given twice, no code) gets a 4xx and the wait goes on. A matching `error`
 ends the login as denied; a code is exchanged at `tokenUrl` with the
-`redirect_uri`, `client_id`, `code_verifier` and the `resource` when
-set. No callback within `TIMEOUT` (5 minutes) ends it.
+`redirect_uri`, `client_id`, `code_verifier`, the registered client's
+`client_secret` when one was issued (`client_secret_post`) and the
+`resource` when set; a refusal names the provider's error code and
+description with the code, the verifier and the client secret masked.
+No callback within `TIMEOUT` (5 minutes) ends it.
+
+A claim whose browser login gives `registerUrl` and no `clientId`
+registers a client at each login (RFC 7591, `register`), unless
+`--client-id` names one: once the listener is bound and before the
+browser opens, it posts JSON to `registerUrl` (`registration`):
+`client_name` `devsandbox`, `redirect_uris` the listener's exact
+`http://127.0.0.1:<port>/callback`, `grant_types` `authorization_code`
+and `refresh_token`, `response_types` `code`,
+`token_endpoint_auth_method` `none`, and the login's `scope` when the
+claim gives one. `parse_registration` reads the answer: an `error`
+field (RFC 7591 §3.2.2) or any status but a 2xx ends the login,
+naming the status and the server's error code and description
+(control characters escaped), never the body; a 2xx must carry a
+`client_id` (non-empty, no whitespace, at most `MAX_CLIENT_ID`, 512
+bytes) and may carry a `client_secret`. The login then runs with that
+client, and the record keeps both for its refreshes
+([decisions](decisions.md#a-client-registered-per-login)).
 
 ## A paste login's token page
 
@@ -193,9 +216,11 @@ tokens, `expires_at` and `refresh_expires_at` made absolute in unix
 seconds (`expires_at` the earlier of `expires_in` and, for a JWT access
 token, its `exp`), the scope granted, an `id_token`'s header and claims when it
 is a JWT (`id_claims`, below), and what a refresh needs: `token_url` and the
-`client_id` used (`--client-id`'s, else the claim's; a claim may name
-none, leaving the app to the home, and then `login` requires
-`--client-id`), the browser login's `resource`, sent again at each
+`client_id` used (`--client-id`'s, else the claim's, else the one a
+browser login registered; a claim may name none, leaving the app to
+the home, and then `login` requires `--client-id` unless it registers
+one), a registered client's `client_secret` when its server issued
+one, the browser login's `resource`, both sent again at each
 refresh, and the `body` encoding its refresh is posted in (`form`,
 the default and not written, for the device and browser logins'
 records; an `openai-device` login's is a brokered one's: `brokered.token`,

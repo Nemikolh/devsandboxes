@@ -10,8 +10,9 @@ sandbox's home is the member that placed it, where its logins run,
 which of its calls that member decides, how
 permission requests outlive their daemon, where a secret is stored,
 which WebSockets the broker switches, how a push's refs are asked
-and refused, which calls carrying no phantom are injected, and which
-names are devsandbox's own, each with why and what was rejected.
+and refused, which calls carrying no phantom are injected, which
+names are devsandbox's own, and how a login with no client registers
+one, each with why and what was rejected.
 
 The aim: for a developer working locally, a supply-chain attack in a
 sandbox can't destroy them. Some leakage and bounded damage are
@@ -1232,3 +1233,25 @@ back.
 - Code: `credentials::claim::check_kind`, `credentials::claim::MCP_NAMESPACE`,
   `credentials::check_name`, `credentials::check_name_of`,
   `credentials::toml_key`, `credentials::instance::looks_like_phantom`
+
+## A client registered per login
+
+A browser login whose claim gives `registerUrl` registers a public
+client (RFC 7591, `token_endpoint_auth_method` `none`) for that
+login's exact loopback redirect, and keeps the issued client, and its
+secret when the server issues one, with the credential for its
+refreshes. `--client-id` skips the registration; a claim never gives
+both `registerUrl` and `clientId`.
+
+- Why: no client devsandbox ships could be pre-registered with every
+  MCP server; servers such as Cloudflare's `workers-oauth-provider`
+  match redirect URIs exactly, and the loopback port is random per
+  login; Notion's refresh needs the registered client.
+- Rejected: one registration per host reused across logins (its
+  redirect URI wouldn't match a new port); a client metadata document
+  hosted on devsandboxes.com (CIMD) for now, since every first-tier
+  server takes dynamic registration and CIMD's loopback redirect rules
+  are unclear.
+- Code: `credentials::oauth::browser::register`,
+  `credentials::oauth::browser::Client`, `credentials::store::OAuthToken`,
+  `credentials::oauth::refresh::refresh`, `credentials::claim::Login::Browser`

@@ -1717,8 +1717,10 @@ handles and their `access.log`. Its worker's broker keeps none of it
 An OAuth record with a refresh token is renewable: `Renewer` (one per
 `Service`, shared by every connection thread) renews it behind the
 phantom with RFC 6749 §6's `refresh_token` grant (`refresh`: `grant_type`,
-`refresh_token`, `client_id` and the record's `resource` when it has one
-(RFC 8707, from a browser login) posted to the record's `token_url` in
+`refresh_token`, `client_id`, the record's `client_secret` when it has
+one (a client registered at a browser login, posted as
+`client_secret_post`) and its `resource` when it has one (RFC 8707,
+from a browser login) posted to the record's `token_url` in
 the record's `body` encoding over `oauth::Http`, the public-address
 check on; a form unless a brokered login stored its claim's refresh
 encoding, JSON for `chatgpt` as Codex posts it, `Http::token_encoded`),
@@ -1747,14 +1749,16 @@ spending a refresh token GitHub rotates. Under both, the record is re-read
 and renewed only if still wanted. The new record (`refresh::renewed`)
 replaces the old in one atomic write: the new access token and expiry,
 and the new refresh token with its expiry, or the old ones when the
-provider sent none; the `body` encoding and `resource` are kept; and the `id_claims` of
+provider sent none; the `client_id`, `client_secret`, `body` encoding
+and `resource` are kept; and the `id_claims` of
 the answer's `id_token` when it is a JWT (`oauth::id_claims`, the token
 itself never stored), else the old ones. `chatgpt`'s refresh token
 rotates at every renewal: the lock is what keeps a second renewal from
 spending the one the first replaced.
 
 A renewal that fails answers the call, the provider's error text with
-the record's access and refresh tokens masked (`refresh::refresh`):
+the record's access and refresh tokens and its `client_secret` masked
+(`refresh::refresh`):
 
 | failure | answer | broken |
 |---|---|---|

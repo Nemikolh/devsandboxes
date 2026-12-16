@@ -245,7 +245,7 @@ fn method_name(login: &Login) -> &'static str {
 }
 
 fn needs_client_id(login: &Login) -> bool {
-    matches!(login, Login::Device { client_id: None, .. } | Login::Browser { client_id: None, .. })
+    matches!(login, Login::Device { client_id: None, .. } | Login::Browser { client_id: None, register_url: None, .. })
 }
 
 fn client_id_required(login: &Login, kind: &str) -> anyhow::Error {
@@ -481,10 +481,14 @@ fn obtain(
             let mut ui = TermUi { term, open: &mut *flows.open };
             Ok(Record::OAuth(device::login(&http, &at, &mut *flows.clock, &mut ui)?))
         }
-        Login::Browser { client_id, authorize_url, token_url, scope, resource, .. } => {
+        Login::Browser { client_id, authorize_url, token_url, register_url, scope, resource, .. } => {
             let http = (flows.http)()?;
-            let client_id = client(client_id);
-            let at = browser::Endpoints { client_id: &client_id, authorize_url, token_url, scope: scope.as_deref(), resource: resource.as_deref() };
+            let client = match (args.client_id.as_ref().or(client_id.as_ref()), register_url) {
+                (Some(id), _) => browser::Client::Fixed(id),
+                (None, Some(url)) => browser::Client::Register(url),
+                (None, None) => unreachable!("choose requires --client-id when the claim has none"),
+            };
+            let at = browser::Endpoints { client, authorize_url, token_url, scope: scope.as_deref(), resource: resource.as_deref() };
             let mut ui = TermUi { term, open: &mut *flows.open };
             Ok(Record::OAuth(browser::login(&http, &at, flows.browser_timeout, &mut *flows.clock, &mut ui)?))
         }
@@ -1441,6 +1445,7 @@ pub(crate) mod tests {
             client_id: Some("Iv1.claims".into()),
             authorize_url: "https://github.example/login/oauth/authorize".into(),
             token_url: format!("https://127.0.0.1:{port}/token"),
+            register_url: None,
             scope: None,
             resource: None,
             broad: false,
@@ -2127,7 +2132,7 @@ pub(crate) mod tests {
         let data = temp("browser-resource");
         let mut mcp = other("github");
         let Login::Browser { client_id, authorize_url, token_url, scope, broad, .. } = browser(port) else { unreachable!() };
-        mcp.pinned.login = vec![Login::Browser { client_id, authorize_url, token_url, scope, resource: Some(RESOURCE.into()), broad }];
+        mcp.pinned.login = vec![Login::Browser { client_id, authorize_url, token_url, register_url: None, scope, resource: Some(RESOURCE.into()), broad }];
         let a = Args { yes: true, ..args("mcp") };
         let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut open = browser_opener(challenge);
@@ -2149,5 +2154,106 @@ pub(crate) mod tests {
         let Some(Record::OAuth(rec)) = Store::in_data(&data).get("mcp").unwrap() else { panic!("an OAuth record") };
         assert_eq!(rec.resource.as_deref(), Some(RESOURCE));
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn registering(port: u16) -> Login {
+        let Login::Browser { authorize_url, token_url, scope, broad, .. } = browser(port) else { unreachable!() };
+        let register_url = Some(format!("https://127.0.0.1:{port}/register"));
+        Login::Browser { client_id: None, authorize_url, token_url, register_url, scope, resource: None, broad }
+    }
+
+    #[test]
+    fn a_browser_login_with_a_register_url_needs_no_client_id() {
+        let paste = Login::Paste { hint: None, create: None };
+        let logins = [paste, registering(1)];
+        assert_eq!(method_name(choose(&logins, None, false, false, true, true, "k").unwrap()), "browser");
+        assert_eq!(method_name(choose(&logins, Some("browser"), false, false, true, true, "k").unwrap()), "browser");
+        assert_eq!(method_name(choose(&logins, None, true, false, true, true, "k").unwrap()), "browser", "--client-id still taken");
+        assert_eq!(offered(&logins, false, false, true, false).len(), 2);
+    }
+
+    #[test]
+    fn a_browser_login_naming_no_app_and_no_register_url_needs_a_client_id() {
+        let Login::Browser { authorize_url, token_url, scope, broad, .. } = browser(1) else { unreachable!() };
+        let home_browser = Login::Browser { client_id: None, authorize_url, token_url, register_url: None, scope, resource: None, broad };
+        let paste = Login::Paste { hint: None, create: None };
+        let logins = [paste, home_browser.clone()];
+        assert_eq!(method_name(choose(&logins, None, false, false, true, true, "k").unwrap()), "paste", "skipped without one");
+        assert_eq!(offered(&logins, false, false, true, false).len(), 1);
+        let err = choose(&logins, Some("browser"), false, false, true, true, "k").unwrap_err().to_string();
+        assert!(err.contains("browser login names no OAuth app: pass --client-id"), "{err}");
+        let err = choose(std::slice::from_ref(&home_browser), None, false, false, true, true, "k").unwrap_err().to_string();
+        assert!(err.contains("pass --client-id"), "{err}");
+
+        let data = temp("browser-no-client-id");
+        let mut c = other("github");
+        c.pinned.login = vec![home_browser];
+        let a = Args { yes: true, ..args("gh") };
+        let err = login_at(&data, &a, Some(vec![c]), &mut Script::new(true, &[], None)).unwrap_err().to_string();
+        assert!(err.contains("pass --client-id"), "refused before any network: {err}");
+        assert!(!home::path(&data).exists() && !Store::in_data(&data).path().exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_browser_login_registers_its_client_and_keeps_it() {
+        use crate::credentials::oauth::tests::{ISSUED, browser_opener, field, form, registering_provider};
+        let challenge = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (port, seen) = registering_provider(challenge.clone(), 201, ISSUED);
+        let data = temp("browser-register");
+        let mut mcp = other("github");
+        mcp.pinned.login = vec![registering(port)];
+        let a = Args { yes: true, ..args("mcp") };
+        let mut f = flows(browser_opener(challenge), Box::new(oauth::SystemClock::new()));
+        super::login_at(&data, &a, Some(vec![mcp]), &mut Script::new(true, &[], None), &mut f).unwrap();
+        let Some(Record::OAuth(rec)) = Store::in_data(&data).get("mcp").unwrap() else { panic!("an OAuth record") };
+        assert_eq!((rec.client_id.as_str(), rec.client_secret.as_ref().map(Secret::expose)), ("dyn-client", Some("REALclientsecret")));
+        let seen = seen.lock().unwrap();
+        let paths: Vec<&str> = seen.iter().map(|(head, _)| oauth::tests::path(head)).collect();
+        assert_eq!(paths, ["/register", "/token"]);
+        let exchange = form(&seen[1].1);
+        assert_eq!((field(&exchange, "client_id"), field(&exchange, "client_secret")), (Some("dyn-client"), Some("REALclientsecret")));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_client_id_flag_skips_the_registration() {
+        use crate::credentials::oauth::tests::{ISSUED, browser_opener, field, form, registering_provider};
+        let challenge = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (port, seen) = registering_provider(challenge.clone(), 201, ISSUED);
+        let data = temp("browser-register-flag");
+        let mut mcp = other("github");
+        mcp.pinned.login = vec![registering(port)];
+        let a = Args { yes: true, client_id: Some("mine".into()), ..args("mcp") };
+        let mut f = flows(browser_opener(challenge), Box::new(oauth::SystemClock::new()));
+        super::login_at(&data, &a, Some(vec![mcp]), &mut Script::new(true, &[], None), &mut f).unwrap();
+        let Some(Record::OAuth(rec)) = Store::in_data(&data).get("mcp").unwrap() else { panic!("an OAuth record") };
+        assert_eq!((rec.client_id.as_str(), rec.client_secret.as_ref()), ("mine", None));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().map(|(head, _)| oauth::tests::path(head)).collect::<Vec<_>>(), ["/token"], "no registration");
+        assert_eq!((field(&form(&seen[0].1), "client_id"), field(&form(&seen[0].1), "client_secret")), (Some("mine"), None));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_refused_registration_stores_nothing() {
+        use crate::credentials::oauth::tests::{browser_opener, registering_provider};
+        let refusal = r#"{"error":"invalid_redirect_uri","error_description":"Redirect URI not allowed"}"#;
+        for (status, issued, wants) in [
+            (400, refusal, "invalid_redirect_uri (Redirect URI not allowed)"),
+            (500, "{}", "the registration endpoint answered 500"),
+        ] {
+            let challenge = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (port, _) = registering_provider(challenge.clone(), status, issued);
+            let data = temp("browser-register-refused");
+            let mut mcp = other("github");
+            mcp.pinned.login = vec![registering(port)];
+            let a = Args { yes: true, ..args("mcp") };
+            let mut f = flows(browser_opener(challenge), Box::new(oauth::SystemClock::new()));
+            let err = super::login_at(&data, &a, Some(vec![mcp]), &mut Script::new(true, &[], None), &mut f).unwrap_err();
+            assert!(format!("{err:#}").contains(wants), "{err:#}");
+            assert!(!home::path(&data).exists() && !Store::in_data(&data).path().exists());
+            let _ = std::fs::remove_dir_all(&data);
+        }
     }
 }

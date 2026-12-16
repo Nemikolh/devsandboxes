@@ -369,6 +369,8 @@ pub enum Login {
         authorize_url: String,
         token_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        register_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resource: Option<String>,
@@ -1482,11 +1484,17 @@ fn login(raw: Option<Vec<Login>>, inject: &[Slot], tokens: Option<&Tokens>, part
                 check_https_url(device_url).with_context(|| format!("{}: `deviceUrl`", at()))?;
                 check_https_url(token_url).with_context(|| format!("{}: `tokenUrl`", at()))?;
             }
-            Login::Browser { client_id, authorize_url, token_url, scope, resource, .. } => {
+            Login::Browser { client_id, authorize_url, token_url, register_url, scope, resource, .. } => {
                 client_id.as_deref().map(check_client_id).transpose().with_context(at)?;
                 scope.as_deref().map(check_scope).transpose().with_context(at)?;
                 check_https_url(authorize_url).with_context(|| format!("{}: `authorizeUrl`", at()))?;
                 check_https_url(token_url).with_context(|| format!("{}: `tokenUrl`", at()))?;
+                if let Some(r) = register_url {
+                    check_https_url(r).with_context(|| format!("{}: `registerUrl`", at()))?;
+                    if client_id.is_some() {
+                        bail!("{}: `registerUrl` and `clientId` both: a login registers its client or names one", at());
+                    }
+                }
                 if let Some(r) = resource {
                     check_https_url(r).with_context(|| format!("{}: `resource`", at()))?;
                     if r.contains('#') {
@@ -2379,6 +2387,23 @@ mod tests {
         assert_err(resourced("https://mcp.linear.app/mcp#x"), &["`login[0]`: `resource`", "has a fragment"]);
         assert_err(cli_with("login", json!([device(json!({ "resource": "https://mcp.linear.app/mcp" }))])), &["unknown field `resource`"]);
         assert_err(cli_with("login", json!([{ "method": "paste", "resource": "https://mcp.linear.app/mcp" }])), &["unknown field `resource`"]);
+
+        let registered = |extra: Value| {
+            let mut b = json!({ "method": "browser", "authorizeUrl": "https://mcp.linear.app/authorize", "tokenUrl": "https://mcp.linear.app/token" });
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            cli_with("login", json!([b]))
+        };
+        let c = parse("sentry", &registered(json!({ "registerUrl": "https://mcp.linear.app/register" }))).unwrap();
+        assert!(matches!(&c.pinned.login[..], [Login::Browser { client_id: None, register_url: Some(r), .. }] if r == "https://mcp.linear.app/register"));
+        assert!(c.canonical().contains(r#""registerUrl":"https://mcp.linear.app/register""#), "{}", c.canonical());
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1, c.pinned);
+        assert!(!parse("sentry", &registered(json!({}))).unwrap().canonical().contains("registerUrl"), "absent, not written");
+        assert_err(
+            registered(json!({ "registerUrl": "https://mcp.linear.app/register", "clientId": "abc" })),
+            &["`login[0]`: `registerUrl` and `clientId` both"],
+        );
+        assert_err(registered(json!({ "registerUrl": "http://mcp.linear.app/register" })), &["`login[0]`: `registerUrl`", "isn't an https URL"]);
+        assert_err(cli_with("login", json!([device(json!({ "registerUrl": "https://mcp.linear.app/register" }))])), &["unknown field `registerUrl`"]);
 
         let paste = |create: Value| cli_with("login", json!([{ "method": "paste", "create": create }]));
         let c = parse("sentry", &paste(json!({ "url": "https://github.com/settings/personal-access-tokens/new" }))).unwrap();

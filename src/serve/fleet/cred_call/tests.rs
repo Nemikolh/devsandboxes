@@ -577,6 +577,7 @@ fn a_relayed_refresh_and_an_authorize_open_cross_a_real_link_to_the_placer() {
         refresh_expires_at: None,
         token_url: "https://platform.claude.com/v1/oauth/token".into(),
         client_id: CLIENT.into(),
+        client_secret: None,
         scope: Some("user:inference".into()),
         resource: None,
         body: crate::credentials::claim::Body::Json,
