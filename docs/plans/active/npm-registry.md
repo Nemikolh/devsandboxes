@@ -1240,6 +1240,11 @@ it (no feature names `npm`), but `devsandbox login npm` works and the
 broker tests can drive it. Step 7 adds its native wiring, which turns
 it on.
 
+Native claims (step 1) and auth routes (step 5) ship first, with
+[mcp-servers](mcp-servers.md) (its rollout steps 1 and 3). When npm
+resumes, those steps keep only what is npm's own and build on what
+landed there.
+
 0. **Spike** (nothing ships; results replace the "unverified" notes here):
    a fake registry behind the broker and a real `npm` 11/12 run in a
    sandbox. The web OTP flow's `authUrl`/`doneUrl` paths, and whether

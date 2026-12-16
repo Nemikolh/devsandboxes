@@ -1,14 +1,13 @@
 # MCP servers
 
-Status: direction agreed (native support ships, and works for every
-agent), design not agreed. Native claims for hosted MCP servers from a
+Status: planned, nothing built (*Rollout*). Native claims for hosted MCP servers from a
 list devsandbox ships (Linear, Notion, Slack, Sentry, …), so an agent's
 MCP OAuth token lives on the host and the broker spends it. Reverses the
 rejection of MCP tokens at home in
 [Claims in feature metadata](../../architecture/credentials/decisions.md#claims-in-feature-metadata).
 Builds on the [broker](../../architecture/credentials/broker.md)'s
 intercept mode, the [login](../../architecture/credentials/login.md)
-flows and the native claims of [npm-registry](../active/npm-registry.md).
+flows and the native claims of [npm-registry](npm-registry.md).
 
 ## Goal
 
@@ -137,7 +136,7 @@ Linear, Notion, Sentry, Cloudflare, Intercom and PayPal serve
 the MCP host itself, while `auth` is per upstream host today
 ([claims](../../architecture/credentials/claims.md), *Fields*). These
 claims need auth routes on a resource host, the mechanism
-[npm-registry](../active/npm-registry.md) plans (*Minting and login*),
+[npm-registry](npm-registry.md) plans (*Minting and login*),
 built here first and reused by npm.
 The routes are refused while a credential is granted and passed without
 one, so the in-sandbox login of *Goal* keeps working. The `GET`s of the
