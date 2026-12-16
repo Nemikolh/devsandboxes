@@ -13,12 +13,6 @@
 //!
 //! `--no-signing-key`: the sandbox's `ssh-keys` names no key that signs git,
 //! so ssh commit signing is checked too.
-//!
-//! The effective proxy and CA come from `--get-urlmatch` with the real URL (a
-//! user's `http.https://<host>/<owner>/.proxy` only shows there), and their
-//! origins from `--show-origin`, as `--show-scope` prints `unknown` for
-//! `--get-urlmatch` on git 2.39. `GIT_SSL_*` env is read ahead of every config
-//! scope. Each warning is reported once, in the order found.
 
 use std::process::{Command, Stdio};
 

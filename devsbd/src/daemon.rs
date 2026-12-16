@@ -1,96 +1,23 @@
-//! `devsbd daemon`: owns the in-container listeners. ssh clients connect to
-//! the agent socket; each connection becomes a stream routed to the most
-//! recent live bridge (`devsbd bridge`, attached over the control socket),
-//! which relays it to the host.
+//! `devsbd daemon`: owns the in-container listeners
+//! (docs/architecture/helper/in-container.md, *`devsbd daemon`*). Every
+//! client connection (ssh agent, broker, control request) and every queued
+//! outbox record becomes a stream to the newest live bridge (`devsbd
+//! bridge`, attached over the control socket) whose host serves its
+//! channel, which relays it to the host; host-opened streams (`Connect`,
+//! RPC, endpoints) are served here.
 //!
-//! It also drains the notification outbox (`outbox.rs`): a flusher thread
-//! sends each queued record to the newest bridge whose host serves `NOTIFY`,
-//! woken by `devsbd notify`'s poke on the API socket, by bridges attaching or
-//! their host caps arriving, and by a periodic retry.
+//! One active daemon per container, per build and broker file: a daemon of
+//! a different build, or of the same build finding the broker file changed
+//! since the owner read it, takes the running one's listening sockets over
+//! (`Frame::Handoff`, `handoff.rs`) and leaves it a lame duck for drained
+//! hosts' streams (`docs/architecture/helper/decisions.md`, *One helper
+//! daemon per container* and *Daemon routes by the host's caps*). The
+//! pidfile lock is held for the active daemon's lifetime; the kernel drops
+//! it with the process, so a stale pidfile never blocks.
 //!
-//! And it relays control requests (`devsbd ensure|ls|stop|rm|…`, `ctl.rs`)
-//! arriving on the API socket to the newest bridge whose host serves
-//! `CONTROL`, each on its own client thread, answering `NoHost` itself when
-//! there's none. `events-follow` (`devsbd events --follow`) is relayed as a
-//! stream instead of one reply: bytes pass through as they arrive, for as
-//! long as the host keeps the stream open (`control_follow`).
-//!
-//! At start it sets up the broker file's phantom files and loopback
-//! listeners (`broker.rs`), whose connections are routed like agent clients
-//! to the newest bridge whose host serves `HTTP_PROXY`. An agent or broker
-//! client finding no capable bridge while one whose host served its channel
-//! no longer does (a draining host's `Caps(0)`) waits up to `GAP_HOLD` for
-//! the successor's bridge, not `HOLD`.
-//!
-//! One active daemon per container, per build and broker file: the pidfile
-//! records the owner's build hash and a digest of the broker file it read
-//! (under the lock, so a newcomer compares against what the owner set up), and
-//! a daemon of a different build (the host rewrote the binary, e.g. `start` on
-//! a running container after a CLI upgrade) or of the same build finding the
-//! broker file changed since (the boot hook's daemon started before the host's
-//! `start` wrote it) takes over: it asks the running one for its listening sockets
-//! (`Frame::Handoff`, `handoff.rs`) and adopts them, or, from a daemon that
-//! doesn't answer or sockets it can't use, makes it `Quit` and binds afresh
-//! (`docs/architecture/helper/decisions.md`, *One helper daemon per
-//! container* and *Daemon routes by the host's caps*). The old daemon, once
-//! the newcomer confirms, stops accepting, releases the pidfile lock and
-//! turns lame duck: it ends every bridge but those of a drained host
-//! (`Caps(0)`) still carrying streams, and exits when the last one ends or
-//! `LAME_DUCK_MAX` passes. It flushes no outbox meanwhile, since the
-//! successor does.
-//!
-//! The pidfile lock is held for the active daemon's lifetime (the kernel
-//! drops it with the process, so a stale pidfile never blocks); a holder with
-//! no hash yet is mid-startup and is waited for up to `TAKEOVER` (it may be
-//! setting up a broker file older than ours), then judged like any owner; one
-//! still silent is left alone. A refused requester never takes the lock a
-//! lame duck frees (the newcomer it lost to does): it waits for the pidfile
-//! to name the new owner, then steps aside if that one is of its build and
-//! read the current broker file, or asks the new owner.
-//! The agent socket path is the one the bind-mount design uses, so
-//! `SSH_AUTH_SOCK` is identical in both modes; it fails to bind when the
-//! host agent is mounted there, and the control socket still serves with no
-//! agent streams. The API socket (mode 0666, like
-//! the agent socket) takes a first byte selecting `API_POKE` ("the outbox has
-//! new records": wakes the flusher, no reply) or `API_CONTROL` (the encoded
-//! `control::Request`, then the client shuts its write side, and the daemon
-//! answers one `control::Response`). Each API client has a thread so a silent
-//! one can't stall the others, and a control request can take its time
-//! without holding up pokes or the flusher. A request held open by the host
-//! (`events-follow`, `access-wait`) is relayed as a stream with no reply
-//! timeout or size cap: the host's pings keep it alive and
-//! `control::FOLLOW_SILENCE` without a byte ends it. A request that doesn't
-//! decode takes the one-reply path and the host answers its `Usage`. A
-//! control request with no capable bridge is `NoHost` at once, with no hold
-//! (the script retries); a host that doesn't reply within the timeout, or a
-//! bridge that dies (the mux closes every stream, so the reply ends short),
-//! is `Failed`. `CONTROL_REPLY_TIMEOUT` is generous because an `ensure` may
-//! build an image and create a worktree before it answers.
-//!
-//! Stream ids the daemon allocates start at 1: 0 is reserved for control
-//! frames and the high bit for host-allocated ids, so they wrap within
-//! 1..2^31 (see the host's `Open` policy in `mux.rs`), shared by agent,
-//! broker and notify streams. The flusher sends queued records oldest first,
-//! each on its own `Open(NOTIFY)` stream to the newest notify-capable bridge
-//! (chosen per record, as the last one's may be gone), deleting a file only
-//! once its host replied `ok`. It stops at the first failure so order is kept
-//! for the next trigger or retry; a file with bad content is moved aside so it
-//! can't block the queue; a file gone since `pending` listed it is routine
-//! (`devsbd thread put` coalesces its key's files), as is one gone before its
-//! delete; one delivered but undeletable stops the flush rather than being
-//! resent forever. The request goes out with `Mux::send`, not through the
-//! socket pair that carries the reply: a legacy stream turns local EOF into
-//! `Close`, which would drop the reply, while a peer `Eof` half-closes it
-//! (`mux.rs` module doc). The outbox dir is normally made by the installer;
-//! the daemon runs as root and repairs a missing one, best-effort.
-//!
-//! A forwarded dial resolves the name and tries each address, then the other
-//! loopback family when all were loopback (dev servers told `localhost` often
-//! bind only `::1`, as Node 17+ resolves it IPv6-first, while forwards dial
-//! `127.0.0.1`, or the reverse; a service alias gets no fallback). Its error
-//! is a short reason naming the requested address, not the fallback. A
-//! forwarded dial that hangs shouldn't tie up its thread forever, hence
-//! `DIAL_TIMEOUT` per address.
+//! Each API client gets a thread so a silent one can't stall the others,
+//! and a control request can take its time without holding up pokes or the
+//! flusher.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};

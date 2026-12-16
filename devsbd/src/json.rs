@@ -10,15 +10,11 @@
 //! typo from becoming an error record minutes later with no exit status for
 //! the dispatcher to notice.
 //!
-//! Only the asked-for fields are decoded; every other value is validated and
-//! dropped. A field is `None` until seen and `Some(None)` when its value
-//! isn't a string. Nesting is capped at `MAX_DEPTH` so a mistake, or an
-//! attempt to blow the recursive parser's stack, is an error. Numbers follow
-//! RFC 8259 §6 (no leading `+` or zeros, no bare `.5`, no `1.`, no hex),
-//! unescaped control characters are refused, and a lone surrogate escape is
-//! refused rather than turned into U+FFFD. Slicing the input is sound because
-//! the scanner stops only on ASCII bytes, never inside a multi-byte sequence.
-//! Errors are one line, `<what> at byte <offset>`, fit for stderr.
+//! A field is `None` until seen and `Some(None)` when its value isn't a
+//! string. Nesting is capped at `MAX_DEPTH` so a mistake, or an attempt to
+//! blow the recursive parser's stack, is an error. Slicing the input is
+//! sound because the scanner stops only on ASCII bytes. Errors are one line,
+//! `<what> at byte <offset>`, fit for stderr.
 
 const MAX_DEPTH: usize = 32;
 

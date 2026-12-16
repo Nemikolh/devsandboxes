@@ -1,36 +1,20 @@
 //! Stream multiplexer over one frame connection, shared by the helper daemon
 //! and the host bridge driver (devsbd includes it via `#[path]`, like
-//! `proto.rs`). Both ends run the same routing so their close semantics can't
-//! drift: whoever sees a local stream end first sends `Close`; receiving
-//! `Close` shuts the local socket down without echoing one back.
+//! `proto.rs`; docs/architecture/helper/protocol.md, *Mux*). Both ends run
+//! the same routing so their close semantics can't drift: whoever sees a
+//! local stream end first sends `Close`; receiving `Close` shuts the local
+//! socket down without echoing one back.
 //!
 //! Local ends are a [`Conn`]: a unix socket (ssh-agent streams) or a TCP
-//! socket (forwarded ports, docs/architecture/daemon/forwards.md). Unix-only: the Windows
-//! host will need a named-pipe stream here (docs/plans/active/windows-support.md).
-//!
-//! Two kinds of stream share the connection:
-//! - **Legacy** (`Open`, ssh-agent, notify): `Data` is written straight into the
-//!   local socket on the frame-reader thread, and local EOF sends `Close`. Small
-//!   request/response traffic, kept as it was, plus one addition: a peer `Eof`
-//!   `shutdown(Write)`s the local socket, so a sender that writes its request
-//!   with `Mux::send` and then `Eof` (the daemon's notify flush) still gets the
-//!   reply. Never sent on agent streams, so their behavior is unchanged.
-//! - **Flow-controlled** (`Connect`, forwarded TCP, and `Open` on a channel
-//!   where `proto::channel::flows` holds, e.g. `RPC`): per-direction credit
-//!   (`Window`), a per-stream write queue drained by its own thread so the
-//!   reader never blocks, and half-close (`Eof`). One slow local reader can't
-//!   stall the other streams or starve the keepalive.
-//!
-//! `Open`s come from the daemon (low ids) toward the host, and from the host
-//! (high ids, `HOST_ID_BIT`) toward a daemon that registered `on_host_open`.
-//! The receiver answers a flowing `Open` with `Accept` once attached, or
-//! `Close` (reason `proto::REFUSED_BUSY` when a cap refused it); `open_flow`
-//! is the opener that waits for that answer before relaying.
-//!
-//! Besides streams, one request/answer on stream 0: the host's `PortQuery`
-//! (who listens on a port), answered with `PortInfo` by a daemon that
-//! registered a lookup (`on_port_query`); the host waits for it in
-//! `port_query`.
+//! socket (forwarded ports, docs/architecture/daemon/forwards.md). Legacy
+//! streams (`Open` on a channel that doesn't flow) have their `Data`
+//! written straight into the local socket on the frame-reader thread;
+//! flow-controlled ones (`Connect`, and `Open` where
+//! `proto::channel::flows` holds) get per-direction credit, a write queue
+//! drained by their own thread, and half-close, so one slow local reader
+//! can't stall the other streams or starve the keepalive
+//! (docs/architecture/helper/decisions.md, *Mux never blocks its frame
+//! reader*).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};

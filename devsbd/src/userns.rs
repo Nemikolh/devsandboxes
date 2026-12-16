@@ -10,21 +10,8 @@
 //!
 //! The work happens in a forked child, so the caller's namespaces are
 //! untouched. [`enter_userns`] is the reusable core (the browser wrapper,
-//! `browser.rs`, enters one in place before its exec).
-//!
-//! `WRAPPED_ID` is the inner id `--as-root` maps the container's root to:
-//! non-root so Chrome keeps its sandbox, any fixed id works (nothing is
-//! looked up), and the browser wrapper uses the same one. A plain check at
-//! euid 0 fails up front (`ROOT_LINE`): Chromium refuses its sandbox there
-//! whatever namespaces could be made. `enter_userns` needs a single-threaded
-//! process and denies `setgroups` before the one-line maps (required before
-//! an unprivileged `gid_map`); the forked child is single-threaded too and
-//! only makes syscalls, writes stderr and exits. The raw clone passes a null
-//! stack, which makes it fork-like (the child returns on a copy of this
-//! stack), and its remaining args are all 0, so their per-arch order doesn't
-//! matter. The grandchild only `_exit(0)`s, so any other status is the
-//! clone's. Errnos not named are printed as numbers (Linux values, the same
-//! on x86_64 and aarch64).
+//! `browser.rs`, enters one in place before its exec); it needs a
+//! single-threaded process.
 
 const USAGE: &str = "usage: devsbd userns check [--as-root]";
 

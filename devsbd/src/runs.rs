@@ -5,77 +5,17 @@
 //! functions here) or execs these commands in the child; they work by hand
 //! in the child too.
 //!
-//! Each run is a directory `DIR/<id>/` (id: `control::valid_run_id`):
+//! Each run is a directory `DIR/<id>/` holding `argv`, `out.log` and
+//! `meta`, kept until `rm` / `prune` deletes it. std has no `fork` and the
+//! helper takes no libc crate: `start` spawns a detached `devsbd run
+//! supervise <id>`, which runs the command and records how it ended. A run whose supervisor is
+//! gone without an `ended` is `lost`.
 //!
-//! - `argv`: the command, one `arg <escaped>` line per word (`escape.rs`);
-//! - `out.log`: its stdout + stderr, appended as written;
-//! - `meta`: `started <unix>`, `supervisor <pid>`, `pid <pid>` + `pgid <pgid>`
-//!   (the command leads its own process group, what `rm --force` kills), and at the end
-//!   `ended <unix>` + `exit <code>` or `signal <n>` (one write, so both or
-//!   neither). Lines are appended by two processes, so order isn't fixed and
-//!   only `\n`-terminated lines count (a torn last line is ignored).
-//!
-//! Without libc there is no `fork`: `start` spawns `devsbd run supervise <id>`
-//! detached (its own process group, null stdio) and exits; the supervisor
-//! spawns the command, waits for it, and records how it ended. A run whose
-//! supervisor is gone without an `ended` (container restart, killed) is
-//! `lost`. The supervisor is identified by its pid *and* its cmdline naming
-//! the id, since pids restart from 1 with the container.
-//!
-//! Runs are kept until `rm <id>` / `prune` deletes them (the dispatcher's
-//! job, through `devsbd run rm|prune <key>`).
-//!
-//! `DIR` lives next to the notify outbox in the container's writable layer, so
-//! runs survive a restart (not a rebuild), and is world-writable and sticky
-//! like the outbox (`INSTALL_SCRIPT`): runs start as the sandbox user. `ls`
-//! lists only the newest `MAX_LS_RUNS`, picked by name (ids start with the
-//! start time) before anything is read, because anyone in the container can
-//! fill the dir and the host reads `ls` often; an unreadable run, or an
-//! entry that isn't a real dir (never a symlink to one), is skipped. Argv
-//! words are escaped as in `escape.rs` so a run stays one `ls` line, cut at
-//! `MAX_LS_ARGV_CHARS`. `MAX_CHUNK` keeps a `run-logs` response (up to 3x
-//! after U+FFFD replacement) under `control::MAX_RESPONSE`. `argv` and `meta`
-//! are read capped, and a bigger file or anything not a regular file (a
-//! planted FIFO, link) makes the run unreadable rather than parsed from a
-//! cut-off prefix, so it can't make a reader block or buffer without bound.
-//!
-//! `meta` lines are appended with one `write` on an `O_APPEND` file, so lines
-//! from `start` and the supervisor never interleave mid-line. A run with
-//! neither `supervisor` nor `ended` is still starting for `STARTING_GRACE`
-//! seconds (`start` records the supervisor right after spawning it), then
-//! `lost`; a `lost` verdict is re-read once before it stands, as the
-//! supervisor may have written `ended` and exited between the read and the
-//! liveness check, or be mid-exec (spawn returns before exec sets up its
-//! cmdline). A zombie's cmdline is empty, so a finished unreaped supervisor
-//! doesn't count as alive. Unknown `meta` keys are skipped, as a newer helper
-//! may add some. `start` exits right after spawning, so its supervisor needs
-//! no reaping; the supervisor runs the command with stdin null, output to
-//! `out.log`, cwd and env inherited from `start`, as the leader of a new
-//! process group (what `rm --force` kills: the command and whatever it
-//! forks, while the supervisor survives to record the end); a command that
-//! can't be spawned ends at once with exit 127, its error in the log, as a
-//! shell would. A bad `cwd` fails in `start`, before anything runs.
-//!
-//! `is_local` decides local or remote by positional count: `ls` and `prune`
-//! take none here and a `<key>` remotely, `logs`/`wait`/`rm` take `<id>` here
-//! and `<key> <id>` remotely, `start`/`supervise` exist only here. `rm`
-//! refuses a running run unless `--force` (which kills its group first and
-//! waits `KILL_WAIT` for the end to be recorded, so the supervisor isn't
-//! writing into the dir as it's deleted) and one whose `meta` can't be read,
-//! which `--force` deletes as is; `remove_dir_all` never follows symlinks, not
-//! even a dir swapped for one in between. `meta` is written by the run's user,
-//! so its numbers alone must not pick what gets killed: `kill_target` checks
-//! them against the live process table (the command's group while its leader
-//! is still the supervisor's child leading it; for a supervisor from before
-//! `pgid`, or one that never spawned, the supervisor's own group), and never
-//! a group of 0 or 1 (`kill(-1)` would signal everything we may). The kill
-//! uses libc's `kill` directly: std links it anyway (musl, static), unlike
-//! `/bin/kill`, which a minimal image may lack and whose group syntax differs
-//! between procps, util-linux and busybox. `prune` deletes ended and `lost`
-//! runs but the newest `keep`; running and unreadable ones stay, and one that
-//! can't be deleted (another user's, in the sticky dir) doesn't stop the rest
-//! but makes the result an error naming it. `/proc/<pid>/stat` fields are
-//! counted from the last `)`, as comm may hold spaces or `)`.
+//! Anyone in the container can write to `DIR`, so nothing read from it is
+//! trusted: `ls` reads a bounded number of runs, `argv` and `meta` are
+//! read capped and only from regular files, so a planted one can't make a
+//! reader block or buffer without bound, and a kill target from `meta` is
+//! checked against the live process table, never a group of 0 or 1.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

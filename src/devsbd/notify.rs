@@ -4,38 +4,14 @@
 //! file shared by both crates (devsbd includes it via `#[path]`) so the writer
 //! and the reader can't drift; std-only and hand-parsed, like `bootfile.rs`.
 //!
-//! Format, line-based UTF-8, one directive per line, `<key> <value>`, values
-//! escaped as in `escape.rs` (`\\`, `\n`, `\0`):
-//!
-//! ```text
-//! kind thread-put          optional, at most once: thread-put|thread-rm|
-//!                          thread-send|thread-withdraw|open. Absent = a
-//!                          plain notify record, which is why old helpers'
-//!                          records still decode byte for byte.
-//! at 1790000000            required, once: unix seconds when queued
-//! level warn               notify only, required: info|warn|error
-//! key pr-123               notify: optional dedupe key; thread-*: required
-//!                          (send/withdraw: the thread the message is in);
-//!                          open: not allowed
-//! id run-1791277117        thread-send|thread-withdraw only, required: the
-//!                          message id
-//! link https://…           notify only, optional
-//! msg PR 123\nneeds you    notify only, required
-//! body {"key":"pr-123",…}  thread-put|thread-send only, required: the JSON
-//!                          body. The helper only syntax-checks it
-//!                          (docs/architecture/helper/decisions.md#dependency-free-helper); the host
-//!                          owns the schema.
-//! url https://…            open only, required: the URL to open on the host
-//!                          (the host checks the scheme, see `src/open.rs`)
-//! ```
-//!
-//! A thread record repeats the `key` (and a message's `id`) the helper pulled
-//! out of `body`, so the outbox can coalesce ([`Message::supersedes`]) and the
-//! host can route and report a rejected body without parsing JSON twice.
+//! Line-based UTF-8, one `<key> <value>` directive per line, values escaped
+//! as in `escape.rs`; an optional `kind` picks the directives a record
+//! takes, absent for a plain notify record. A thread record's JSON `body` is
+//! only syntax-checked in the helper and travels opaque: the host owns the
+//! schema (docs/architecture/helper/decisions.md#dependency-free-helper).
 //!
 //! Unknown keys, repeats, a missing required key, a directive on the wrong
-//! kind, or a bad escape are parse errors (the daemon moves such a file aside
-//! so it can't block the queue). The host answers each stream with
+//! kind, or a bad escape are parse errors. The host answers each stream with
 //! [`REPLY_OK`] once it has the record. The tests compile into both crates,
 //! so the helper's encoder and the host's decoder are checked against the
 //! same bytes.

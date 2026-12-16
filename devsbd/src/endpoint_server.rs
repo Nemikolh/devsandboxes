@@ -3,35 +3,15 @@
 //! reads the request line (`endpoint.rs`), dials the socket or spawns the
 //! command, answers, then connects the two until the stream ends.
 //!
-//! A socket's directions end apart, each EOF a half-close; a failed copy
-//! shuts both, so neither waits on a gone peer. A refusal is answered and
-//! the host's input drained to its `Eof` or `Close`, so the mux ends the
-//! stream cleanly. The request line's read timeout only bounds a thread
-//! held by a host that never sends it.
-//!
-//! A command runs in its own process group (its descendants die with it),
-//! as the request's user (refused unless we're root or already that user:
-//! we can't switch otherwise), over our env, then the request's, then the
-//! user's `USER`/`LOGNAME` (and `HOME` unless the request set it), then
-//! `DEVSANDBOX_CALLER`, last so nothing overrides it; stdin and stdout are
-//! the stream, stderr a pipe drained into its last [`TAIL`] bytes, so a
-//! chatty stderr never blocks the command, and read for at most
-//! [`EXIT_WAIT`] past the kill. Exiting nonzero or by a signal
-//! on its own (not by our kill) is a failure, told through `tell` as
-//! `exited <n>: <tail>` / `killed by signal <n>: <tail>` (control characters
-//! escaped, at most [`MAX_REASON`] bytes) before stdout's EOF goes out: the
-//! daemon makes it that EOF's `Eof` reason. Stdout's EOF waits up to
-//! [`EXIT_WAIT`] for the exit, so a failure later than that goes untold.
-//! It ends when the command exits, the host is
-//! gone, or both directions are done (after [`GRACE`] for the command to
-//! exit on its own): the group gets `SIGTERM`, then `SIGKILL` once
-//! [`GRACE`] passes with a member alive, the command unreaped until then
-//! (`WNOWAIT`) so its group's id can't be reused. Stdout still in the
-//! pipe reaches the host for at most [`GRACE`] more, and neither direction
-//! waits past the kill on a pipe a process outside the group still holds;
-//! a host hang-up while stdin waits for room ends the host's input. The cwd
-//! is entered after the user switch, so a dir that user can't enter refuses
-//! the command as `docker exec -u` would.
+//! A command runs as `devsandbox exec` would run it: as the request's user
+//! (refused unless we're root or already that user: we can't switch
+//! otherwise), in the request's cwd entered after the switch, over our env
+//! then the request's, with `DEVSANDBOX_CALLER` last so nothing overrides
+//! it. It lives as long as the stream: its process group is killed when the
+//! stream ends, so its descendants die with it, and a failure of its own
+//! (nonzero exit or a signal, not our kill) is told as the reason on its
+//! stdout's `Eof` (docs/architecture/helper/decisions.md, *Command
+//! endpoints*).
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;

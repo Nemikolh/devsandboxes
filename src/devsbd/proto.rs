@@ -4,15 +4,9 @@
 //! can't drift; std-only because devsbd has no dependencies.
 //!
 //! Wire format, little-endian, one byte stream per direction:
-//! `u32 stream | u8 kind | u32 len | payload[len]`. Control frames (`Hello`,
-//! `Ping`, `Pong`, `Caps`, `PortQuery`, `PortInfo`) use stream 0; the daemon
-//! allocates stream ids from 1 for the connections it accepts.
-//!
-//! Kinds: 0 `Hello` · 1 `Open` · 2 `Data` · 3 `Close` · 4 `Ping` · 5 `Pong` ·
-//! 6 `Quit` · 7 `Connect` · 8 `Window` · 9 `Eof` · 10 `Caps` · 11 `PortQuery` ·
-//! 12 `PortInfo` · 13 `Accept` · 14 `Handoff`. 7–12 are the additive port-forwarding frames
-//! (see docs/architecture/daemon/forwards.md); older peers skip them as unknown
-//! kinds.
+//! `u32 stream | u8 kind | u32 len | payload[len]`. Control frames use
+//! stream 0; the daemon allocates stream ids from 1 for the connections it
+//! accepts.
 //!
 //! **Frozen across versions:** the header layout, `Hello`'s leading `u32`
 //! version, and `Quit`. An outdated daemon must still understand the `Quit` a

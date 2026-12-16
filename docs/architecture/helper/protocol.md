@@ -11,7 +11,7 @@ Code: `src/devsbd/proto.rs` (`Frame`, `VERSION`, `caps`, `channel`,
 `devsbd/src/listeners.rs` (`lookup`), `src/devsbd/rpc.rs`,
 `devsbd/src/rpc_server.rs`, `src/devsbd/endpoint.rs`,
 `devsbd/src/endpoint_server.rs`,
-`src/devsbd/{bootfile,notify,control,escape}.rs`, `devsbd/src/json.rs`.
+`src/devsbd/{bootfile,brokerfile,notify,control,escape}.rs`, `devsbd/src/json.rs`.
 All shared files are included by the helper via `#[path]`; they are std-only
 because `devsbd` has no dependencies ([why](decisions.md#dependency-free-helper)).
 
@@ -256,8 +256,13 @@ Two stream kinds share a connection:
   before the local end) trails all the sender's data; the receiver hands it
   to the stream's `on_close` apart from how the stream ended
   (`Mux::open_host_told`). Overrunning credit or data after `Eof` closes
-  the stream with a reason. The daemon dials each `Connect` on its own thread
-  (5 s per address, loopback falls back to the other IP family). The engine on
+  the stream with a reason. The daemon dials each `Connect` on its own thread,
+  trying each address the name resolves to (`daemon::DIAL_TIMEOUT`, 5 s,
+  each, so a hanging dial can't tie up its thread), then, when all were
+  loopback, the other loopback family: dev servers told `localhost` often
+  bind only `::1`, as Node 17+ resolves it IPv6-first, while forwards
+  dial `127.0.0.1`, or the reverse. A service alias gets no fallback. A failed dial's reason is
+  short and names the requested address, not the fallback. The engine on
   top: [../daemon/forwards.md](../daemon/forwards.md).
 
 ## RPC
@@ -370,37 +375,127 @@ error. Keeps one directive per line and NUL free as a separator.
 
 `/run/devsandbox/boot`, written by the host, read by `devsbd boot`: `user`,
 `cwd` (each at most once), `env K=V` (repeatable, ordered), `cmd` (one per
-command, argv split on NUL). Output goes to `/run/devsandbox/boot.log`.
+command, argv split on NUL). Empty lines are ignored; a `cmd` with no value
+has no argv and is skipped by the runner, like an empty lifecycle argv.
+Output goes to `/run/devsandbox/boot.log`.
+
+### The broker file
+
+`/run/devsandbox/broker`, written by the host, read by `devsbd daemon` at
+every start and by `devsbd credential`
+([in-container](in-container.md#broker-listeners);
+`src/devsbd/brokerfile.rs`):
+
+```text
+listen 41001 base-url api.example.com  a loopback listener: port, mode, upstream
+listen 41005 lfs                       the LFS transfers' loopback listener (at
+                                       most one): port, mode
+proxy-listen 41000 api.github.com github.com
+                                       a loopback proxy port: port, the hosts it
+                                       hands the broker (intercept)
+proxy-fallback 41000 registry.npmjs.org
+                                       of the proxy port's hosts, the ones it
+                                       tunnels directly while no route is up
+credential github.com dsbx_github_x    a git host and the phantom `devsbd credential`
+                                       answers for it
+file vscode /home/vscode/.config/gh/hosts.yml\0dsbx_github_x\0github.com:\n    oauth_token: dsbx_github_x\n
+                                       a phantom file: owner, path, phantom, content
+proxy HTTPS_PROXY=http://proxy:3128    the container's own proxy env, in order
+```
+
+`file`'s owner is `name|uid[:group|gid]` (no spaces), resolved in the
+container at write time; then, split on NUL, the absolute path, the
+phantom the content holds, and the content. `proxy-listen` may name no
+host (a proxy that dials every target itself). `proxy-fallback` follows
+its `proxy-listen`, at most once per port. Anything else is a parse
+error: an unknown key, a bad escape, a port twice across `listen` and
+`proxy-listen`, a host twice on one proxy port or across `credential`s,
+a fallback host its port doesn't bind, a file twice, a relative path or
+one with `.`/`..`, content without its phantom.
 
 ### `notify`
 
 One record per file in `/var/lib/devsandbox/outbox` and per `NOTIFY` stream
-(≤ `MAX_RECORD` 64 KiB): optional `kind` (`thread-put|thread-rm|thread-send|
-thread-withdraw|open`; absent = plain notify), `at` (unix seconds), and per kind
-`level`, `key`, `id`, `link`, `msg`, `body` (JSON, ≤ `MAX_SEND_BODY` 48 KiB
-for sends), `url`. An `open` record (`Message::Open`) carries only `at` and
-`url`: a URL to open on the host's desktop, which the host's sink hands to its
-opener instead of storing (see
-[bridges.md](bridges.md#opening-urls-kind-open)); it is never coalesced, two
-opens are two tabs. Thread records repeat the `key`/`id` pulled from `body` so the
-outbox can coalesce (`Message::supersedes`) without parsing JSON. The host
-replies `ok` (`REPLY_OK`) only after storing the record (an `open`: once it
-has taken it, opened or refused); anything else keeps
-it queued. `devsbd/src/json.rs` is only a syntax checker that extracts those
+(≤ `MAX_RECORD` 64 KiB; `src/devsbd/notify.rs`):
+
+```text
+kind thread-put          optional, at most once: thread-put|thread-rm|
+                         thread-send|thread-withdraw|open. Absent = a
+                         plain notify record
+at 1790000000            required, once: unix seconds when queued
+level warn               notify only, required: info|warn|error
+key pr-123               notify: optional dedupe key; thread-*: required
+                         (send/withdraw: the thread the message is in);
+                         open: not allowed
+id run-1791277117        thread-send|thread-withdraw only, required: the
+                         message id
+link https://…           notify only, optional
+msg PR 123\nneeds you    notify only, required
+body {"key":"pr-123",…}  thread-put|thread-send only, required: the JSON
+                         body (≤ `MAX_SEND_BODY` 48 KiB for sends)
+url https://…            open only, required: the URL to open on the host
+                         (the host checks the scheme, see `src/open.rs`)
+```
+
+A directive on the wrong kind is a parse error like an unknown key. An
+`open` record (`Message::Open`) carries only `at` and `url`: a URL to open
+on the host's desktop, which the host's sink hands to its opener instead
+of storing (see [bridges.md](bridges.md#opening-urls-kind-open)); it is
+never coalesced, two opens are two tabs. Thread records repeat the
+`key`/`id` pulled from `body`, so the outbox can coalesce
+(`Message::supersedes`) and the host can route and report a rejected body
+against the right thread, neither parsing JSON again. The host replies
+`ok` (`REPLY_OK`) only after storing the record (an `open`: once it has
+taken it, opened or refused); anything else keeps it queued.
+`devsbd/src/json.rs` is only a syntax checker that extracts those
 top-level fields; the host owns the schema.
 
 ### `control`
 
-Request: `op` (one of `ensure|ls|stop|rm|done|exec|run-ls|run-logs|run-wait|
-run-rm|run-prune|branches|events|events-ack|events-follow|thread-ls|access-wait`) plus
-optional `sandbox`, `key`, `branch`, `env` (repeatable), `arg` (repeatable),
-`id`, `offset`, `timeout`, `force`, `keep`, `ahead`, `ack` (repeatable),
-`feed`; ≤ `MAX_REQUEST` 64 KiB. Which fields an op needs is the host handler's
-call, not the codec's. Response: `status`
-(`ok|denied|failed|no-host|usage`) and `body`; ≤ `MAX_RESPONSE` 1 MiB.
-`events-follow` is a held-open response: after `status ok` the host
-streams raw JSON lines, a `{"kind":"ping"}` every 30 s idle, and
-`{"kind":"replaced"}` when a newer follower for the same owner starts.
+`src/devsbd/control.rs`. Request, ≤ `MAX_REQUEST` 64 KiB:
+
+```text
+op ensure             required, once: ensure|ls|stop|rm|done|exec|run-ls|run-logs|run-wait|run-rm|run-prune|
+                      branches|events|events-ack|events-follow|thread-ls|access-wait
+sandbox web           optional, at most once
+key pr-123            optional, at most once: a child key, or `events`/`events-follow`'s thread filter
+branch feat/x         optional, at most once
+env FOO=bar           optional, repeatable, each `K=V` (see `parse_env`)
+arg zidane            optional, repeatable: `exec`'s command, one line per argv word
+id 1790000000-a1b2    optional, at most once: a run id (see `valid_run_id`), or
+                      access-wait's request id (see `valid_request_id`)
+offset 1024           optional, at most once: decimal byte offset into a run's log
+timeout 5             optional, at most once: decimal seconds (run-wait, events, access-wait)
+force                 optional, at most once, no value: a flag (`run-rm --force`)
+keep 5                optional, at most once: decimal count of runs to keep
+ahead                 optional, at most once, no value: a flag (`branches --ahead`)
+ack e-1790900001-3f2a optional, repeatable: an event id to ack (see `valid_event_id`)
+feed                  optional, at most once, no value: a flag (`thread ls --feed`)
+```
+
+Which fields an op needs is the host handler's call, not the codec's.
+Response, ≤ `MAX_RESPONSE` 1 MiB:
+
+```text
+status ok             required, once: ok|denied|failed|no-host|usage
+body web-pr-123       required, once: instance name (ensure), JSON (ls, branches),
+                      run id (exec), `devsbd run ls|wait` output (run-ls,
+                      run-wait, run-prune), `<next offset>\n<log text>` (run-logs),
+                      JSON lines (events), a count (events-ack), a JSON array
+                      (thread-ls), else a short message; may be empty
+```
+
+The event and thread shapes `events` and `thread-ls` answer:
+[threads-and-feed](../inbox/threads-and-feed.md#events); with the
+request's `key` (`events --thread`), only that thread's events are
+answered and waited for, none for an unknown thread.
+`events-follow` is a held-open response: only after `status ok` (body
+empty) the host keeps the stream and writes raw JSON lines, unescaped, one
+per line, until either side closes: every pending event (each at most once
+per stream), each new one as it's enqueued, a `{"kind":"ping"}`
+(`FOLLOW_PING_LINE`) every 30 s idle, and `{"kind":"replaced"}`
+(`FOLLOW_REPLACED_LINE`, then close) when a newer follower for the same
+owner starts. Any other status is the whole answer, as for every op.
 `access-wait` (`id` a permission request's, `control::valid_request_id`;
 optional `timeout`) is held too, the other way round: `{"kind":"ping"}`
 lines every 30 s while the host waits, then one response whose `ok`

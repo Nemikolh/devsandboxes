@@ -139,7 +139,10 @@ instances and service terminals stay plain execs. Mechanism:
 - Why: a plain `<runtime> exec -it` was lost when its client went (ssh
   dropped, a tab closed): docker and podman can't re-attach to an exec and
   nothing sends it `SIGHUP`, so a long agent session died on a short outage.
-- Rejected: plain runtime execs (unreachable after the client goes); an
+  A reattach sees what comes next, not what it missed: a session may live
+  forever, and so would its log.
+- Rejected: plain runtime execs (unreachable after the client goes); a
+  per-session output log (unbounded for a session that never ends); an
   idle timeout (idle can't be told from an agent working unwatched or a
   shell left overnight, which are exactly the sessions worth keeping — an
   opt-in timeout can come later).
@@ -516,3 +519,65 @@ Mechanism: [ssh-agent](ssh-agent.md#key-filtering).
   refuses on a claim, `--allow-credential-leak` the escape hatch.
 - Code: `devsbd::agent_filter::Filter`, `devsbd::agent_filter::Gate::for_instance`,
   `devsbd::agent_filter::SshKeygen`
+
+## Identity apply edits in place
+
+`devsbd identity apply` rewrites `/etc/passwd` and `/etc/group` itself and
+walks only the account's home and the volumes it claims, entry by entry,
+never following symlinks nor crossing devices; the walk runs before the
+`/etc` writes. Mechanism:
+[in-container](in-container.md#devsbd-identity-apply).
+
+- Why: images needn't have `usermod`. `/etc/shadow` and `/etc/gshadow` are
+  keyed by name and nothing is renamed, so they stay as they are; a group
+  added here has no gshadow line, which only `grpck` and
+  `newgrp`/`gpasswd` notice (supplementary groups come from `/etc/group`).
+  A run cut short leaves `/etc` naming the old ids, so the next run walks
+  again and finishes the job; after the writes the old ids are gone and
+  there'd be nothing left to compare to. Another account holding the new
+  uid moves to a free one (never the account's old uid either: files
+  outside its home keep it) without chowning its files, as scanning the
+  whole filesystem is what this verb avoids: they now belong to the
+  remapped account, on the images this targets a default one nobody uses
+  (`ubuntu` in `ubuntu:24.04`). An existing group with the new primary gid
+  is used as is. Named volumes start root-owned unless the image has the
+  path, so an empty root-owned mount point is claimed; one the image
+  seeded with the old ids is walked like the home, since the home's walk
+  stops at its device. Other volumes (a dind root, say) are never walked.
+- Rejected: `usermod` (not on every image); a blind `chown -R` of the home
+  (slow on big homes, and it would take over mounts); chowning the
+  displaced account's files (a whole-filesystem scan); renumbering a group
+  that holds the new gid (a system group like `dialout` or `staff` would
+  orphan its files).
+- Code: `identity::run`, `identity::remap_passwd`, `identity::chown_tree`,
+  `identity::claim_volume`
+
+## libc by hand
+
+The helper calls the libc that std links anyway (musl, static) through its
+own `extern "C"` declarations rather than a crate or an external tool:
+`kill` for `run rm --force` and `session rm`, the `pty`, `termios` and
+socket calls of sessions, and the user switch (`rpc_runs::switch_user`)
+of runs and sessions started over RPC, command endpoints and
+`phantom-write`, one `pre_exec` hook (`setgroups`, `setgid`, `setuid`, in
+that order, each needing the privileges the next drops, each checked).
+Between fork and exec only async-signal-safe calls run: the groups are
+allocated before the fork and the hook only reads them. Terminal size is
+polled every `SIZE_POLL` rather than taken from `SIGWINCH`. Mechanism:
+[in-container](in-container.md#runs-over-rpc),
+[sessions](in-container.md#sessions-devsbd-session-newattachlsrmprune).
+
+- Why: the crate takes no dependencies
+  ([dependency-free helper](#dependency-free-helper)). `CommandExt::uid` /
+  `gid` make std call `setgroups(0)`, `CommandExt::groups` is unstable,
+  and a hook runs after std's own id switch, so it couldn't add the groups
+  back. `Termios` is opaque and larger than any platform's `struct
+  termios` (60 bytes on Linux, 72 on macOS), because its layout differs
+  between libcs and only `tcgetattr`, `cfmakeraw` and `tcsetattr` touch
+  it. A `SIGWINCH` handler needs `sigaction`, whose struct layout differs
+  per libc, plus a self-pipe to wake anything; polling is one ioctl.
+- Rejected: `/bin/kill` (a minimal image may lack it, and its group syntax
+  differs between procps, util-linux and busybox); `CommandExt::uid` /
+  `gid` (drop the supplementary groups); a `SIGWINCH` handler (above).
+- Code: `rpc_runs::switch_user`, `runs::signal_group`, `sessions::sys`,
+  `sessions::sys::Termios`

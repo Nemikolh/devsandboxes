@@ -1,27 +1,14 @@
 //! `devsbd vscode-goto <ABS_PATH>[:LINE[:COL]] [--wait SECS]`: open a file at
 //! a line in the VS Code window attached to this container, by running the
-//! server's own remote CLI (`code -g`) against the window's IPC socket.
+//! server's own remote CLI (`code -g`) against the window's IPC socket
+//! (docs/architecture/helper/in-container.md). Only the socket held by a
+//! `--type=extensionHost` process is a window's; with several, the newest
+//! extension host (last window opened or reloaded) wins.
 //!
-//! Which socket (docs/architecture/helper/in-container.md): every
-//! `/tmp/vscode-ipc-*.sock` accepts connections, but server-main owns one per
-//! integrated terminal and the agent host owns one too; only the socket held
-//! by a `--type=extensionHost` process is the window's. With several, the
-//! newest extension host (last window opened or reloaded) wins.
-//!
-//! Root in a container usually lacks `CAP_SYS_PTRACE`, so it can't read
-//! another user's `/proc/<pid>/fd`: the host's root exec finds extension
-//! hosts by their world-readable cmdline and, when it can't see the newest
-//! one's fds, re-runs this verb as that host's owner, who can. Listing the
-//! fds as root works but reading their links doesn't: that `EACCES` is what
-//! makes `choose` delegate, other errors (an fd closed mid-scan) skip the
-//! host. Not root, nothing is delegated: the next host it can see wins.
-//!
-//! The server CLI runs as the extension host's owner only (its cmdline, hence
-//! the CLI path, is that user's to write), from `/` (node dies on a cwd its
-//! user can't read, e.g. root's `/root`) with a clean env, so nothing from
-//! this exec leaks in. Exit code 3 (`EXIT_NO_WINDOW`) means no window is
-//! attached, so the host can say "dropped". `start_time` counts fields from
-//! the last `)`, as comm may hold spaces or `)`.
+//! The server CLI runs as the extension host's owner only (its cmdline,
+//! hence the CLI path, is that user's to write), with a clean env, so
+//! nothing from this exec leaks in. Exit code 3 (`EXIT_NO_WINDOW`) means no
+//! window is attached, so the host can say "dropped".
 
 use std::collections::HashMap;
 use std::fs;

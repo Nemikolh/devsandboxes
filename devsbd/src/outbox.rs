@@ -1,46 +1,21 @@
 //! `devsbd notify` / `devsbd thread put|send|withdraw|rm` and the outbox they
 //! write (docs/architecture/helper/in-container.md, *Outbox: `devsbd notify`,
-//! `devsbd thread put|send|withdraw|rm`*). A message
-//! is queued as one file per record in `notify::OUTBOX`, so it survives a
-//! missing host and container restarts; the daemon's flusher (`daemon.rs`)
-//! sends and deletes them. Files are named `<secs:010>-<nanos:09>-<pid>` so a
-//! plain name sort is queue order; a record that replaces a queued one takes
-//! its place as `<that name's base>+<n:06>` ([`enqueue_thread`]).
+//! `devsbd thread put|send|withdraw|rm`*). A message is queued as one file
+//! per record in `notify::OUTBOX`, so it survives a missing host and
+//! container restarts; the daemon's flusher (`daemon.rs`) sends and deletes
+//! them. A plain name sort is queue order, and a record is renamed into
+//! place from a dot-prefixed temp file, so the flusher never reads half of
+//! one.
 //!
-//! A file the flusher couldn't parse is moved aside as `BAD_SUFFIX`, left for
-//! a human, so it can't block the queue. A record is written to a dot-prefixed
-//! temp file (skipped by `pending`) and renamed into place, so the flusher
-//! never reads half of one. The outbox is world-writable and sticky because
-//! `notify` runs as the sandbox user and only root can create it under
-//! `/var/lib` (the installer and the daemon make it too); the chmod is
-//! best-effort, as a non-root user fails it on a root-owned dir that is
-//! already right. A thread body is only syntax-checked here and travels
-//! opaque; the key (and a message's thread and id) are pulled out so the
-//! outbox can coalesce and the host can report a rejected body against the
-//! right thread. A message is held to the plan's budget (`MAX_SEND_BODY`), so
-//! it always fits a record with room to spare; the host checks it again.
-//! Flags of `notify` are recognized anywhere before `--`, so `notify "done"
-//! --level warn` doesn't silently fold the flag into the message; the `thread`
-//! JSON body is taken verbatim, even with a leading `-`.
-//!
-//! Queuing a thread message drops every pending record it makes pointless
-//! (`Message::supersedes`): a put carries the whole header, a send the whole
-//! message, so only the newest matters, and a dispatcher that re-asserts every
-//! pass with no dashboard open must not pile up files. Notify records are a
-//! log and are never coalesced, even keyed; unreadable or unparsable files are
-//! left alone, as guessing could drop an unrelated record. The new record
-//! takes the queue position of the oldest one it replaces, not the tail: the
-//! host inserts a new message at the end of the feed when it first sees it, so
-//! moving `send a` behind a later `send b` would swap them in the feed, and
-//! moving a put behind the sends that need its thread would get them rejected.
-//! It is written as `<base>+<n:06>`, the replaced name's base with the next
-//! counter: that sorts right after the replaced name and before any other
-//! record (`+` sorts below the digits every other name continues with).
-//! Racing the flusher is harmless: the new file is in place before the old
-//! one goes, the flusher skips a file that vanished before it could read it
-//! and tolerates one vanishing after the host's `ok` (see `daemon::flush`).
-//! The worst case is the host applying the older record and then the newer
-//! one, which is exactly what the two mean.
+//! Queuing a thread record drops every pending one it makes pointless
+//! (`Message::supersedes`) and takes the oldest replaced one's queue
+//! position ([`enqueue_thread`]), so a dispatcher that re-asserts every
+//! pass with no dashboard open doesn't pile up files and the host's feed
+//! order holds. Notify records are a log and are never coalesced; a file
+//! that can't be read or parsed is left alone, as guessing could drop an
+//! unrelated record. Racing the flusher is harmless: the worst case is the
+//! host applying the older record and then the newer one, which is exactly
+//! what the two mean.
 
 use std::fs;
 use std::io::{self, Read, Write};

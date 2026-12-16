@@ -2,25 +2,15 @@
 //! (docs/architecture/helper/protocol.md, *Daemon takeover*): the same
 //! sockets move, so a connection queued on one is accepted by the successor,
 //! never reset. The answer to a `Frame::Handoff` request is one `Handoff`
-//! frame whose payload, the manifest, names the fds it carries
-//! (`SCM_RIGHTS`) in order, one line each: `ctl`, `api`, `agent` or
-//! `tcp <port>`. What a TCP port serves comes from the successor's broker
-//! file, not from the manifest. The successor checks each fd is a listening
-//! socket bound where its line says, or uses none of them.
-//!
-//! A refusal is a `Handoff` whose manifest is [`REFUSED`], with no fds:
-//! the answer to a requester that is neither root nor the daemon's own uid
-//! (`SO_PEERCRED`), or to one asking after another took over; the
-//! `Quit` such a requester sends next is ignored.
+//! frame whose manifest names the fds it carries (`SCM_RIGHTS`), or
+//! [`REFUSED`] with none to a requester that is neither root nor the
+//! daemon's own uid, or that asks after another took over. The successor
+//! uses every fd or none of them.
 //!
 //! Every listener the daemon accepts on is registered with [`hold`] and
-//! accepted through [`incoming`], which sleeps in `poll` on the listener
-//! and the registry's stop pipe, so the old daemon turning lame duck ends
-//! every accept loop at once and drops its listener. The sockets are
-//! nonblocking because both daemons accept on them until then. The
-//! registry's lock is held from a request's check through its answer to
-//! the stop, so two requesters can't both be answered, and the fd numbers
-//! it lists are cleared with the stop, before any loop closes them.
+//! accepted through [`incoming`], so the old daemon turning lame duck ends
+//! every accept loop at once and drops its listener. Only one requester is
+//! ever answered.
 
 use std::collections::HashMap;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};

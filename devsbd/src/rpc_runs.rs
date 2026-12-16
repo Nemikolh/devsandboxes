@@ -1,41 +1,16 @@
 //! The `run.*` RPC methods (docs/architecture/helper/in-container.md, *Runs
 //! over RPC*): `runs.rs`' operations for the host, which calls them instead
 //! of exec'ing `devsbd run …` when the daemon lists them (`rpc_server`'s
-//! `METHODS`). Each answers what the CLI form prints, as JSON:
+//! `METHODS`). Each answers what the CLI form prints, as JSON.
 //!
-//! | Method | Params | Records |
-//! |---|---|---|
-//! | `run.start` | `argv`, `cwd?`, `env?`, `user?` | `result {id}` |
-//! | `run.ls` | — | `result {runs: [line…]}` (`run ls`' lines) |
-//! | `run.logs` | `id`, `offset?`, `follow?` | `stdout`…, `result {offset[, state]}` |
-//! | `run.wait` | `id`, `timeout?` (s) | `event {state}`…, `result {state}` |
-//! | `run.rm` | `id`, `force?` | `result {}` |
-//! | `run.prune` | `keep?` | `result {removed}` |
-//!
-//! A failure is `error failed` with the CLI's message (`no run `x``), bad
-//! params `error bad-request`. `run.logs` without `follow` is one chunk (at
-//! most `runs::MAX_CHUNK`) from `offset`; with it, every chunk until the run
-//! ended and its log is drained, then the end state. `run.wait` holds the
-//! stream until the run isn't running or `timeout` passes (`state` then
-//! `running`). Both poll the runs dir in here (`runs::POLL`) and stop early
-//! when the caller hangs up (`Out::gone`).
-//!
-//! `run.start` is `devsbd run start --cwd <cwd> -- <argv>` run as `user`
-//! (what `<runtime> exec -u <user> -w <cwd> -e …` gives the exec path): the
-//! run's dir (lchowned, never through a link) is handed to that user so the
-//! supervisor, started as them, can append to it and they can `rm` it, with
-//! `HOME` (and `USER`) from passwd like `devsbd boot`, over this daemon's env
-//! plus `env`; without `user`, as the daemon itself. `user` resolves against
-//! this container's passwd/group with the groups `docker exec -u` would give
-//! it, so a run needing e.g. the `docker` group's socket works on both paths.
-//! `switch_user` is the whole switch as one `pre_exec` hook (`setgroups`,
-//! `setgid`, `setuid`, in that order, each needing the privileges the next
-//! one drops, each checked): `CommandExt::uid`/`gid` make std call
-//! `setgroups(0)`, `CommandExt::groups` is unstable, and a hook runs after
-//! std's own id switch so it can't add the groups back. Between fork and exec
-//! only async-signal-safe calls run: `groups` is allocated before the fork and
-//! the hook only reads it. A supervisor this daemon spawned is waited for so
-//! it doesn't stay a zombie.
+//! `run.start` runs the command as `user` as `<runtime> exec -u <user> -w
+//! <cwd> -e …` would on the exec path: the run's dir handed to that user,
+//! the supervisor started with their ids and the groups `docker exec -u`
+//! would give, `HOME` (and `USER`) from passwd, so a run behaves the same
+//! whichever path started it. A supervisor this daemon spawned is waited for
+//! so it doesn't stay a zombie. `switch_user` is one `pre_exec` hook
+//! running only async-signal-safe calls
+//! (docs/architecture/helper/decisions.md, *libc by hand*).
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;

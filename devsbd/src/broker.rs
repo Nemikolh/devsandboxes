@@ -1,29 +1,16 @@
 //! `devsbd daemon`'s credential-broker side (docs/architecture/helper/in-container.md,
 //! *Broker listeners*): at start, the broker file's phantom files and its
-//! loopback listeners (base-URL and LFS). Each accepted connection becomes an `HTTP_PROXY`
-//! stream to the newest bridge whose host serves one, its `ProxyHeader`
-//! first; the broker itself runs in the host's `serve`. The proxy ports
-//! are `proxy.rs`.
+//! loopback listeners (base-URL and LFS). Each accepted connection becomes
+//! an `HTTP_PROXY` stream to the newest bridge whose host serves one, its
+//! `ProxyHeader` first, relayed only once the host sends `Accept`
+//! ([`open`]); the broker itself runs in the host's `serve`. The proxy
+//! ports are `proxy.rs`.
 //!
 //! A phantom file is written by `devsbd phantom-write` run as the file's
-//! owner from `/proc/self/exe` (the running binary even if an install replaced
-//! the file), so a link in the user's home can't steer a root write; a
-//! non-root daemon writes only its own user's files. A file not already
-//! holding the phantom, and any link, dir or other non-file, is left alone.
-//! Every failure skips only its own entry: the daemon's other sockets matter
-//! more. Each client gets a thread, as routing may hold it. A port whose
-//! listener a predecessor handed over (`handoff.rs`) is served on that
-//! socket rather than bound again.
-//!
-//! A client's stream is relayed only once the host sends `Accept` ([`open`]);
-//! a host refusing it for capacity (`proto::REFUSED_BUSY`, also a draining
-//! host's answer) is retried with a new stream id on the bridge routed again,
-//! backing off from [`BUSY_BACKOFF`] to [`MAX_BUSY_BACKOFF`], for up to
-//! [`BUSY_WAIT`]. A client no host takes (no route, a refusal, no
-//! answer within [`ACCEPT_TIMEOUT`], still busy) gets a 503 saying why (valid
-//! for a request and a `CONNECT` alike), drained briefly before the close:
-//! unread bytes would make the kernel reset the connection and discard the
-//! answer.
+//! owner, so a link in the user's home can't steer a root write; a file not
+//! already holding the phantom, and any link, dir or other non-file, is left
+//! alone. Every failure skips only its own entry: the daemon's other sockets
+//! matter more. A client no host takes gets a 503 saying why.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};

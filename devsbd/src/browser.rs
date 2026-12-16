@@ -6,21 +6,14 @@
 //! wrapper*). So at euid 0 the wrapper steps into a single-uid user
 //! namespace where it is [`userns::WRAPPED_ID`], with container root
 //! underneath (files still come out root's), and execs the real browser
-//! there; Chrome nests its own namespaces for the renderers. At any other
-//! euid it's a plain exec. Fds are inherited as they are: Playwright drives
-//! Chrome over `--remote-debugging-pipe`, fds 3 and 4.
+//! there; at any other euid it's a plain exec. Fds are inherited as they
+//! are: Playwright drives Chrome over `--remote-debugging-pipe`, fds 3 and 4.
 //!
-//! The real browser is searched for best first: the invoked name, then the
-//! other `NAMES`, on `PATH` minus `OWN_DIR` (the wrapper's own links would
-//! loop, as would any link back to this binary); then the newest
-//! `chromium-*/chrome-linux*/chrome` of Playwright's downloads, then the
-//! newest `chrome/*/chrome-linux64/chrome` of Puppeteer's. Versions compare
-//! number by number (`chromium-1200` before `chromium-999`).
-//! `PLAYWRIGHT_BROWSERS_PATH` and `PUPPETEER_CACHE_DIR` replace the home
-//! defaults, `0` (inside `node_modules`, unreachable from here) meaning
-//! unset. `--no-sandbox` is added only when no namespace could be made at
-//! euid 0. `run` returns only on failure: 127 when none is found, 126 when
-//! the exec fails.
+//! The real browser is searched for on `PATH` minus `OWN_DIR`, then in
+//! Playwright's and Puppeteer's downloads, never resolving back to this
+//! binary (the wrapper's own links would loop). `--no-sandbox` is added
+//! only when no namespace could be made at euid 0. `run` returns only on
+//! failure: 127 when none is found, 126 when the exec fails.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

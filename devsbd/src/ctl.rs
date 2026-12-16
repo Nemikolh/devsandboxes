@@ -1,31 +1,18 @@
-//! `devsbd ensure|ls|branches|stop|rm|done|exec`, `devsbd run ls|logs|wait|rm|prune <key> …`,
-//! `devsbd events [--wait SECS | --follow] [--thread KEY]`, `devsbd events ack <id>...`, `devsbd
-//! thread ls` and `devsbd access wait <request>`: the control commands (child ops need
-//! `dispatcher`, the thread and event ops `inbox = true`, `access wait` nothing)
-//! (docs/architecture/helper/in-container.md, "Control
-//! verbs (`ctl.rs`)"; docs/architecture/inbox/threads-and-feed.md, *Events*). Each request is one encoded [`control::Request`] sent to the
+//! `devsbd ensure|ls|branches|stop|rm|done|exec`, `devsbd run
+//! ls|logs|wait|rm|prune <key> …`, `devsbd events`, `devsbd events ack`,
+//! `devsbd thread ls` and `devsbd access wait`: the control commands
+//! (child ops need `dispatcher`, the thread and event ops `inbox = true`,
+//! `access wait` nothing; docs/architecture/helper/in-container.md,
+//! "Control verbs (`ctl.rs`)"; docs/architecture/inbox/threads-and-feed.md,
+//! *Events*). Each request is one encoded [`control::Request`] sent to the
 //! daemon over `daemon::API_SOCK`, which relays it to a host serving
 //! `CONTROL` (or answers `NoHost` itself); the command exits with the
-//! response's [`control::Status::exit_code`]. `exec` without `--detach`,
-//! `run logs --follow`, and `run wait` loop over short requests (the host
-//! answers each from the child's `devsbd run logs|wait`, `runs.rs`) instead of
-//! holding one stream open for a run's whole life. `events --follow` is the
-//! exception: one held-open `events-follow` stream, its lines copied to
-//! stdout until it ends ([`subscribe`]). `access wait` holds one stream too,
-//! pings until its one response ([`access_wait`]).
-//!
-//! `--wait` and `access wait --timeout` are capped like the host caps them,
-//! so a long one still waits the most the host would instead of failing.
-//! `FOLLOW_WAIT` bounds how long each host round trip holds a bridge thread
-//! and a `docker exec`, and the latency of output arriving mid-wait;
-//! `WAIT_STEP` is `run wait`'s (the host caps it too). `run ls` arrives as
-//! the op `run-ls`, `events ack` as `events-ack`, and so on. Flags take
-//! `--flag value` or `--flag=value`; the host validates the rest (key
-//! charset, authorization). A followed or waited stream that ends without its
-//! terminator (the bridge dropped, the daemon died, or silence past
-//! `control::FOLLOW_SILENCE`, as the host pings) exits `EXIT_NO_HOST` (75):
-//! reconnect. A missing daemon is `NoHost`, and one predating the control API
-//! drops the unknown verb, which reads as an outdated helper.
+//! response's [`control::Status::exit_code`]. Long operations loop over
+//! short requests instead of holding one stream open for a run's whole life;
+//! `events --follow` ([`subscribe`]) and `access wait` ([`access_wait`])
+//! are the held-open exceptions. The host validates what this doesn't (key
+//! charset, authorization). A followed or waited stream that ends without
+//! its terminator exits `EXIT_NO_HOST` (75): reconnect.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;

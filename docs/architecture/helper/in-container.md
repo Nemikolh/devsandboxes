@@ -52,7 +52,10 @@ the running one read the broker file as it is now (the pidfile's digest,
 same build finding the broker file changed since, takes the running one's
 listening sockets over and leaves it a lame duck ([Takeover](#takeover)).
 An owner holding the lock with no pidfile line yet is waited for up to
-`TAKEOVER` (3 s), then judged the same way; one still silent is left alone.
+`TAKEOVER` (3 s), then judged the same way (it may be setting up a broker
+file older than ours); one still silent is left alone. The lock is held
+for the active daemon's lifetime and the kernel drops it with the
+process, so a stale pidfile never blocks.
 
 It sets umask 022 ([why](../decisions.md#exec-umask)), then binds
 `devsbd.ctl`, `ssh-agent.sock` and `api.sock` (removing stale socket files
@@ -79,11 +82,16 @@ streams and everything else as usual.
   method holds its one stream; `Out::gone` (the stream's peer shut both
   ways: a `Close`, or the bridge gone) stops a waiting one early; one that
   takes the caller's input records (`session.attach`) reads them from the
-  stream `Out::take_input` hands it. `rpc.methods` lists what this daemon
-  offers as `name@version`. Methods flagged `needs_root` (acting as another
-  user) are offered only when the daemon's euid is 0, since `devsbd boot`
-  starts it as the container command's user; one not offered answers
-  `unknown-method`. The daemon always advertises `caps::RPC`
+  stream `Out::take_input` hands it, once (`None` in-process or after the
+  first take), and may write records to it from other threads as long as
+  none still writes when it returns. Each stream's thread has a small
+  stack, as it holds one record at a time on the heap. `rpc.methods` lists
+  what this daemon offers as `name@version`, in table order; a method's
+  `version` bumps when its params or reply change shape, and the host
+  picks per container from that list. Methods flagged `needs_root`
+  (acting as another user) are offered only when the daemon's euid is 0,
+  since `devsbd boot` starts it as the container command's user; one not
+  offered answers `unknown-method`. The daemon always advertises `caps::RPC`
   (`DAEMON_CAPS`).
 - **Endpoints**: each host-opened `Open(ENDPOINT)` stream gets a thread of
   its own (`endpoint_server::accept`): it reads the host's request line
@@ -120,8 +128,9 @@ streams and everything else as usual.
   an errno). The host's `Eof`
   closes the command's stdin, its stdout's EOF is the daemon's `Eof`,
   sent once the command exited or `endpoint_server::EXIT_WAIT` (500 ms)
-  passed: a command that exits nonzero or by a signal on its own (seen by
-  `waitid` before the daemon's kill, `endpoint_server::failure_seen`) has
+  passed (a failure later than that goes untold): a command that exits
+  nonzero or by a signal on its own (seen by `waitid` before the daemon's
+  kill, `endpoint_server::failure_seen`) has
   that `Eof` carry `exited <code>: <tail>` or `killed by signal <n>:
   <tail>` (`endpoint_server::failure`: the tail trimmed, control
   characters escaped (`escape::escape_controls`), cut from the front to
@@ -149,13 +158,27 @@ streams and everything else as usual.
   each, deleting a file only after the host's `ok` and stopping at the first
   failure so order holds. Woken by a poke on `api.sock`, a bridge attaching
   or its `Caps` arriving, and every 30 s. A file it can't parse is renamed
-  `*.bad` and skipped.
-- **Control relay**: a `c` client on `api.sock` sends one encoded request;
-  the daemon relays it on `Open(CONTROL)` to the newest `CONTROL`-capable
-  bridge and returns the host's response verbatim. No such bridge → `no-host`
-  at once; no reply within 30 min or a dying bridge → `failed`.
-  `events-follow` and `access-wait` are relayed as a stream until either
-  side closes or 90 s of silence (`FOLLOW_SILENCE`).
+  `*.bad` and left for a human, so it can't block the queue. The bridge is
+  chosen per record, as the last one's may be gone. A file gone since the
+  listing (`devsbd thread put` coalesced it) or before its delete is
+  routine; one delivered but undeletable stops the flush rather than being
+  resent forever. The record goes out with `Mux::send` then `Eof`, not
+  through the socket pair that carries the reply: on a legacy stream a
+  local EOF sends `Close`, which would drop the reply. The outbox dir is
+  the installer's; the daemon, as root, makes a missing one, best-effort.
+- **Control relay**: a `c` client on `api.sock` sends one encoded request
+  and shuts its write side; the daemon relays it on `Open(CONTROL)` to the
+  newest `CONTROL`-capable bridge and returns the host's response verbatim.
+  Each API client has a thread of its own, so a silent one can't stall the
+  others and a control request can take its time without holding up pokes
+  or the flusher. No such bridge → `no-host` at once, with no hold (the
+  script retries); no reply within `CONTROL_REPLY_TIMEOUT` (30 min: an
+  `ensure` may build an image and create a worktree before it answers) or
+  a dying bridge (the mux closes every stream, so the reply ends short) →
+  `failed`. A request that doesn't decode takes this one-reply path, and
+  the host answers `usage`. `events-follow` and `access-wait` are relayed
+  as a stream, with no reply timeout or size cap, until either side closes
+  or 90 s of silence (`FOLLOW_SILENCE`; the host's pings keep it alive).
 - **Broker listeners** and **proxy ports**: set up once at start from the
   broker file ([below](#broker-listeners)).
 
@@ -176,7 +199,9 @@ Only a requester running as root or as the daemon's own user
 (`SO_PEERCRED`) gets them; any other, or one asking once the daemon
 handed off already, is refused, and the `Quit` it sends next is ignored.
 The registry's lock is held from that check through the answer to the
-stop, so two concurrent requesters can't both be answered. A refused
+stop, so two concurrent requesters can't both be answered, and the fd
+numbers it lists are cleared with the stop, before any accept loop closes
+them. A refused
 requester (or one whose fallback `Quit` drew a refusal, or no answer and
 no close within `TAKEOVER`) never competes
 for the lock the lame duck frees: it waits up to `TAKEOVER` for the
@@ -229,9 +254,9 @@ bridge stays attached until that stream ends.
 ## Broker listeners
 
 The credential broker's container side. The host writes the broker file
-(`brokerfile::PATH`, `src/devsbd/brokerfile.rs`: `listen`, `proxy-listen`,
-`proxy-fallback`, `credential` and `file` lines, plus the container's own proxy env as
-`proxy` lines) with
+(`brokerfile::PATH`, format: [protocol](protocol.md#the-broker-file):
+`listen`, `proxy-listen`, `proxy-fallback`, `credential` and `file`
+lines, plus the container's own proxy env as `proxy` lines) with
 `devsbd::sync_broker`, atomically, from the instance's claims and
 intercept side, package cache hosts included
 (`credentials::instance::broker_spec`): at `run` between the install and
@@ -244,8 +269,9 @@ applies at the next `ensure_recorded` and an unchanged one changes nothing.
 No file: nothing to do. A file that doesn't parse is logged and ignored.
 
 - **Phantom files** first, each written by `devsbd phantom-write <path>
-  <phantom>` (`broker::write_main`, content on stdin) run as the file's
-  owner (`file`'s `name|uid[:group|gid]`, resolved against the container's
+  <phantom>` (`broker::write_main`, content on stdin) run from
+  `/proc/self/exe` (the running binary, even if an install replaced the
+  file since) as the file's owner (resolved against the container's
   passwd now, so an identity remap is followed), so a link the user
   planted can't steer a root write. It writes only where nothing is or
   where a regular file already holds that phantom (`broker::replaceable`):
@@ -267,9 +293,14 @@ No file: nothing to do. A file that doesn't parse is logged and ignored.
   open) is retried on a new stream id on the bridge routed again,
   backing off 25 ms doubling to 250 ms (`BUSY_BACKOFF`,
   `MAX_BUSY_BACKOFF`), for up to `BUSY_WAIT` (5 s). No such bridge → a
-  fixed `503 Service Unavailable` (`broker::NO_HOST_BODY`); any other refusal, no
-  answer within `ACCEPT_TIMEOUT` (10 s), or still busy after `BUSY_WAIT` →
-  a `503` whose body says which (`broker::refused_body`).
+  fixed `503 Service Unavailable` (`broker::NO_HOST_BODY`); any other
+  refusal, no answer within `ACCEPT_TIMEOUT` (10 s), or still busy after
+  `BUSY_WAIT` →
+  a `503` whose body says which (`broker::refused_body`). A `503` is valid
+  for a request and a `CONNECT` alike; `broker::respond` drains the
+  client's unread bytes for up to `REFUSE_LINGER` (500 ms) before the
+  close, as unread bytes would make the kernel reset the connection and
+  discard the answer.
   The one `listen <port> lfs` line (an instance whose claim pins `lfs`)
   is the LFS transfers' listener, served the same way with `lfs <port>`
   as its header: the broker maps each request's path to a transfer it
@@ -315,10 +346,13 @@ half-closes are passed on.
 The container's proxy is the broker file's `proxy` entries
 (`proxy::Upstreams::from_env`): `https_proxy`, `HTTPS_PROXY`,
 `all_proxy`, `ALL_PROXY` for `CONNECT` targets, the `http_proxy`
-family for `http://` requests, the first non-empty in that order;
+family for `http://` requests, the first non-empty in that order, as curl
+reads them (lowercase beats uppercase, an empty value is unset, a name set
+twice takes the later);
 `no_proxy` / `NO_PROXY` exempts `*`, a domain and its subdomains (a
 leading `.` or `*.` optional), an IP, or a CIDR (IP literals only), each
-optionally `:port`. Only `http://` proxies (port 80 by default); another
+optionally `:port`. Only `http://` proxies (port 80 by default, as Go,
+Node and Python read it); another
 scheme is logged at start and gets each dial it would carry a `502`,
 never a direct dial past it. Errors never echo the proxy URL (it may hold
 a password).
@@ -356,16 +390,48 @@ to `rebuild --force`.
 
 Queue a record (format: [protocol.md](protocol.md#notify)) as one file in
 the outbox, named `<secs>-<nanos>-<pid>` so name order is queue order, then
-poke the daemon. Works with no host attached: records wait. `thread put` and
-`thread send` take JSON (`--json` or stdin); `json.rs` syntax-checks it and
-extracts `key` / `thread` + `id`, nothing more. Thread records coalesce with
-queued ones they supersede (`Message::supersedes`: a newer put of the same
-key, an rm over that key's put/send/withdraw, a send/withdraw over the same
-`(thread, id)`), taking the oldest replaced file's place (`<base>+<n>`) so
-order is kept. A put never replaces a queued rm: rm then put is a fresh
-thread with an empty feed, not the old one re-headed. Plain notify records
-and opens are never dropped (two opens are two tabs). `thread ls` is a
-control request instead (below).
+poke the daemon. Works with no host attached: records wait. A record is
+written to a dot-prefixed temp file (skipped by the flusher's listing)
+and renamed into place. The outbox is world-writable and sticky, as
+`notify` runs as the sandbox user and only root can create it under
+`/var/lib` (the installer and the daemon do); the helper's chmod of it is
+best-effort, as a non-root user fails it on a root-owned dir that is
+already right.
+
+`notify`'s flags are recognized anywhere before `--`, so `notify "done"
+--level warn` doesn't fold the flag into the message. `thread put` and
+`thread send` take JSON (`--json` or stdin), verbatim even with a leading
+`-`; `json.rs` syntax-checks it and extracts `key` / `thread` + `id`,
+nothing more ([why](protocol.md#notify)). The check is strict RFC 8259:
+numbers as its §6 has them (no leading `+` or zeros, no bare `.5`, no
+`1.`, no hex), no unescaped control characters, a lone surrogate escape
+refused rather than turned into U+FFFD, nesting at most `json::MAX_DEPTH`.
+A message is held to `notify::MAX_SEND_BODY`, so it always fits a record
+with room to spare; the host checks it again.
+
+Thread records coalesce with queued ones they supersede
+(`Message::supersedes`: a newer put of the same key, an rm over that
+key's put/send/withdraw, a send/withdraw over the same `(thread, id)`).
+A put carries the whole header and a send the whole
+message, so only the newest matters, and a dispatcher re-asserting every
+pass with no dashboard open doesn't pile up files. A put never replaces a
+queued rm: rm then put is a fresh thread with an empty feed, not the old
+one re-headed. Plain notify records are a log and, like opens, are never
+dropped, even keyed (two opens are two tabs); a file that can't be read or
+parsed is never coalesced, as guessing could drop an unrelated record.
+`thread ls` is a control request instead (below).
+
+The new record takes the oldest replaced one's position, not the tail's:
+the host inserts a new message at the end of the feed when it first sees
+it, so moving `send a` behind a later `send b` would swap them in the
+feed, and moving a put behind the sends that need its thread would get
+them rejected. Its name is the replaced one's base with the next counter,
+`<base>+<n:06>`, which sorts right after it and before any other record
+(`+` sorts below the digits every other name continues with). Racing the
+flusher is harmless: the new file is in place before the old one goes,
+the flusher skips a file that vanished before it could read it and
+tolerates one vanishing after the host's `ok`, and the worst case is the
+host applying the older record, then the newer one.
 
 ## Control verbs (`ctl.rs`)
 
@@ -385,18 +451,31 @@ exit 0 (retry the call), `deny` 3, `pending` 4 (the timeout, at most and
 by default 300 s, passed), `unknown` 5 (no such request for this
 instance, or it expired).
 
+Each verb is the op of the same name, a space made `-` (`run ls` is
+`run-ls`, `events ack` `events-ack`). Flags take `--flag value` or
+`--flag=value`; the host validates the rest (key charset, authorization).
+`--wait` and `access wait --timeout` are capped at `control::MAX_WAIT`, as
+the host caps them, so a longer one waits the most the host would instead
+of failing.
+
 Long operations loop over short requests rather than holding one stream:
 `exec` without `--detach` and `run logs --follow` poll in 5 s steps,
-`run wait` in 60 s steps. `events --follow` is the exception, one held-open
+`run wait` in 60 s steps. The step (`ctl::FOLLOW_WAIT`) bounds how long
+each host round trip holds a bridge thread and a `docker exec`, and how
+late output arriving mid-wait shows; the host caps `run wait`'s
+(`WAIT_STEP`) too. `events --follow` is the exception, one held-open
 `events-follow` stream copied to stdout, and so is `access wait`, one
 `access-wait` stream read past its pings to its one response
-(`ctl::relay_wait`).
+(`ctl::relay_wait`). A followed or waited stream that ends without its
+terminator (the bridge dropped, the daemon died, or silence past
+`control::FOLLOW_SILENCE`, as the host pings) exits 75: reconnect.
 
 ## Runs: `devsbd run start|ls|logs|wait|rm|prune`
 
 Tracked commands in this container, one dir per run under
 `/var/lib/devsandbox/runs/<id>/` (`argv`, `out.log`, `meta`). `start`
-spawns a detached `devsbd run supervise <id>` (no libc, so no fork), which
+spawns a detached `devsbd run supervise <id>` (std has no `fork`, and the
+helper takes no libc crate), which
 runs the command in its own process group and records `ended` + `exit` or
 `signal`. States: `running`, `exited N`, `killed N`, `lost` (supervisor gone
 without an end, e.g. container restart). Runs stay until `rm`/`prune`.
@@ -407,7 +486,70 @@ calls the child's daemon's `run.*` method, or execs the same `devsbd run …`
 inside the child as its remote user where that daemon doesn't offer it
 (`dispatch` `exec`/`run-*` ops,
 [dispatchers](../automations/dispatchers.md#ops)); without one it acts on
-this container.
+this container. `is_local` decides by positional count: `ls` and `prune`
+take none here and a `<key>` remotely, `logs`/`wait`/`rm` take `<id>` here
+and `<key> <id>` remotely, `start`/`supervise` exist only here.
+
+### Run records
+
+A run's dir (`runs::DIR`, id: `control::valid_run_id`, starting with the
+start time) holds:
+
+- `argv`: the command, one `arg <escaped>` line per word
+  ([`escape`](protocol.md#escape));
+- `out.log`: its stdout + stderr, appended as written;
+- `meta`: `started <unix>`, `supervisor <pid>`, `pid <pid>` + `pgid
+  <pgid>`, and at the end `ended <unix>` + `exit <code>` or `signal <n>`
+  (one write, so both or neither). `start` and the supervisor append to it
+  with one `write` per line on an `O_APPEND` file, so lines never
+  interleave mid-line, but their order isn't fixed; only `\n`-terminated
+  lines count (a torn last line is ignored), and unknown keys are skipped,
+  as a newer helper may add some.
+
+`DIR` sits next to the notify outbox in the writable layer, so runs
+survive a restart (not a rebuild), and is world-writable and sticky like
+the outbox (`INSTALL_SCRIPT`): runs start as the sandbox user. As anyone
+in the container can fill it and the host reads `ls` often, `ls` lists
+only the newest `MAX_LS_RUNS` (50), picked by name before anything is
+read, and skips an unreadable run or an entry that isn't a real dir
+(never a symlink to one); an argv is cut at `MAX_LS_ARGV_CHARS` so a run
+stays one line. `argv` and `meta` are read capped, and a bigger file or
+anything not a regular file (a planted FIFO, a link) makes the run
+unreadable rather than parsed from a cut-off prefix. `MAX_CHUNK` keeps a
+`run-logs` response (up to 3x after U+FFFD replacement) under
+`control::MAX_RESPONSE`.
+
+`start` exits right after spawning its supervisor (so it needs no
+reaping) and records it; a bad `cwd` fails there, before anything runs.
+The supervisor runs the command with stdin null, output to `out.log`, cwd
+and env inherited from `start`, as the leader of a new process group (what
+`rm --force` kills: the command and whatever it forks, while the
+supervisor survives to record the end); a command that can't be spawned
+ends at once with exit 127, its error in the log, as a shell would. The
+supervisor is identified by its pid *and* its cmdline naming the id, since
+pids restart from 1 with the container; a zombie's cmdline is empty, so a
+finished unreaped supervisor doesn't count as alive. A run with neither
+`supervisor` nor `ended` is still starting for `STARTING_GRACE` (10 s),
+then `lost`; a `lost` verdict is re-read once before it stands, as the
+supervisor may have written `ended` and exited between the read and the
+liveness check, or be mid-exec (spawn returns before exec sets up its
+cmdline).
+
+`rm` refuses a running run unless `--force`, which kills its group first
+and waits `KILL_WAIT` (5 s) for the end to be recorded, so the supervisor
+isn't writing into the dir as it's deleted, and one whose `meta` can't be
+read, which `--force` deletes as is; `remove_dir_all` never follows
+symlinks, not even a dir swapped for one in between. `meta` is written by
+the run's user, so its numbers alone don't pick what gets killed:
+`runs::kill_target` checks them against the live process table (the
+command's group while its leader is still the supervisor's child leading
+it; for a supervisor that never spawned, the supervisor's own group), and
+never a group of 0 or 1 (`kill(-1)` would signal everything we may).
+`/proc/<pid>/stat` fields are counted from the last `)`, as comm may hold
+spaces or `)`. `prune` deletes ended and `lost` runs but the newest
+`keep`; running and unreadable ones stay, and one that can't be deleted
+(another user's, in the sticky dir) doesn't stop the rest but makes the
+result an error naming it.
 
 ### Runs over RPC
 
@@ -435,7 +577,8 @@ gives the exec path): the fresh run dir and its files are `lchown`ed to
 that user (`rpc_runs::hand_over`), then the supervisor is spawned with its
 uid/gid, its supplementary groups from `/etc/group`
 (`boot::supplementary_groups`, set in a `pre_exec` hook:
-`rpc_runs::switch_user`) and `HOME` (+ `USER`) from passwd, over the
+`rpc_runs::switch_user`; so a run needing, say, the `docker` group's
+socket works on both paths) and `HOME` (+ `USER`) from passwd, over the
 daemon's env plus `env`; the daemon reaps it (`rpc_runs::reap`). `run.rm`
 and `run.prune` delete the user's dirs in the sticky runs dir (and kill its
 groups), which a daemon running as someone else can't. Those three are
@@ -450,7 +593,9 @@ Interactive commands that outlive their client, dtach's shape
 `/var/lib/devsandbox/sessions/<id>/`: `argv` and `meta` in the runs format
 (the bookkeeping is `runs.rs`'s, over this root), `sock` (0600) while the
 command runs, `client` while a client is attached. The id is the caller's
-(`control::valid_run_id` rules).
+(`control::valid_run_id` rules). The sessions dir sits next to the runs
+dir for the same reasons ([Run records](#run-records)) and apart from it,
+so `run ls` (dispatchers) never lists sessions.
 
 The host starts them: `devsandbox exec` on an instance with the helper runs
 every tty exec as `<runtime> exec -it … <container> /run/devsandbox/bin/devsbd
@@ -498,30 +643,47 @@ daemon then being the session's client.
   non-blocking fds (`Supervisor::relay`): the pty is always read, its
   output queued for the client up to `OUT_CAP` and dropped past it or with
   no client, so neither the program nor the supervisor ever waits on a
-  client. One client at a time: an accepted connection waits as `Pending`
-  (polled, non-blocking) for its first record, a `hello`; a matching one
-  takes over (`Supervisor::take_over`: the previous client gets
-  `detached`, the new one the supervisor's `hello`). A `hello` of another
-  version gets the supervisor's `hello` back and is closed, any other
-  first record is closed, and so is a connection with no `hello` after
-  `HELLO_WAIT` (2 s); none of them displaces the attached client
-  (`hello_verdict`, `Supervisor::serve_pending`). Once the program runs, a client's first
+  client. Client input queued for the pty is bounded by `INPUT_CAP`: past
+  it the supervisor stops reading the client until the program takes some,
+  backpressure on the client, never a block in the supervisor. Queued
+  frames stay whole, so dropping queued output never cuts a frame the
+  client has half-read. `sock` is 0600 from the start (umask around the
+  bind, while the supervisor is single-threaded). A command that can't be
+  spawned waits `FAILED_WAIT` for a client to collect the error. One
+  client at a time: an accepted connection waits as `Pending` (polled,
+  non-blocking) for its first record, a `hello`; a matching one takes over
+  (`Supervisor::take_over`: the previous client gets `detached`, the new
+  one the supervisor's `hello`, written to a blocking, bounded socket off
+  the supervisor thread, as a non-blocking write into a full buffer would
+  lose `detached`). A `hello` of another version gets the supervisor's
+  `hello` back and is closed, any other first record is closed, and so is
+  a connection with no `hello` after `HELLO_WAIT` (2 s); none of them
+  displaces the attached client (`hello_verdict`,
+  `Supervisor::serve_pending`). Once the program runs, a client's first
   size is applied one row off, held `NUDGE_HOLD` (100 ms), then applied as
   is (`held_size`, released by the relay loop), so the program gets
   `SIGWINCH` and redraws (there is no output log). Applying both at once
   would not do: a shell reads the size when it handles the signal, finds
-  it unchanged and skips the redraw. A redraw doesn't repeat the DEC private modes the program
-  set once, so the supervisor tracks the ones a terminal needs back
+  it unchanged and skips the redraw. A redraw doesn't repeat the DEC
+  private modes the program set once, so the supervisor tracks the ones a
+  terminal needs back
   (`Modes`, `REPLAYED_MODES`: alternate screen, mouse tracking and
   encodings, focus events, bracketed paste, application cursor) across
   all pty output, client or not, and `take_over` sends those still on as
-  the new client's first `data` record. When the command exits: `sock` removed, `ended` + `exit` /
-  `signal` appended to `meta`, `exit` sent to the client, supervisor gone.
+  the new client's first `data` record. When the command exits, the
+  supervisor forwards what it left in the pty for a bounded time (a
+  background process still writing there can't keep it), then ends in
+  order: `sock` removed (no new attach), `ended` + `exit` / `signal`
+  appended to `meta`, and only then `exit` sent to the client and the
+  listener closed, so a client that loses the race reads `ended` from
+  `meta`.
 - The client (`terminal`, `relay`) puts its stdin terminal raw (restored on
-  return and by a panic hook), sends its size at once and whenever a
-  `SIZE_POLL` check sees it change, relays bytes both ways, and exits with
-  the command's code (`128 + n` for signal `n`). Without a terminal on
-  stdin it relays plain bytes and sends no size. An ended session's attach
+  return and by a panic hook, as the helper's profile aborts on panic so
+  `Drop` wouldn't run; a client killed by a signal leaves it raw, which
+  only happens when its terminal is going away anyway), sends its size at
+  once and whenever a `SIZE_POLL` check sees it change, relays bytes both
+  ways, and exits with the command's code (`128 + n` for signal `n`).
+  Without a terminal on stdin it relays plain bytes and sends no size. An ended session's attach
   exits at once with its recorded code; an unknown or `lost` one, or a
   connection that ends without a record, exits `NO_SESSION_EXIT` (250);
   one taken over exits `DETACHED_EXIT` (251). A session started by another
@@ -532,8 +694,10 @@ daemon then being the session's client.
   same way. Each with a note on stderr.
   A terminal nobody reads (ssh gone, the runtime keeping the exec's pty)
   never stops the client: `relay` writes output on a thread of its own,
-  fed through a queue of `OUT_QUEUE` records that drops output when full,
-  so the socket reader (`read_records`) still gets `detached` or `exit`.
+  fed through a queue of `OUT_QUEUE` records (the supervisor's `OUT_CAP` in
+  16 KiB reads) that drops output when full, so the socket reader
+  (`read_records`) still gets `detached` or `exit`; the thread is owned,
+  not borrowed, as it may never return.
   At the end, queued output and then the note each get `TERMINAL_WAIT`,
   and `main` exits with the code (`std::process::exit`), ending a writer
   still stuck on that terminal.
@@ -541,7 +705,10 @@ daemon then being the session's client.
   `WIRE_VERSION`, each end's first record, its encoding fixed across
   versions), `size` (`u16 cols, u16 rows`) and `data` from the client,
   `data`, `exit` (`i32`) and `detached` from the supervisor. Only the
-  helper speaks it.
+  helper speaks it, and `WIRE_VERSION` is bumped on any change to the
+  records. A bad length (over `sessions::MAX_PAYLOAD`, 64 KiB), an
+  unknown tag or a wrong-size payload drops the peer, so a bad peer can't
+  make a reader buffer without bound.
 - `ls`: `<id> <state> <attached|detached|-> <started, UTC> <argv…>`, the
   newest `runs::MAX_LS_RUNS`, states as in `run ls`. `attached` means a
   client is connected, not that anyone watches it: the client a runtime
@@ -592,10 +759,12 @@ over. The stream's `stdin` records go through a pipe into the relay's
 input, `stdin-eof` closes it, `resize` sets what the relay's size fn
 answers (sent on the next `SIZE_POLL` check; when this attach created the
 session, its first size read waits up to `FIRST_SIZE_WAIT` for the first
-`resize`, so the program starts at the caller's size), the session's output comes
-back as `stdout` records (`rpc_sessions::Stdout`, closed before the last
-record). `signal` is ignored (a session's program gets signals from its
-terminal, as input bytes).
+`resize`, so the program starts at the caller's size; a caller that sends
+none costs this once), the session's output comes back as `stdout`
+records (`rpc_sessions::Stdout`, whose `close`, before the last record,
+waits out a write in progress and drops later ones, so no `stdout` lands
+after it). `signal` and any other record are ignored (a session's program
+gets signals from its terminal, as input bytes).
 
 The end (`sessions::End`, kept apart from exit codes so a program's own
 250 stays an exit): `exit <code>` (`128 + n` for signal `n`; an ended
@@ -603,9 +772,10 @@ session's at once), else `error` `no-session` (unknown, `lost`, or the
 connection gone without an end), `detached` (taken over) or `version`
 (another session wire), the CLI's note as `message`. A caller that hangs up
 (`Close`, or the bridge gone; its `Eof` alone is not one, watched every
-`HANGUP_POLL` once its input ended) has the daemon shut the session socket:
-the supervisor drops its client and the session runs on for a later
-attach. All three methods are `needs_root` (they act as, or on, another
+`HANGUP_POLL` once its input ended) has the daemon shut the session socket
+(`Link`, whichever of connect and hang-up comes second), so the relay ends
+as a lost connection: the supervisor drops its client and the session runs
+on for a later attach. All three methods are `needs_root` (they act as, or on, another
 user's session); a daemon started as the container user doesn't offer
 them.
 
@@ -663,16 +833,23 @@ is the syscall itself, not `unshare(CLONE_NEWPID)`: docker's seccomp rule
 is on `clone`, which is what Chrome calls. `--as-root` first enters a
 single-uid namespace as uid/gid 1001 (`WRAPPED_ID`), the browser
 wrapper's non-root euid over container root, then runs the same sequence
-nested.
+nested; any fixed non-root id works, as nothing is looked up.
+`enter_userns` needs a single-threaded process and writes `deny` to
+`setgroups` first because an unprivileged `gid_map` requires it; the
+forked child is single-threaded too and only makes syscalls, writes
+stderr and exits. The raw clone passes a null stack, which makes it
+fork-like (the child returns on a copy of this stack), and its remaining
+args are all 0, so their per-arch order doesn't matter; the grandchild
+only `_exit(0)`s, so any other status is the clone's.
 
 Exit 0 with no output when every step passes; 1 with one stderr line
 `devsbd: userns: <step>: <errno>` (`outcome_line`) where `<step>` is
 `unshare(CLONE_NEWUSER)`, `setgroups`, `uid_map`, `gid_map` or
 `clone(CLONE_NEWPID)` (or `fork`/`waitpid` for the check's own plumbing)
 and `<errno>` is `EPERM`, `EACCES`, `EINVAL`, `ENOSPC`, `ENOSYS` or the
-number. A grandchild that doesn't exit 0 (a non-zero code or a signal)
-reports `devsbd: userns: clone(CLONE_NEWPID): 0`; the check's own child
-killed by a signal reports `devsbd: userns: check killed by signal <N>`,
+number (Linux values, the same on x86_64 and aarch64). A grandchild that
+doesn't exit 0 (a non-zero code or a signal) reports `devsbd: userns:
+clone(CLONE_NEWPID): 0`; the check's own child killed by a signal reports `devsbd: userns: check killed by signal <N>`,
 also exit 1. 2 on a usage error. Off Linux it always exits 1 with
 `devsbd: userns: Linux only`. Without
 `--as-root` at euid 0 it fails up front with `devsbd: userns: euid: root`
@@ -737,7 +914,10 @@ names, in each absolute `PATH` dir except `/run/devsandbox/bin`; then the
 newest `chromium-*/chrome-linux*/chrome` under `$PLAYWRIGHT_BROWSERS_PATH`
 (when set and not `0`) or `~/.cache/ms-playwright`; then the newest
 `chrome/*/chrome-linux64/chrome` under `$PUPPETEER_CACHE_DIR` or
-`~/.cache/puppeteer`. None: exit 127 with one stderr line, `devsbd:
+`~/.cache/puppeteer`. An empty variable is unset, and Playwright's `0`
+(browsers inside `node_modules`, unreachable from here) falls back to the
+home default. Versions compare number by number (`chromium-1200` is newer
+than `chromium-999`). None: exit 127 with one stderr line, `devsbd:
 <name>: no browser found (…)`.
 
 At euid 0 the wrapper calls `userns::enter_userns(1001, 1001)` in place
@@ -784,9 +964,25 @@ on stderr; 4 when the record can't be written.
 Opens a file in the VS Code window attached to this container by running
 the VS Code server's remote CLI (`code -g`) against the window's IPC socket:
 the `/tmp/vscode-ipc-*.sock` held by the newest `--type=extensionHost`
-process. Root that can't read that process's fds re-runs itself as its
-owner. Exit 3 = no window attached within the wait. Called by `devsandbox
-vscode` (`src/commands/vscode.rs`).
+process (the last window opened or reloaded). Every such socket accepts
+connections, but server-main owns one per integrated terminal and the
+agent host owns one too; only an extension host's is a window's.
+
+Root in a container usually lacks `CAP_SYS_PTRACE`, so it can't read
+another user's `/proc/<pid>/fd`: a root exec finds extension hosts by
+their world-readable cmdline and, when it can't see the newest one's fds,
+re-runs this verb as that host's owner, who can. Listing the fds as root
+works but reading their links doesn't: that `EACCES` is what makes
+`vscode::choose` delegate, while other errors (an fd closed mid-scan) skip
+the host. Not root, nothing is delegated: the next host it can see wins.
+
+The CLI runs as the extension host's owner only (its cmdline, hence the
+CLI path, is that user's to write), from `/` (node dies on a cwd its user
+can't read, e.g. root's `/root`), with a clean env. A process's start
+time is counted from the last `)` of its `/proc/<pid>/stat`, as comm may
+hold spaces or `)`. Exit 3 (`EXIT_NO_WINDOW`) = no window attached within
+the wait, so the host can say "dropped". Called by `devsandbox vscode`
+(`src/commands/vscode.rs`).
 
 ## `devsbd features`
 

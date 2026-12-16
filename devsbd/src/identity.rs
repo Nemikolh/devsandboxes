@@ -1,40 +1,18 @@
 //! `devsbd identity apply`: fit the adopted account to the identity plan
 //! (docs/architecture/helper/in-container.md, *`devsbd identity apply`*;
 //! docs/architecture/instances/identity.md, *Applying it*), run once per
-//! container by a root exec from the host after create. The edits live in the container
-//! layer, so a restart keeps them; a repeat run is a no-op.
-//!
-//! `/etc/passwd` and `/etc/group` are rewritten here rather than with
-//! `usermod`, which images needn't have. `/etc/shadow` and `/etc/gshadow` are
-//! keyed by name and no account or group is renamed, so they stay as they
-//! are; a group added here has no gshadow line, which only `grpck` and
-//! `newgrp`/`gpasswd` notice (supplementary groups come from `/etc/group`).
-//!
-//! The text edits are pure fns over file contents; the walk's per-entry
-//! choice is too, and every path is under a root prefix so tests run the
-//! whole thing against a temp dir.
+//! container by a root exec from the host after create. The edits live in
+//! the container layer, so a restart keeps them; a repeat run is a no-op.
 //!
 //! Modes: no flag keeps the ids (VM-backed runtimes); `--remap` moves the
 //! account to given ids (rootful); `--expect` keeps them and warns when they
-//! aren't those (keep-id); `--root-home` keeps them and hands the home to root
-//! (rootless docker, where root is the host user). At most one per run.
+//! aren't those (keep-id); `--root-home` keeps them and hands the home to
+//! root (rootless docker, where root is the host user). At most one per run.
 //!
-//! The walk runs before the `/etc` writes: a run cut short leaves `/etc`
-//! naming the old ids, so the next run walks again and finishes the job;
-//! after the writes the old ids are gone and there'd be nothing left to
-//! compare to. A remap moves another account holding the new uid to a free
-//! one (never the account's old uid either: files outside its home keep it)
-//! without chowning its files, as scanning the whole filesystem is what this
-//! verb avoids; they now belong to the remapped account, on the images this
-//! targets a default one nobody uses (`ubuntu` in `ubuntu:24.04`). An existing
-//! group with the new primary gid is used as is, as renumbering a system
-//! group like `dialout` or `staff` would orphan its files. The home is
-//! chowned entry by entry, never following symlinks and never across devices,
-//! unlike a blind `chown -R` (slow on big homes, and it would take over
-//! mounts). `--volume` claims a root-owned empty mount point, as named volumes
-//! start root-owned unless the image has the path; one the image seeded with
-//! the account's old ids is walked like the home, since the home's walk stops
-//! at its device. Other volumes (a dind root, say) are never walked.
+//! Only the account's home and the volumes it claims are walked, never the
+//! whole filesystem, and the walk runs before the `/etc` writes, so a run
+//! cut short is finished by the next one
+//! (docs/architecture/helper/decisions.md, *Identity apply edits in place*).
 
 use std::fs;
 use std::io;

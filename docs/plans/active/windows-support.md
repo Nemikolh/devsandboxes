@@ -57,7 +57,8 @@ named-pipe client (`\\.\pipe\openssh-ssh-agent`, needs
 feeding a bridge's stdio, since `host_agent()` reads a unix
 `$SSH_AUTH_SOCK`. Bridges are owned by `serve`, so this also means a
 Windows daemon: `src/serve/endpoint.rs` (`Listener`, `connect`, `Stream`)
-is the named-pipe seam, `src/devsbd/mux.rs` notes the stream it needs.
+is the named-pipe seam, and the mux's local end (`src/devsbd/mux.rs`
+`Conn`: a unix or TCP socket, unix-only) needs a named-pipe stream too.
 Symlink-based mounting is no answer: a pipe can't be bind-mounted as a unix
 socket, and Docker Desktop's magic socket doesn't forward on the WSL2
 backend.

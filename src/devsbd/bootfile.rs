@@ -1,8 +1,7 @@
 //! The boot file: what `devsbd boot` runs when the container (re)starts
 //! (docs/architecture/automations/autostart.md, "`\"runtime\"`: boot hook"). Written by
 //! the host, read by the helper; one file shared by both crates (devsbd
-//! includes it via `#[path]`) so the two sides can't drift. std-only and
-//! hand-parsed: the helper has no dependencies.
+//! includes it via `#[path]`) so the two sides can't drift.
 //!
 //! Format, line-based UTF-8, one directive per line, `<key> <value>`:
 //!
@@ -13,14 +12,11 @@
 //! cmd sh\0-c\0echo hi      one per command, run sequentially; argv split on NUL
 //! ```
 //!
-//! Values are escaped (`escape.rs`) so they can hold anything: `\\` → `\`,
-//! `\n` → newline, `\0` → NUL (so a raw NUL is only ever `cmd`'s argv
-//! separator). Any other escape, an unknown key, or a repeated `user`/`cwd` is
-//! a parse error: host and helper ship together, so a mismatch is a bug, not
-//! a version skew to tolerate. Empty lines are ignored; a `cmd` with no value
-//! has no argv (and is skipped by the runner, like an empty lifecycle argv).
-//! The tests compile into both crates, so serializer and parser are checked
-//! against the same bytes.
+//! Values are escaped (`escape.rs`), so a raw NUL is only ever `cmd`'s argv
+//! separator. Any other escape, an unknown key, or a repeated `user`/`cwd`
+//! is a parse error: host and helper ship together, so a mismatch is a bug,
+//! not a version skew to tolerate. The tests compile into both crates, so
+//! serializer and parser are checked against the same bytes.
 
 use super::escape::{escape, unescape};
 

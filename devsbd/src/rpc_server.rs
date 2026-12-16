@@ -3,36 +3,16 @@
 //! [`accept`] (the mux's `on_host_open` hook) and a thread of its own here,
 //! which reads the `call`, dispatches it through [`METHODS`] and writes the
 //! reply records (`rpc.rs`). A handler writes its intermediate records
-//! (`stdout`, `event`) through [`Out`] as it goes and returns the last one, so
-//! a streaming method (`run.logs` with `follow`, `run.wait`) is one held
-//! stream; [`Out::gone`] tells it the caller closed the stream. A method that
-//! takes the caller's input records (`session.attach`) reads them from
-//! [`Out::take_input`].
+//! through [`Out`] as it goes and returns the last one, so a streaming
+//! method is one held stream; [`Out::gone`] tells it the caller hung up.
 //!
 //! What a daemon offers depends on who it runs as: methods that must act as
-//! another user (`needs_root`) are listed and served only when the euid is 0,
-//! since `devsbd boot` starts the daemon as the container command's user. A
-//! method not offered answers like an unknown one. `run.start`, `run.rm`,
-//! `run.prune` and the `session.*` methods are root only: they start a
-//! supervisor as the run's or session's user, or delete dirs (and kill
-//! groups) belonging to that user in a sticky dir, or attach to sessions of
-//! any user, which only root (or that user, whom a non-root daemon may not be)
-//! can, so the host execs them as the user instead. The reads work as any
-//! user.
-//!
-//! A `Method`'s `version` bumps when its params or reply change shape; the
-//! host picks per container from `rpc.methods` (`name@version`, in table
-//! order). A stream's first record must be a `call`; its reply is the last
-//! record written, then our side is half-closed and the caller's input
-//! drained until its `Eof` or `Close`, so the mux tears the stream down
-//! cleanly instead of failing a write into a closed socket. The stream is
-//! handed to the handler once (`Out::take_input`; `None` in-process or after
-//! the first take): it may write intermediate records to it from other
-//! threads as long as none still writes when it returns. Whether the caller
-//! hung up is whether the mux shut our end down both ways (a `Close`, or a
-//! dead bridge): the caller's `Eof` only shuts its write side, which reads as
-//! end of input. Each stream's thread has a small stack as it holds one
-//! record at a time on the heap.
+//! another user (`needs_root`) are listed and served only when the euid is
+//! 0, since `devsbd boot` starts the daemon as the container command's
+//! user; the host execs them as the user instead. A method not offered
+//! answers like an unknown one. A `Method`'s `version` bumps when its
+//! params or reply change shape; the host picks per container from
+//! `rpc.methods`.
 
 use std::io::{self, Write};
 use std::net::Shutdown;

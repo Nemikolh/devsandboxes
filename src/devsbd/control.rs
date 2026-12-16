@@ -1,105 +1,20 @@
 //! Control requests and responses: what `devsbd ensure|ls|stop|rm|done|exec|run|branches|events|thread ls|access wait`
 //! sends from a container to the host, and what comes back
-//! (docs/architecture/automations/dispatchers.md, "Ops"). One file shared by both crates
-//! (devsbd includes it via `#[path]`) so both ends can't drift; std-only and
-//! hand-parsed, like `notify.rs`.
+//! (docs/architecture/helper/protocol.md, "`control`";
+//! docs/architecture/automations/dispatchers.md, "Ops"). One file shared by
+//! both crates (devsbd includes it via `#[path]`) so both ends can't drift;
+//! std-only and hand-parsed, like `notify.rs`.
 //!
-//! Both are line-based UTF-8, one directive per line, `<key> <value>`, values
-//! escaped as in `escape.rs` (`\\`, `\n`, `\0`). Request:
-//!
-//! ```text
-//! op ensure             required, once: ensure|ls|stop|rm|done|exec|run-ls|run-logs|run-wait|run-rm|run-prune|
-//!                       branches|events|events-ack|events-follow|thread-ls|access-wait
-//! sandbox web           optional, at most once
-//! key pr-123            optional, at most once: a child key, or `events`/`events-follow`'s thread filter
-//! branch feat/x         optional, at most once
-//! env FOO=bar           optional, repeatable, each `K=V` (see `parse_env`)
-//! arg zidane            optional, repeatable: `exec`'s command, one line per argv word
-//! id 1790000000-a1b2    optional, at most once: a run id (see `valid_run_id`), or
-//!                       access-wait's request id (see `valid_request_id`)
-//! offset 1024           optional, at most once: decimal byte offset into a run's log
-//! timeout 5             optional, at most once: decimal seconds (run-wait, events, access-wait)
-//! force                 optional, at most once, no value: a flag (`run-rm --force`)
-//! keep 5                optional, at most once: decimal count of runs to keep
-//! ahead                 optional, at most once, no value: a flag (`branches --ahead`)
-//! ack e-1790900001-3f2a optional, repeatable: an event id to ack (see `valid_event_id`)
-//! feed                  optional, at most once, no value: a flag (`thread ls --feed`)
-//! ```
-//!
-//! Which fields an op needs is the host handler's call (`commands::dispatch`),
-//! not the codec's. Response:
-//!
-//! ```text
-//! status ok             required, once: ok|denied|failed|no-host|usage
-//! body web-pr-123       required, once: instance name (ensure), JSON (ls, branches),
-//!                       run id (exec), `devsbd run ls|wait` output (run-ls,
-//!                       run-wait, run-prune), `<next offset>\n<log text>` (run-logs),
-//!                       JSON lines (events), a count (events-ack), a JSON array
-//!                       (thread-ls), else a short message; may be empty
-//! ```
-//!
-//! `events` answers the requester's pending Inbox events, oldest first, one
-//! JSON object per line, all of them until acked (delivery is at least once):
-//!
-//! ```text
-//! {"id":"e-1790900001-3f2a","thread":"pr-6900","kind":"action","action":"post","at":"2026-10-02T12:00:01Z"}
-//! {"id":"e-1790900042-77c1","thread":"pr-6900","kind":"reply","text":"…","at":"2026-10-02T12:00:42Z"}
-//! ```
-//!
-//! `thread` is the thread's key. With the request's `key` (`events
-//! --thread`), only that thread's events are answered (and waited for); an
-//! unknown thread answers none. `kind` is action|reply|done|reopen|submit; `action` (the button's id: an
-//! `action`, or a `done` from a `done: true` button), `text` (a `reply`) and
-//! `message`, `form`, `answers` (a `submit`: every question's answer, by
-//! question id) are left out when absent; `at` is RFC 3339 UTC. With a
-//! `timeout`, an empty queue is waited on up to that many seconds (at most
-//! [`MAX_WAIT`]); the body stays empty if nothing arrives. `thread-ls`
-//! answers the requester's live threads in `thread put` shape; with `feed`,
-//! each also carries `"messages"`: the owner's messages, `{id, at, blocks,
-//! edited, withdrawn}`, plus `form: {id, state, answers?}` on one that has
-//! carried a form.
-//!
-//! `events-follow` (`devsbd events --follow`) is the one op whose response
-//! stays open: the host answers a normal response, and only when its status
-//! is `ok` (body empty) it keeps the stream and writes raw JSON lines after
-//! it, unescaped, one per line, until either side closes: every pending event
-//! (each at most once per stream), each new one as it's enqueued, a
-//! [`FOLLOW_PING_LINE`] after [`FOLLOW_PING`] without a line, and
-//! [`FOLLOW_REPLACED_LINE`] (then close) when a newer follower for the same
-//! owner starts. Any other status is the whole answer, as for every op. An
-//! older host fails to decode the op and answers `usage` (exit 2).
-//!
-//! ```text
-//! status ok
-//! body 
-//! {"id":"e-1790900001-3f2a","thread":"pr-6900","kind":"reply","text":"…","at":"…"}
-//! {"kind":"ping"}
-//! {"kind":"replaced"}
-//! ```
-//!
-//! `access-wait` (`devsbd access wait <request>`) waits for the answer to a
-//! permission request of the requester's own instance, up to `timeout`
-//! seconds (at most and by default [`MAX_WAIT`]). The host writes a
-//! [`FOLLOW_PING_LINE`] every [`FOLLOW_PING`] while it waits, then one normal
-//! response and closes. Its `ok` body is the outcome, mapped to an exit code
-//! by [`access_exit_code`]: an answer (`once`, `instance`, `always`, `deny`),
-//! `pending` (the timeout passed unanswered) or `unknown` (no such request
-//! for this instance, or it expired: another instance's request reads the
-//! same as none). For an instance another member placed, the host relays
-//! the wait to that member and answers itself `no-host` when it can't
-//! reach it (or that member asks to retry), `denied` when that member
-//! refuses the wait, and `failed` when the instance names no member to
-//! ask.
-//!
-//! ```text
-//! {"kind":"ping"}
-//! status ok
-//! body once
-//! ```
-//!
-//! Unknown keys, repeats of a non-repeatable key, a missing required key, or
-//! a bad escape are decode errors. The tests compile into both crates,
-//! so the helper's encoder and the host's decoder are checked against the same
+//! Both are line-based UTF-8, one `<key> <value>` directive per line, values
+//! escaped as in `escape.rs`: a request's `op` and its optional fields, a
+//! response's `status` and `body`. Which fields an op needs is the host
+//! handler's call (`commands::dispatch`), not the codec's. Unknown keys,
+//! repeats of a non-repeatable key, a missing required key, or a bad escape
+//! are decode errors. `events-follow` and `access-wait` keep the stream open
+//! around one normal response: the host writes raw JSON lines after it
+//! (`events-follow`) or before it (`access-wait`), a [`FOLLOW_PING_LINE`]
+//! every [`FOLLOW_PING`] while idle. The tests compile into both crates, so
+//! the helper's encoder and the host's decoder are checked against the same
 //! bytes.
 
 use super::escape::{escape, unescape};
@@ -188,12 +103,14 @@ pub enum Op {
     Events,
     /// Drop the `ack`ed events; body = how many.
     EventsAck,
-    /// Follow the requester's events: a held-open response (module doc).
+    /// Follow the requester's events: a held-open response
+    /// (docs/architecture/helper/protocol.md, *`control`*).
     Subscribe,
     /// The requester's live Inbox threads, in put shape.
     ThreadLs,
     /// Wait for the answer to one of the requester's permission requests:
-    /// held like `Subscribe`, exempt from the dispatcher check (module doc).
+    /// held like `Subscribe`, exempt from the dispatcher check
+    /// (docs/architecture/helper/protocol.md, *`control`*).
     AccessWait,
 }
 

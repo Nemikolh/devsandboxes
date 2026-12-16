@@ -1,44 +1,17 @@
 //! The broker file: the credential-broker listeners and phantom files the
-//! helper's daemon sets up in the container (docs/architecture/helper/in-container.md,
-//! *Broker listeners*). Written by the host, read by `devsbd daemon` at
+//! helper's daemon sets up in the container (docs/architecture/helper/protocol.md,
+//! *The broker file*). Written by the host, read by `devsbd daemon` at
 //! every start; one file shared by both crates (devsbd includes it via
-//! `#[path]`) so the two sides can't drift. std-only and hand-parsed: the
-//! helper has no dependencies.
+//! `#[path]`) so the two sides can't drift.
 //!
-//! Format, line-based UTF-8, one directive per line, `<key> <value>`:
-//!
-//! ```text
-//! listen 41001 base-url api.example.com  a loopback listener: port, mode, upstream
-//! listen 41005 lfs                       the LFS transfers' loopback listener (at
-//!                                        most one): port, mode
-//! proxy-listen 41000 api.github.com github.com
-//!                                        a loopback proxy port: port, the hosts it
-//!                                        hands the broker (intercept)
-//! proxy-fallback 41000 registry.npmjs.org
-//!                                        of the proxy port's hosts, the ones it
-//!                                        tunnels directly while no route is up
-//! credential github.com dsbx_github_x    a git host and the phantom `devsbd credential`
-//!                                        answers for it
-//! file vscode /home/vscode/.config/gh/hosts.yml\0dsbx_github_x\0github.com:\n    oauth_token: dsbx_github_x\n
-//!                                        a phantom file: owner, path, phantom, content
-//! proxy HTTPS_PROXY=http://proxy:3128    the container's own proxy env, in order
-//! ```
-//!
-//! `file`'s owner is `name|uid[:group|gid]` (no spaces), resolved in the
-//! container at write time; then, split on NUL, the absolute path, the
-//! phantom the content holds, and the content. Values are escaped
-//! (`escape.rs`). Phantoms aren't secrets (the broker swaps them only for
-//! this instance's own calls), so the file is world-readable: git's
-//! credential helper runs as whoever runs git. `proxy-listen` may name no
-//! host (a proxy that dials every target itself). `proxy-fallback` follows
-//! its `proxy-listen`, at most once per port. Anything else (an
-//! unknown key, a bad escape, a port twice across `listen` and
-//! `proxy-listen`, a host twice on one proxy port or across `credential`s,
-//! a fallback host its port doesn't bind,
-//! a file twice, a relative path or one with `.`/`..`, content without its
-//! phantom) is a parse error: host and helper ship together. The tests
-//! compile into both crates, so serializer and parser are checked against the
-//! same bytes.
+//! Line-based UTF-8, one `<key> <value>` directive per line (`listen`,
+//! `proxy-listen`, `proxy-fallback`, `credential`, `file`, `proxy`),
+//! values escaped (`escape.rs`). Phantoms aren't secrets (the broker swaps
+//! them only for this instance's own calls), so the file is world-readable:
+//! git's credential helper runs as whoever runs git. Anything ambiguous (a
+//! port, host or file twice, a relative path, content without its phantom)
+//! is a parse error: host and helper ship together. The tests compile into
+//! both crates, so serializer and parser are checked against the same bytes.
 
 use super::escape::{escape, unescape};
 

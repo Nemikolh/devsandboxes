@@ -1,45 +1,16 @@
 //! The `session.*` RPC methods (docs/architecture/helper/in-container.md,
 //! *Sessions over RPC*): `sessions.rs`' operations for callers that run no
-//! CLI in the container (the serve daemon, for a fleet control plane's `PTY`). The
-//! daemon is then the session's client, like `devsbd session new|attach`
-//! without the terminal: the same `meta` and hello checks, the same one-client
-//! takeover.
+//! CLI in the container (the serve daemon, for a fleet control plane's
+//! `PTY`). The daemon is then the session's client, like `devsbd session
+//! new|attach` without the terminal: the same `meta` and hello checks, the
+//! same one-client takeover.
 //!
-//! | Method | Params | Records |
-//! |---|---|---|
-//! | `session.attach` | `id`, `create?` `{argv, cwd?, env?, user?}` | → `stdin`, `stdin-eof`, `resize`; ← `stdout`…, then `exit` or `error` |
-//! | `session.ls` | — | `result {sessions: [line…]}` (`session ls`' lines) |
-//! | `session.rm` | `id` | `result {}` |
-//!
-//! `session.attach`'s end: `exit <code>` (`128 + n` for signal `n`) when the
-//! command ended, else `error` `no-session` (unknown, `lost`, gone without an
-//! end), `detached` (a later attach took over) or `version` (started by a
-//! helper of another session wire). A caller that hangs up mid-attach
-//! detaches: the session runs on, a later attach gets it. All three methods
-//! are root only (`rpc_server::METHODS`).
-//!
-//! `session.attach` with `create` is `devsbd session new --id <id> --cwd <cwd>
-//! -- <argv>` run as `user` (the session's dir handed to them, its supervisor
-//! started as them like `run.start`'s, so the session and its `sock` are
-//! theirs); an id that is already a session attaches to it; without `create`,
-//! attach only. The stream's input then goes into the session and its output
-//! back as `stdout` until the end; `stdin` records go through a pipe into
-//! `sessions::join_end`'s input and `resize` records set what the relay's size
-//! fn answers (polled every `sessions::SIZE_POLL`). `signal` and anything else
-//! are ignored: a session's program gets signals from its terminal, as input
-//! bytes. When this attach created the session its first size read waits up to
-//! `FIRST_SIZE_WAIT` for the caller's first `resize` (sent right after the
-//! call, read on another thread), because the supervisor spawns the command
-//! once the hello and size come in (`sessions::Supervisor::await_creator`) so
-//! the program starts at the caller's size; a caller that sends none costs
-//! this once. Once the caller's `Eof` arrives, `HANGUP_POLL` checks whether it
-//! hung up altogether (the stream's `Close`, or the bridge gone; its `Eof`
-//! alone is not one). A hang-up shuts the session socket (`Link`, whichever of
-//! connect and hang-up comes second), so the relay ends as a lost connection:
-//! the supervisor drops its client and the session runs on. `Stdout::close`
-//! (before the handler returns) waits out a write in progress and drops later
-//! ones, so no `stdout` lands after the last record. The daemon outlives the
-//! session, so the supervisor it spawned is waited for.
+//! `session.attach` with `create` starts the session as `user` as
+//! `run.start` starts a run, so the session and its `sock` are theirs. A
+//! caller that hangs up mid-attach detaches: the session runs on, a later
+//! attach gets it. No `stdout` record lands after the last record. All
+//! three methods are root only (`rpc_server::METHODS`). The daemon outlives
+//! the session, so the supervisor it spawned is waited for.
 
 use std::io::{self, PipeWriter, Write};
 use std::net::Shutdown;

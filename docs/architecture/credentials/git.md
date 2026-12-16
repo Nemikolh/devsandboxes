@@ -130,7 +130,8 @@ an instance with git's port and the helper:
   printing only warnings the first pass didn't.
 - `start`: once, after the helper and the CA (cheap: a few git calls).
 
-What it warns of, each warning once:
+What it warns of, each warning once (a repeat from another folder is
+dropped), in the order found: the env first, then each folder in order:
 
 | Finding | How |
 | --- | --- |

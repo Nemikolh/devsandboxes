@@ -9,30 +9,11 @@
 //! accept, gets a 503 saying why, except a fallback host (the package
 //! cache's), which is dialed like an unbound one.
 //!
-//! Only the request head is read, with [`HEAD_TIMEOUT`]; after it the
-//! connection is a byte relay with no idle timeout (git fetches and SSE
-//! streams sit quiet for minutes). The head is read a byte at a time so what
-//! follows stays in the socket for the relay, and parsed strictly: ASCII,
-//! CRLF line ends, a single-space request line, `HTTP/1.0|1.1`, token header
-//! names, no folded lines. The `200` for an intercepted `CONNECT` is written
-//! before the relay starts, so it precedes anything the broker sends.
-//! `MAX_HEAD` bounds a client's head and an upstream proxy's answer;
-//! `DIAL_TIMEOUT` applies per address a name resolves to. Each client gets a
-//! thread: routing may hold it and a relay lasts as long as its connection.
-//!
-//! Proxy variables follow curl: lowercase beats uppercase, an empty value is
-//! unset, a name set twice takes the later. One that can't be used (an
-//! unparsable or non-`http://` URL; errors never echo it, as it may hold a
-//! password) makes each dial a 502 rather than a direct dial past the
-//! container's proxy. The proxy URL defaults to port 80, as Go, Node and
-//! Python read it. `no_proxy` matches `*`, a domain (leading `.` or `*.`
-//! optional) covering itself and its subdomains, an IP or a CIDR matching IP
-//! literals, each with an optional `:port`. A forwarded `http://` request is
-//! sent `Connection: close` unless the client asks to upgrade: after its head
-//! the connection is a relay to one destination, so a kept-alive client's next
-//! request, maybe for another host, must come on a new connection. Hosts
-//! compare case-folded with one trailing dot dropped (`GitHub.com.` matches a
-//! bound `github.com`); an IPv6 literal keeps its brackets.
+//! Only the request head is read, strictly; after it the connection is a
+//! byte relay with no idle timeout (git fetches and SSE streams sit quiet
+//! for minutes). A container proxy that can't be used makes each dial a 502
+//! rather than a direct dial past it, and errors never echo its URL, as it
+//! may hold a password.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};

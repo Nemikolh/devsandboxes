@@ -4,98 +4,20 @@
 //! listens on a unix socket; a client relays its own terminal to it, and a
 //! later client can attach again after the first one is gone.
 //!
-//! Each session is a directory `DIR/<id>/` (id: `control::valid_run_id`, the
-//! caller picks it): `argv` and `meta` in the runs format (`runs.rs`, whose
-//! bookkeeping this reuses over its own root), `sock` (0600, the supervisor's
-//! listener, removed when the command ends) and `client` (present while a
-//! client is attached, what `ls` reports). Same liveness rule as runs: a
-//! session whose supervisor is gone without an `ended` is `lost`.
+//! Each session is a directory `DIR/<id>/` (id: `control::valid_run_id`,
+//! the caller picks it) in the runs format (`runs.rs`, whose bookkeeping
+//! this reuses over its own root), plus the supervisor's socket. The
+//! supervisor never blocks on a client: it always drains the pty, dropping
+//! output no client takes. One client is attached at a time, a new attach
+//! taking over. There is no output log: a reattach sees what comes next,
+//! plus the redraw an attach's `SIGWINCH` causes and the terminal modes
+//! still on ([`Modes`]).
 //!
-//! The supervisor always drains the pty (output with no client, or beyond
-//! what a stalled client takes, is dropped) and never blocks on a client: it
-//! is one `poll` loop over non-blocking fds. One client at a time: a new
-//! attach takes over and the old one gets a `detached` record. There is no
-//! output log (a session may live forever; so would its log): a reattach
-//! sees what comes next, plus the redraw the program does on the `SIGWINCH`
-//! an attach causes. A redraw doesn't repeat the terminal modes the program
-//! set once (alternate screen, mouse tracking, bracketed paste), so the
-//! supervisor tracks those across all pty output ([`Modes`]) and a new client's
-//! first `data` record turns the ones still on back on.
-//!
-//! Socket wire (helper-only, both ends are this binary): records
-//! `u8 tag | u32 len (BE) | payload`, see [`Record`]. Versioned
-//! ([`WIRE_VERSION`]) twice: in `meta`, checked before a client dials, and
-//! in the hello each end sends first; a new connection displaces the
-//! in the hello each end sends first; a new connection displaces the
-//! attached client only once its hello matches.
-//!
-//! The wire is bumped on any change to the records, and `Hello`'s own
-//! encoding stays fixed so any two versions can still tell they differ
-//! (`hello_is_fixed_for_good`). A bad length (over `MAX_PAYLOAD`), unknown tag
-//! or wrong-size payload drops the peer, so a bad peer can't make a reader
-//! buffer without bound. `OUT_CAP` bounds output queued for a client (past it
-//! output is dropped, so a client that stops reading never holds up the
-//! program); `INPUT_CAP` bounds client input queued for the pty (past it the
-//! supervisor stops reading the client until the program takes some:
-//! backpressure on the client, never a block in the supervisor). Queued frames
-//! stay whole, so dropping queued output never cuts a frame the client has
-//! half-read. A client queues `OUT_QUEUE` output records for its terminal (the
-//! supervisor's `OUT_CAP` in 16 KiB reads) on a thread of its own, so a
-//! terminal nobody reads costs output, never the socket reader, and
-//! `detached` and `exit` always arrive; the thread is owned, not borrowed, as
-//! it may never return, and queued output gets `TERMINAL_WAIT` to drain, then
-//! the note to reach stderr. The client's exit code goes straight to
-//! `std::process::exit`, which also ends a thread stuck writing to a terminal
-//! nobody reads. Terminal size is polled every `SIZE_POLL` rather than taken
-//! from `SIGWINCH`: a handler needs `sigaction` (its struct layout differs per
-//! libc) plus a self-pipe to wake anything, while polling is one ioctl. A
-//! client sends its hello first, with its size in the same write, so a
-//! supervisor waiting to spawn reads both at once; the supervisor takes
-//! nothing from a connection, nor displaces anyone for it, before its hello,
-//! and drops one that sends none within `HELLO_WAIT` (the attached client
-//! stays attached meanwhile). The creator's hello is awaited `CREATOR_WAIT`
-//! (`runs::STARTING_GRACE`, short under test) before spawning anyway, since
-//! output with no client is dropped and a program spawned first would lose
-//! what it prints before the creator connects; then `SIZE_WAIT` for its first
-//! size, so the program starts at the client's size. A command that can't be
-//! spawned waits `FAILED_WAIT` for a client to collect the error. A new
-//! connection's hello write goes to a blocking, bounded socket off the
-//! supervisor thread, as a non-blocking write into a full buffer would lose
-//! `detached`. The supervisor bounds forwarding what the command left in the
-//! pty, so a background process still writing there can't keep it. A client's
-//! first size after an attach nudges the program with a size one row off,
-//! held `NUDGE_HOLD` before the real one (dtach's redraw), so it gets
-//! `SIGWINCH` even when the size didn't change: a shell reads the size when it
-//! handles the signal and redraws only if it differs from what it last saw. The command leads its own session with the pty as
-//! controlling terminal, so its pid is its pgid, what `rm` signals (first
-//! `SIGHUP`, as a closing terminal would, then `SIGKILL` after `HUP_WAIT`),
-//! verified against the process table like `run rm --force`; until the spawn
-//! `rm` signals the supervisor's own group. The end is ordered: socket gone
-//! first (no new attach), then `ended` in `meta`, and only then the client's
-//! `exit` and the listener's close, so a client that loses the race reads
-//! `ended` from `meta`. `session new` first prunes quietly (`prune_settled`)
-//! every `lost` session and every one ended more than `ENDED_GRACE` ago, as
-//! the caller's user, ignoring errors, so finished dirs don't push live
-//! sessions out of `ls`'s newest `runs::MAX_LS_RUNS`; the grace is minutes
-//! because an attach to an ended session exits with its recorded code, which
-//! the ssh reconnect loop (`serve::machines::cli` `Reconnect`, backoff up to
-//! 10 s) relies on when the program exits during an outage. `DIR` sits next
-//! to the runs dir for the same reasons (`runs::DIR`) and apart from it, so
-//! `run ls` (dispatchers) never lists sessions. The `pty`, `termios` and
-//! socket calls are declared by hand (std links libc anyway: musl, static,
-//! and the crate takes no dependencies); `Termios` is opaque, larger than any
-//! platform's `struct termios` (60 bytes on Linux, 72 on macOS), because its
-//! layout differs between libcs and only `tcgetattr`, `cfmakeraw` and
-//! `tcsetattr` touch it; the socket file is 0600 from the start (umask around
-//! the bind, while the supervisor is single-threaded). The client's terminal
-//! is restored on drop and by a panic hook (the helper's profile aborts on
-//! panic, so `Drop` wouldn't run); a client killed by a signal leaves it raw,
-//! which only happens when its terminal is going away anyway.
-//!
-//! The client's exit codes (see `docs/architecture/helper/decisions.md`,
-//! *Session client exit codes*) are `NO_SESSION_EXIT`, `DETACHED_EXIT` and
-//! `VERSION_EXIT`; an attach ends as an `End` kept apart from exit codes, so a
-//! program exiting with `NO_SESSION_EXIT` is still its own exit.
+//! The socket wire is helper-only, versioned ([`WIRE_VERSION`]) in `meta`
+//! and in each end's hello, whose own encoding stays fixed so any two
+//! versions can tell they differ (`hello_is_fixed_for_good`). The client's
+//! exit codes: docs/architecture/helper/decisions.md, *Session client exit
+//! codes*.
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, OsStr, c_int};
