@@ -125,8 +125,9 @@ authority and whether `m` is in the log):
   (`approve there with devsandbox machine approve <id>`). With no path to
   the authority it fails naming it and why.
 - **The removal**, on the control plane, `m` in its log or one of its machines: it
-  sends each machine it tells its log first (`fleet.sync`, best effort),
-  then `fleet.leave {}` to `m`, and on `m` that clears `control_plane`, removes its
+  sends each machine it tells its log first (`fleet.sync`, best effort,
+  so the revoke the next call follows is there even before a push
+  reached it), then `fleet.leave {}` to `m`, and on `m` that clears `control_plane`, removes its
   `membership.json` and drops all of `m`'s own registry entries; then
   `fleet.forget {name: m}` to every other machine it links to and every
   routed member (`leave::forget_targets`), each of which drops its entry for `m`
@@ -329,13 +330,19 @@ from the table is refused with `Close` and the link stays up. Either end
 opens streams on a channel the other advertised, and only those. The
 socket is bound at a temp name next to its path (0600) and renamed over
 the path, before the end's `Hello`, so the newest end binding a path
-wins (`link::Socket`). Each accepted connection (`link::accept`) names
+wins (`link::Socket`, `link::Existing::Replace`); the temp name is short
+enough to fit a socket address, and a path too long for one, temp name
+included, is refused naming the path. Each accepted connection (`link::accept`) names
 its channel in its first byte (`link::connect`), read on a thread of its
 own so a silent client holds up only itself (`link::read_channel`,
 `CHANNEL_WAIT`), and becomes one `Open { channel }` stream on it, or is
 dropped unopened when it names nothing in time or a channel the peer
 didn't advertise. The end unlinks the socket when the link ends, only
-while it is still its own (same device and inode), never a newer end's. The
+while it is still its own (same device and inode), never a newer end's:
+the opener when its reader ends, its writer fails or the keepalive hears
+nothing for `mux::KEEPALIVE_TIMEOUT`, the answerer when its reader ends
+(`on_dead` ends it after that same silence), so a partitioned link can't
+leave a socket that accepts and hangs. The
 outlet is set to the link from the `Hello`s until it ends:
 `Outlet::open(channel)` opens a stream (flowing channels only), an error
 when no link is up or the peer didn't advertise the channel;
@@ -515,7 +522,8 @@ whenever it ends, the far end's refusal (ssh's stderr tail) its error.
 It is the answerer of `fleet::LINK` (it reads the sentinel), saying
 `update::hello_for` L's control plane as the daemon keeps it (`Dialer::hello`,
 read at each dial), with the sentinel, the `Hello`s and the
-[key proof](#key-proof) within `machines::service::Timing::handshake`.
+[key proof](#key-proof) within `machines::service::Timing::handshake`,
+a bound cleared after them, as the mux reads unbounded.
 
 - **OUT.** L binds `fleet-K.sock` in its socket dir (newest binder wins:
   a successor daemon's link takes it over, the old daemon's ssh dying
@@ -580,7 +588,9 @@ it as `` `<name>` refused the link: … ``.
    (`opener` / `answerer`), so a signature is good for one link and one
    side only. The key must be the one the name resolved to (a revoked key
    is refused as revoked, another as not its key) and the signature must
-   verify.
+   verify. An end with a pending rotation proves with its next key when
+   the log it just merged lists it so, else with its key
+   (`proof::Identity::signer_for`).
 4. **confirm**: the opener's verdict on the answerer's proof, so both
    ends agree the link is proven before either serves anything.
 
@@ -725,7 +735,9 @@ and a `sent` run once the puller answered `ok`); the file is opened
 stream's first line and serves a pull request or receives a transfer by
 it. Each read and write on such a stream is bounded by
 `transfer::STREAM_WAIT` (5 min: a body flows, a sender waits on a landing
-it doesn't read meanwhile). Each end's streams reach its daemon's
+it doesn't read meanwhile); a socket read with a timeout fails with
+`EINTR` even under `SA_RESTART`, so the read of an answer retries it.
+Each end's streams reach its daemon's
 `Shared::serve_channel` (the dialed end's through `link.attach`, the
 dialer's in-process), which receives `root-tar` / `bundle` and serves
 `fetch-bundle` ([Moving code](#moving-code)) with `code::receivers` over
@@ -890,7 +902,8 @@ nothing more.
 
 **Receive** (`receivers`, on the worker, into the sender's fleet root
 there). Bodies wait in `roots/.in/` (a cache-only bundle's in
-`repos/.in/`).
+`repos/.in/`): a root tar under its own name, `root-<sha16>.tar`; a
+bundle as `<sha256>-<nonce>.bundle`, as two empty bodies share a sha256.
 
 - `root-tar`: the name must be `root-<its sha256's first 16 hex>.tar`.
   `tar::read` refuses an absolute path, a `.` / `..` / empty component, a
@@ -1031,7 +1044,9 @@ All of it is host git through `run::git`'s family
 `host_git` on checkouts, `host_git_bare` on the cache, `host_git_new`
 for `git init`; hooks and fsmonitor off, repo config checked. Branch
 names are `repo::check_branch`'s (plain characters, no `..`, no
-component starting `.` or `-`). Under the fleet root the moved root and
+component starting `.` or `-`): narrower than git's own rules, as are
+the ref, revision and commit id checks below, so a name that passes is
+also one no option parser reads as a flag. Under the fleet root the moved root and
 checkouts fall under the [worker policy](#worker-policy) like any other.
 Every git child is bounded (`repo::run`, `repo::optional` over
 `runtime::bounded::run`): a stdout cap, `repo::QUICK` (1 min) for
@@ -1070,7 +1085,8 @@ git's argv are checked first: `repo::check_rev` (`HEAD`, a full ref
   dropped, at most `repo::HAVES_CAP` considered); nothing new
   (`rev-list --count` is 0) is no bundle.
 - `repo::tips`: the commits a repo's refs point at, newest first,
-  deduped, at most `repo::HAVES_CAP`.
+  deduped, at most `repo::HAVES_CAP`. Haves only make a bundle smaller,
+  so the cap trades a bigger bundle for a bounded argv and query.
 
 ## Control-plane mode
 
@@ -2119,8 +2135,9 @@ hash chain of entries only the authority signs
   histories.
 - **Introductions** (`Introduction {name, key, introducer, statement}`)
   sit outside the chain: a member's word that `name` is `key`, a
-  `Statement` of kind `introduction` by the introducer's key (version 0)
-  over the genesis hash, the name and the key, so it holds in one fleet
+  `Statement` of kind `introduction` by the introducer's key (version 0:
+  it is checked against the log, not against the introducer's earlier
+  ones) over the genesis hash, the name and the key, so it holds in one fleet
   only. `check_introduction` takes it when the introducer is a member of
   the log with that key (an introduced member is capped and introduces no
   one), the name and key aren't in the log, and the signature holds.
@@ -2417,7 +2434,8 @@ authority](decisions.md#fleet-authority);
   to <machine>: …``).
   The objects go into the authority's repo cache on the member,
   `<data>/fleet/<authority>/repos/<id>.git` (`code::make_cache`,
-  `repo::set_refs`), so the authority's `code.haves` there is the next
+  `repo::set_refs`; the incoming bundle named `<sha256>-<nonce>.bundle`,
+  as for `bundle`), so the authority's `code.haves` there is the next
   delta's base. A `missing` path gets its parents made (real dirs), a
   checkout cut fresh next to it (`.<name>.landing-<nonce>`,
   `repo::land_from`: the branch checked out, the WIP applied), the
@@ -2496,7 +2514,8 @@ authority](decisions.md#fleet-authority);
   (`code::LinkTransfer`), then `mesh::install`ed. A stored bundle that
   can't be read or that `install` refuses as not the head's
   (`mesh::BadBundle`: over the limit, it won't unpack or collect, or it
-  hashes to another) is removed and pulled in the same pass
+  hashes to another) is removed and pulled in the same pass, else it
+  would be refused forever
   (`mesh::Due::dropped`, logged as ``dropped the stored bundle of config
   `<name>` vN, pulling it: <why>``); any other failure (the copy can't be
   written) keeps it. Every install is `mesh::verify`d after; one that
@@ -2614,7 +2633,10 @@ authority](decisions.md#fleet-authority);
   (a moved control plane, a rotated key: above). A host that
   takes nothing sends nothing on, so a push floods the connected graph
   once. A host not reached catches up at its next link's head comparison
-  (`fleet::proof`).
+  (`fleet::proof`). A push and its flood go over direct links only
+  (`leave::call_on_within`), as the link reports do; every other
+  membership call to a member goes over any path (`leave::call`: its
+  link, else a route).
 
 ### Routing
 
@@ -2759,7 +2781,8 @@ origin reads which hop refused and why.
   unread both ways until both end (`route::splice`). Relaying isn't
   access: no trust table applies, so a `worker` member
   relays too.
-- **The proof**, after the header: the
+- **The proof**, after the header (SIGMA-style: the key agreement
+  takes no round trip beyond the proof's): the
   destination (`route::dest_side`) resolves the origin (a log member, or
   a held introduction, capped) and sends a challenge, a fresh ephemeral
   x25519 public key (`session::Ephemeral`, seeded from the OS RNG). The
@@ -2790,9 +2813,12 @@ origin reads which hop refused and why.
   channel after the verdict is a sealed record (`session::Sealer`,
   `session::Opener`): a `u16` length, then a ChaCha20-Poly1305
   ciphertext of at most `session::MAX_RECORD` (16 KiB) of plaintext, its
-  nonce the direction's record counter, its type (data or end) its
+  nonce the direction's record counter (from 0, never wrapping), its type (data or end) its
   associated data; the type follows from the length, an end record
-  being the only empty one. Each direction ends with an end record; a bare EOF,
+  being the only empty one. Each direction ends with an end record:
+  `session::pump` turns a plaintext EOF into an end record and a
+  half-close of the sealed side, and an end record read into a half-close
+  of the plaintext side, the stream's clean end. A bare EOF,
   a record that doesn't authenticate (altered, dropped, reordered,
   replayed or reflected) or a byte after the end is an error that tears
   both directions down (`session::pump`: it opens the sealed side into
@@ -2938,7 +2964,8 @@ a `lent::Reach` from this host's files (`Reach::load` over
   `~/.devsandboxes` and the signed configs' copies) and `member.toml`'s
   `roots`, canonicalized where they exist; those are written
   by `devsandbox machine roots add` (`commands::machine::roots`). Placed instances'
-  config roots are in `state.toml` too.
+  config roots are in `state.toml` too. A `state.toml` that doesn't load
+  is taken as no instances, the error logged.
 - **The fleet root**, the `Peer`'s: `fleet/<peer>/` in the data dir
   (`lent::peer_fleet_root`).
 
@@ -2949,8 +2976,12 @@ when it exists, never with a `..`). Every gate below uses it.
 
 Each request goes through `lent::admit` at the top of `handle`, before
 any dispatch. Under either trust `member.*`, `membership.*`, `graph.*`,
-`link.*`, `links.*` and `placements.*` are `denied`: this member's own settings,
-membership log, link graph, links and placements are its local clients' only.
+`link.*`, `links.*`, `placements.*`, `access.*`, `credentials.*`,
+`web.*`, `webPairing.*` and `webDevices.*` are `denied`, and so is a
+`subscribe` naming the `access` or `web` topic: this member's own
+settings, membership log, link graph, links, placements, brokered
+credentials with their permission requests, and its web dashboard's
+server, devices and pairing requests are its local clients' only.
 A peer's `run` with `place` is `denied` too (`lent::admit_placed`): only
 this member's own user places, so a peer never makes this host the home
 of a placement, whose credentials would be this host's. A peer's `run`
@@ -2998,10 +3029,13 @@ that a verb's `env` is still replaced when the `Peer` has one, and a hello
 never hands the daemon off (below). Under **`worker`**:
 
 - **`decide`** (pure, over method and params) lets through `hello`,
-  `subscribe` / `unsubscribe` with only the `instances` topic,
+  `subscribe` / `unsubscribe` with only the `instances` and `roots`
+  topics (`roots` says no more than `roots.list`),
   `instances.watch` / `unwatch`, the quick calls
   (`machines::forward::QUICK`), `capacity.get`, `code.haves` (about the
-  caller's own fleet root), `instances.fetch` (fetch-back, below),
+  caller's own fleet root), `mesh.folders` (its `root` an installed
+  copy, [Approvals and pushes](#approvals-and-pushes)), `instances.fetch`
+  (fetch-back, below),
   `roots.list` (read-only), `open.deliver` (a URL for this host's desktop: [Opening
   URLs](#opening-urls)) and the verbs (`verbs::is_verb`) but `gc`. It refuses
   (`denied`) any request with a `machine` param or `machines: true`
@@ -3688,6 +3722,17 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   unread. A refusal drains what the opener sent past its request (up to
   `cred::DRAIN_LIMIT`, 1 MiB, each read within `WAIT`) before the close, since a
   link stream closed with bytes unread is reset, the answer with it.
+- **The fields** of each op, beside `op` and `placement` on the request
+  line, and what follows the answering end's `{"ok": true}`:
+
+  | op | request fields | after `{"ok": true}` |
+  |---|---|---|
+  | `wire` | `wiring::WireRequest`: `claims` (one `WireClaim` per kind: `kind`; `features`, in order, more than one only for a built-in; `claim`, the canonical pinned claim; `phantom`; `minted`, token kind → phantom; `files`, the phantom file templates filled from a login), `home` (the container's, which phantom file paths are under), `instance` (its name on the worker, shown with a version it leaves pending), `lfs` (the LFS listener port, when a claim has `lfs`) | one `wiring::WireAnswer` line: `claims` (per claim of the request, in its order, a `ClaimAnswer`: `kind`, `state`, `why` it was answered `none`, `minted` (the request's plus those its filled files name), `files` (granted only: `{path, content}`, `path` absolute in the container)), `notes` (`warning:` / `note:` lines for the run's output), `refused` (`{credential, why}`: the credential that must approve the claim's version there; the run is refused) |
+  | `state` | `cred_state::StateLength`: `length`, then that many bytes of `cred_state::StateRequest`: `claims` (kind → `granted` / `none`), `access` (kind → the placer's `access` entry), `minted` (kind → token kind → phantom) | nothing |
+  | `call` | `cred_call::CallFields`: `upstream`, the host the call goes to | the relayed HTTP exchange, or a WebSocket session after a `101` |
+  | `lfs` | `cred_call::LfsFields`: `port`, the LFS listener the stream came in on | the relayed HTTP exchange |
+  | `wait` | `cred_call::WaitFields`: `id` (the permission request's, `R-…`), `timeout` (seconds, at most `control::MAX_WAIT`) | ping lines, then one control response |
+  | `open` | `cred_call::OpenFields`: `url`, on a claim's authorize endpoint | one `cred_call::OpenAnswer` line: `url`, to open where the user is, rewritten for a brokered login |
 - **Identity.** The answering end trusts only the member key the stream
   proved, `lent::Peer::key` (on a link, the link's proof; on a routed
   stream, its origin's, never a relay's), and hands it to the op's

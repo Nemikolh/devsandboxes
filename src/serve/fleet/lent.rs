@@ -1,60 +1,23 @@
 //! The trust table (docs/architecture/daemon/fleet.md, *The trust table*):
 //! what a remote caller (a [`Peer`]: the other end of a peer link, over its
 //! streams this daemon answers in-process or the connections its
-//! `link.attach` turned) may do on this member.
-//! Each such connection is served with a [`Peer`] (the daemon's
-//! `Table::Peer`); every request on it goes through
-//! [`admit`] first and its answer through [`filter_answer`], every
-//! `instances.snapshot` pushed to it through [`filter_snapshot`], each
-//! against the [`Reach`] read from this host's files for that request
-//! ([`Reach::load`]: `member.toml`'s `trust` and `roots`, `state.toml`; a
-//! file that doesn't load fails closed: `worker`, no picked roots, no
-//! instances' roots).
+//! `link.attach` turned) may do on this member. Every request on such a
+//! connection goes through [`admit`], its answers and pushes through
+//! [`filter_answer`] and [`filter_snapshot`], against the [`Reach`] read
+//! per request; a file that doesn't load fails closed.
 //!
 //! Under `trust = "worker"` (the default) a peer reaches this member's own
-//! roots ([`own_roots`] plus `member.toml`'s `roots`: each exactly, not
-//! what's nested in one) and its fleet root (all under it):
+//! roots, each exactly (not what's nested in one), and its fleet root (all
+//! under it), through the methods [`decide`] lets through, never past this
+//! member; an own root's code never moves off this member for another
+//! machine. Under `trust = "full"` the peer has a local client's API. Under
+//! both, this member's own settings, membership, links, credentials and web
+//! dashboard are its local clients' only, and a verb's `env` is replaced by
+//! the [`Peer`]'s (this host's own), never what the peer sent.
 //!
-//! - [`decide`] (pure, over the method and params): hello, `subscribe` /
-//!   `unsubscribe` to `instances` and `roots` only (`roots` says no more
-//!   than `roots.list`), `instances.watch` / `unwatch`, the quick calls
-//!   (`machines::forward::QUICK`), `capacity.get`, `code.haves`,
-//!   `mesh.folders`, `roots.list`, `open.deliver` and the verbs but `gc`
-//!   (host maintenance); never a `machine` param or a federated (`machines:
-//!   true`) request but `instances.watch` (a member watching its control
-//!   plane); everything else (`machines.*`, `shutdown`, `helper.call`,
-//!   `forwards.*`, the Inbox, …) is `denied`.
-//! - [`admit`] then confines the params: every `root` / `dir` canonicalized
-//!   and admitted by the [`Reach`] (rewritten to its canonical form), every
-//!   instance or container named one whose `config_dir` the reach admits (a
-//!   service container: one of those roots'), a verb's `all` only while
-//!   every instance in `state.toml` is reached, `config.migrate` /
-//!   `config.ack` (edits of a config) only under the fleet root, an
-//!   `instances.fetch` only of an instance under the fleet root (an own
-//!   root's code never moves off this member for another machine), and a
-//!   verb's `env` replaced by the peer's when it has one. `open.deliver`
-//!   is the exception: its `root` is the caller's path (the instance is
-//!   there), so it passes as it came; the daemon's own check gates it
-//!   under both trusts (`serve::opens::receive`: only for an instance this
-//!   host attached to on the caller, within the window).
-//! - [`with_fleet_root`] adds the fleet root to a `roots.list` answer, so a
-//!   peer link's other end lists it among this member's roots and knows
-//!   where its placement moves code to (`fleet::placed::fleet_root`).
-//!
-//! Under `trust = "full"` none of that: the peer has the API a local client
-//! has, except `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `access.*`,
-//! `credentials.*`, `web.*`, `webPairing.*` and `webDevices.*` (this member's own settings, membership
-//! log and link graph, its links, its brokered credentials with their permission requests,
-//! and its web dashboard's server, devices and pairing requests; the `access` and `web` topics too),
-//! refused under both; a verb's `env` is still the peer's when it
-//! has one.
-//!
-//! `fleet.*` (a removal from the fleet, `machines::leave`; a membership
-//! change proposed to the authority or pushed from it, `machines::changes`;
-//! a member's run placed by the control plane, `fleet.place`; link reports,
-//! `fleet.report` / `fleet.graph`) goes by who the peer proved it is
-//! (its key, [`Peer::key`], against this host's membership log), not by
-//! trust: [`admit_fleet`], before any of the above.
+//! `fleet.*` goes by who the peer proved it is (its key, [`Peer::key`],
+//! against this host's membership log), not by trust: [`admit_fleet`],
+//! before any of the above.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};

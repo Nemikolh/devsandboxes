@@ -1,35 +1,18 @@
 //! Moving a config root and its repos onto a worker (docs/architecture/daemon/fleet.md,
-//! *Moving code*): the `Transfer` seam in its git + tar implementation.
+//! *Moving code*): the `Transfer` seam in its git + tar implementation, so a
+//! sync layer can replace it.
 //!
-//! [`offer`] (on the placing host) is what a sandbox needs on the worker: its
-//! config root as a content-hashed tar ([`tar`]) and one branch of the
-//! folder's own checkout for its `folder` and each `folders` entry outside the
-//! root ([`repo`]; no remote involved). Anything that can't move is
-//! [`Unprepared::NotMovable`] and the run stays where it is. [`send`] asks the
-//! worker's haves (`code.haves`: the roots unpacked there, the tips of its
-//! cache of each repo), then sends the tar unless it has it and each repo's
-//! branch (the checked-out one with a fresh [`wip`] snapshot) as a bundle from
-//! the checkout `--not` those tips, 0 bytes when the worker has everything,
-//! one `TRANSFER` each through the worker's link ([`LinkTransfer`]).
-//! [`prepare`] is offer + send. A bundle is written to a temp file in the
-//! checkout's git dir, never its working tree (where the user, or a
-//! snapshot's `add -A`, would see it), and removed after the send.
+//! What moves is the config root as a content-hashed tar and one branch of
+//! each folder's own checkout with its WIP, straight from the placing host,
+//! never through a remote: a worker never needs credentials. A sandbox that
+//! can't move is [`Unprepared::NotMovable`], the why for the user, and runs
+//! where it is. Every `folder` lands where the config says relative to the
+//! root ([`layout`]). A bundle is a temp file in the checkout's git dir,
+//! never its working tree, where the user or a snapshot's `add -A` would
+//! see it; the user's index, `HEAD`, branches and working tree never change.
 //!
-//! [`receivers`] (on the worker) unpacks the tar into
-//! `<fleet root>/roots/<hash>/`, takes a bundle into the repo's cache
-//! `<fleet root>/repos/<repo id>.git` and cuts a checkout below the root from
-//! it; a bundle with no `to` goes into the cache only. Bodies wait in
-//! `roots/.in/` (`repos/.in/` for a cache-only bundle) named by their sha256
-//! and a nonce, as two empty bodies share a sha256; the unpacking's error is
-//! the transfer's answer, so the sender hears it. [`mirror`] sends the same
-//! refs again into the control plane's cache when a member places elsewhere
-//! than its control plane, best effort. [`Transfer::pull`] and [`fetch`] are
-//! fetch-back.
-//!
-//! The layout keeps every `folder` where the config says, relative to the
-//! root: the tar's members sit under the root's last components on the control
-//! plane (as many as the folders climb with `..`, [`layout`]), so `../web`
-//! from `/w/cfg` is `<hash>/cfg` and `<hash>/web` on the worker.
+//! On the worker ([`receivers`]) an unpacking's error is the transfer's
+//! answer, so the sender hears it.
 
 pub mod fetch;
 pub mod folders;
@@ -96,15 +79,10 @@ pub const HAVES_WAIT: Duration = Duration::from_secs(30);
 pub const SEND_WRITE_WAIT: Duration = Duration::from_secs(5 * 60);
 pub const ANSWER_WAIT: Duration = Duration::from_secs(repo::WHOLE.as_secs() + 5 * 60);
 
-/// What the receiver has already, under its fleet root for the sender: the
-/// `code.haves` answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Haves {
-    /// Root hashes unpacked under `roots/` (at most [`ROOTS_CAP`]).
     #[serde(default)]
     pub roots: BTreeSet<String>,
-    /// Per repo identity asked about, its cache's tips (`repo::tips`); a
-    /// repo with no cache (or an empty one) is absent.
     #[serde(default)]
     pub tips: BTreeMap<String, Vec<String>>,
 }

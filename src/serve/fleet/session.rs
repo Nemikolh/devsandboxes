@@ -4,24 +4,12 @@
 //! into, replay or reflect it. Pure over `Read`/`Write` (and a socket pair
 //! for [`pump`]); the opening that authenticates the keys is `route`'s.
 //!
-//! - **The key agreement** ([`Ephemeral`]): each end's fresh x25519 key,
-//!   signed in the opening's transcript; a DH output that isn't contributory
-//!   (a low-order key) is refused.
-//! - **The keys** ([`Keys::derive`]): HKDF-SHA256 over the DH output, the
-//!   transcript's SHA-256 as salt, expanded once per direction ([`O_TO_D`],
-//!   [`D_TO_O`]); each end seals with its own direction's and opens with the
-//!   other's, so a record reflected back to its sender doesn't open.
-//! - **The records** ([`Sealer`], [`Opener`]): a `u16` big-endian length,
-//!   then ChaCha20-Poly1305 ciphertext and tag of at most [`MAX_RECORD`]
-//!   bytes of plaintext. The nonce is the direction's record counter (from 0,
-//!   never wrapping), so a dropped, reordered or replayed record doesn't
-//!   open. The record's type ([`DATA`] or [`END`]) is its associated data and
-//!   follows from its length (an END is empty, a DATA never is), so neither
-//!   can pass for the other. Each direction ends with an END; a bare EOF, a
-//!   bad tag, a length out of bounds or a byte after the END is an error.
-//! - **The pump** ([`pump`]): a plaintext stream and a sealed one, each read
-//!   sealed and sent at once; an EOF is an END and a half-close, and any
-//!   error tears both directions down, never a half-close.
+//! One key per direction, so a record reflected back to its sender doesn't
+//! open; the nonce is the direction's record counter, so a dropped,
+//! reordered or replayed one doesn't either. A record's type follows from
+//! its length and is its associated data, so an END and a DATA can't pass
+//! for each other. Each direction ends with an END: a bare EOF is an
+//! error, never a clean end, and any error tears both directions down.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;

@@ -1,27 +1,17 @@
-//! Fetch-back (docs/architecture/daemon/fleet.md, *Fetch-back*): a placed instance's branch and WIP come back to the host
-//! that placed it, as hidden refs in the checkout the placement came from.
+//! Fetch-back (docs/architecture/daemon/fleet.md, *Moving code*): a placed
+//! instance's branch and WIP come back to the host that placed it, as
+//! hidden refs in the checkout the placement came from.
 //!
-//! - **On the worker** ([`fetch_call`], `instances.fetch` from a link
-//!   peer): the instance's `folder` working tree snapshotted onto
-//!   `refs/devsandbox/wip/<instance_id>` (kept there: the instance's latest
-//!   WIP), its branch and that ref bundled `--not` the asker's haves into
-//!   `<the asker's fleet root>/out/<token>.bundle`, for the asker to pull
-//!   ([`serves`]: only files under its own `out/`, each removed once pulled;
-//!   ones older than [`OUT_STALE`] swept when a new one is made).
-//! - **On the placing host** ([`fetch_back`], `placements.fetch` from a
-//!   local client): the placement's local checkout from `placements.json`
-//!   (never from the worker's answer), its tips as the haves, the worker's
-//!   answer pulled on a `TRANSFER` stream this host opened
-//!   (`Transfer::pull`), its objects unbundled into the checkout and
-//!   [`land`]ed as `refs/devsandbox/<machine>/<instance>/heads/<branch>`
-//!   and `…/wip`: the user's branches, index, `HEAD` and working tree are
-//!   never touched.
-//! - **From a clone** ([`clone_back`], `devsandbox fetch` of a local
-//!   instance on `checkout = "clone"`, docs/architecture/instances/worktrees.md,
-//!   *Clones*): the same snapshot and bundle, made on the clone (or the
-//!   instance's worktree of it) into a temp file in the checkout's git dir,
-//!   and [`land_refs`]ed as `refs/devsandbox/clone/<instance>/…`: the clone
-//!   is sandbox-written, so only its objects and the refs named here cross.
+//! - On the worker ([`fetch_call`]): the instance's WIP is kept on
+//!   `refs/devsandbox/wip/<instance_id>` and bundled under the asker's own
+//!   `out/`, the only files [`serves`] hands out.
+//! - On the placing host ([`fetch_back`]): the checkout comes from
+//!   `placements.json`, never from the worker's answer, and [`land`] sets
+//!   only `refs/devsandbox/<machine>/<instance>/…`: the user's branches,
+//!   index, `HEAD` and working tree are never touched.
+//! - From a clone ([`clone_back`], docs/architecture/instances/worktrees.md,
+//!   *Clones*): the clone is sandbox-written, so only its objects and the
+//!   refs named here cross, as `refs/devsandbox/clone/<instance>/…`.
 //!
 //! A placement brings back only the sandbox's `folder` repo; a clone
 //! instance brings back its `folder` and each `folders` clone.
@@ -51,30 +41,20 @@ pub const OUT_STALE: Duration = Duration::from_secs(60 * 60);
 pub const FETCH_WAIT: Duration = Duration::from_secs(2 * WHOLE.as_secs() + 5 * 60);
 pub const CLI_WAIT: Duration = Duration::from_secs(4 * 60 * 60);
 
-/// `instances.fetch`'s answer (`InstancesFetched`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fetched {
-    /// The repo's identity over the WIP's history (`repo::identity`).
     pub repo: String,
     pub branch: String,
-    /// `refs/heads/<branch>` and `refs/devsandbox/wip/<instance_id>`, each at
-    /// its commit.
     pub refs: BTreeMap<String, String>,
-    /// The bundle's name under `out/` to pull, `None` when the asker has
-    /// every commit already.
     pub bundle: Option<String>,
 }
 
-/// `placements.fetch`'s answer (`PlacementsFetched`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchedBack {
     pub machine: String,
     pub instance: String,
-    /// The local checkout the refs are in.
     pub folder: PathBuf,
-    /// The refs set there, full name → commit.
     pub refs: BTreeMap<String, String>,
-    /// The bundle's size in bytes (0: nothing new came).
     pub fetched: u64,
 }
 

@@ -1,31 +1,20 @@
 //! The held link per machine (docs/architecture/daemon/machines.md, *Held
-//! links: `Machines`*): one `serve-machine-<name>` thread per registered
-//! machine and per inbound neighbor up now, held for as long as the
-//! service runs, and for an ssh machine a
-//! `serve-machine-<name>-link` thread carrying it (the [`Hold`]). An
-//! inbound neighbor's carrier is the `fleet-link --peer` that announced it.
-//! Routed machines have no thread: a call to one opens an `API` stream of
-//! its own over the [`RouteDial`], on the caller's thread.
+//! links: `Machines`*): a thread per registered machine and per inbound
+//! neighbor up now, and for an ssh machine one carrying its link (the
+//! [`Hold`]); a routed machine's call opens a stream of its own over the
+//! [`RouteDial`], on the caller's thread.
 //!
 //! Nothing here blocks a connection or the daemon's locks on the network:
-//! the threads do all the I/O, a caller only waits for its reply. Forwarded
-//! calls are one in flight per machine; a timed-out one drops the link (its
-//! late answer would be read as the next call's), not its carrier. A stop
-//! shuts the link's socket and the carrier's, so even a handshake in
-//! progress ends at once, and joins both threads. The [`Hooks`] run on link
-//! threads and must not block; [`Hooks::routed`] (which may read
-//! `membership.json`) runs only on API threads.
+//! the threads do all the I/O, a caller only waits for its reply. The
+//! [`Hooks`] run on link threads and must not block; [`Hooks::routed`]
+//! (which may read `membership.json`) runs only on API threads.
 //!
-//! Lock order: the links lock, then `Remotes`. `Handle::reload` joins the
-//! links it stops outside the links lock (forwarded calls take it) and
-//! before it syncs `Remotes` and starts their successors, which record
-//! their state there; nothing holding the links lock waits on a link
-//! thread, and the hooks run after it's released. A link thread writes its
-//! roots and rows only while it is still in the links table: a stopping
-//! one leaves `Remotes` to the reload.
-//!
-//! Whether this host is the control plane, which saves `Remotes` to
-//! `remotes.json`, is asked each time ([`ControlPlane::is_control_plane`]):
+//! Lock order: the links lock, then `Remotes`. Nothing holding the links
+//! lock waits on a link thread (`Handle::reload` joins the links it stops
+//! outside it), and the hooks run after it's released. A link thread writes
+//! its roots and rows only while it is still in the links table: a stopping
+//! one leaves `Remotes` to the reload. Whether this host is the control
+//! plane is asked each time ([`ControlPlane::is_control_plane`]):
 //! `member.toml`'s `control_plane` can change under a running daemon.
 
 use std::collections::{BTreeMap, VecDeque};

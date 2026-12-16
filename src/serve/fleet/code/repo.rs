@@ -1,32 +1,18 @@
 //! A sandbox folder's repo moved as a git bundle (docs/architecture/daemon/fleet.md,
-//! *Moving code*): the placing host bundles one branch (and its WIP snapshot)
-//! straight from the folder's own checkout, `--not` what the worker has, no
-//! remote involved; the worker takes the bundle into its own cache for that
-//! repo ([`unbundle`], [`set_refs`]) and cuts a checkout with no remote from
-//! it ([`land_from`]), never needing credentials. All git runs through
-//! `commands::run`'s `host_git` family
-//! (docs/architecture/instances/decisions.md#host-git): hooks and fsmonitor
-//! off, the repo's config checked first. Every git child is bounded ([`run`],
-//! [`optional`]: `runtime::bounded`, a timeout and a stdout cap): [`QUICK`]
-//! for queries and local plumbing, [`WHOLE`] for work over a whole repo or
-//! tree, and a child past either is stuck.
+//! *Moving code*): bundled from the folder's own checkout `--not` what the
+//! receiver has, taken into the receiver's cache for that repo and cut into
+//! a checkout with no remote ([`land_from`]), so no end needs credentials.
 //!
-//! Also here: a repo's [`identity`] (the first 16 hex of the sha256 over the
-//! sorted root commit ids of a history, the same in every clone, so no
-//! remote is needed; it names caches and is not a trust boundary), the
-//! unborn repo's [`ensure_root`], bundles of refs `--not` the receiver's
-//! haves ([`bundle_refs`]) and the [`tips`] a repo answers as its haves. The
-//! haves are capped at [`HAVES_CAP`]: they only make a bundle smaller, so
-//! the cap trades a bigger bundle for a bounded argv and query. The WIP
-//! snapshot is [`super::wip`]; a [`TempRef`] keeps a sent snapshot's commit
-//! bundleable once no ref names it. [`copy_checkout`] is the same seed for a
-//! `checkout = "clone"` (docs/architecture/instances/worktrees.md, *Clones*),
-//! with every branch and tag and no cache: a bundle unpacked into a new repo,
-//! so the copy shares no file with the checkout.
-//!
-//! Branch names, refs, revisions and commit ids are checked ([`check_branch`]
-//! and the rest) narrower than git's own rules, so a name that passes is
-//! also one no option parser reads as a flag.
+//! All git runs through `commands::run`'s `host_git` family
+//! (docs/architecture/instances/decisions.md#host-git), and every git child
+//! is bounded ([`run`], [`optional`]): past [`QUICK`] or [`WHOLE`] it is
+//! stuck. A repo's [`identity`] is the same in every clone, so no remote is
+//! needed; it names caches and is not a trust boundary. Branch names,
+//! refs, revisions and commit ids are checked narrower than git's own rules
+//! ([`check_branch`] and the rest), so a name that passes is also one no
+//! option parser reads as a flag. [`copy_checkout`] seeds a
+//! `checkout = "clone"` (docs/architecture/instances/worktrees.md, *Clones*)
+//! sharing no file with the checkout.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

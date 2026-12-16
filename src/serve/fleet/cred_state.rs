@@ -7,16 +7,12 @@
 //! adopts the minted phantoms into its record ([`apply`]), so a `rebuild`
 //! sends them again and its broker knows them.
 //!
-//! The request line carries only the [`StateLength`]; the
-//! [`StateRequest`] follows as that many bytes of JSON (at most
-//! [`BYTES_LIMIT`]), as an `access` table has no bound of its own. The
-//! placer sends it when the state's [`digest`] isn't the one its entry last
-//! had taken (`placements::Entry::sent`, cleared by each `wire`). The worker
+//! The state is bounded ([`BYTES_LIMIT`]), as an `access` table has no
+//! bound of its own: a bigger one is never sent, nor read. The worker
 //! trusts only the stream's proven member key, which must be the member its
 //! instance's fleet root names (`packages::placer`) in the membership log,
-//! and the id that instance carries (`Instance::placement`); it answers
-//! `{"ok":true}` once the state is saved, and a claim the state doesn't name
-//! is `none`.
+//! and the id that instance carries; a claim the state doesn't name is
+//! `none`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -38,22 +34,16 @@ use crate::state::{Instance, State};
 
 pub const BYTES_LIMIT: u64 = 4 << 20;
 
-/// The `state` request's fields, beside `op` and `placement`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateLength {
-    /// The length of the [`StateRequest`] JSON right after the request line.
     pub length: u64,
 }
 
-/// The bytes after the `state` request line.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateRequest {
-    /// Each claim the placement keeps, by kind.
     pub claims: BTreeMap<String, ClaimState>,
-    /// The sandbox's `access` table in the placer's config, by claim kind.
     #[serde(default)]
     pub access: BTreeMap<String, Access>,
-    /// Each kept claim's minted phantoms by token kind (`refresh_token`, `id_token`), by claim kind.
     #[serde(default)]
     pub minted: BTreeMap<String, BTreeMap<String, String>>,
 }

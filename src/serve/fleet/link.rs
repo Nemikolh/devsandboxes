@@ -5,61 +5,19 @@
 //! on one host becomes a stream to a connection the other host makes. A
 //! link's [`Spec`] is its sentinel line and the channel it stands for.
 //!
-//! Both ends are the same [`Endpoint`] once the `Hello`s are through: OUT,
-//! the socket it binds (each accepted connection one `Open { channel }`
-//! stream, the channel its first byte, written by [`connect`]; dropped
-//! unopened when the peer didn't advertise that channel) and an [`Outlet`]
-//! its own code opens streams through; IN, its own table
-//! ([`Serves`]: channel → handler) answering the peer's streams. The two
-//! roles differ only in the handshake and the stream id space:
-//!
-//! - [`opener_with`], the end ssh runs (it writes the sentinel): binds its
-//!   socket, writes the sentinel, exchanges `Hello`s; it opens low-bit ids
-//!   (`next_stream_id`, `Mux::attach`: flowing when `channel::flows` says
-//!   so, legacy otherwise) and answers the peer's high-bit ones
-//!   (`Mux::on_host_open`). Its reader runs on a thread of its own, so a
-//!   dead keepalive (or a failed listener) ends it without waiting for a
-//!   read that may never return.
-//! - [`answerer_with`], the end that dials: skips to the sentinel, binds its
-//!   socket, exchanges `Hello`s; it opens high-bit ids (`Mux::open_host`:
-//!   flowing channels only, every link channel flows; a socket's connection
-//!   spliced to the stream) and answers the peer's low-bit ones. Its
-//!   `on_dead` must end the reader (kill the ssh) so it returns.
-//!
-//! Each end binds its socket before its `Hello`, so once an end has
-//! answered, the peer's socket is there. Each end's `Hello` advertises the
-//! caps of the channels its table serves ([`cap_of`]); an `Open` on a
-//! channel missing from it is refused with `Close`, and the link stays up.
-//! The opener requires the peer to serve the spec's channel. Handlers run on
-//! the mux's read thread, so they return fast: a local connect, or a socket
-//! pair whose other end a thread takes (`transfer::Receivers::accept`). An
-//! accepted connection is read for its channel on a thread of its own, so a
-//! client slow to name it holds up only itself. A failed write (an `Open`
-//! too) is reported by `Reporting` and ends the link.
+//! Both ends are the same [`Endpoint`]; the roles ([`opener_with`], the
+//! end ssh runs; [`answerer_with`], the end that dials) differ only in the
+//! handshake and the stream id space. Either end opens streams only on a
+//! channel the other advertised; an `Open` on one its table ([`Serves`])
+//! lacks is refused and the link stays up. Handlers run on the mux's read
+//! thread, so they return fast.
 //!
 //! An end whose [`Endpoint`] carries an `auth` proves its member key right
 //! after the `Hello`s, before the mux starts (`super::proof`); the peer
-//! must too, or the link is refused. `on_ready` gets the outcome
-//! ([`Ready::proven`]). The peer links (`fleet-link`, the dialer) always
-//! do; a bare link (tests) proves nothing.
-//!
-//! The fleet link is the one kind (`fleet::LINK`: `API` served by the
-//! answerer, `TRANSFER` by both ends, each end's `transfer::Receivers`
-//! through [`Serves::transfers`], `AGENT` by the opener, `fleet::agent`;
-//! `ROUTE` by both ends, `fleet::route`; `CRED` by both ends,
-//! `fleet::cred`).
-//!
-//! The newest end binding a socket wins: it binds a short temp name (it must
-//! fit a socket address too) and renames it over the path
-//! ([`Existing::Replace`]; `devsandbox endpoint --listen` links it into
-//! place instead, [`Existing::Refuse`], so what appeared there stays). A
-//! path too long for a socket address, temp name included, is refused
-//! naming the path. An end unlinks
-//! its socket, if it is still its own, when the link ends: the opener when
-//! its reader ends, its writer fails, or the keepalive hears nothing for
-//! `mux::KEEPALIVE_TIMEOUT`; the answerer when its reader ends (`on_dead`
-//! ends it after that same silence). So a partitioned link can't leave a
-//! socket that accepts and hangs.
+//! must too, or the link is refused. Each end binds its socket before its
+//! `Hello`, the newest binder winning, and unlinks it only while it is
+//! still its own, at the latest one keepalive silence after the link dies,
+//! so a partitioned link can't leave a socket that accepts and hangs.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;

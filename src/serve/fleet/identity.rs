@@ -49,9 +49,6 @@ fn hex_array<const N: usize>(text: &str) -> Result<[u8; N]> {
     Ok(out)
 }
 
-/// An ed25519 public key, a member's identity. Text form (`Display`,
-/// `FromStr`, serde): `ed25519:<64 lowercase hex>`; parsing refuses bytes
-/// that aren't a point on the curve.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PublicKey([u8; 32]);
 
@@ -118,8 +115,6 @@ impl<'de> Deserialize<'de> for PublicKey {
     }
 }
 
-/// An ed25519 signature. Text form (`Display`, `FromStr`, serde): 128
-/// lowercase hex digits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Signature([u8; 64]);
 
@@ -322,10 +317,6 @@ impl KeyStore for FileKeyStore {
     }
 }
 
-/// A signed claim: `signer` (a member name) says, with `key`, that the
-/// payload of sha256 `payload_sha256` is its `kind` at `version`. Versions
-/// only go up per signer key and kind ([`Seen`]). On the wire (serde) the
-/// hash is 64 lowercase hex digits, the key and signature their text forms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Statement {
     pub signer: String,

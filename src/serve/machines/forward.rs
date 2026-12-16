@@ -1,25 +1,12 @@
 //! Requests forwarded to a machine (docs/architecture/daemon/machines.md,
-//! *Forwarded requests*).
-//!
-//! - Quick calls with `machine` ([`QUICK`]): the daemon strips it and
-//!   sends the rest over the machine's held link (`service::Handle::forward`;
-//!   a routed machine's over a stream of its own, `fleet::route::connect`);
-//!   the remote's answer is the answer, its error code and data kept. Any
-//!   other non-verb with `machine` is refused, so a client never gets a
-//!   local answer it took for a remote one.
-//! - Verbs with `machine` ([`verb`]): one fresh connection per request, like
-//!   a local verb's one connection, so a long build never holds up the link's
-//!   quick calls (`service::Handle::dial`: on its link, or routed). The
-//!   remote's `output`/`progress` are relayed with `request` rewritten to
-//!   the local id, its answer passed through ([`Forwarded`]: whether the
-//!   machine may have taken it). Its params are only checked for shape
-//!   here: whether its `root` exists only the machine can tell.
-//! - Federated `instances.resolve` and `sandboxes.list` (`machines: true`):
-//!   this host and every machine, routed ones included, in parallel, each
-//!   machine given [`FANOUT_WAIT`] to answer; the joins are pure fns over
-//!   the answers.
-//! - [`HERE`] (`forwards.add`): not forwarded at all; the daemon serves it
-//!   with `machine` kept, binding the forward on this host.
+//! *Forwarded requests*): the remote's answer is the answer, its error code
+//! and data kept. A non-verb with `machine` that isn't a [`QUICK`] call or
+//! served [`HERE`] is refused, so a client never gets a local answer it
+//! took for a remote one. A verb ([`verb`]) gets a fresh connection per
+//! request, so a long build never holds up the link's quick calls; its
+//! params are only checked for shape here, as whether its `root` exists
+//! only the machine can tell. The federated joins are pure over the
+//! answers.
 
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};

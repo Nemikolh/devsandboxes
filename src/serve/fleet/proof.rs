@@ -1,36 +1,19 @@
 //! A peer link's proof of both members' keys (docs/architecture/daemon/fleet.md,
 //! *Peer links*): run by `link::opener_with` / `link::answerer_with` right
 //! after the `Hello`s, on the raw byte pipe before the mux, when their
-//! `Endpoint` carries an [`Auth`].
+//! `Endpoint` carries an [`Auth`]. ssh vouches only for the end of one hop;
+//! the key vouches for the member, so there is no unproven fallback.
 //!
-//! Each message is a `u32` big-endian length, then a tag byte (`0` a message,
-//! `1` a refusal whose body says why in UTF-8), then the body, within a bound
-//! per round. The opener writes each round's message first and then reads the
-//! answerer's; the answerer reads first, then writes, so neither end ever
-//! blocks writing while the other does too. An end that refuses writes its
-//! refusal in place of its next message.
-//!
-//! 1. `hello`: the member name, a 32-byte nonce, the membership log's
-//!    [`Head`]. The name must be the one this end expects; the heads are
-//!    compared ([`membership::compare`]): another fleet's or a fork refuses
-//!    the link.
-//! 2. `sync`: what the peer lacks, as [`Wire`] JSON: the entries past its
-//!    head when ours is ahead, and every introduction held. The end behind
-//!    extends a copy of its log (each entry authority-signed and chained, so
-//!    any member can carry them) and holds the introductions that check.
-//!    Then it resolves the peer's name to a key: a member's in the log, else
-//!    a held introduction's (the peer is capped). An unknown name is refused.
-//! 3. `proof`: the end's public key and its signature, in [`DOMAIN`], over
-//!    the [`transcript`] (both names, nonces, `Hello`s and heads) and its own
-//!    role, so neither end's signature serves as the other's. The key must be
-//!    the one the name resolved to (a revoked one says so). An end with a
-//!    pending rotation proves with the next key when the log it just merged
-//!    lists it so, else with its key.
-//! 4. `confirm`: the opener's verdict on the answerer's proof, so both ends
-//!    agree the link is proven before either serves.
-//!
-//! What the end behind received comes back as [`Proven::newer`], for the
-//! caller to store through its daemon (`membership.adopt`).
+//! The opener writes each round first and the answerer reads first, so
+//! neither end ever blocks writing while the other does too. The heads are
+//! compared before anything is taken: another fleet's log or a fork refuses
+//! the link. The end behind takes the peer's newer entries, which are
+//! authority-signed and chained so any member can carry them, and comes
+//! back with them as [`Proven::newer`] for the caller to store through its
+//! daemon (`membership.adopt`). Each signature covers the [`transcript`]
+//! and its signer's role, so neither end's serves as the other's, and the
+//! opener's `confirm` makes both ends agree the link is proven before
+//! either serves.
 
 use std::io::{Read, Write};
 use std::path::Path;

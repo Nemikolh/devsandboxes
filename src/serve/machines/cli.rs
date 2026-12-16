@@ -5,21 +5,16 @@
 //! given `--machine`: over the machine's link (`fleet-<name>.sock`), so
 //! within its trust, never a `devsandbox …` run there.
 //!
-//! The verbs (`run`, `rebuild`, …, `gc`) resolve in `verbs_client` instead,
-//! from the same pieces ([`resolve_params`], [`found_of`], [`choose`]);
-//! [`route`] only checks their names here: with machines, a verb keeps its
-//! qualifier, since an `@/` dropped here would make it look everywhere.
+//! The verbs resolve in `verbs_client` instead, from the same pieces
+//! ([`resolve_params`], [`found_of`], [`choose`]); [`route`] only checks
+//! their names here, and a verb keeps its qualifier, since an `@/` dropped
+//! here would make it look everywhere.
 //!
-//! The decisions are pure; [`route`] does the I/O: the daemon lookups,
-//! then API calls through the daemon ([`calls`]) or `PTY` dials from this
-//! process (`fleet::pty_client`). A connection that made calls is dropped
-//! before an exec's dials, or it would hold the daemon for the exec's life.
-//!
-//! A tty `exec` on a machine runs in a helper session this process names,
-//! in a loop: a lost link (the dial's 255) re-dials an attach to it
-//! ([`Reconnect`], shared with the dashboard's remote tabs). An exec
-//! without a tty, an `--attach` and an `exec --service` are one dial each,
-//! never re-dialed.
+//! The decisions are pure; [`route`] does the I/O. A connection that made
+//! calls is dropped before an exec's dials, or it would hold the daemon for
+//! the exec's life. A tty `exec` on a machine re-dials an attach to its
+//! session after a lost link ([`Reconnect`], shared with the dashboard's
+//! remote tabs), so a reconnect never starts a second program.
 
 pub(crate) mod calls;
 

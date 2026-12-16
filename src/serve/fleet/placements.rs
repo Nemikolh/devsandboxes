@@ -5,17 +5,7 @@
 //! chose, the remotes of the checkouts the code came from, and the checkout
 //! fetch-back lands in), never what the worker says.
 //!
-//! Only the daemon writes it: `placed_run` [`record`]s an entry before it
-//! forwards a placed run, its `instance` empty until the answer names it
-//! ([`settle`]: a run that surely made no instance drops it, one that may
-//! still be running there keeps it pending, as the worker's instance
-//! carries its id), and `remote_rm` drops it once an `rm` of that instance
-//! typed here is answered `ok`. Both return the ids they dropped, whose
-//! kept *this instance* answers the daemon forgets. The worker's `CRED` `wire` sets its
-//! `claims` (`fleet::wiring::answer`), clearing `sent`, the digest of the
-//! last `state` the worker took (`fleet::cred_state::digest`), and a
-//! brokered login relayed over `CRED` `call` adds a claim's minted phantoms
-//! (`fleet::cred_call::Placed`). Every write is a read-modify-write under an
+//! Only the daemon writes it, each write a read-modify-write under an
 //! exclusive lock (`serve::locked_file`), as two daemons can overlap during
 //! a handoff. A file of another version is never rewritten: placing refuses
 //! until it is deleted, while `rm` and `done` read it as empty

@@ -1,35 +1,14 @@
 //! One bulk transfer on a fleet link's `TRANSFER` stream
-//! (docs/architecture/daemon/fleet.md, *Transfer*): the sender writes a
-//! [`Header`] line; the receiver answers `ready` (or `error <why>`, and no
-//! body is sent); the sender writes exactly `size` raw bytes, then
-//! half-closes; the receiver writes the body into a temp file next to its
-//! destination, checks its size and sha256, renames it into place and
-//! answers one line, `ok` or `error <why>`; then both close. `ready` exists
-//! because a receiver that refuses and closes while the body is still coming
-//! loses its answer on the mux: the sender would only see a broken pipe, so
-//! a bad body is read and dropped (at most [`DRAIN_EXTRA`] past `size`)
-//! before the answer. A body longer or shorter than `size`, a hash mismatch,
-//! a `size` over the receiver's limit or a kind nobody receives is an
-//! `error`, the temp file removed. A kind may check or unpack the placed body
-//! before the answer ([`receive_then`], [`Receivers::then`]): its error is
-//! the answer too.
-//!
-//! A **pull** goes the other way on the same channel: the opener writes a
-//! [`PullRequest`] line (never a valid [`Header`]: it has no `kind`); the
-//! serving end answers a [`Header`] line then exactly `size` raw bytes, or
-//! `error <why>`; the opener writes the body into a temp file, checks it
-//! (at most its limit) and answers `ok` or `error <why>`. The serving end
-//! keeps its stream open until that answer, so the opener never reads past
-//! the body, and only a pull answered `ok` counts as sent
-//! ([`Receivers::serves`]).
-//!
-//! [`send`], [`receive`], [`pull`] and [`Receivers::receive`] work over any
-//! byte stream; [`Receivers`] is an end's registry of what it accepts and
-//! serves, by kind, which the link hands each `TRANSFER` stream the peer
-//! opens. Reads and writes on a handed-out stream are bounded by
-//! [`STREAM_WAIT`]: a body flows, so that long means the other end is stuck.
-//! A socket read with a timeout fails with `EINTR` even under `SA_RESTART`,
-//! so an answer's read retries it.
+//! (docs/architecture/daemon/fleet.md, *Transfer*), or one pull the other
+//! way. A body lands only whole, with its header's size and sha256, through
+//! a temp file renamed into place; any error removes it. The receiver
+//! answers `ready` before the body comes, and reads a bad body to its end
+//! before answering, because a receiver that closes while the body is still
+//! coming loses its answer on the mux: the sender would only see a broken
+//! pipe. A [`PullRequest`] never parses as a [`Header`], and only a pull
+//! answered `ok` counts as sent. Everything works over any byte stream;
+//! [`Receivers`] is an end's registry of what it accepts and serves, by
+//! kind.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;

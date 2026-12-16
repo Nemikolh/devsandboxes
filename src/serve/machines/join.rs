@@ -4,27 +4,14 @@
 //! daemon's `machines.add` (`super::api`) reads both sides and does the
 //! writes.
 //!
-//! | this host | the machine | result |
-//! |---|---|---|
-//! | in a fleet (control plane K) | in none | it joins K's fleet |
-//! | in none | in a fleet (control plane K) | this host joins K's fleet |
-//! | in none | in none | a fleet of two, this host the control plane (`--control-plane`: the machine) |
-//! | control plane K | control plane K | an extra link in the same fleet |
-//! | control plane K | control plane L | refused, naming both |
-//!
-//! `--control-plane` only chooses the control plane of a new fleet: with
-//! either end in a fleet it is refused unless the machine already is the
-//! control plane, since moving the role is `machine control-plane`'s.
-//!
-//! Names: the machine is registered under its member name; `--name` renames
-//! it only while it joins by this add. The joining side's name must be new
-//! to the fleet it joins, and is always written to it, pinned so a later
-//! hostname change can't rename a member the fleet knows by name.
-//!
-//! Neither end's `control_plane` is written from the plan: [`logs`] says
-//! what each end's membership log becomes, every check made on both ends'
-//! logs before anything is written, and each end's `control_plane` follows
-//! the log it adopts (`fleet::membership_api::adopt`).
+//! Two fleets never merge: two control planes are refused, naming both.
+//! `--control-plane` only chooses the control plane of a new fleet, since
+//! moving the role is `machine control-plane`'s. The joining side's name
+//! must be new to the fleet it joins, and is pinned so a later hostname
+//! change can't rename a member the fleet knows by name. Neither end's
+//! `control_plane` is written from the plan: each follows the membership
+//! log it adopts ([`logs`], `fleet::membership_api::adopt`), every check on
+//! both logs made before anything is written.
 
 use serde::{Deserialize, Serialize};
 
@@ -59,25 +46,18 @@ pub struct TargetSet {
     pub name: String,
 }
 
-/// `machines.add`'s `fleet`: the fleet both ends are in after the add.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fleet {
-    /// The control plane's member name.
     pub control_plane: String,
     pub joined: Joined,
 }
 
-/// Who joined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Joined {
-    /// The machine joined this host's fleet.
     Target,
-    /// This host joined the machine's fleet.
     This,
-    /// A new fleet of two: `Fleet::control_plane` says which end is the control plane.
     New,
-    /// Both were in it already: an extra link.
     Same,
 }
 

@@ -3,29 +3,13 @@
 //! instance lent to the stream's peer, opened as `endpoint.open` opens a
 //! local client's.
 //!
-//! The origin's first line is a [`Request`]: the instance by exact name or
-//! id and no root, since [`gate`] looks it up among the peer's lent
-//! instances only (`lent::lent_instances`), any other answering `not-found`.
-//! This end answers one line ([`answer_line`], read back by
-//! [`parse_answer`]) with `endpoint.open`'s error codes, then splices the
-//! stream to the endpoint until both directions end; a refusal closes it,
-//! so the origin sends nothing past its request before the answer (bytes
-//! left unread reset the stream, the answer with it).
-//! The caller is this daemon's (`Caller::User`, its line written here when
-//! the endpoint takes one), never anything the origin sent. [`serve`]'s
-//! `open` (the daemon's: `endpoint_open::open_waking`, as for a local
-//! open) wakes a stopped instance unless the request's `start` is false;
-//! the origin hanging up meanwhile (its stream readable at EOF: it sends
-//! nothing before the answer) drops the open, unanswered. Everything but
-//! [`serve`] is pure.
-//!
-//! [`refuse`] answers a stream nothing here can open (no bridges, no route
-//! to its destination) the same way, its request read first.
-//!
-//! The origin's end is the user's daemon (`endpoint.open {machine}`): it
-//! writes the request, reads the answer byte by byte ([`read_answer`]; the
-//! endpoint's bytes may follow it at once) and relays a refusal with its
-//! code ([`relayed`]).
+//! A request names no root: [`gate`] looks the instance up among the peer's
+//! lent instances only (`lent::lent_instances`), and one absent or not lent
+//! is the same `not-found`. The answer is one line with `endpoint.open`'s
+//! error codes; a refusal closes the stream, so the origin sends nothing
+//! past its request before the answer (bytes left unread reset the stream,
+//! the answer with it). The caller is this daemon's (`Caller::User`), never
+//! anything the origin sent. Everything but [`serve`] is pure.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;

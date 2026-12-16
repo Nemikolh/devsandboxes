@@ -3,30 +3,16 @@
 //! calls between members over their links (admitted by
 //! `fleet::lent::admit_fleet`).
 //!
-//! A machine leaves by a revoke first: `machine rm <m>` on the fleet's
-//! authority signs `revoke m`, pushes it (`super::changes`), then runs the
-//! removal; typed on another member it's proposed to the authority
-//! (`fleet.propose`) and runs when the user approves it there. The removal
-//! runs on the control plane: it sends the member and every other member,
-//! direct or routed, its log first (`fleet.sync`, best effort, so the
-//! revoke the next call follows is there even before a push reached it),
-//! then tells the member (`fleet.leave`: it clears its `control_plane`,
-//! drops its membership log and its own registry entries), tells every
-//! other member (`fleet.forget`: each drops its entry for it, or ends its
-//! inbound link), then unlinks it here. Each of those follows only a revoke
-//! its own log holds; an authority that isn't the control plane asks the
-//! control plane with `fleet.rm`. `machine rm` of this host's own name
-//! leaves, proposing its own revoke while its links are still up.
+//! A machine leaves by a revoke first: signed on the fleet's authority, or
+//! proposed to it from another member, and every removal call follows only
+//! a revoke the receiver's own log holds. The removal runs on the control
+//! plane; nothing is refused for a member it can't reach, the answer says
+//! who was. `machine rm` of this host's own name leaves, proposing its own
+//! revoke while its links are still up.
 //!
-//! Membership calls to a member go over any path ([`call`]: its link, else
-//! a route); a push's flood and the link reports stay on direct links
-//! ([`call_on`]).
-//!
-//! A change that ends the link a request came in on (the member answering
-//! `fleet.leave`, the control plane answering a leaving member's own
-//! `fleet.rm`, a `fleet.sync` that rotates this host's key or moves its
-//! control plane) is written at once but applied to the links ([`After`])
-//! only once the answer is out, so the caller reads it.
+//! A change that ends the link a request came in on is written at once but
+//! applied to the links ([`After`]) only once the answer is out, so the
+//! caller reads it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -118,68 +104,44 @@ fn unknown(name: &str) -> ApiError {
     ApiError::not_found(format!("no machine named `{name}`"))
 }
 
-/// How the removed member heard of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Heard {
-    /// It answered `fleet.leave`.
     Told,
-    /// It asked itself: it's leaving.
     Leaving,
-    /// Not reached (`Removed::error` says why): it keeps its `control_plane` and its
-    /// entries until it is.
     Unreachable,
 }
 
-/// A member a removal (or a push) didn't reach, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Missed {
     pub name: String,
     pub error: String,
 }
 
-/// `fleet.rm`'s answer, and the removal part of `machines.rm`'s: what
-/// reached whom.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removed {
-    /// Who's out of the fleet.
     pub name: String,
-    /// The control plane that ran it.
     pub control_plane: String,
     pub leave: Heard,
-    /// Why `name` wasn't reached (`leave` is `unreachable`).
     pub error: Option<String>,
-    /// The other members the control plane links to that dropped it (`fleet.forget`).
     pub forgot: Vec<String>,
-    /// Those it couldn't reach, or that refused.
     pub missed: Vec<Missed>,
 }
 
-/// `machines.rm`'s answer when this host left its fleet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Left {
-    /// This host's member name.
     pub name: String,
-    /// The control plane of the fleet it left (its own name when it was the control plane).
     pub control_plane: String,
-    /// The control plane's answer to this host's `fleet.rm`; `None` when this host was
-    /// the control plane, or the control plane wasn't reached (`error`).
     pub removed: Option<Removed>,
     pub error: Option<String>,
-    /// This host's registry entries, dropped.
     pub dropped: Vec<String>,
-    /// Its own revoke proposed to the authority (another host's), best
-    /// effort: its id, or why not.
     pub proposed: Option<Proposed>,
 }
 
-/// `machines.rm`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum RmAnswer {
-    /// On the authority: the revoke signed and pushed, then the removal.
     Revoked(Signed),
-    /// On another member: the revoke waits for approval on the authority.
     Proposed(Proposed),
     Left(Left),
 }

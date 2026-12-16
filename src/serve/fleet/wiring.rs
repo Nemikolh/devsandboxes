@@ -15,10 +15,8 @@
 //! answered `none` with why, so what's checked, recorded pending or kept is
 //! always a claim the placer parsed itself. An unapproved version is
 //! recorded pending with its origin and the whole wiring refused
-//! ([`WireAnswer::refused`]); a request that can't be served at all is the
-//! `ok: false` line. The worker takes an answer the same way at `run` and
-//! when its daemon sends an unanswered wiring again ([`apply`],
-//! [`resend_request`]).
+//! ([`WireAnswer::refused`]). The worker takes an answer the same way at
+//! `run` and when its daemon sends an unanswered wiring again ([`apply`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -44,48 +42,33 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(120);
 
 pub const MINTED_KINDS: [&str; 2] = [instance::REFRESH_TOKEN, instance::ID_TOKEN];
 
-/// The `wire` request's fields, beside `op` and `placement`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireRequest {
-    /// Each claim the instance wires, one per kind.
     pub claims: Vec<WireClaim>,
-    /// The container's home, which phantom file paths are under.
     pub home: String,
-    /// The instance's name on the worker, shown with a version it leaves pending.
     pub instance: String,
-    /// The instance's LFS listener port, when a claim has `lfs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lfs: Option<u16>,
 }
 
-/// One claim as the worker wires it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireClaim {
     pub kind: String,
-    /// The features wiring it, in order: more than one only for a built-in.
     pub features: Vec<String>,
-    /// Its canonical pinned claim (`Claim::canonical`).
     pub claim: String,
-    /// The phantom `instance::plan` minted or kept.
     pub phantom: String,
-    /// The phantoms minted for its other tokens, by token kind ([`MINTED_KINDS`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub minted: BTreeMap<String, String>,
-    /// The phantom files filled from a login, under no shared mount.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Template>,
 }
 
-/// The line after `{"ok":true}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireAnswer {
-    /// Per claim of the request, in its order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<ClaimAnswer>,
-    /// The placer's `warning:` and `note:` lines about them, for the run's output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// Set when a credential hasn't approved a claim's version: the run is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refusal>,
 }
@@ -94,28 +77,22 @@ pub struct WireAnswer {
 pub struct ClaimAnswer {
     pub kind: String,
     pub state: ClaimState,
-    /// Why the placer refused the claim, which is then `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// The claim's minted phantoms, the request's plus those its filled files name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub minted: BTreeMap<String, String>,
-    /// Granted only: the request's files filled from the placer's login.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Filled>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filled {
-    /// Absolute in the container.
     pub path: String,
     pub content: String,
 }
 
-/// A claim version the placer won't record or hasn't approved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
-    /// The credential that must approve it there.
     pub credential: String,
     pub why: String,
 }

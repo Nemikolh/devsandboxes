@@ -4,30 +4,16 @@
 //! and the destination back, and agrees the stream's end-to-end session, over
 //! any byte pipe on [`proof`]'s framing.
 //!
-//! - **The header** ([`Header`]): its destination, origin, inner channel
-//!   (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT`, `ENDPOINT` or `CRED`; a route
-//!   carries no route), the path (the hops after the origin, ending in the
-//!   destination) and a TTL, at most [`HEADER_LIMIT`] bytes. The origin
-//!   sets the TTL to [`MAX_HOPS`]; each relay checks it ([`relay_header`])
-//!   and forwards it one lower, then splices the rest unread, so the TTL
-//!   stays out of the signed [`transcript`].
-//! - **The session** (SIGMA-style, no round trip beyond the proof's): the
-//!   destination's challenge is a fresh ephemeral x25519 key; the origin
-//!   answers with its own, its key and its signature over the [`transcript`]
-//!   and its role, so neither end's signature serves as the other's; the
-//!   destination checks the origin's name resolves to that key
-//!   ([`proof::resolve`]) and proves itself back the same way. Each end
-//!   refuses an ephemeral key whose DH output isn't contributory. Both ends
-//!   then derive the session's keys ([`Keys::derive`]) and the inner
-//!   channel's bytes that follow are sealed records
-//!   ([`session`](super::session)): a relay that swaps an ephemeral key
-//!   breaks a signature, and one that touches a record breaks the session.
-//!
-//! A relay or the destination refusing writes a refusal naming itself
-//! ([`refuse`]) back toward the origin. A link end serves a `ROUTE` stream
-//! with [`serve`] (relays it, or answers it as its destination); [`open`] is
-//! the origin's side over a link; [`connect`] is how every local client
-//! reaches a member: its direct link's socket, else its route socket.
+//! Each relay lowers the header's TTL and splices the rest unread, so the
+//! TTL stays out of the signed [`transcript`]. Both ends sign fresh
+//! ephemeral keys in their roles, so no recorded proof verifies again and
+//! neither end's signature serves as the other's: a relay that swaps an
+//! ephemeral key breaks a signature, and one that touches a record breaks
+//! the session ([`session`](super::session)). Relaying isn't access: no
+//! trust table applies to a relay. A refuser names itself ([`refuse`]), so
+//! the origin reads which hop refused and why. [`connect`] is how every
+//! local client reaches a member: its direct link's socket, else its route
+//! socket.
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;

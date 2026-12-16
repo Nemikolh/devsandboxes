@@ -1,27 +1,17 @@
 //! The daemon's `serve-cred-sync` thread (docs/architecture/daemon/fleet.md,
-//! *CRED*), a pass every [`Io::every`] and on a poke (the link graph
-//! moving), never on the host poll's thread, as a request may wait
-//! `cred::WAIT` and a re-sent wiring's answer `wiring::ANSWER_WAIT`. The
-//! stop is checked between placements and instances, and cuts the stream in
-//! flight ([`Ctl::open`]); the drop waits [`JOIN_WAIT`] for the thread, then
-//! leaves it.
+//! *CRED*), never on the host poll's thread, as a request may wait
+//! `cred::WAIT` and a re-sent wiring's answer `wiring::ANSWER_WAIT`; the
+//! drop waits at most [`JOIN_WAIT`] for it.
 //!
-//! As a placer it sends `state` (`cred_state`) to each settled placement
-//! whose state's digest isn't the one it last had taken, tracked per
-//! placement ([`Tracked`]): its state is recomputed (its config loaded)
-//! only when its own inputs moved ([`Inputs`]: `credentials.toml`, its
-//! config files, its entry), so a config that doesn't resolve is logged
-//! once per change. A worker that refused it, or a state over
-//! `cred_state::BYTES_LIMIT`, waits for the next change; one it can't reach
-//! gets the same state again after a backoff ([`backoff`], from [`Io::every`]
-//! doubling to [`MAX_BACKOFF`]), at once on a poke.
+//! As a placer it sends `state` to each settled placement whose state's
+//! digest isn't the one it last had taken, recomputing a state only when
+//! its inputs moved ([`Inputs`]), so a config that doesn't resolve is
+//! logged once per change.
 //!
 //! As a worker it sends `wire` again for each instance its placer didn't
-//! answer (`Instance::resend`), saves the answer on the instance's record as
-//! `run` does (`wiring::apply`) and writes a granted claim's filled files
-//! into its container if it runs ([`Io::write`]); the next start's helper
-//! writes them otherwise. A placer it can't reach keeps the resend for the
-//! next pass; an answer, a refusal or an unapproved version ends it.
+//! answer (`Instance::resend`) until one answer, refusal or unapproved
+//! version ends it, and writes a granted claim's filled files into its
+//! container if it runs; the next start's helper writes them otherwise.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;

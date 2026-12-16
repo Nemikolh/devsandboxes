@@ -293,7 +293,9 @@ change the registry or a neighbor comes or goes
 calls; one reload at a time, since two reading the sources apart could
 leave a gone neighbor's link behind; a change to a machine's entry restarts its
 link, and a reload leaves a kept machine's roots and rows in `Remotes`
-as its link left them, `Remotes::sync`).
+as its link left them, `Remotes::sync`). A stop shuts the link's
+socket and the carrier's, so even a handshake in progress ends at once,
+then joins both threads.
 Agent grants aren't the registry's: a grant change reloads nothing.
 `Handle::entries` is both sources (`service::with_inbound`). Every link is
 held from the start, wanted or not ([links over plain
@@ -306,10 +308,10 @@ one's while its neighbor is up.
   `fleet-link --peer <this host's member name>` there (`member.toml`'s
   `name`, else the hostname's first label; `fleet::dialer::link_args`)
   through the daemon's transport and runs the answerer of the fleet link
-  ([fleet](fleet.md#peer-links)). It binds `fleet-<name>.sock` and its
-  `.pty`, `.tunnel`, `.transfer` siblings in the socket dir (newest binder
-  wins, so a successor daemon takes them over), each accept one stream
-  to the machine; each stream the machine opens is this daemon's
+  ([fleet](fleet.md#peer-links)). It binds `fleet-<name>.sock` in the
+  socket dir (newest binder wins, so a successor daemon takes it over),
+  each accepted connection one stream to the machine on the channel its
+  first byte names; each stream the machine opens is this daemon's
   (`daemon::machine_dialer`: `Shared::open_lent`, peer `<name>`, its
   fleet root `fleet/<name>/` under the data dir). It reports through
   `Held`: `up` once the `Hello`s are through (the link's sentinel and
@@ -646,7 +648,9 @@ API calls and `PTY` and `TUNNEL` streams within its trust, never a
 - **Verbs** (`run`, `rebuild`, `start`, `stop`, `rm`) keep their name;
   `verbs_client` resolves it across machines (`instances.resolve` /
   `sandboxes.list` with `machines: true`), picking on a TTY when ambiguous,
-  and sends the request with the match's `machine` and root. On a host
+  and sends the request with the match's `machine` and root; `route`
+  only checks their names, and a verb keeps its qualifier, since an `@/`
+  dropped there would make it look everywhere. On a host
   with no container runtime (`Ui::runs_here`, `runtime::installed`),
   `run`'s choice (`verbs_client::choose_sandbox`) leaves this host's rows
   out whenever a machine's remain, so a bare `run x` defined here and on
@@ -756,7 +760,9 @@ API calls and `PTY` and `TUNNEL` streams within its trust, never a
   (`fleet::pty_client::dial`, over `route::connect`; [fleet](fleet.md#pty)), at the
   instance's root there (the match's, else the machine's default); a dial's
   end becomes this process's exit code (`pty_client::exit_of`: the
-  program's, 255 only for a lost link, the helper's session codes).
+  program's, 255 only for a lost link, the helper's session codes). The
+  connection that made the lookups' calls is dropped before the dials,
+  or it would hold the daemon for the exec's life.
 - **A tty `exec` reconnects** (`reconnect_session`: no `--attach` /
   `--sessions` / `--end` / `--service`, and a tty by a local `exec`'s rule,
   `shell_flags` or with a command `command_flags`, with this process on a

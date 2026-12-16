@@ -27,11 +27,6 @@ pub const KIND: &str = "links";
 
 pub const MAX_HOPS: usize = 4;
 
-/// One member's word on its links: its trust, whether it's always on, each
-/// link it has, and the members it grants its agent to
-/// (`fleet::grants::granted_names`, sorted). On the wire
-/// `{"member", "trust", "always_on", "links": [{"peer", "dials", "state",
-/// "since_ms"}], "agent": ["<member>"]}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
@@ -42,14 +37,10 @@ pub struct Report {
     pub agent: Vec<String>,
 }
 
-/// One link of a [`Report`]: to `peer`, in `state` since `since_ms` (unix
-/// ms, the reporter's clock).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkReport {
     pub peer: String,
-    /// The reporting member dials the peer (has a shell there, over ssh):
-    /// what exposure follows, not routing.
     pub dials: bool,
     pub state: LinkState,
     pub since_ms: u64,

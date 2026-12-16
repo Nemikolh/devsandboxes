@@ -44,36 +44,24 @@ const ALL_MACHINES: &str = "*";
 
 pub const SYNC_WAIT: Duration = Duration::from_secs(10 * 60);
 
-/// What a change signed on the authority did: `machines.rm`'s answer
-/// there (`type: revoked`), and `membership.approve`'s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signed {
-    /// The member the change is about.
     pub name: String,
-    /// The entry signed, as the log says it (``revoke `pi` ``).
     pub change: String,
-    /// The machines its push reached.
     pub pushed: Vec<String>,
-    /// Those it didn't (they catch up on their next link).
     pub unpushed: Vec<Missed>,
-    /// A revoke's removal: run here on the control plane, or the control plane's answer to
-    /// `fleet.rm`.
     pub removed: Option<Removed>,
-    /// Why a revoke has no `removed` (the control plane not reached, or refusing).
     pub error: Option<String>,
 }
 
-/// A change proposed to the authority: its id there, or why it wasn't.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposed {
-    /// The member the change is about.
     pub name: String,
     pub authority: String,
     pub id: Option<u64>,
     pub error: Option<String>,
 }
 
-/// `membership.approve`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approved {
     pub id: u64,
@@ -81,42 +69,30 @@ pub struct Approved {
     pub signed: Signed,
 }
 
-/// `membership.controlPlane`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ControlPlaneMove {
-    /// On the authority: the `control_plane` entry signed, stored, pushed, then
-    /// followed here.
     Signed(Signed),
-    /// On another member: proposed to the authority.
     Proposed(Proposed),
 }
 
-/// `membership.rotate`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Rotation {
-    /// On the authority: signed, stored, the next key promoted, pushed.
     Rotated(Rotated),
-    /// On another member: proposed to the authority; the next key waits.
     Proposed(RotateProposed),
 }
 
-/// A rotate signed here (the authority).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rotated {
-    /// The new key, this host's now.
     pub key: PublicKey,
     pub fingerprint: String,
     #[serde(flatten)]
     pub signed: Signed,
 }
 
-/// A rotate proposed to the authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotateProposed {
-    /// The next key (`member.key.next`), this host's once the signed
-    /// rotate reaches it.
     pub key: PublicKey,
     pub fingerprint: String,
     #[serde(flatten)]
@@ -166,20 +142,16 @@ struct ProposeParams {
     op: Change,
 }
 
-/// `fleet.propose`'s answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Queued {
     pub id: u64,
     pub pending: bool,
 }
 
-/// `fleet.sync`'s answer: whether this host's log took something, and its
-/// head after.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Synced {
     pub changed: bool,
     pub head: crate::serve::fleet::membership::Head,
-    /// Each config head due here that the sync left uninstalled, and why.
     #[serde(default)]
     pub install_error: Option<String>,
 }

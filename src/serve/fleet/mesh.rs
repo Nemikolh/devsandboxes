@@ -1,36 +1,22 @@
-//! A config root's bundle (docs/architecture/daemon/fleet.md, *Config
-//! versions*): what the authority signs as a config version and keeps to
-//! serve it. The bundle is the config file plus each file under the root the
-//! config references (`build` dockerfile and context, `${configDir}` bind
-//! sources, local features); its hash is over the config's structure and
-//! those files, not the root's text, so comments, formatting, notes and logs
-//! change nothing. [`collect`] runs over any dir, so a receiver recomputes
-//! the hash over what it unpacked from [`Bundle::tar`].
+//! A config root's bundle (docs/architecture/daemon/fleet.md, *Approvals
+//! and pushes*): what the authority signs as a config version and keeps to
+//! serve it. Its hash is over the config's structure and the files it
+//! references, not the root's text, so comments, formatting, notes and logs
+//! change nothing. A member's copy lives at [`tree_path`], outside `fleet/`:
+//! no worker policy, the authority's signature is the consent.
 //!
-//! A member's copy of a root lives at [`tree_path`], one path per name
-//! whatever the version, outside `fleet/` (no worker policy: the authority's
-//! signature is the consent). `installed.toml` ([`installed_path`]) lists
-//! what the last [`install`] wrote, so the next removes only what this one
-//! listed and [`verify`] rehashes exactly that.
-//!
-//! The guards: a transfer only checks that a body is its header's, so
-//! [`install`] unpacks into a temp dir, [`collect`]s there and refuses
-//! unless the bundle hashes to the log's head (no rollback, no tampered file
-//! or stray member), leaving the tree as it was. [`verify`] rehashes the copy
-//! because a sandbox may mount its config dir read-write: an edit to the
-//! config or a listed file, or any entry under the installed dirs the list
-//! doesn't name (a file dropped into a build context would be built; a
-//! `.git` is never bundled yet a build reads it), is refused.
-//! [`check_peer_root_in`] refuses a peer's root named like a signed config
-//! that isn't its copy: the peer's `<machine>/<sandbox>` names the signed
-//! config, and this host's own dir of that name is unsigned and checked by
-//! nobody (docs/architecture/decisions.md#config-is-the-security-boundary).
-//! [`follow`] runs one at a time per process, reading the log's heads inside,
-//! so a run that read an older log never installs after one that read a
-//! newer; a stored bundle that is unreadable or refused as not the head's is
-//! removed and pulled again, else it would be refused forever. Two roots with
-//! one name would bump each other's version: the first path a name is signed
-//! from keeps it ([`bind`]).
+//! A transfer only checks that a body is its header's, so [`install`]
+//! refuses a bundle that doesn't hash to the log's head (no rollback, no
+//! tampered file), leaving the tree as it was. [`verify`] rehashes the copy
+//! because a sandbox may mount its config dir read-write: an edit, or an
+//! entry the bundle doesn't list under its dirs, is refused, as a file
+//! dropped into a build context would be built. [`check_peer_root_in`]
+//! refuses a peer's root named like a signed config that isn't its copy:
+//! this host's own dir of that name is unsigned and checked by nobody
+//! (docs/architecture/decisions.md#config-is-the-security-boundary).
+//! [`follow`] runs one at a time per process, so an older log's run never
+//! installs after a newer one's. The first path a name is signed from keeps
+//! it ([`bind`]): two roots with one name would bump each other's version.
 
 use std::collections::BTreeMap;
 use std::io::Write;

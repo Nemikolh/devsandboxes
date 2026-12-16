@@ -3,29 +3,17 @@
 //! instance, as a session attach through its helper's `session.attach`
 //! (`HelperClient::call_with_input`): no `exec -it`, no in-container client.
 //!
-//! The stream carries `rpc` records (`src/devsbd/rpc.rs`). The control
-//! plane's first is a `call` of [`METHOD`] whose params are the [`Header`];
-//! then its `stdin`, `resize` and `stdin-eof` records go into the attach, and
-//! the helper's records come back unchanged, then one end record, `exit` or
-//! `error`. A refusal before the attach is one `error` record ([`code`]); an
-//! attach that ends without an end record is [`code::LOST`]. The control
-//! plane closing the stream detaches: the call is cancelled, the session runs
-//! on in the container.
-//!
-//! A `pipe` header is a non-tty exec: no session and no helper, a `<runtime>
-//! exec` without `-t` ([`runtime_exec`]) with its stdio piped, one `exit`
-//! once both outputs are drained and it was reaped. A session header for an
-//! instance whose helper's daemon doesn't offer `session.attach` (not root,
-//! or older) runs the helper's session client under a host pty
-//! ([`decide`], [`Terminal::Client`]), so it is resumable too. One without a
-//! helper runs a plain tty exec when it creates ([`Terminal::Tty`], not
-//! resumable: [`TTY_NOTE`] says so); an attach-only one gets `no-session`. A
-//! `service` header is the same plain tty exec into a service container the
-//! instance uses. The control plane closing first kills and reaps the
-//! runtime's exec client; a session client left in the container is displaced
-//! by the next attach.
-//!
-//! Everything but [`serve`] is pure (`gate` canonicalizes the header's root).
+//! The stream carries `rpc` records (`src/devsbd/rpc.rs`): the caller's
+//! [`Header`], then its `stdin`, `resize` and `stdin-eof` records in; the
+//! helper's records back unchanged, then exactly one end record, `exit` or
+//! `error` ([`code`]); an attach that ends without one is [`code::LOST`].
+//! The caller closing the stream detaches: the session runs on in the
+//! container. Only the instance and root the link's reach lends are served. Where the helper can't attach, the terminal is the helper's
+//! session client under a host pty, still resumable, else a plain tty exec
+//! that says it isn't ([`TTY_NOTE`]); a `pipe` header is a non-tty exec,
+//! a `service` header a tty exec into a service container the instance
+//! uses. Everything but [`serve`] is pure (`gate` canonicalizes the
+//! header's root).
 
 use std::io::{Read, Write};
 use std::net::Shutdown;

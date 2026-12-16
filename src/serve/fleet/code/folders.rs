@@ -1,28 +1,18 @@
 //! A signed config's folders on a member (docs/architecture/daemon/fleet.md,
-//! *Config versions*): a member's copy of a signed config root
-//! (`mesh::tree_path`, `<data>/devsandbox/mesh/tree/<name>/`) carries no code,
-//! so a relative `folder = "../x"` resolves to `mesh/tree/x`, which the
-//! authority's run fills from its own checkout.
+//! *Approvals and pushes*): a member's copy of a signed config root
+//! (`mesh::tree_path`) carries no code, so a relative `folder = "../x"`
+//! resolves to `mesh/tree/x`, which the authority's run fills from its own
+//! checkout ([`bring`]).
 //!
-//! The authority asks which folders a copy has and in what state
-//! ([`folders_call`], [`classify`]), then [`bring`]s: [`plan`] (pure), each
-//! folder mapped to this host's checkout under the root bound to the copy's
-//! name, then [`send`] of a branch and its WIP as a [`FOLDER_KIND`] transfer
-//! `--not` the member's tips. A checkout devsandbox landed carries [`MARKER`]
-//! in its `.git/`; any other checkout there is the user's and is never
-//! touched. A copy's folders are sent without the `ties` and layout checks
-//! `super::offer` makes (`super::repo_offer`): the signature is the consent.
+//! A checkout devsandbox landed carries [`MARKER`] in its `.git/`; anything
+//! else there is the user's and is never touched. A copy's folders are sent
+//! without the `ties` and layout checks `super::offer` makes: the signature
+//! is the consent.
 //!
-//! The member ([`receivers`]) takes a transfer only from the log's authority
-//! by its proven key, read per transfer. Its target is checked before the
-//! body is accepted and again right before landing, since the path may change
-//! meanwhile. The objects go into the authority's repo cache
-//! (`<fleet root>/repos/<id>.git`), the one its `code.haves` answers from, so
-//! the next delta has its base. A missing folder is cut fresh in a temp dir
-//! next to it and renamed into place; a landed one's refs move as
-//! `repo::land_from` does for a checkout in use (never recut). The incoming
-//! bundle's name carries a nonce beside the body's sha256, as two empty
-//! bodies share theirs. [`missing_in`] says where a missing folder comes from.
+//! The member ([`receivers`]) takes a transfer only from the log's
+//! authority by its proven key, read per transfer, and checks its target
+//! before the body is accepted and again right before landing, since the
+//! path may change meanwhile. A landed folder is never recut.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -43,42 +33,26 @@ pub const FOLDERS_METHOD: &str = "mesh.folders";
 pub const FOLDER_KIND: &str = "mesh-folder";
 pub const MARKER: &str = "devsandbox-landed";
 
-/// A folder's state on the member ([`classify`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FolderState {
-    /// Nothing there: the authority lands it.
     Missing,
-    /// A checkout devsandbox landed ([`MARKER`]): the authority sends the
-    /// delta and its refs move.
     Landed,
-    /// Something there devsandbox didn't land (a hand clone, a symlink, a
-    /// file): never touched.
     User,
-    /// Not a folder devsandbox lands: `why` says.
     Unsupported,
 }
 
-/// One entry of `mesh.folders`' answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
-    /// The entry as the config writes it (`folder`, or a `folders` value).
     pub config: String,
-    /// Where it resolves, relative to `mesh/tree/`, normalized; `null`
-    /// when it resolves nowhere there (a variable, an absolute path, out
-    /// of `mesh/tree/`).
     pub path: Option<String>,
     pub state: FolderState,
-    /// A `landed` one's repo identity (its [`MARKER`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// Why it's `unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
 
-/// `mesh.folders`' answer: the sandbox's `folder` first, then its
-/// `folders` values in key order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folders {
     pub folders: Vec<Folder>,

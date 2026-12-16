@@ -30,8 +30,6 @@ pub const DEBOUNCE: Duration = Duration::from_millis(1500);
 
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 
-/// A report as it travels: `{statement, report}` (`fleet.report`'s params,
-/// each of `fleet.graph`'s).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signed {
@@ -39,8 +37,6 @@ pub struct Signed {
     pub report: Report,
 }
 
-/// `fleet.graph`'s params and answer, `graph.get`'s answer: reports, by
-/// member name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reports {
@@ -48,7 +44,6 @@ pub struct Reports {
     pub reports: Vec<Signed>,
 }
 
-/// `fleet.report`'s answer: whether the control plane's graph took it as new.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Took {
     pub changed: bool,

@@ -4,65 +4,19 @@
 //! ([`Dialer::hold`], the `machines::service::Hold` of every ssh entry).
 //! [`Open`] runs on the link's read thread, so it must return fast.
 //!
-//! It dials `devsandbox fleet-link --peer <this host's member name>`
-//! ([`link_args`]; the entry's `command` in place of `devsandbox`) on the
-//! entry's target through the [`Transport`] and runs the answerer of
-//! `fleet::LINK` on it (it reads the sentinel the far end writes). OUT: it
-//! binds `fleet-<entry>.sock` and its `.pty`, `.tunnel`, `.transfer`
-//! siblings in the socket dir, each accept one stream to the machine, so
-//! the entry's link ([`dial`]) and every other local client reach the
-//! machine as they reach an inbound one. IN: each stream the machine
-//! opens (`API`, `PTY`, `TUNNEL`, `TRANSFER`, `AGENT`, `ROUTE`,
-//! `ENDPOINT`, `CRED`) goes to this daemon in-process ([`Open`]:
-//! `Shared::open_lent` with the entry's name as the peer, the key and
-//! introducer it proved, its fleet root `fleet/<entry>/`), under this
-//! host's trust table for it; `AGENT` is answered with this host's agent
-//! while `member.toml` grants it to the key the machine proved
-//! (`daemon::agent_for`).
-//! [`dial`] reaches a machine only through its `fleet-<entry>.sock`, never a
-//! route socket: that connection is the machine's link state, which this
-//! host's link report says as a direct link.
+//! Every stream the machine opens is served by this daemon under this
+//! host's trust table for it, with its fleet root `fleet/<entry>/`. [`dial`]
+//! reaches a machine only through its `fleet-<entry>.sock`, never a route
+//! socket: that connection is the machine's link state, which this host's
+//! link report says as a direct link.
 //!
-//! Right after the `Hello`s both ends prove their member keys
-//! (`super::proof`): this host's identity (`proof::Identity`: its name,
-//! `member.key`, `membership.json`) is read at each dial, the machine must
-//! prove the key its entry's name has in the membership log (or a held
-//! introduction), and a log behind the machine's takes its newer entries
-//! through the daemon's `membership.adopt` path ([`Dialer::adopt`]), the
-//! link then redialed if they moved the control plane (`proof::control_plane_moved`). No
-//! identity, no dial. The sentinel, `Hello`s and key proof are bounded by
-//! `handshake`, cleared after as the mux reads unbounded.
-//!
-//! This host's hello (`update::hello_of`: its role and its fleet's control plane) is
-//! read at each dial, so a control-plane change counts from the next one
-//! (`service::Handle::cycle` ends every link then); a machine naming
-//! another control plane is refused (`update::same_fleet`).
-//!
-//! Versions follow the fleet's pinned build (`update::decide` over the
-//! newest log's `Membership::build` after the proof, `fleet_link::pinned`,
-//! and `fleet_link::Authority`), before anything is served: this host, not
-//! the authority and not on the pin, downloads a published pin, installs
-//! it and hands off (`update::update`), the link refused meanwhile, when
-//! the machine is on it or is the authority; a dev pin for this platform,
-//! with `member.toml`'s `dev-builds` on or trust `full`, from a machine
-//! that has it, keeps the link up serving only the `binary` transfer the
-//! machine pushes, then is checked, installed and handed off to
-//! (`update::install_received`). One update at a time, under this host's
-//! update lock (`update::under_lock`). This host, having the pin, pushes it
-//! to a machine that would take it (`fleet_link::push_build` through
-//! `fleet-<entry>.sock`). A host that can't or won't take the pin is
-//! behind: the link is served, why logged, and who is behind on it (this
-//! host, the machine: `update::Behind`) goes to the machine's state
-//! (`service::Held::behind`). The authority follows no one.
-//! Following ends the ssh first: nothing is served while the binary changes.
-//! Once the link is up ([`Dialer::linked`]) the daemon follows the signed
-//! configs from it and, on the authority, pins its build once the control
-//! plane's platform is known.
-//!
-//! The link's socket is bound as `link::Socket` binds one (the newest
-//! binder wins), so after a version handoff the next daemon's links take
-//! it over: the old daemon's ssh dies with it, the far end's `fleet-link`
-//! exits, the new daemon redials.
+//! No identity, no dial: the machine must prove the key its entry's name
+//! has in the membership log or a held introduction, and one naming another
+//! control plane is refused. Versions follow the fleet's pinned build
+//! before anything is served, and following ends the ssh first: nothing is
+//! served while the binary changes. The link's socket is bound newest
+//! binder wins, so after a version handoff the next daemon's links take it
+//! over.
 
 use std::net::Shutdown;
 use std::path::PathBuf;

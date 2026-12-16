@@ -28,24 +28,19 @@ use crate::serve::api::{ApiError, parse};
 
 type Answer = Result<Value, ApiError>;
 
-/// A key as `summary` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyInfo {
     pub key: PublicKey,
     pub fingerprint: String,
 }
 
-/// A held introduction as `summary` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroInfo {
     pub name: String,
     pub introducer: String,
-    /// The introduced key's fingerprint.
     pub fingerprint: String,
 }
 
-/// What a stored log says, for reading: all empty (`head` the empty log's)
-/// in no fleet's log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub authority: Option<String>,

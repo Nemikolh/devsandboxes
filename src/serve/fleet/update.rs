@@ -1,38 +1,21 @@
 //! Every member but the fleet's authority follows the build the authority
 //! pinned in the membership log (`membership::Pin`, the latest `Op::Build`;
-//! docs/architecture/daemon/fleet.md, *Versions*). Each end of a peer link
-//! says its build in its `Hello` ([`hello_of`]); each end compares itself
-//! with the pin ([`decide`], pure) before it serves anything. A published
-//! pin this host isn't on is downloaded from the GitHub release and installed
-//! over this daemon's binary, which then takes over by a forced handoff
-//! ([`update`] over [`Steps`]); the release's `SHA256SUMS` must hash to the
-//! pin's and carry a signature by [`RELEASE_KEY`], and the archive's sha256
-//! must be its line
-//! (docs/architecture/daemon/decisions.md#signed-release-checksums). A dev
-//! pin comes over a link instead, from a peer that has it ([`pushes`],
-//! [`push`]), and a host taking dev builds on the pin's platform installs it
-//! once its sha256 is the pin's ([`install_received`]); a host that can't or
-//! won't take the pin is behind ([`Decision::Behind`]) and keeps linking. One
-//! update at a time per host ([`lock_update`]).
-//!
-//! A peer link's `Hello` hash is [`HELLO`]'s four words (semver, git hash,
-//! `published` or `dev`, `<os>/<arch>`), then `control_plane` or `member`,
-//! the fleet's control plane by member name (`-` in no fleet; a name that
-//! would overflow the hash's 255 bytes is said as `-`), the binary's sha256
-//! prefix ([`SHA_WORD`] digits, `-` unreadable) and `dev` or `nodev`.
+//! docs/architecture/daemon/fleet.md, *Versions*). Each end compares itself
+//! with the pin, from both `Hello`s, whether it takes dev builds and which
+//! end is the authority ([`decide`], pure), before it serves anything. A published pin is downloaded and installed only once the
+//! release's `SHA256SUMS` hashes to the pin's and is signed by
+//! [`RELEASE_KEY`], and the archive is its line
+//! (docs/architecture/daemon/decisions.md#signed-release-checksums); a dev
+//! pin comes over a link and is run only once its sha256 is the pin's
+//! ([`install_received`]). A host that can't or won't take the pin is
+//! behind ([`Decision::Behind`]) and keeps linking. One update at a time
+//! per host ([`lock_update`]).
 //!
 //! A build is its bytes: a dev build's identity is its binary's sha256
 //! ([`own_sha256`]), so a rebuild from uncommitted edits keeps its [`Build`]
-//! label. Only one link starts a published download: [`decide`] says
-//! `Download` only on a link whose peer is on the pin or is the authority.
-//! `Hello`s are interned ([`hello_of`]): `link::Spec::hello` is `&'static`
-//! and a process says a handful, each leaked once. The authority keeps the
-//! binaries it pinned under [`builds_dir`] (a dot name no machine's fleet
-//! root can have), because a later rebuild replaces the file a running
-//! binary's path names ([`keep_build`]).
-//!
-//! The steps are injectable ([`Steps`]): [`Release`] is production, tests
-//! fake every one.
+//! label. The authority keeps the binaries it pinned ([`keep_build`]),
+//! because a later rebuild replaces the file a running binary's path names.
+//! The steps are injectable ([`Steps`]): [`Release`] is production.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

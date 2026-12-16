@@ -18,21 +18,12 @@ use serde::{Deserialize, Serialize};
 use super::identity::{PublicKey, Signature};
 use super::membership::{Introduction, Membership, Op, check_introduction};
 
-/// A proposed change. On the wire tagged by `kind`: `{"kind": "revoke",
-/// "name": "pi"}`, `{"kind": "add", "introduction": {…}}`, `{"kind":
-/// "rotate", "name": "pi", "old": …, "new": …, "by_old": …}`, `{"kind": "control plane",
-/// "name": "pi"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    /// A held introduction promoted to an `add` entry.
     Add { introduction: Introduction },
-    /// `name` out of the fleet: a `revoke` of its key.
     Revoke { name: String },
-    /// The proposer's own key from `old` to `new`, countersigned by `old`
-    /// (`membership::countersign_rotate`): a `rotate` entry as is.
     Rotate { name: String, old: PublicKey, new: PublicKey, by_old: Signature },
-    /// The fleet's control-plane role moved to member `name`: a `control_plane` entry.
     ControlPlane { name: String },
 }
 
@@ -110,10 +101,8 @@ pub fn check(m: &Membership, from: &str, change: &Change) -> Result<Op, String> 
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
     pub id: u64,
-    /// The member that proposed it (its proven name).
     pub from: String,
     pub op: Change,
-    /// When it came (unix seconds).
     pub at: u64,
 }
 

@@ -3,25 +3,13 @@
 //! `run --place`: [`asked`]) goes where [`place::place`] says among this
 //! host, every machine whose link is up and every routed machine a path
 //! reaches. On a machine, its sandbox's code moves first, into this host's
-//! fleet root there (`code::prepare`; [`fleet_root`]), then the request is
-//! forwarded as a `machine` one would be, in the moved config root. A run
-//! the user typed without `place` runs here: nothing asks the control plane
-//! or probes a worker's capacity for it, and [`worth_placing`] spares a host
-//! with no machine reachable even a `capacity.get`.
-//!
-//! Pure but for the `prepare` the daemon passes [`decide`]: the candidates
-//! ([`candidates`], each worker's fresh `capacity.get` answer over its saved
-//! report, [`with_fresh`]), the request the worker gets ([`forwarded`]), its
-//! answer tagged ([`tag_answer`]) and the lines the verb's output starts
-//! with.
-//!
-//! On a member the control plane decides: the member sends `fleet.place`
-//! ([`PlaceParams`]: its spec, capacity and the machines it reaches), the
-//! control plane scores those it reaches too among them ([`for_member`]) and
-//! answers a [`PlaceAnswer`], and the member moves the code and forwards over
-//! its own paths ([`by_control_plane`]). The moved checkout has no remote, so
-//! a `--branch` the source checkout doesn't have starts at the branch the
-//! bundle carried ([`start_point`]).
+//! fleet root there, then the request is forwarded as a `machine` one
+//! would be, in the moved config root. A run the user typed without `place`
+//! runs here: nothing asks the control plane or probes a worker's capacity
+//! for it. On a member the control plane decides ([`for_member`]) and the
+//! member moves the code and forwards over its own paths
+//! ([`by_control_plane`]). Pure but for the `prepare` the daemon passes
+//! [`decide`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -179,9 +167,6 @@ pub fn moved<T>(ask: &Ask, name: &str, lines: Vec<String>, prepare: impl FnOnce(
     }
 }
 
-/// What a member's `fleet.place` names of its spec: the sandbox, its
-/// hashes and its GPU need ([`spec`]); the control plane fills in the
-/// requester.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaceSpec {
     pub sandbox: String,
@@ -190,10 +175,6 @@ pub struct PlaceSpec {
     pub gpu: Option<GpuNeed>,
 }
 
-/// `fleet.place`'s params (docs/reference/api.md, *fleet*): the member's
-/// spec, its own capacity now, and the machines it reaches
-/// ([`reachable_workers`]: a connected link, or a route; its control plane among
-/// them): those it can move code to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaceParams {
     pub spec: PlaceSpec,
@@ -213,21 +194,14 @@ impl PlaceParams {
     }
 }
 
-/// Where the control plane placed a member's run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaceOn {
-    /// The member that asked.
     Requester,
-    /// The control plane itself.
     ControlPlane,
-    /// Another machine (`PlaceAnswer::machine`).
     Machine,
 }
 
-/// `fleet.place`'s answer: where, by the control plane's name for it (the
-/// requester's, the control plane's own member name, or the machine's), and the
-/// lines the verb's output starts with ([`lines`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaceAnswer {
     pub on: PlaceOn,

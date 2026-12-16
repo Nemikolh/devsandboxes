@@ -6,28 +6,11 @@
 //! and a [`Ctx`] (the registry path and the [`Dial`]s), so tests run them
 //! against a second test daemon standing in as the machine.
 //!
-//! `probe` and `add` open a fresh connection each (ssh at add time,
-//! [`Ctx::probe`]: the hello, one or two calls) and drop it; the held link
-//! per machine is `service`'s, which
-//! `add`, `set`, `unlink` and `rm` tell to reload and `list` reads the live state of. `add`
-//! checks the typed roots *on the machine* (`roots.list {paths}`): only it
-//! can tell whether they exist, expand a quoted `~`, and canonicalize them.
-//! It also applies the join rule ([`super::join`]) over this host's
-//! `member.toml` and the machine's `member.get` and `machines.list`, asked
-//! on the same probe, checks the machine's key is the one the user
-//! confirmed (`key`), and plans both ends' membership logs
-//! ([`join::logs`]) over this host's and the machine's `membership.get`:
-//! every check first, then the machine's `member.set {name}`, its
-//! `member.set {allow}` (the allowances `machine add` asked for), and its
-//! membership (`membership.adopt`, or `membership.sign` of this host),
-//! this host's registry entry, and this host's membership, whose adopt
-//! writes its `control_plane`; on the authority, from a local client, this host's
-//! configs signed (`changes::sign_configs`,
-//! docs/architecture/daemon/decisions.md#signed-configs) before the links
-//! reload, so the new entry isn't a push miss; then the proposal of
-//! whichever end's introduction the add made, the machine's over the
-//! still-open probe (`membership.propose`). A write that fails says what
-//! was already written.
+//! `probe` and `add` open a fresh connection each ([`Ctx::probe`]) and drop
+//! it; the held link per machine is `service`'s. `add` refuses a machine
+//! whose key isn't the one the user confirmed, and makes every check of
+//! the join ([`super::join`]) before any write, on either end; a write that
+//! fails after an earlier one says what was already written.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -91,9 +74,6 @@ pub fn call(method: &str, params: Value, ctx: &Ctx, from_a_local_client_not_a_pe
     Some(answer)
 }
 
-/// `machines.probe`'s answer: the machine's devsandbox and its member key (what `machine add` shows the user to
-/// confirm, then passes as `machines.add`'s `key`), its trust and allowances (what `machine add` shows before
-/// asking what it lends).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Probed {
     pub version: String,
@@ -104,32 +84,16 @@ pub struct Probed {
     pub allow: AllowInfo,
 }
 
-/// `machines.add`'s answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Added {
     pub name: String,
-    /// The machine's devsandbox semver.
     pub version: String,
-    /// Set when that semver differs from this daemon's (same protocol, so
-    /// allowed).
     pub warning: Option<String>,
-    /// The fleet both ends are in now, and who joined it.
     pub fleet: Fleet,
-    /// When this host (not the authority) introduced the machine: that
-    /// introduction proposed to the authority (`fleet.propose`, best
-    /// effort), its id there or why not. When the machine (not the
-    /// authority) introduced this host: that introduction, proposed by the
-    /// machine (`membership.propose` over the probe, best effort).
     #[serde(default)]
     pub proposed: Option<super::changes::Proposed>,
-    /// On the authority, from a local client: what signing this host's
-    /// configs did (`changes::sign_configs` of `changes::add_roots`), as
-    /// `note:` lines (`ConfigSigned::notes`). A failure is a note, never a
-    /// failed add.
     #[serde(default)]
     pub configs: Vec<String>,
-    /// The machine's allowances after the add's `allow` (its `member.set
-    /// {allow}`'s answer); `None` when no `allow` was given.
     #[serde(default)]
     pub allow: Option<AllowInfo>,
 }

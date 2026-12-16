@@ -244,8 +244,6 @@ pub struct MemberInfo {
     pub pin_skipped: Option<String>,
 }
 
-/// `[allow]` on the wire: the TOML keys in snake case, as the rest of
-/// `member.*` names its fields, every one present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowInfo {
     pub privileged: bool,
@@ -295,9 +293,6 @@ impl From<&Allow> for AllowInfo {
     }
 }
 
-/// `member.set`'s `allow`: each allowance given is set, the rest kept;
-/// list entries added (once) or removed (one not there is no error).
-/// Serialized as `machines.add` forwards it to the machine's `member.set`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AllowPatch {
@@ -310,10 +305,8 @@ pub struct AllowPatch {
     pub initialize_command: Option<bool>,
     pub publish: Option<bool>,
     pub gpus: Option<bool>,
-    /// Absolute paths.
     pub binds_add: Vec<PathBuf>,
     pub binds_rm: Vec<PathBuf>,
-    /// Env var names ([`check_env_name`]).
     pub local_env_add: Vec<String>,
     pub local_env_rm: Vec<String>,
 }
@@ -372,22 +365,17 @@ pub fn check_env_name(name: &str) -> Result<()> {
 
 pub type Exposure<'a> = &'a dyn Fn(&str, Trust) -> Option<Vec<String>>;
 
-/// `member.set`'s params: each one present is changed, the rest kept.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetParams {
-    /// A machine name; `""` clears it (the hostname's first label).
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub trust: Option<Trust>,
-    /// Absolute paths added to `roots` (one already there is kept once).
     #[serde(default)]
     pub roots_add: Vec<PathBuf>,
-    /// Paths taken out of `roots` (one not there is no error).
     #[serde(default)]
     pub roots_rm: Vec<PathBuf>,
-    /// `[allow]` changes (`devsandbox machine allow`).
     #[serde(default)]
     pub allow: Option<AllowPatch>,
 }

@@ -4,35 +4,15 @@
 //! wait`s, served by the member that placed it, where the user, the
 //! credentials and the asks are.
 //!
-//! - **`call`** ([`CallFields`]: the upstream): one request to an upstream
-//!   of a claim, relayed by the worker's broker (`broker::placed`). The
-//!   placer answers `{"ok":true}`, its broker serves the request that
-//!   follows on the stream (`Service::serve_placed`) against [`Placed`],
-//!   records built from its settled placements ([`record`]), and closes it.
-//! - **`lfs`** ([`LfsFields`]: the worker's LFS listener port, which must
-//!   be the placement's `lfs`): one request on that listener, served the
-//!   same way from the placer's LFS handles.
-//! - **`wait`** ([`WaitFields`]: the request id and the timeout): an
-//!   `access-wait` of the instance, run by the placer's `asks::serve_wait`
-//!   under the placement id, at most [`MAX_WAITS_PER_PLACEMENT`] at once
-//!   (past it a retryable refusal); its ping lines and response follow the
-//!   `{"ok":true}`, and the worker passes them to the container
-//!   ([`wait_on_placer`]), answering itself `no-host` when the placer can't
-//!   be reached or refuses retryable, `denied` when it refuses, and
-//!   `failed` when the instance names no placer it could ask.
-//! - **`open`** ([`OpenFields`]: the URL): an authorize URL the instance
-//!   opens. The placer records the flow and rewrites the URL
-//!   (`open::broker_login` over the placement's claims) and answers it in an
-//!   [`OpenAnswer`] line, which the worker routes as any open; a URL off
-//!   those claims' authorize endpoints, or one it refuses, is the `ok: false`.
-//!
 //! The placer trusts only the stream's proven member key, which must be the
 //! placement's `machine`'s in the membership log, and the id it minted,
 //! once settled ([`authorize`]); a `call`'s upstream must be an upstream of
-//! an intercept claim the placement keeps ([`claim_upstream`]). Before its
-//! broker is up it answers every op retryable ([`NO_BROKER`]), which the
-//! worker takes as a placer down. The worker's ends are [`relay`],
-//! [`open_on_placer`] and [`wait_on_placer`].
+//! an intercept claim the placement keeps ([`claim_upstream`]), an `lfs`
+//! port the placement's own listener, an `open` URL on one of its claims'
+//! authorize endpoints. Before its broker is up it answers every op
+//! retryable ([`NO_BROKER`]), which the worker takes as a placer down. It
+//! holds at most [`MAX_WAITS_PER_PLACEMENT`] waits per placement. The
+//! worker's ends are [`relay`], [`open_on_placer`] and [`wait_on_placer`].
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -58,41 +38,30 @@ use crate::devsbd::control::{self, Response, Status};
 use crate::serve::endpoint::Stream;
 use crate::state::Instance;
 
-/// The `call` request's fields, beside `op` and `placement`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallFields {
-    /// The host the call goes to: an upstream of one of the placement's claims.
     pub upstream: String,
 }
 
-/// The `open` request's fields, beside `op` and `placement`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenFields {
-    /// The URL the instance opens, on a claim's authorize endpoint.
     pub url: String,
 }
 
-/// The `lfs` request's fields, beside `op` and `placement`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LfsFields {
-    /// The worker's LFS listener the stream came in on: the placement's `lfs`.
     pub port: u16,
 }
 
-/// The `wait` request's fields, beside `op` and `placement`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitFields {
-    /// The permission request's id (`R-…`).
     pub id: String,
-    /// How long to wait, in seconds, at most `control::MAX_WAIT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 }
 
-/// The line after an `open`'s `{"ok":true}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAnswer {
-    /// The URL to open where the user is, rewritten for a brokered login.
     pub url: String,
 }
 

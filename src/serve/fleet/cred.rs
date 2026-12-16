@@ -2,21 +2,13 @@
 //! placed instance's worker asking its placer, where the user and the
 //! credentials are, over a link or a routed stream.
 //!
-//! Every stream is one [`Request`] line from the opener, one [`Answer`]
-//! line back, then the op's own bytes; each line is JSON within
-//! [`LINE_LIMIT`] bytes, newline included, read byte by byte so what
-//! follows stays unread. The answering end ([`serve`]) trusts only the
-//! member key the stream proved (`lent::Peer::key`: a link's proof, a
-//! routed stream's origin's, never a relay's) and hands it to the op's
-//! handler, which answers; a stream without one, an op that isn't an
-//! [`Op`], or one without a handler in its [`Handlers`] gets
-//! `{"ok":false,"why":…}`, then the close once the opener's bytes past it
-//! are drained (up to [`DRAIN_LIMIT`]): a link stream closed with bytes
-//! unread is reset, the answer with it; a handler refuses with
-//! [`refused`]. [`refuse`] answers a stream nothing here can serve the
-//! same way, its request read first. The opener's end is [`open`] then
-//! [`request`], or [`request_with`] for an op whose bytes go before its
-//! answer.
+//! Every stream is one [`Request`] line, one [`Answer`] line back, then the
+//! op's own bytes. The answering end ([`serve`]) trusts only the member key
+//! the stream proved (`lent::Peer::key`: a link's proof, a routed stream's
+//! origin's, never a relay's); a stream without one, or an op it doesn't
+//! serve, is refused before any handler runs. A refusal drains what the
+//! opener sent past its request before the close, as a link stream closed
+//! with bytes unread is reset, the answer with it.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -38,15 +30,10 @@ pub const WAIT: Duration = Duration::from_secs(30);
 
 pub const DRAIN_LIMIT: u64 = 1 << 20;
 
-/// A `CRED` stream's first line, from the opener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
-    /// What the opener asks for: an [`Op`]'s name.
     pub op: String,
-    /// The placement it is about: the id its placer minted
-    /// (`placements::Entry`).
     pub placement: String,
-    /// The op's own fields, beside these two.
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
@@ -62,15 +49,11 @@ impl Request {
     }
 }
 
-/// The answering end's line, after the request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
-    /// Whether the op goes on: its bytes follow, else the stream closes.
     pub ok: bool,
-    /// Why not, with `ok: false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// With `ok: false`: refused for a passing state of this end (its broker not up yet); worth sending again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
 }
@@ -98,20 +81,13 @@ impl Answer {
     }
 }
 
-/// A [`Request`]'s `op`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
-    /// A placed instance's claims at wiring.
     Wire,
-    /// The placer's claim states and `access` table, sent to the worker.
     State,
-    /// One relayed call, a WebSocket session after its `101`.
     Call,
-    /// An `open` of a URL on a claim's authorize endpoint.
     Open,
-    /// One stream on a placed instance's LFS listener.
     Lfs,
-    /// A `devsbd access wait`.
     Wait,
 }
 

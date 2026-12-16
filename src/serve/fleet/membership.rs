@@ -46,18 +46,9 @@ fn short(hash: &[u8; 32]) -> String {
     hex::encode(&hash[..6])
 }
 
-/// One change to the membership. On the wire (serde) tagged by `op`:
-/// `{"op": "add", "name": "box", "key": "ed25519:…"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// The first entry, only there: the fleet's authority (a member with
-    /// `key`, which signs this and every later entry) and its control plane, which
-    /// may be a member the next entries add. `id` is random
-    /// ([`Op::genesis`]; 32 hex digits on the wire): signing is
-    /// deterministic, so without it two fleets one authority makes with
-    /// the same control plane would have the same genesis, the same fleet to a
-    /// member that held the first one's log.
     Genesis {
         #[serde(with = "hex16")]
         id: [u8; 16],
@@ -66,39 +57,21 @@ pub enum Op {
         control_plane: String,
     },
     Add { name: String, key: PublicKey },
-    /// `name`, whose key is `key`, leaves; `key` is revoked for good.
     Revoke { name: String, key: PublicKey },
-    /// `name`'s key goes from `old` to `new`; `by_old` is `old`'s
-    /// signature over the change ([`countersign_rotate`]), so the
-    /// authority's key alone can't swap a member's. `old` is revoked.
     Rotate { name: String, old: PublicKey, new: PublicKey, by_old: Signature },
-    /// The control plane is now the member `name`.
     ControlPlane { name: String },
-    /// Config root `root` (its directory's name, [`check_root_name`]) is
-    /// now version `version`, its bundle (`mesh::collect`: the config's
-    /// structure and the files it references) hashing to `hash`. Versions
-    /// only go up, per root: an entry can't take a root back to an older
-    /// one.
     Config {
         root: String,
         version: u64,
         #[serde(with = "hex32")]
         hash: [u8; 32],
     },
-    /// The fleet's build is now `pin`, the `version`th pin (1 for the
-    /// first, each the one before + 1). Only the latest counts.
     Build { version: u64, pin: Pin },
 }
 
-/// A build the authority pins ([`Op::Build`]). On the wire tagged by
-/// `kind`: `{"kind": "dev", "semver", "git", "platform", "sha256"}`,
-/// `{"kind": "published", "semver", "sums_sha256"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Pin {
-    /// A dev build: its label (`fleet::update::Build`: semver, git), the
-    /// one platform it runs on (`<os>/<arch>`) and the sha256 of the
-    /// binary, which is what the build is.
     Dev {
         semver: String,
         git: String,
@@ -106,8 +79,6 @@ pub enum Pin {
         #[serde(with = "hex32")]
         sha256: [u8; 32],
     },
-    /// Release `semver`, its `SHA256SUMS` file hashing to `sums_sha256`:
-    /// one hash over the signed checksums of every target's archive.
     Published {
         semver: String,
         #[serde(with = "hex32")]
@@ -234,12 +205,6 @@ pub fn countersign_rotate(genesis: &[u8; 32], name: &str, new: &PublicKey, old: 
     old.sign(ROTATE_DOMAIN, &rotate_message(genesis, name, new))
 }
 
-/// One link of the chain: `op`, the hash of the entry before (`prev`,
-/// zeros for genesis), and the authority's [`Statement`] of kind
-/// [`KIND`] over both ([`encode`]) whose `version` is the entry's sequence
-/// number (0 for genesis). Self-contained: [`Statement::verify_payload`]
-/// checks `op` and `prev` are what was signed. On the wire the op's fields
-/// sit beside `prev` and `statement`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(flatten)]
@@ -267,10 +232,6 @@ impl Entry {
     }
 }
 
-/// Where a log stands: its length, its last entry's hash and its genesis
-/// entry's hash (which fleet; both zeros when empty), so heads alone tell
-/// another fleet's log from a fork of ours. On the wire `{"len": 3,
-/// "hash": "<64 hex>", "genesis": "<64 hex>"}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub len: u64,
@@ -609,12 +570,6 @@ pub fn compare(ours: &Log, theirs: Head) -> Compare {
     }
 }
 
-/// A member's word for a key the authority hasn't added:
-/// `introducer` says `name` is `key`, in the fleet of one genesis. Its
-/// [`Statement`] (kind [`INTRODUCTION_KIND`], by the introducer's key)
-/// signs the genesis hash, the name and the key, length-prefixed; its
-/// version is 0, since an introduction is checked against the log, not
-/// against an introducer's earlier ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Introduction {
     pub name: String,
@@ -673,8 +628,6 @@ pub struct Stored {
     pub introductions: Vec<Introduction>,
 }
 
-/// [`Stored`] as JSON: the file's, and the `membership.*` calls' (unchecked
-/// until [`Stored::from_wire`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Wire {
