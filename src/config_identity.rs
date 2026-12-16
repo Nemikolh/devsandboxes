@@ -1,61 +1,23 @@
 //! What in a config breaks under `identity = "host"`: the *findings* a
 //! migration offers to fix (docs/architecture/config.md, *Identity
-//! findings*). Pure over [`Config`]; no I/O.
+//! findings*). Pure over [`Config`] and the file's text; the I/O is
+//! [`migrate_file`] (the config file) and [`ops`], the API's `config.*`
+//! methods (acks in `state.toml`).
 //!
 //! Each template's and sandbox's *own* table is scanned, so a finding names
 //! the table that defines it ([`Origin`]) and one edit there fixes every
-//! sandbox it reaches. The kinds ([`Kind`]):
-//! - `RootTarget`: a `mounts` target equal to or under `/root`, shorthand
-//!   (`target=`/`dst=`/`destination=`) or object (`target`);
-//! - `RootEnv`: a `containerEnv`/`remoteEnv` value equal to or under `/root`;
-//! - `RootPath`: `workspaceFolder`, or a `folders` key (its container path),
-//!   under `/root`. No automatic edit: fixed by hand;
-//! - `RootUser`: `remoteUser`/`containerUser = "root"`, for the sandboxes
-//!   where this table's value wins the merge (the last table of
-//!   [`Config::extends_chain`] + the sandbox to set the key, as
-//!   `Config::resolved_table` merges it). Its edit removes the key.
+//! sandbox it reaches. A finding counts only for sandboxes whose effective
+//! identity is `host`: under `image`, users are literal and `/root` works
+//! as before. [`Finding::id`] hashes table, key and value, no array index,
+//! so it survives reordering and an edited value is a new finding.
 //!
-//! "Under `/root`" is `/root` itself or `/root/…` (not `/rootfs`). The edit
-//! for `RootTarget`/`RootEnv` replaces that leading `/root` with
-//! `${containerEnv:HOME}`. Not findings: caches (`/var/cache/devsandbox/`),
-//! shell history (`/commandhistory`), features' mounts (not in the user's
-//! tables) and `updateRemoteUserUID`.
-//!
-//! `sandboxes` lists every sandbox whose `extends` chain reaches the table
-//! and whose effective identity (the merged `identity` /
-//! `updateRemoteUserUID`, as `SandboxProperties::identity`) is `host`:
-//! under `image`, users are literal and `/root` works as before. A finding
-//! reaching sandboxes, none of them counting, isn't one. A template no
-//! sandbox reaches keeps its findings with an empty `sandboxes`, unless its
-//! own chain makes it `image` (so writing `identity = "image"` next to a
-//! root user, the "continue as is", clears it for good). A sandbox whose
-//! `extends` doesn't resolve counts as reaching only its own table.
-//!
-//! A finding's [`Finding::id`] is `short_hash("<table>|<key>|<value>")`, e.g.
-//! `sandbox.web|mounts|source=/x,target=/root/.x`: no array index, so it
-//! survives reordering, and a new or edited value is a new finding. `table`
-//! is [`Origin::table`]; `key` and `value` are [`Finding`]'s.
-//!
-//! **Rewrite** ([`rewrite`], [`keep_root`]): pure over the file's text, on a
-//! `toml_edit` document so comments, blank lines and order survive. Each
-//! finding is located by its table, key and current value (shorthand mount
-//! strings and env values replaced in place, an object mount's `target`
-//! replaced by key, in an inline table or a `[[….mounts]]` entry; a root
-//! user's key removed), and the output is reparsed to check the findings
-//! are gone. [`migrate_file`] applies it to a config file: YAML is refused
-//! with the edits as text ([`edit_line`]), a file whose [`file_hash`]
-//! (`short_hash` of its text, UTF-8, so the same as of its bytes) changed is
-//! a conflict. The write is a `<file>.bak` copy, the new text to a tmp file
-//! in the same dir with the old mode, renamed over the file (a symlink's
-//! target: the link stays), then reread and checked; the `.bak` is removed
-//! once that passes and left (named in the error) when anything fails.
-//! [`MigrateError`] is shaped for the API's error codes (`conflict`,
-//! `unsupported`, `invalid`; `Io` is an internal error).
-//!
-//! [`ops`] is all of it as the API's `config.*` methods, with the acks in
-//! `state.toml`. [`warning`] is `run`'s line for the un-acked ones; it is
-//! printed in every mode (a daemon's subprocess, `--in-process`, autostart),
-//! so it points at the prompt on a terminal, the one fix path they all have.
+//! [`rewrite`] and [`keep_root`] edit the file's text on a `toml_edit`
+//! document, so comments, blank lines and order survive, and reparse it to
+//! check the findings are gone. [`migrate_file`] refuses YAML and a file
+//! changed since its [`file_hash`] (a conflict), and leaves its `.bak`
+//! (named in the error) when anything fails. [`warning`] is printed in
+//! every mode, so it points at the prompt on a terminal, the one fix path
+//! they all have.
 #![cfg_attr(
     not(unix),
     allow(

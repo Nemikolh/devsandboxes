@@ -39,16 +39,11 @@ fn remainder_after<'a>(line: &'a str, pid: &str, ppid: &str) -> Option<&'a str> 
     }
 }
 
-/// One tracked run of a container's helper (docs/architecture/helper/in-container.md),
-/// as a `devsbd run ls` line `<id> <state> <started> <argv…>` says it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
-    /// `running`, `lost`, or with its code: `exited 4`, `killed 9`.
     pub state: String,
-    /// RFC 3339, as the helper wrote it.
     pub started: String,
-    /// The command, space-joined as the helper printed it.
     pub argv: String,
 }
 
@@ -71,19 +66,12 @@ fn parse_run(line: &str) -> Run {
     }
 }
 
-/// One of a container's helper sessions (docs/architecture/helper/in-container.md,
-/// *Sessions*), as a `devsbd session ls` line `<id> <state>
-/// <attached|detached|-> <started> <argv…>` says it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
-    /// As a run's: `running`, `lost`, `exited 0`, `killed 9`.
     pub state: String,
-    /// A client is attached (only ever while running).
     pub attached: bool,
-    /// RFC 3339, as the helper wrote it.
     pub started: String,
-    /// The command, space-joined as the helper printed it.
     pub argv: String,
 }
 

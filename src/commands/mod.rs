@@ -3,47 +3,20 @@
 //! Every `--json` document is an [`Envelope`] carrying [`SCHEMA`], bumped on
 //! any breaking payload change, so consumers gate on it before reading `data`.
 //!
-//! Phase gates (docs/architecture/instances/lifecycle.md): `not_ready` is for
-//! verbs needing a ready instance (`start`; `rebuild --all` and autostart skip
-//! with it): still materializing, or failed, an interrupted one included.
-//! `no_container_yet` is `exec`'s and the dashboard terminal's: a failed or
-//! running lifecycle step passes, shelling in being how a failed
-//! `postCreateCommand` is debugged or a slow one watched. `in_flight` is for
-//! what must not touch an instance a live process is materializing (`rm` even
-//! forced, `rename`, `rebuild`); failed and interrupted ones pass.
+//! The phase gates (`not_ready`, `no_container_yet`, `in_flight`) and
+//! `resolve_instance` are the one definition every verb checks an instance
+//! against and names it by (docs/architecture/instances/lifecycle.md).
+//! `resolve_instance` prompts on a TTY; `resolve_instance_noninteractive`
+//! is for callers where a prompt is impossible or wrong though stdin is a
+//! TTY. Their errors and `instance_matches` are shared with the daemon's
+//! `instances.resolve`, so a client prints and offers what the in-process
+//! CLI would.
 //!
-//! `resolve_instance` takes an instance name, its persistent id (they diverge
-//! after a rename, and the id is what container and mount names show), a
-//! sandbox config name or a repository (folder basename). An exact instance
-//! name or id wins outright: with instances `web` and `web-2` of sandbox
-//! `web`, `web` means the instance, not an ambiguity that fails off a TTY and
-//! prompts on one (a programmatic caller's pty is a TTY). The exact tier can
-//! still hold two entries (a renamed instance's id equal to another's name);
-//! that stays ambiguous. Only without an exact match are the sandbox and
-//! folder matches collected. Zero matches, or an ambiguous one off a TTY,
-//! bail; a TTY prompts. `resolve_instance_noninteractive` is for callers
-//! where prompting is impossible or wrong though stdin is a TTY: the daemon's
-//! forward registry owns no console, so a prompt would block a `forwards.add`
-//! forever, and `devsandbox inbox` falls back to a thread's last-known name.
-//! The errors and `instance_matches` are shared with the daemon's
-//! `instances.resolve`, so a client prints and offers what the in-process CLI
-//! would. `resolve_container` falls back to an exact devsandbox container
-//! name, with or without the prefix, so service containers are reachable.
-//!
-//! There is one drift rule, `drift_decision`, for `rebuild`, `start`'s
-//! `warn_on_drift`, `services` and the snapshot's service join
-//! (`snapshot::build_service_rows`, over labels the `ps` listing already
-//! carries, saving a per-container `inspect`). A container has drifted when a
-//! recorded label is present and differs from what the current config
-//! produces; the build label counts only when the expected build hash is
-//! non-empty. A missing label (a pre-upgrade container, or an image-based
-//! sandbox's empty build hash) is never drift, which keeps old containers from
-//! flapping. A build drift names the parts (dockerfile, each feature) whose
-//! hash in the `devsandbox.build_parts` label moved, so the warnings, the
-//! snapshot and the dashboard say why; the aggregate build hash alone still
-//! decides. `rebuild`'s "config label gone, rebuild anyway" recovery stays
-//! local to `needs_rebuild`. `confirm` answers `false` without asking when
-//! stdin isn't a terminal, so its callers never block.
+//! There is one drift rule, `drift_decision`, for `rebuild`, `start`,
+//! `services` and the snapshot (docs/architecture/instances/rebuild-and-drift.md):
+//! a missing label is never drift, which keeps old containers from
+//! flapping. `confirm` answers `false` without asking when stdin isn't a
+//! terminal, so its callers never block.
 
 #[cfg(unix)]
 pub mod access;

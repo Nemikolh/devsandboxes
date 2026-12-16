@@ -4,30 +4,15 @@
 //! keyed by the canonical checkout, the basename kept so the workspace path
 //! is the same as a bind's), so the checkout's `.git` never enters it.
 //!
-//! A clone is seeded at its folder's first `run`, after the git guard
-//! recorded the checkout, and from then on reused as it is, never seeded
-//! over; it stays until the user deletes it, and one deleted is seeded again
-//! at the next `run` or `rebuild`, the first time again. The seed is a
-//! bundle unpacked into a temp dir (`serve::fleet::code::repo::copy_checkout`)
-//! given the checkout's recorded remotes, `origin` at the checkout's URL
-//! when `git_guard::origin_trusted` passes it, else its recorded one, and
-//! the checkout's fence record made the clone's, all before the dir is
-//! renamed into place: a clone found there is complete, and a failed seed
-//! leaves none. The clone then gets a git guard record marking it one, which
-//! holds the URLs it was seeded with, taken again only when this seed's own
-//! rename put the clone in place: a seed that loses the race to another
-//! `run` keeps that run's record.
-//!
-//! [`refresh`] fetches the checkout's branches into the clone's
-//! `refs/remotes/checkout/*` (`run`, `rebuild`), best effort, once the
-//! checkout passed `check_repo`: `upload-pack` runs there on the checkout's
-//! own config, none of host git's `-c` reaching it.
-//!
-//! [`switch`] and [`apply`] move the main folder of an instance created
-//! with another `checkout` at `rebuild`: to the clone (the checkout guarded
-//! first, as no instance binds it after), or back to the checkout, the clone
-//! left. An instance on a worktree, or whose new base another instance
-//! binds, is refused: only `run` makes a worktree.
+//! A clone is seeded once and from then on reused as it is, never seeded
+//! over; it stays until the user deletes it. A seed is finished before it
+//! is renamed into place, so a clone found there is complete and a failed
+//! seed leaves none; a seed that loses the race to another `run` keeps that
+//! run's git guard record. [`refresh`] fetches from the checkout only once
+//! it passed `check_repo`: `upload-pack` runs there on the checkout's own
+//! config, none of host git's `-c` reaching it. [`switch`] refuses an
+//! instance on a worktree, or whose new base another instance binds: only
+//! `run` makes a worktree.
 
 use std::path::{Path, PathBuf};
 

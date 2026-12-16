@@ -14,24 +14,10 @@
 //! in-process on a TTY) shows the review on this terminal and a yes lets the
 //! run go on; `FailOnAsk` (`run --fail-on-ask`, the daemon's `run` with
 //! `ask`) fails with `NeedsApproval` so the verb client asks on its own
-//! terminal and resends. A `Refused` after `rebuild` keeps the instance as
-//! failed, so retrying means rebuilding it; a refused `run` left nothing.
-//!
-//! A claim with no credential here is wired anyway, so a later `login` works
-//! without a rebuild, but for a phantom file filled from the login, which
-//! the next rebuild writes (until then the tool logs in itself). The
-//! package cache's hosts are wired outside
-//! `brokered_here` (the cache holds no credential) but only on unix with the
-//! helper embedded: without it nothing listens on the port `HTTPS_PROXY`
-//! would name and every install would fail. `brokered_here` skips, with a
-//! warning, claims the broker can't serve yet: off unix, and on an instance
-//! placed here by another member its base-URL claims (every one without a
-//! placement id). The placer is that instance's home: `wire_placed` sends
-//! it the claims over `CRED` (`serve::fleet::wiring`) instead of reading a
-//! home here, wires each as a local one, and keeps the answer's `granted` or
-//! `none` on `InstanceClaim::state`; a placer that can't be asked makes
-//! each `none` and marks the record for the daemon to send again
-//! (`Wired::resend`), and its unapproved version refuses the run.
+//! terminal and resends. A claim with no credential here is wired anyway,
+//! so a later `login` works without a rebuild. An instance placed here by
+//! another member gets its claims answered by its placer (`wire_placed`),
+//! never by a home here.
 
 use std::path::Path;
 

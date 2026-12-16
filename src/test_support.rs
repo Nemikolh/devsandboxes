@@ -1,24 +1,23 @@
-//! Shared helpers for tests that need a real container runtime or the embedded
-//! devsbd helper. Tests opt in with `#[test_utils::docker_test]` /
-//! `#[test_utils::helper_test]` / `#[test_utils::host_test]`, which expand to
-//! a call to [`gated`].
+//! Shared helpers for tests that need a real container runtime or the
+//! embedded devsbd helper. Tests opt in with `#[test_utils::docker_test]` /
+//! `#[test_utils::helper_test]` / `#[test_utils::host_test]`, which expand
+//! to a call to [`gated`].
 //!
-//! "Docker" tests run against the runtime `DEVSANDBOX_RUNTIME` selects, so CI
-//! runs the same tests under podman too; they drive it through
+//! "Docker" tests run against the runtime `DEVSANDBOX_RUNTIME` selects, so
+//! CI runs the same tests under podman too; they drive it through
 //! [`runtime_cmd`], never a hardcoded `docker`. A docker-only mechanism is
 //! out of scope elsewhere, so under another runtime it passes instead of
 //! being skipped or failing.
 //!
-//! An unmet need skips the test locally but fails it on CI (keyed on the `CI`
-//! env var, which runners set by themselves): a skip there would silently hide
-//! the only end-to-end coverage, and no workflow edit can turn it into a no-op.
+//! An unmet need skips the test locally but fails it on CI (keyed on the
+//! `CI` env var, which runners set by themselves): a skip there would hide
+//! the only end-to-end coverage, and no workflow edit can make it a no-op.
 //!
-//! [`share_runtime_dirs`] links a child's own `XDG_*` dirs to the runtime's
-//! state, because rootless podman keeps its storage and pause process there:
-//! a fresh pair means an empty store owned by subuids the test's cleanup can't
-//! delete. The user bus (`$XDG_RUNTIME_DIR/bus`) is linked too when present:
-//! podman's systemd cgroup manager talks to it. Removing the child's dirs
-//! removes only the links.
+//! [`share_runtime_dirs`] links a child's own `XDG_*` dirs, and the user
+//! bus when present (podman's systemd cgroup manager talks to it), to the
+//! runtime's state: rootless podman keeps its storage and pause process
+//! there, and a fresh pair is an empty store owned by subuids the test's
+//! cleanup can't delete. Removing the child's dirs removes only the links.
 
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};

@@ -98,9 +98,7 @@ pub struct Drift {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DriftKind {
-    /// The merged sandbox (or service) table changed.
     Config,
-    /// What the image is built from changed: see [`Drift::parts`].
     Build,
     Both,
 }
@@ -660,17 +658,12 @@ pub fn identity_notes(
         .collect()
 }
 
-/// How much of the runtime a collection asks, cheapest first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Depth {
-    /// State + config only: every status is [`ContainerStatus::Unknown`], no
-    /// drift, cpu/mem or runtime version.
     #[default]
     Disk,
-    /// Plus the listing and version: statuses and drift, no cpu/mem.
     Listing,
-    /// Plus `stats --no-stream`, which dominates collection time.
     Full,
 }
 

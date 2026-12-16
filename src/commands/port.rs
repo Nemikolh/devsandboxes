@@ -1,46 +1,23 @@
 //! Port forwarding route resolution (docs/architecture/daemon/forwards.md,
-//! *Routes*). Turns a `(instance?, service?, port)` request into a concrete
-//! dial target for the host forwarder (`src/devsbd/forward.rs`): which
-//! container carries the tunnel and what its daemon dials there.
-//!
-//! Split into a pure planner and an impure edge:
-//!
-//! - [`plan`] is pure over `(config, state, running, project, instance_key,
-//!   service)`. It returns an ordered list of [`Planned`] candidates, following
-//!   the _Routes_ rules in the plan (instance forward; service via a running
-//!   referencing instance; injection fallback). No I/O, fully table-tested.
-//! - [`resolver`] (unix-only, since `Route` is) builds the closure the forwarder
-//!   calls on every (re)spawn: it reloads config + state, recomputes liveness,
-//!   plans, and tries the candidates in order, running the helper (`devsbd`) in
-//!   the chosen container. Reloading each call is what lets a `service rebuild`
-//!   or an instance restart heal without restarting the forward.
+//! *Routes*): a `(instance?, service?, port)` request to a dial target for
+//! the host forwarder. [`plan`] is pure; [`resolver`] (unix-only, as
+//! `Route` is) is what the forwarder calls on every (re)spawn, reloading
+//! config and state each call so a `service rebuild` or an instance restart
+//! heals without restarting the forward.
 //!
 //! `instance_key` is always an *exact* state key: the caller resolves a
-//! user-supplied name via [`super::resolve_instance`] once, up front, never in
-//! [`plan`] or the resolver, since that prompts on a TTY and they run on the
-//! forwarder's worker thread. The resolver is quiet (nothing on stderr;
-//! failures are its `Err` string); a via-instance candidate whose helper can't
-//! run falls through to the injection fallback, whose arch is cached for the
-//! forward's lifetime. An unreferenced or not-running service still plans
-//! `[Inject]`, leaving the edge to report the not-running error. A sandbox
-//! from a foreign config root doesn't resolve, so `references` is also the
-//! config-root filter. Besides the forwards, `uses_service` is what a fleet
-//! worker's `TUNNEL` asks of a service forward before resolving it, and
-//! `service_container_for` is what `exec --service` opens a shell in, here and
-//! on a fleet worker. `LoadState` is how a resolver reads `state.toml` on each
-//! call: a worker's `TUNNEL` passes only the instances its control plane may
-//! reach. `listening_procs` is the forward engine's fallback when the bridge's
-//! helper can't answer (via-instance routes, older helpers): a plain root
-//! `exec`, quiet, and any failure (no `lsof`, no match, container gone) is
-//! `None`, never an error. `validate_port_spec` has no unix-only types so the
-//! TUI validates exactly as the CLI does. clap fills the optional leading
-//! `name` first, so `port --service redis 6379` arrives with `name = "6379"`
-//! and `split_target` moves it back to the ports. The foreground flow ends on
-//! SIGINT, which kills the process group so the exec children die with it.
-//! `port_remote` runs [`port`]'s flow over a machine's `TUNNEL` streams
-//! (docs/architecture/daemon/machines.md, *The CLI*) with the name already
-//! resolved and split, and no probe fallback: the far helper is the only
-//! listening-process lookup.
+//! user-supplied name via [`super::resolve_instance`] once, up front, never
+//! in [`plan`] or the resolver, since that prompts on a TTY and they run on
+//! the forwarder's worker thread. The resolver is quiet (failures are its
+//! `Err` string) and caches the injection fallback's arch for the forward's
+//! lifetime. A sandbox from a foreign config root doesn't resolve, so
+//! `references` is also the config-root filter; an unreferenced or
+//! not-running service still plans `[Inject]`, leaving the edge to report
+//! it. `validate_port_spec` has no unix-only types so the TUI validates as
+//! the CLI does. clap fills the optional leading `name` first, so `port
+//! --service redis 6379` arrives with `name = "6379"`: `split_target` moves
+//! it back. The foreground flow ends on SIGINT, killing the process group
+//! so the exec children die with it.
 
 #![cfg_attr(
     not(unix),

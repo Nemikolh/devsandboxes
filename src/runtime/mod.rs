@@ -1,25 +1,15 @@
-//! Container-runtime backends. Every runtime invocation in devsandbox goes
-//! through [`Backend`], so the rest of the code never spells a binary name.
+//! Container-runtime backends (docs/architecture/runtimes.md). Every
+//! runtime invocation in devsandbox goes through [`Backend`], so the rest
+//! of the code never spells a binary name, and callers branch on its
+//! capability methods (`supports_*`), never on the runtime name.
 //!
-//! Two shapes exist: docker-CLI-compatible runtimes (`docker`, `podman`), which
-//! share [`dockerlike::Dockerlike`] and differ only in binary name, and Apple's
-//! `container`, whose `inspect`/`ls` are JSON-only (no Go templates, no
-//! `--filter`) and which lacks `network connect`, `--network-alias` and `top`.
-//!
-//! Scripts devsandbox execs in containers run with [`SH`] by absolute path and
-//! [`fixed_path`]'s `PATH`: a container's env is untrusted and these execs
-//! often run as root. Runners that may run while the TUI owns the screen
-//! capture stderr (stray output would corrupt the alternate screen) and fold
-//! its first line into the error. A [`ProcList`]'s `container_pids` is true
-//! only for a listing taken inside the container, whose pids
-//! [`Backend::signal_proc`] (`exec kill -<n>`, portable across busybox and
-//! coreutils) can reach; a host-side `top` has host pids it can't. Image facts
-//! (`ENTRYPOINT`, `USER`, `ENV`, `/etc/passwd`) come from the local image,
-//! never pulled, and `/etc/passwd` from a throwaway container with no network.
-//! Capability methods (`supports_*`) are what callers branch on, never the
-//! runtime name. `events` is unix-only (only the daemon follows events) and
-//! `procs` is read by the daemon and dashboard, but `exec --attach` parses
-//! sessions everywhere.
+//! Scripts devsandbox execs in containers run with [`SH`] by absolute path
+//! and [`fixed_path`]'s `PATH`: a container's env is untrusted and these
+//! execs often run as root. Runners that may run while the TUI owns the
+//! screen capture stderr and fold its first line into the error, as stray
+//! output would corrupt the alternate screen. Image facts come from the
+//! local image, never pulled. `events` is unix-only: only the daemon
+//! follows events.
 
 mod apple;
 pub mod bounded;

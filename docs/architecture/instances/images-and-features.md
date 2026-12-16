@@ -49,8 +49,11 @@ official devcontainers CLI.
 1. Each entry: options from the config value (`true`, a version string, or a
    scalar table; `false` skips it), `FeatureSource::parse`, `resolve`.
 2. `install_order`: topological sort on `installsAfter` (matched by ref
-   without tag, else bare id; absent deps ignored; cycles error),
-   alphabetical tie-break.
+   without tag, else bare id, as loosely as the official CLI; an entry
+   not in the requested set is a soft dependency, ignored; cycles
+   error), alphabetical tie-break by full ref among ready features.
+   Metadata is tolerant of unknown fields, and of an option only its
+   `default` is acted on.
 3. A fresh build context at
    `<cache>/devsandbox/features/build-<project>-<sandbox>/`
    (`build_context_name`): the builtin env
@@ -86,6 +89,11 @@ official devcontainers CLI.
   fresh extraction when it moved (`features::refresh`), at most once per
   5 minutes per tag across processes (`.<tag>.checked`, the last check's
   time); an unreachable registry with a cached entry warns and uses it.
+  A concurrent fetch that lost the rename race keeps the winner's entry.
+  Small requests are capped by time (curl's `--max-time`); blob
+  downloads use a stall guard instead (`features::download_blob`: curl's
+  `--speed-limit 1 --speed-time 30`, under 1 B/s for 30 s), so large
+  layers can finish.
   `start` reads the cache only (`features::resolve_cached`). A moved digest
   changes the build hash, so every instance built from the old one drifts.
 - **Local** (ref starting `./`, `../` or `/`): a folder with the same
@@ -455,6 +463,34 @@ Build output, like everything `run`/`rebuild`/`start` prints, is teed into
 `build.1.log`), readable with `devsandbox logs --build`. The tee is only
 enabled by `main` for those verbs (`build_log::enable`), which includes the
 daemon's `--in-process` verb subprocesses; calls made inside the `serve`
-process itself (its autostart pass) don't tee.
+process itself (its autostart pass) don't tee
+([why](decisions.md#build-log-tee)). One log is open at a time: a
+`--all` loop finishes one instance's before opening the next.
+
+On a terminal the tee is a pty: when fds 1 and 2 are both terminals, or
+when `build_log::TTY_ENV` (`DEVSANDBOX_TTY=<cols>x<rows>`, set by the
+daemon for a verb request's `tty`) gives a size, fds 1 and 2 point at a
+pty's slave sized like the terminal, so docker build and every other child
+see a TTY and keep their colour and progress display. The log says so in
+its header (`# tty <cols>x<rows>`), the size a reader replays it at;
+`TtySize::MAX` caps a side so that stays cheap. Otherwise (a pipe, a
+file) the tee is a pipe per fd and children see no terminal.
+
+A pty log is replayed through `vt100` (`build_log::Replay`) so progress
+that redraws in place comes out as its final state. vt100 can't drop
+scrollback, so after each `build_log::REPLAY_CHUNK` the parser is swapped
+for a fresh one fed the old screen's state, keeping memory bounded by a
+chunk whatever the log's length; what that state lacks (a scroll region, a
+saved cursor) is lost at the swap. `build_log::Strip` drops escapes from a
+stream as it comes, for `logs --build --follow` off a terminal, where a
+pty log can't be replayed before it ends. `build_log::TAIL_BYTES` bounds
+how much of a big build's output the daemon reads for a tail.
+
+The copiers retry EINTR (a Ctrl-C caught by the cancel guard) so the
+rollback's output still comes through, and take the `EIO` a pty master
+reads once its slave is closed everywhere as EOF. macOS's `poll(2)`
+doesn't support devices (a pty master included), so `build_log`'s
+`readable` uses `select(2)` there, and an fd past `FD_SETSIZE` gets a plain blocking
+read.
 
 Limitations: [status.md](../../status.md#instances)

@@ -1,42 +1,22 @@
-//! The one way the host runs git on a sandbox's repo.
+//! The one way the host runs git on a sandbox's repo
+//! (docs/architecture/instances/mounts-and-state.md, *Host git*; why:
+//! docs/architecture/instances/decisions.md, *Host git*).
 //!
-//! A sandbox bind-mounts the repo (and, for worktree instances, the base
-//! repo's `.git`) read-write, so anything in the container can write
-//! `.git/config` and `.git/hooks`. Host git reads both: a planted hook, or a
-//! config key such as `core.fsmonitor`, `core.sshCommand`, a filter driver or
-//! `include.path`, would run as the host user during `worktree add`, `fetch`,
-//! `worktree remove`, … — and dispatchers let a container trigger those calls
-//! itself. [`host_git`] therefore disables hooks and fsmonitor on the command
-//! line and refuses repos whose local config holds anything outside a small
-//! allowlist of keys known not to run commands. The config is read as files,
-//! never via `git config`, which would follow includes.
+//! A sandbox writes the repo's `.git/config`, `.git/hooks`, git dir pointers
+//! and `.gitattributes`, and host git reads them all: a planted hook, a
+//! config key that runs a command, a pointer to another host repo or a
+//! filter driver would run as the host user, and dispatchers let a
+//! container trigger those calls itself. So [`host_git`] and its siblings
+//! disable hooks, fsmonitor and every filter driver on the command line and
+//! refuse a repo [`dir_findings`] reports: the one definition of dangerous
+//! (every refused key and every pointer in the git dirs [`git_dirs`]
+//! resolved). The config is read as files, never via `git config`, which
+//! would follow includes; a config the parser can't read refuses the repo.
 //!
-//! The same container can also *point* host git elsewhere: a `gitdir:` file
-//! or `commondir` naming another host repo, or a symlink in the git dir
-//! (`refs/heads`, `objects`, `index`, …) redirecting its reads and writes.
-//! So a `.git` symlink is refused, a `gitdir:` file only accepted when it is
-//! a linked worktree git itself made (`<common>/worktrees/<name>` whose
-//! `gitdir` back-pointer names this checkout), `commondir` only in such an
-//! admin dir, and no symlink may sit in the git dirs where git looks
-//! ([`symlinks`]). [`dir_findings`] lists every refused key and every
-//! pointer in the git dirs [`git_dirs`] resolved: the one definition of
-//! dangerous, which [`host_git`] refuses on.
-//!
-//! A sandbox also writes the checkout's `.gitattributes`: `filter=<name>`
-//! there makes a host checkout (`worktree add`, `reset --hard`, …) run a
-//! filter driver the *user's* global or system config defines, git-lfs
-//! included (which then fetches with the user's credentials from a URL the
-//! sandbox's `.lfsconfig` names). The repo's own `filter.*` keys are refused
-//! above; for the rest every host git gets `GIT_LFS_SKIP_SMUDGE=1` and, per
-//! driver name in those configs ([`filter_args`]), overrides that make it
-//! pass content through unchanged.
-//!
-//! A config the parser can't read refuses the repo (fail closed): whatever
-//! git might read differently is refused. [`read_remotes`] only reads data,
-//! for a checkout a sandbox may have written: no key is refused, the file is
-//! opened without following a symlink or blocking (a planted FIFO is
-//! refused), at most [`MAX_CONFIG`] bytes are read, and `include.path` /
-//! `includeIf` are never followed.
+//! [`read_remotes`] only reads data, for a checkout a sandbox may have
+//! written: no key is refused, the file is opened without following a
+//! symlink or blocking (a planted FIFO is refused), at most [`MAX_CONFIG`]
+//! bytes are read, and `include.path` / `includeIf` are never followed.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

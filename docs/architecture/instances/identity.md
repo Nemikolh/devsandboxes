@@ -244,7 +244,10 @@ container.
 
 - The container label `devsandbox.identity` (`IDENTITY_LABEL`):
   `Plan::label`, `;`-separated `key=value` fields
-  (`mode=rootful;identity=host;account=vscode;create=root;exec=vscode;remap=vscode:1000:1000`).
+  (`mode=rootful;identity=host;account=vscode;create=root;exec=vscode;remap=vscode:1000:1000`):
+  flags (`root_home`, `relabel`, `seccomp`) as bare keys, unset fields
+  omitted, `%` and `;` in values escaped as `%25` and `%3B`. The plan's
+  warnings aren't recorded.
   `inspect` shows it in the runtime's JSON.
 - `Instance::remote_user`: the plan's exec user (`Plan::exec_user`), the
   `-u` of every exec: `exec_argv_with` (CLI, dashboard terminal, dispatcher

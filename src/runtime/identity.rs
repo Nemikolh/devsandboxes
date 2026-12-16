@@ -1,26 +1,18 @@
-//! Who a sandbox runs as, per runtime mode (docs/architecture/instances/identity.md,
-//! *The model*, *The plan*). The same devcontainer user fields mean opposite things on
-//! rootful docker, rootless docker, rootless podman and VM-backed runtimes, so
-//! the user model is decided here from the probed mode instead of taken
-//! literally: [`classify`] turns the canary's two host-side `stat`s into a
-//! [`Mode`], and [`plan`] maps (mode, [`Identity`], adopted account) to a
-//! [`Plan`]. The probe's fast path reads the runtime's own metadata
-//! ([`docker_fast_path`], [`podman_fast_path`]) and its cache is keyed by
-//! [`context_key`]. Pure: no I/O and no `backend()`, so every row is
-//! table-tested; running the commands and the canary, and applying the plan,
-//! belong to the callers (docs/architecture/runtimes.md, *Mode detection*).
+//! Who a sandbox runs as, per runtime mode
+//! (docs/architecture/instances/identity.md, *The model*, *The plan*): the
+//! same devcontainer user fields mean opposite things on rootful docker,
+//! rootless docker, rootless podman and VM-backed runtimes, so the user
+//! model is decided here from the probed mode instead of taken literally.
+//! [`classify`] turns the canary's two host-side `stat`s into a [`Mode`],
+//! [`plan`] maps (mode, [`Identity`], adopted account) to a [`Plan`], and
+//! the probe's fast paths ([`docker_fast_path`], [`podman_fast_path`]) and
+//! cache key ([`context_key`]) are here too
+//! (docs/architecture/runtimes.md, *Mode detection*).
 //!
-//! [`classify`] compares only uids: gids follow them, and a squashing share
-//! may not translate groups the same way. A remote engine is left to the
-//! canary (binds name the remote host's paths, so neither the metadata nor
-//! this host's view says anything), and an engine off this host's own Linux
-//! kernel is not `native`, so this host's free memory and disk say nothing
-//! about it. [`context_key`] is the runtime context the CLI resolves
-//! (`DOCKER_HOST` beats a context), never the machine that asked: a machine
-//! probes for itself. [`Plan::seccomp`] is set by `run`, not by [`plan`],
-//! since it depends on the runtime, the sandbox's `userns` and `--privileged`.
-//! A [`Plan::label`] is `;`-separated `key=value` fields (bare keys for flags,
-//! unset ones omitted, `;` and `%` escaped); warnings aren't recorded.
+//! Pure: no I/O and no `backend()`, so every row is table-tested; running
+//! the commands and the canary, and applying the plan, belong to the
+//! callers. [`Plan::seccomp`] is set by `run`, not by [`plan`], since it
+//! depends on the runtime, the sandbox's `userns` and `--privileged`.
 
 use std::path::PathBuf;
 

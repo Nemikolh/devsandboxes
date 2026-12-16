@@ -1,41 +1,20 @@
-//! devcontainer `features` fetch + metadata.
+//! devcontainer `features` fetch + metadata
+//! (docs/architecture/instances/images-and-features.md). A feature is an OCI
+//! artifact (e.g. `ghcr.io/devcontainers/features/node:1`) holding
+//! `devcontainer-feature.json` + `install.sh`, pulled by shelling out to
+//! `curl` and cached per user, or a local folder with the same layout
+//! ([`FeatureSource::Local`]) read in place. This module stops at a
+//! [`ResolvedFeature`] and an install order; building the derived image
+//! lives in `commands/run/image.rs`.
 //!
-//! A feature is an OCI artifact (e.g. `ghcr.io/devcontainers/features/node:1`):
-//! a tar layer holding `devcontainer-feature.json` + `install.sh`. This module
-//! parses a feature ref, pulls the artifact from its registry by shelling out to
-//! `curl` (like the project's shell-out-to-docker/git approach; no new
-//! crates), caches the extraction per user, reads the metadata, and computes an
-//! install order from `installsAfter`. Building the derived image lives in the
-//! `run` command (`commands/run/image.rs`); this module stops at a [`ResolvedFeature`].
-//!
-//! A ref starting with `./`, `../` or `/` is instead a local folder with the
-//! same layout ([`FeatureSource::Local`]), resolved against the config dir and
-//! read in place: no download, no cache.
-//!
-//! The cache holds `<cache>/<registry>/<path>/<tag>/`, with the feature
-//! layer's digest in it ([`DIGEST_FILE`]). A fetch asks the registry for the
-//! tag's layer digest and re-pulls when it differs, at most once per
-//! [`CHECK_TTL`] per tag across processes (a `.<tag>.checked` stamp beside the
-//! entry), so a burst of runs costs one check; an unreachable registry falls
-//! back to the cached entry with a warning. The cached digests are what
-//! [`oci_features_fingerprint`] feeds the build hash, so a moved tag is drift
-//! for every instance built from the old one, without network. An extraction
-//! goes to a sibling temp dir renamed into place, so a killed fetch never
-//! leaves a half-populated cache, and a concurrent fetch that lost the race
-//! keeps the winner's. Small requests are capped by time; blobs use a
-//! stall guard (under 1 B/s for 30s) so large layers can finish. A sandbox's
-//! build-context dir is recreated on every call so a rebuild starts clean.
-//!
-//! Install order is a topological sort with an alphabetical (by full ref)
-//! tie-break among ready features, for determinism. An `installsAfter` entry
-//! is written without a tag and matched against a feature's ref sans tag
-//! first, then its bare id (the official CLI matches loosely); an entry not in
-//! the requested set is a soft dependency and ignored. Metadata is tolerant of
-//! unknown fields and only an option's `default` is acted on. A feature's
-//! `mounts` apply at `run`, where a sandbox mount with the same target wins;
-//! one `privileged` feature makes the whole container privileged, as in the
-//! official CLI. A feature's lifecycle commands run before the sandbox's own of
-//! the same hook, in install order (`commands/run/lifecycle.rs`).
+//! A cache entry is never half-populated: an extraction is renamed into
+//! place, and a concurrent fetch that lost the race keeps the winner's. The
+//! registry is asked for a tag's digest at most once per [`CHECK_TTL`] per
+//! tag across processes, and an unreachable one falls back to the cached
+//! entry with a warning. The cached digests are what
+//! [`oci_features_fingerprint`] feeds the build hash, so a moved tag is
+//! drift without network. Install order is deterministic: a topological
+//! sort with an alphabetical tie-break.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

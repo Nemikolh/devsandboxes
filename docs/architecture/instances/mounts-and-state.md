@@ -104,9 +104,11 @@ In `materialize` / `run_container`:
   it, and `gc` reaps an orphaned one. A global cache (`scope = "global"`)
   is `<config dir>/shared-volumes/<dir>`, shared by every sandbox of the
   config root that lists it globally; `run` warns of each one every time
-  (`global_cache_warning`: a writable dir other sandboxes run code from). No home directory is involved, so the same
-  target serves any `remoteUser`/`containerUser`; the host-created source
-  is as writable in the container as the workspace. Whatever the scope,
+  (`global_cache_warning`: a writable dir other sandboxes run code from).
+  No home directory is involved (a non-root user can't reach `/root`,
+  0700), so the same target serves any `remoteUser`/`containerUser`; the
+  host-created source is as writable in the container as the workspace.
+  Whatever the scope,
   an npm, pnpm, yarn or cargo cache also sends its public registry's
   traffic through the daemon's package store, which only the daemon
   writes ([package cache](../daemon/package-cache.md#wiring)).
@@ -249,7 +251,20 @@ globally unique `instance_id` (containers); see [services](services.md).
   `container`, `apple-container+<hex({id, image})>`, which needs VS Code's
   `dev.containers.experimentalAppleContainerSupport`. nameConfigs extension
   install is Docker-only, so on Apple `container` the extensions go into the
-  workspace file as recommendations instead.
+  workspace file as recommendations instead. Its image is empty when
+  inspect can't tell (the resolver only requires `id`). `code` runs
+  detached, its output discarded. The extensions come from the sandbox
+  resolved in the instance's own config root; one that doesn't resolve
+  keeps the extensions `run` registered.
+- `vscode::Goto` (`vscode --goto`, the dashboard's `:code --goto`): the host
+  `code` runs first, as it opens or focuses the window the in-container
+  CLI needs, then a root exec of the helper's `devsbd vscode-goto`
+  ([in-container](../helper/in-container.md)) opens the file: root, to
+  find the window whoever owns it (the helper drops to the owner for the
+  CLI). The helper polls up to `vscode::GOTO_WAIT_SECS` for the window, as
+  a first attach may install the VS Code server before the extension host
+  appears; the host's bound (`vscode::GOTO_TIMEOUT`) adds slack for the exec and
+  the remote CLI.
 
 ## Host git
 

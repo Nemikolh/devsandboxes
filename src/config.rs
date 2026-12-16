@@ -2,48 +2,19 @@
 //! YAML) and its resolution (docs/architecture/config.md).
 //!
 //! Template and sandbox bodies stay free-form tables so `extends` can
-//! deep-merge them: nested tables merge recursively, arrays concatenate (base
-//! first, so a sandbox adds to a template's `mounts` without restating them;
-//! overriding an inherited mount happens later, at `run`, where mounts
-//! collapse to the last entry per target), scalars are replaced. YAML lands in
-//! the same `toml::Table`s, so merging and hashes behave identically across
-//! formats, and an empty or comment-only document is an empty config. Both
-//! parsers run the checks over the whole file, so every consumer sees them.
+//! deep-merge them: nested tables merge recursively, arrays concatenate
+//! (base first, so a sandbox adds to a template's `mounts` without
+//! restating them), scalars are replaced. YAML lands in the same
+//! `toml::Table`s, so merging and hashes behave identically across formats.
+//! Both parsers run the checks over the whole file, so every consumer sees
+//! them.
 //!
-//! Drift hashes: the config hash is the key-sorted TOML of the merged table
-//! (`Table` is a `BTreeMap`, so it is deterministic) minus the keys that apply
-//! without recreating the container (`autostart`, `dispatcher`, `inbox`,
-//! `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys`). A `folders`
-//! entry that only restates the default is normalized to the plain string, so
-//! spelling it either way isn't drift. The build hash covers the dockerfile's
-//! contents (not its path, which the config hash covers), so an edit registers;
-//! the build context isn't hashed. With local features it also covers their
-//! folders, and without them it equals the plain build hash so existing
-//! containers don't drift on upgrade; OCI feature contents aren't hashed
-//! (their refs are in the config hash, tags are cached).
-//!
-//! `${…}` variables: `${instance}` and `${devcontainerId}` resolve to the
-//! instance id (devcontainer's stable per-container id, which features use to
-//! name their volumes; the instance id is unique and stable across rebuilds
-//! and renames). `${localEnv:NAME[:default]}` and `${containerEnv:NAME[:default]}`
-//! take the name up to the first `:` and the rest as the default; a set
-//! variable is its value even when empty. Under a fleet root the worker's env
-//! is read only for names `member.toml` allows, else the expression is left
-//! verbatim (`run` refuses such a config earlier, in
-//! `worker_policy::Policy::check_config`; this covers what no check saw, e.g. a
-//! control plane's `run --branch`). `${containerEnv:NAME}` reads, in order, the
-//! sandbox's `containerEnv` (substituted), the image's `ENV`, then for `HOME`
-//! the adopted account's home; inside the sandbox's own values it reads only
-//! the image env and the home, as devcontainer's does, so `PATH =
-//! "${containerEnv:PATH}:…"` extends the image's `PATH` and no order between
-//! keys matters. Unknown expressions are left verbatim.
-//!
-//! The map form of a lifecycle command is documented as parallel but runs its
-//! entries sequentially. Cache targets sit under `/var/cache/devsandbox/`, not
-//! a home directory: the env vars point each tool at its cache, and a non-root
-//! user can't reach `/root` (0700); the bind source is created on the host, so
-//! it is as writable in the container as the workspace mount. Profile names
-//! are safe as a TOML bare key, a path segment and a container-name part.
+//! The config hash leaves out the keys that apply without recreating the
+//! container, and the build hash covers the dockerfile's contents, not its
+//! path, so an edit registers (docs/architecture/config.md, *Hashing*;
+//! drift itself is `commands::drift_decision`). Unknown `${…}`
+//! expressions are left verbatim, and under a fleet root so is a worker env
+//! name `member.toml` doesn't allow.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

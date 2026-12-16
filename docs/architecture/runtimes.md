@@ -202,12 +202,14 @@ podman's metadata is never ambiguous.
 **Canary.** A throwaway container from the sandbox's own image (`run --rm
 --pull=never --network=none --entrypoint /bin/sh`, so nothing is pulled),
 with an empty mode-0777 host dir bound in (`:z` when the fast path saw
-SELinux), creates one file as `--user 0:0` and one as `1000:1000`
+SELinux; any uid may write it, as the writers are uid 0 and 1000 mapped
+who knows where), creates one file as `--user 0:0` and one as `1000:1000`
 (`dockerlike::canary_argv`). The host `stat`s both, and
 `runtime::identity::classify` maps the owners (and the backend's engine)
-to a mode; an unknown outcome is an error. The dir sits next to
-`state.toml` (`identity-probe-<pid>`), under `$HOME`, which VM file shares
-cover by default, and is removed after. An image without `/bin/sh`, or an
+to a mode; an unknown outcome is an error. It compares only uids: gids
+follow them, and a squashing share may not translate groups the same
+way. The dir sits next to `state.toml` (`identity-probe-<pid>`), under
+`$HOME`, which VM file shares cover by default, and is removed after. An image without `/bin/sh`, or an
 engine whose binds don't reach this host's filesystem, fails the canary
 with an error. The canary never tests SELinux: that flag always comes from
 the fast path.

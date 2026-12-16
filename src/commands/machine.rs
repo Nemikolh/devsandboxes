@@ -1,52 +1,18 @@
-//! `devsandbox machine add|ls|set|upgrade|unlink|rm|trust|roots|allow|key`
-//! (docs/architecture/daemon/machines.md, *`devsandbox machine
-//! add|ls|set|upgrade|unlink|rm|…`*): a client of the daemon's `machines.*`,
-//! never in-process, since the registry and the links are the daemon's.
-//! `machine trust`, `machine roots`, `machine allow` and `machine key` are likewise clients of `member.*`
-//! (this host's `member.toml`, docs/architecture/daemon/fleet.md, *Trust*).
+//! `devsandbox machine …` (docs/architecture/daemon/machines.md,
+//! *`devsandbox machine add|ls|set|upgrade|unlink|rm|…`*): a client of the
+//! daemon's `machines.*` (and `membership.*`), never in-process, since the
+//! registry and the links are the daemon's. `trust`, `roots`, `allow` and
+//! `key` are likewise clients of `member.*` (this host's `member.toml`,
+//! docs/architecture/daemon/fleet.md, *Trust*) and act on this host only.
 //!
-//! `add` always probes the machine first (`machines.probe`): its member key's
-//! fingerprint is shown and confirmed on a TTY (`--yes` takes it without
-//! asking; off a TTY `--yes` is required), and the confirmed key goes to
-//! `machines.add`, which refuses a machine whose key differs. `add` picks
-//! no config roots: a machine's are what its own daemon lists
-//! (`machine roots add` there names more).
-//!
-//! Before probing, `add` checks the machine's devsandbox (`install`) and,
-//! when it's missing or another version, copies this binary there: asked on
-//! a TTY, without asking under `--auto-install`, refused otherwise.
-//!
-//! `upgrade` copies this binary over a registered machine's devsandbox when
-//! its build differs (`install::decide_upgrade`; asked on a TTY, `--yes`
-//! required off one), then has its daemon hand off to it
-//! (`install::handoff`) and redials this host's link to it
-//! (`machines.cycle`), so the far end's `fleet-link` runs it too.
-//!
-//! `add` validates its `--allow*` flags before anything reaches the machine;
-//! a bind is a path on the machine, so it must be absolute (this host's `~`
-//! and cwd mean nothing there), and `components` drops `.`s and trailing `/`s.
-//! Off a TTY without allowance flags nothing is asked or changed: an unset
-//! allowance is the safe default, unlike an unconfirmed key. A machine
-//! without devsandbox on its login `PATH` is registered with `command =
-//! "~/.local/bin/devsandbox"`, shell text whose `~` the remote login shell
-//! expands. `upgrade` names the machine's `command` so the check never falls
-//! back to `~/.local/bin`, which isn't what the link runs, and compares the
-//! bytes it copied; a semver downgrade isn't handed off to
-//! (docs/architecture/daemon/decisions.md#newest-binary-wins), so the daemon
-//! keeps its build until restarted, and a daemon without a `member.toml` has
-//! no skip to report.
-//!
-//! `machine trust`, `roots` and `allow` act on this host only: `member.*` is
-//! never answered over a link, and `--machine` refuses `devsandbox machine`
-//! (`machines::cli::plan`). Their paths are resolved here (`~` and relative
-//! paths are the caller's, which the daemon doesn't know), a root as its
-//! canonical form when it still exists and the literal one too so a removed
-//! dir can be dropped, a bind not canonicalized because the policy resolves
-//! it at each check. `trust` warns while this host is `worker` and exposed,
-//! as the machine that dials it has a shell here, which `worker` doesn't
-//! stop. `machine ls` names a member held as an introduction (capped) with
-//! its introducer; `--control-plane` on `add` makes the machine the control
-//! plane, which `fleet_line` says by its name.
+//! `add` always probes the machine first and has its member key confirmed
+//! (on a TTY, or `--yes`); `machines.add` refuses a machine whose key
+//! differs. `add` validates its `--allow*` flags before anything reaches
+//! the machine; off a TTY without them nothing is asked or changed: an unset
+//! allowance is the safe default, unlike an unconfirmed key. Paths for
+//! `roots` and `allow` are resolved here, as `~` and relative paths are
+//! the caller's, which the daemon doesn't know; a bind isn't canonicalized,
+//! since the policy resolves it at each check.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

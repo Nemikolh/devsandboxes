@@ -1,53 +1,21 @@
-//! Per-instance build logs (docs/architecture/instances/images-and-features.md):
+//! Per-instance build logs
+//! (docs/architecture/instances/images-and-features.md, *Drift and logs*):
 //! `<data>/devsandbox/logs/<instance_id>/build.log`, next to `state.toml`.
-//! While `run`, `rebuild` or `start` works on an instance, everything written
-//! to fds 1 and 2 (our own prints and every child inheriting stdio: docker
-//! build, lifecycle `docker exec`s, git) goes both where it went before and
-//! into the log, so the output of a build nobody watched (a detached run, a
-//! failed one whose terminal is gone) can be read back with
-//! `devsandbox logs --build`. Opening a log rotates the previous one to
-//! `build.1.log`; the directory goes with the instance record (`rm`, a
-//! rolled-back `run`).
+//! While `run`, `rebuild` or `start` works on an instance, everything
+//! written to fds 1 and 2 (our own prints and every child inheriting stdio)
+//! goes both where it went before and into the log, so the output of a
+//! build nobody watched (a detached run, a failed one whose terminal is
+//! gone) can be read back with `devsandbox logs --build`.
 //!
-//! The tee only happens when the CLI asked for it ([`enable`], from `main`
-//! for the `run`/`rebuild`/`start` verbs). The dashboard's verbs are requests
-//! the daemon runs as `devsandbox` subprocesses, so they log. Output before
-//! [`open`] isn't in the log, and one log is open at a time: a `--all` loop
-//! finishes one instance's before opening the next.
-//!
-//! On a terminal the tee is a pty: when fds 1 and 2 are both terminals, or
-//! when [`TTY_ENV`] (`<cols>x<rows>`, set by the daemon for a verb request's
-//! `tty`) gives a size, fds 1/2 point at a pty's slave sized like the
-//! terminal, so docker build and every other child see a TTY and keep their
-//! colour and progress display. Its log says so in the header
-//! (`# tty <cols>x<rows>`), the size a reader replays it at ([`TtySize::MAX`]
-//! caps a side so that stays cheap). Otherwise (a pipe, a file) the tee is a
-//! pipe per fd and children see no terminal. Why the tee works this way:
-//! docs/architecture/instances/decisions.md, *Build log tee*.
-//!
-//! A [`BuildLog`] is inert when not enabled, off unix, or when the log can't
+//! The tee only happens when the CLI asked for it ([`enable`]); why:
+//! docs/architecture/instances/decisions.md, *Build log tee*. Output before
+//! [`open`] isn't in the log, and one log is open at a time. A
+//! [`BuildLog`] is inert when not enabled, off unix, or when the log can't
 //! be created (warned). [`remove`] is best effort: a log left behind is
-//! harmless, and the record's removal must not fail on it. A pty log is
-//! replayed through `vt100` ([`Replay`]) so progress that redraws in place
-//! comes out as its final state; vt100 can't drop scrollback, so after each
-//! [`REPLAY_CHUNK`] the parser is swapped for a fresh one fed the old
-//! screen's state, keeping memory bounded by a chunk whatever the log's
-//! length. What that state lacks (a scroll region, a saved cursor) is lost at
-//! the swap. [`Strip`] drops escapes from a stream as it comes, for `logs
-//! --build --follow` off a terminal, where a pty log can't be replayed
-//! before it ends.
-//!
-//! The tee's fds are switched one at a time so a failure partway puts back
-//! the ones already switched, and the tee keeps no extra write end or slave
-//! ref, so restoring fds 1/2 gives the copiers EOF. [`TAIL_BYTES`] bounds how
-//! much of a big build's output the daemon's thread reads. A reader retries
-//! EINTR (a Ctrl-C caught by the cancel guard) so the rollback's output still
-//! comes through, and treats the `EIO` a pty master reads once its slave is
-//! closed everywhere as EOF. macOS's `poll(2)` doesn't support devices (a pty
-//! master included), so `readable` uses `select(2)` there, and an fd past
-//! `FD_SETSIZE` gets a plain blocking read.
-//!
-//! Unix only: elsewhere [`open`] returns an inert log and nothing is written.
+//! harmless, and the record's removal must not fail on it. The tee's fds
+//! are switched one at a time so a failure partway puts back the ones
+//! already switched, and the tee keeps no extra write end or slave ref, so
+//! restoring fds 1/2 gives the copiers EOF.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -145,12 +113,9 @@ pub fn remove(instance_id: &str) {
 
 const TAIL_BYTES: u64 = 256 * 1024;
 
-/// The end of a build log, for the dashboard's build-log modal (and the
-/// daemon's `instances.buildLog` answer).
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tail {
     pub text: String,
-    /// Earlier lines were left out.
     pub cut: bool,
 }
 
@@ -229,18 +194,11 @@ fn replay_tail(bytes: &[u8], size: TtySize, header: usize, partial: bool, n: usi
 
 pub const PAGE_BYTES: usize = 128 * 1024;
 
-/// A build log's bytes from an offset (`instances.buildLog` with `offset`):
-/// what `logs --build --follow` on an offered machine prints as it goes.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Page {
-    /// The bytes as UTF-8, invalid sequences as U+FFFD ([`page_text`]).
     pub text: String,
-    /// The offset after them: the next page's.
     pub next: u64,
-    /// A pty log (`# tty` header, [`tty_header`]).
     pub tty: bool,
-    /// Nothing comes after: `next` is the log's end and the instance
-    /// wasn't in flight before the read (`commands::logs::in_flight`).
     pub complete: bool,
 }
 

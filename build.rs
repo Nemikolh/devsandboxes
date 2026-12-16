@@ -1,44 +1,21 @@
-//! Embeds prebuilt devsbd helpers (docs/architecture/helper/overview.md). Never invokes
-//! cargo itself: helpers come from `DEVSANDBOX_DEVSBD_DIR`
-//! (`<arch>/devsbd`), built separately by `scripts/build-devsbd.sh` or CI.
-//! A missing helper yields an empty blob so plain `cargo build`/`cargo
-//! install` still work; the runtime treats that as "helper unavailable".
-//! `DEVSANDBOX_DEVSBD_REQUIRED=1` turns a missing/empty helper into a build
-//! error (CI, where a release must ship the helper).
+//! Embeds the prebuilt devsbd helpers (docs/architecture/helper/overview.md,
+//! *Embedding*) and the web dashboard's built page (`embed_web`,
+//! docs/architecture/web/server.md, *The page*), and stamps this build for
+//! the fleet link's `Hello` (`stamp_build`,
+//! docs/architecture/daemon/fleet.md). Never builds either: they come from
+//! `DEVSANDBOX_DEVSBD_DIR` and `DEVSANDBOX_WEB_DIR`
+//! (`scripts/build-devsbd.sh`, `scripts/build-web.sh`, or CI). A missing
+//! one embeds as an empty blob or table so plain `cargo build`/`cargo
+//! install` still work; `DEVSANDBOX_DEVSBD_REQUIRED=1` and
+//! `DEVSANDBOX_WEB_REQUIRED=1` make it a build error (CI, releases). A
+//! failed git lookup stamps `unknown`, never a build failure.
 //!
-//! The helper can't know its own hash, so the sha256 of the unpatched binary
-//! is written into its `BUILD_HASH` slot (devsbd/src/main.rs, whose bytes
-//! `MARKER` + `PLACEHOLDER` must match) before compression; `devsbd version`
-//! then reports exactly `devsbd::hash(arch)`. Exactly one slot must exist: zero
-//! is a stale or foreign binary, several leave it unclear which copy the
-//! helper reads.
-//!
-//! Reruns are scoped so a no-change build recompiles nothing: a missing path
-//! is never watched (`rerun-if-changed` on it is always stale; the empty arch
-//! dir is watched instead, not an ancestor like `target/` that every build
-//! modifies), and outputs are only rewritten when their bytes differ (a write
-//! bumps the mtime `include_bytes!` fingerprints).
-//!
-//! Also stamps this build for the fleet link's `Hello`
-//! (`serve::fleet::update::HELLO`): `DEVSANDBOX_BUILD_GIT`, the short git
-//! hash of `HEAD` (`unknown` without git or a repo: never a build failure),
-//! `DEVSANDBOX_BUILD_KIND`, `published` when `DEVSANDBOX_PUBLISHED=1`
-//! (the release workflow's build of a tagged version) else `dev`, and
-//! `DEVSANDBOX_BUILD_PLATFORM`, the target's `<os>/<arch>` as
-//! `std::env::consts` names them (`linux/x86_64`). The git hash is watched
-//! through `HEAD`, the ref it names (worktree-aware, via `git rev-parse
-//! --git-path`) and `packed-refs`, so a commit or checkout reruns the script.
-//!
-//! Embeds the web dashboard's built page (`embed_web`) as the helper is:
-//! never built here, `DEVSANDBOX_WEB_DIR` holds Vite's output
-//! (`scripts/build-web.sh`), every file under it becomes a row of
-//! `web_assets.rs`'s `ASSETS` (URL path, `include_bytes!`, content type).
-//! A missing dir is an empty table; `DEVSANDBOX_WEB_REQUIRED=1` makes a
-//! table without `/index.html` a build error. Symlinks are never followed
-//! and names that aren't UTF-8 can't be URL paths: both are left out with
-//! a warning, or a build error under `DEVSANDBOX_WEB_REQUIRED=1`. The dir
-//! is watched (created empty when missing, as the helper's arch dir), so a
-//! rebuilt page reruns the script.
+//! The helper can't know its own hash, so the sha256 of the unpatched
+//! binary is written into its `BUILD_HASH` slot before compression:
+//! `MARKER` + `PLACEHOLDER` must match devsbd/src/main.rs's bytes, and
+//! exactly one slot must exist: zero is a stale or foreign binary, several
+//! leave it unclear which copy the helper reads. A no-change build reruns
+//! nothing (docs/development.md, *Building*).
 
 use sha2::{Digest, Sha256};
 use std::process::Command;

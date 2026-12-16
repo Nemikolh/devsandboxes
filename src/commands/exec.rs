@@ -3,29 +3,19 @@
 //! The argv builders ([`exec_argv_with`], [`ExecContext`],
 //! [`ssh_auth_sock_env`], [`SHELL_FALLBACK_CMD`]) are shared with the
 //! dashboard's integrated terminal, lifecycle execs and fleet `PTY` sessions
-//! so they can't drift; the ssh-agent decision is a pure function of a probed
-//! `host_agent`, so tests need no env mutation. Relay mode injects
-//! `SSH_AUTH_SOCK` only with a live host agent, so ssh never meets a dead
-//! socket; mount mode always does (the bind was decided at `run`).
+//! so they can't drift; the ssh-agent decision is a pure function of a
+//! probed `host_agent`, so tests need no env mutation
+//! (docs/architecture/helper/ssh-agent.md).
 //!
-//! The shell probes zsh, then bash, then `sh`: images are often minimal.
 //! A session id is `valid_run_id`-shaped so a name sort is start order; its
 //! hex is std's per-process random hash, since a collision would attach to
-//! the other session (1 in 65536 among one instance's sessions started in the
-//! same second). An attach without an id counts attached sessions too:
-//! `attached` only means a client is connected, and the one docker leaves
-//! behind after its terminal went stays connected
-//! (docs/architecture/helper/in-container.md, *Sessions*).
-//!
+//! the other session (docs/architecture/helper/in-container.md, *Sessions*).
 //! A tty exec records this host as the instance's attachment (its opens come
 //! here); a non-tty one (a script, cron, an agent) records nothing, so it
-//! can't take a user's opens away. The ssh-agent relay ([`AgentRelay`], also
-//! held by lifecycle commands) never fails the command and keeps its daemon
-//! connection open while it runs; failures go to stderr after the command, so
-//! stdout stays clean for `run --json`. A lifecycle command waits past the
-//! bridge's own 10 s handshake timeout, so a timed-out handshake still says
-//! so. `--reserve-255` (the reconnect loops over ssh) reports a program's 255
-//! as 254, so 255 only ever means ssh.
+//! can't take a user's opens away. The ssh-agent relay ([`AgentRelay`])
+//! never fails the command; its failures go to stderr after the command, so
+//! stdout stays clean for `run --json`. `--reserve-255` (the reconnect loops
+//! over ssh) reports a program's 255 as 254, so 255 only ever means ssh.
 
 use std::io::IsTerminal;
 

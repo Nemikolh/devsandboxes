@@ -2,25 +2,19 @@
 //! [`remote_opener`], the forward engine's opener that opens a `TUNNEL`
 //! stream through a machine's link socket ([`Via::Fleet`]: the [`Request`]
 //! line first; the machine's end is `serve::fleet::tunnel`), and the
-//! one-line header that answers it.
-//!
-//! The far side resolves the route on its own host ([`resolve`]: its
-//! config, state, runtime), writes a [`Header`], then runs the in-container
-//! `devsbd bridge` on the rest of the stream, so it carries the usual bridge
-//! handshake and mux right after the header line. This side reads the
-//! header byte by byte (nothing past its newline is consumed) and hands the
-//! rest of the stream to `bridge::attach`.
+//! one-line header that answers it. The far side resolves the route on its
+//! own host ([`resolve`]), writes a [`Header`], then runs the in-container
+//! `devsbd bridge` on the rest of the stream; this side reads the header
+//! byte by byte, so nothing past its newline is consumed, and hands the
+//! rest to `bridge::attach`.
 //!
 //! The header line is `devsandbox-tunnel <version> <json>`: lines before it
 //! are skipped, the magic may follow noise on its line (a motd without a
-//! final newline), and a reader refuses any version but its own. It waits at
-//! most 10 s, the far side's route resolution (a helper install included).
-//! A `Route` header's `helper` says the port lives in the container the
-//! bridge runs in, so the far helper can say who listens; otherwise (a
-//! via-instance route) the process stays unknown and the engine's probe is
-//! the caller's (`None` for remote). The opener asks its [`TunnelVia`] per
-//! spawn, so a removed registry entry is the bridge's error, and a stream that
-//! ends is a bridge that's done, as a dead child is.
+//! final newline), and a reader refuses any version but its own. It waits
+//! at most 10 s, the far side's route resolution (a helper install
+//! included). The opener asks its [`TunnelVia`] per spawn, so a removed
+//! registry entry is the bridge's error, and a stream that ends is a
+//! bridge that's done, as a dead child is.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};

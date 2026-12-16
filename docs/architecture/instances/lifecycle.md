@@ -32,9 +32,22 @@ Code: `src/commands/run/mod.rs` (`run`, `claim_name`, `prepare_worktree`,
   `${instance}`, the worktree dir, isolated services and networks, shell
   history, per-instance caches and the build log all key off the id, so a
   rename moves nothing.
-- `resolve_instance`: an exact instance name or id wins; otherwise every
-  instance whose sandbox name or base-folder basename matches. Several
-  matches prompt on a TTY and fail off one. `rename` takes the exact key only.
+- `resolve_instance`: an instance name, its `instance_id` (they diverge
+  after a rename, and the id is what container and mount names show), a
+  sandbox name or a base-folder basename. An exact instance name or id
+  wins outright: with instances `web` and `web-2` of sandbox `web`,
+  `web` means the instance, not an ambiguity that fails off a TTY and
+  prompts on one (a programmatic caller's pty is a TTY). The exact tier
+  can still hold two entries (a renamed instance's id equal to another's
+  name), which stays ambiguous. Only without an exact match are the
+  sandbox and folder matches collected. No match, or several off a TTY,
+  fails; several on a TTY prompt. `resolve_instance_noninteractive` never
+  prompts: the daemon's forward registry owns no console, so a prompt
+  would block a `forwards.add` forever, and `devsandbox inbox` falls back
+  to a thread's last-known name. `resolve_container` falls back to an
+  exact devsandbox container name, with or without the `devsandbox-`
+  prefix, so service containers are reachable. `rename` takes the exact
+  key only.
 
 ## state.toml
 
@@ -226,8 +239,16 @@ the pid is dead or the boot id changed, so nobody rewrites records.
   branch, which is checked out there; the build log goes with the record, as
   on `rm` (a `logs --build --follow` reading it still gets the rest: it holds
   the file open).
-- `not_ready` / `in_flight` gate other verbs on an in-flight or failed
-  instance; `exec` only waits for the container to exist.
+- Phase gates (`src/commands/mod.rs`): `not_ready` is for verbs needing
+  a ready instance (`start`; `rebuild --all` and autostart skip with it):
+  still materializing, or failed, an interrupted one included.
+  `no_container_yet` is `exec`'s and the dashboard terminal's: it refuses
+  only before the container exists (in flight or failed at `preparing`,
+  `building` or `creating`); a failed or running lifecycle step passes,
+  shelling in being how a failed `postCreateCommand` is debugged or a
+  slow one watched. `in_flight` is for what must not touch an instance a
+  live process is materializing (`rm` even forced, `rename`,
+  `rebuild`); failed and interrupted ones pass.
 
 ## Build notes
 

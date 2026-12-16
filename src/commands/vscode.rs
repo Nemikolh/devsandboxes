@@ -1,44 +1,23 @@
 //! `devsandbox vscode` and the dashboard's `o` (both through [`launch`]): open
-//! VS Code attached to an instance's container, detached and silent, since
-//! the dashboard owns the terminal and `code`'s chatter must not land on it.
-//! Extensions come from the sandbox resolved in the instance's own config
-//! root (state is global, so the cwd's may be another or none); failing to
-//! resolve is non-fatal and keeps the extensions `run` registered. The window
-//! is the generated `.code-workspace` (named after the instance, with the
-//! extra `folders` roots), else the plain workspace folder. The Remote-
-//! Containers authority is `attached-container+<hex name>` on docker/podman;
-//! Apple `container` uses `apple-container+<hex of JSON {id, image}>`, needs
-//! the user's `dev.containers.experimentalAppleContainerSupport`, and sends an
-//! empty image when inspect can't tell (the resolver only requires `id`). A
-//! launch is a point-in-time attach, so this host becomes the instance's
-//! latest attach.
+//! VS Code attached to an instance's container
+//! (docs/architecture/instances/mounts-and-state.md, *VS Code*), detached
+//! and silent, since the dashboard owns the terminal and `code`'s chatter
+//! must not land on it. Extensions come from the sandbox resolved in the
+//! instance's own config root (state is global, so the cwd's may be another
+//! or none); failing to resolve is non-fatal. A launch is a point-in-time
+//! attach, so this host becomes the instance's latest attach.
 //!
-//! With a [`Goto`], the host `code` runs first, as it opens or focuses the
-//! window the in-container CLI needs, then the helper's `devsbd vscode-goto`
-//! (docs/architecture/helper/in-container.md) opens the file. That exec runs
-//! as root, to find the window whoever owns it (the helper drops to the owner
-//! for the CLI), and is captured and bounded, never inherited: the container
-//! controls its output and duration, which must not hang `vscode` or the
-//! TUI's worker. The helper polls up to `GOTO_WAIT_SECS` for the window, as a
-//! first attach may install the VS Code server before the extension host
-//! appears; the host's bound adds slack for the exec and the remote CLI. A
-//! [`Goto`] path is relative to the workspace folder, normalized, never
-//! absolute or `..`, so joining it can't leave the workspace.
+//! With a [`Goto`], the helper's `devsbd vscode-goto` exec is captured and
+//! bounded, never inherited: the container controls its output and
+//! duration, which must not hang `vscode` or the TUI's worker. A [`Goto`]
+//! path is relative to the workspace folder, normalized, never absolute or
+//! `..`, so joining it can't leave the workspace.
 //!
-//! An instance with a credential claim
-//! (docs/architecture/helper/ssh-agent.md, *Key filtering*) is refused
-//! with [`LeakRefused`] (which the dashboard tells from other errors to
-//! offer the open anyway; `exposed` is a running extension
-//! host lacking [`leak_overrides`], else unverified) unless the running
-//! extension hosts check safe or `allow_credential_leak`. Dev Containers
-//! hands an attached container the local extension host's agent
-//! (`SSH_AUTH_SOCK`, any non-empty value: a window's env is VS Code's own
-//! overlaid with the CLI's) and a git credential helper running host `git
-//! credential` with that env, so `code` gets [`leak_overrides`]: the
-//! `GIT_CONFIG_*` entry resets every configured helper and `GIT_ASKPASS`
-//! stops an inherited prompt. `code` reuses a running VS Code whose extension
-//! hosts keep the env they started with, hence the [`Safety`] check of them.
-//! These switches are host-side user settings devsandbox can't set.
+//! An instance with a credential claim is refused with [`LeakRefused`]
+//! (`exposed`: a running extension host lacks [`leak_overrides`], else
+//! unverified) unless the running extension hosts check safe or
+//! `allow_credential_leak`; `code` always gets [`leak_overrides`]
+//! (docs/architecture/helper/ssh-agent.md, *Key filtering*).
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::HashMap;

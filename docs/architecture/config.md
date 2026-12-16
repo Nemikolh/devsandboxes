@@ -32,7 +32,8 @@ which also runs on TUI threads). `run` with no sandboxes offers to write an
 example config.
 
 YAML parses (`serde_saphyr`) into the same `toml::Table`s, so merging,
-validation and hashes are identical across formats.
+validation and hashes are identical across formats. An empty or
+comment-only YAML document is an empty config.
 
 `project_id(dir)`: first 8 hex chars of `short_hash` (FNV-1a) of the
 canonical config root. It namespaces networks and global services (see
@@ -79,6 +80,13 @@ A fourth table, `[profiles.*]`, is typed at parse.
   names a sandbox of this root, or `"*"`); run by `resolve_all`
   (`devsandbox ls`).
 
+A lifecycle command (`LifecycleCommand`, the sandbox's and a feature's
+alike) is a shell string (run as `sh -c`), an argv array, or a map of
+either. The map's entries run one after another in key order
+(`LifecycleCommand::commands` over a `BTreeMap`), a failing entry
+failing the step and skipping the rest, though the variant is named `Parallel` and the
+devcontainer spec documents the map form as parallel.
+
 ## extends and deep_merge
 
 `resolve_extends`: `extends` is a template name or an array of names
@@ -112,7 +120,10 @@ rebuild and `rename`), `localEnv:VAR` (unset → empty), and
 Both take devcontainer's `:default` (`env_name_and_default`: the name ends
 at the first `:`, the default is the rest): an unset variable reads as it,
 a set one, even empty, as its value. The fleet gate
-(`worker_policy::local_env_allowed`) sees the name only.
+(`worker_policy::local_env_allowed`) sees the name only, and a name it
+refuses leaves the expression verbatim: `run` refuses such a config
+earlier (`worker_policy::Policy::check_config`), so the gate covers what
+no check saw.
 Unknown expressions are left verbatim (feature mounts using one are skipped
 with a warning), and so is `containerEnv:` when the context has no
 `ContainerEnv` (`snapshot::validate_sandbox`, `ls`: no image, not an issue).
@@ -148,17 +159,22 @@ config ([rebuild and drift](instances/rebuild-and-drift.md)):
 
 - `sandbox_hash`: `short_hash` of the merged sandbox table's TOML (a
   `BTreeMap`, so key-sorted and stable) minus `autostart`, `dispatcher`,
-  `inbox`, `placement`, `forwardPorts`, `profiles` and `access` (they apply without
-  recreating the container).
-  `folders` entries that only restate the default (`{ path = "x" }`,
-  `worktree = "auto"`) are normalized to `"x"` first.
+  `inbox`, `placement`, `forwardPorts`, `profiles`, `access`, `ssh-keys`
+  and `git-guard`, and minus each `folders` entry's `git-guard` (they apply
+  without recreating the container). A `checkout` that restates what it
+  inherits (`bind` on the sandbox, the sandbox's on a `folders` entry) is
+  dropped, and `folders` entries that only restate the default
+  (`{ path = "x" }`, `worktree = "auto"`) are normalized to `"x"`, so
+  spelling either way isn't drift.
 - Service `config_hash`: the raw `[services.<name>]` table.
 - `build_hash`: the build dockerfile's contents (not its path, which the
   config hash covers; not the build context). `sandbox_build_inputs` folds in
   the contents of enabled local-folder features
   (`features::local_features_fingerprint`) and the cached layer digest of
   each enabled OCI feature (`features::oci_features_fingerprint`, read from
-  the feature cache only, so a feature not pulled yet adds nothing).
+  the feature cache only, so a feature not pulled yet adds nothing). With
+  neither, it is the plain dockerfile hash, so a sandbox without features
+  hashes as it did before features counted.
 - Build parts (`BuildInputs::parts`): the same inputs hashed one by one,
   keyed `dockerfile` and by each feature's reference as written in the
   config (`features::feature_fingerprints`). They only name what moved;
@@ -174,8 +190,38 @@ daemon's `sandboxes.get` the original table, the merged one and its hash.
 (`RootEnv`) and workspace paths (`RootPath`), and a winning
 `remoteUser`/`containerUser = "root"` (`RootUser`). Each `Finding` names
 the template or sandbox table that defines it and the sandboxes it
-reaches; its id is `short_hash` of table, key and current value, so an
-edited value is a new finding.
+reaches.
+
+The kinds, each scanned in a table's own body:
+
+- `RootTarget`: a `mounts` target equal to or under `/root`, shorthand
+  (`target=`, `dst=`, `destination=`) or object (`target`);
+- `RootEnv`: a `containerEnv` or `remoteEnv` value equal to or under
+  `/root`;
+- `RootPath`: `workspaceFolder`, or a `folders` key (its container
+  path), under `/root`: no automatic edit, fixed by hand;
+- `RootUser`: `remoteUser` or `containerUser = "root"`, for the
+  sandboxes where this table's value wins the merge (the last table of
+  `Config::extends_chain` plus the sandbox to set the key, as
+  `Config::resolved_table` merges it). Its edit removes the key.
+
+"Under `/root`" is `/root` itself or `/root/…` (`under_root`; not
+`/rootfs`). Not findings: caches (`/var/cache/devsandbox/`), shell
+history (`/commandhistory`), features' mounts (not in the user's tables)
+and `updateRemoteUserUID`.
+
+A finding's `sandboxes` are those whose `extends` chain reaches its table
+and whose effective identity (the merged `identity` /
+`updateRemoteUserUID`, as `SandboxProperties::identity`) is `host`; one
+reaching sandboxes, none of them counting, is dropped. A template no
+sandbox reaches keeps its findings with an empty `sandboxes`, unless its
+own chain makes it `image` (so writing `identity = "image"` next to a
+root user, the "continue as is", clears it for good). A sandbox whose
+`extends` doesn't resolve counts as reaching only its own table.
+
+A finding's id is `short_hash` of `<table>|<key>|<value>`
+(`sandbox.web|mounts|source=/x,target=/root/.x`): no array index, so it
+survives reordering, and an edited value is a new finding.
 
 `config_identity::warning` is `run`'s one-line warning for a sandbox: its
 findings not acked, counted, pointing at the prompt `run`, `start` and
@@ -185,12 +231,22 @@ findings not acked, counted, pointing at the prompt `run`, `start` and
 `config_identity::rewrite` / `keep_root` edit the file's text on a
 `toml_edit` document (comments and layout kept): `/root` becomes
 `${containerEnv:HOME}`, a root user is removed, or kept with
-`identity = "image"`. `migrate_file` applies them to the config file
-(a `.bak` copy, tmp + rename, reread and checked; the `.bak` is removed
-once the check passes and left only when something fails; refused for
-YAML and for a file changed since its `file_hash`). The rewrite changes the sandboxes' `sandbox_hash`, so their
-instances drift; `config_identity::ops::drifted` names them from the hash
-before and after, without the runtime. A sandbox that doesn't merge on both
+`identity = "image"`. Each finding is located by its table, key and
+current value (shorthand mount strings and env values replaced in place,
+an object mount's `target` replaced by key, in an inline table or a
+`[[….mounts]]` entry), and the output is reparsed to check the findings
+are gone. `migrate_file` applies them to the config file: a `.bak` copy,
+the new text to a tmp file in the same dir with the old mode, renamed
+over the file (a symlink's target: the link stays), then reread and
+checked; the `.bak` is removed once the check passes and left, named in
+the error, when something fails. It refuses YAML, with the edits as text
+(`edit_line`), and a file changed since its `file_hash` (`short_hash` of
+its text) as a conflict; `MigrateError` maps to the API's error codes
+(`conflict`, `unsupported`, `invalid`; `Io` is an internal error).
+
+The rewrite changes the sandboxes' `sandbox_hash`, so their instances
+drift; `config_identity::ops::drifted` names them from the hash before
+and after, without the runtime. A sandbox that doesn't merge on both
 sides isn't counted; a container with no hash label (created before labels
 existed) is, though `commands::drift_decision` would let it be.
 `config_identity::ops::migrate` refuses a root that is, or sits inside, a
@@ -213,7 +269,8 @@ for `devsandbox serve` (`[serve] keep-alive`; being a
 [fleet control plane](daemon/fleet.md#control-plane-mode), which implies keep-alive, is
 `member.toml`'s `control_plane` instead) and `[packages] max-gib`, the
 [package cache](daemon/package-cache.md)'s cap (20 by default), and `[web]`,
-the web dashboard's server the daemon runs: `enabled` (false), `port`
+the web dashboard's server the daemon runs: `enabled` (false; read when
+the daemon starts), `port`
 (7690), `reach` (`machine`, `network` or `tailscale`; unset until a
 start writes the one it used: `tailscale` when it is ready, else
 `network`; a saved `tailscale` never falls back), which `devsandbox web start|stop` rewrite

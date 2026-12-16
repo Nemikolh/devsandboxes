@@ -45,15 +45,11 @@ impl Default for PackagesConfig {
     }
 }
 
-/// `[web]`: the web dashboard's server, run by the daemon. `devsandbox web
-/// start|stop` write it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct WebConfig {
-    /// Whether the daemon runs it: read when the daemon starts.
     pub enabled: bool,
     pub port: u16,
-    /// Where it is reached; unset until a start writes the reach it used.
     pub reach: Option<WebReach>,
 }
 

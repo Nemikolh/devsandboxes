@@ -19,10 +19,10 @@ Every instance and service container is created with
 `devsandbox.build_parts` labels. `build_parts` holds the build inputs' hashes
 one by one, `<part>=<hash>` joined with `;` (`config::encode_build_parts`;
 `%`, `;` and `,` in a part name are percent-escaped, as docker's `ps`
-listing joins labels with `,`). How each hash is
-computed (merged table minus `autostart`/`dispatcher`/`inbox`/`placement`/`forwardPorts`/`profiles`/`access`;
-dockerfile contents, local-feature contents and cached OCI feature digests)
-is in [config.md](../config.md#hashing). The build context is not hashed;
+listing joins labels with `,`). How each hash is computed (merged table
+minus the keys that apply without recreating the container; dockerfile
+contents, local-feature contents and cached OCI feature digests) is in
+[config.md](../config.md#hashing). The build context is not hashed;
 `rebuild --force` covers changes there and devsandbox-side changes the
 hashes can't see (rc wiring, mount layout).
 

@@ -8,23 +8,12 @@
 //! The rules and why they hold are in
 //! docs/architecture/automations/decisions.md, *Dispatcher control on the host*.
 //!
-//! Runs (`exec`, `run-ls|logs|wait|rm|prune`) live in the child's helper:
-//! over RPC when its daemon lists the op's `run.*` method
-//! ([`Executor::offers`]), else by exec of `devsbd run …` there; both answer
-//! the same body ([`rpc_answer`] mirrors what the CLI prints). `exec` goes
-//! over RPC only for a child with a recorded remote user: without one the
-//! runtime picks the image's `USER`, which the daemon doesn't know.
-//!
 //! `events`, `events-ack` and `thread-ls` read the shared Inbox store
 //! (`crate::inbox::store`) for the requester's own `instance_id` only. The
 //! key rule and the [`MAX_WAIT`] cap live in `control`, which the helper
-//! compiles too, so both sides agree.
-//!
-//! Children are ordinary instances named `<sandbox>-<key>`. Operations run as
-//! `devsandbox -C <config root> run|start|rebuild|stop|rm …` subprocesses,
-//! not in-process: the handler runs on the daemon's bridges and those
-//! commands print to inherited stdio, which would land in the daemon's own
-//! log. Their output goes to `<data>/devsandbox/logs/dispatch-<unix>-<op>.log`.
+//! compiles too, so both sides agree. Lifecycle ops run as `devsandbox`
+//! subprocesses, not in-process, and runs live in the child's helper, over
+//! RPC or by exec, both answering the same body.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;

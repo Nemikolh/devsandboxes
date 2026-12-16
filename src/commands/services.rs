@@ -1,27 +1,15 @@
 //! Services (docs/architecture/instances/services.md): names, networks,
 //! `ensure_services`, `gc`, `service rebuild` and `service ls`.
 //!
-//! `project_id` is 8 hex chars (32 bits) of the canonical config-root path's
-//! hash, scoping networks, services and image tags so two projects don't
-//! collide; a collision (about 1 in 4 billion per pair) is accepted. Isolated
-//! containers, labels and networks carry the persistent `instance_id`, never
-//! the display name, so they survive renames and `service_refs` keys on it.
-//! `ensure_network` recreates a new network that overlaps what the host
-//! reaches on a free /24 of `subnet::FALLBACK`, as a rootless runtime can't
-//! see the host's routes when it picks; a concurrent create may take a
-//! candidate first, hence a few tried. Creating a service container runs the
-//! worker policy's scope check first, decides the GPU flags before the image
-//! is built or pulled (a required GPU fails fast), publishes `ports` without
-//! a host address on loopback only under a policy, and runs the key guard and
-//! the policy on the final argv. Bare `-p` specs prefer the same host port
-//! when free, since nobody wants `5432` on a random port when `5432` was
-//! available; the probe is best-effort (std's `TcpListener` sets
-//! `SO_REUSEADDR`, which on macOS lets a wildcard bind coexist with a
-//! loopback listener, so TCP also tries to connect), and the runtime has the
-//! final say. The service's alias is its name; runtimes without aliases wire
-//! it into the sandbox's `/etc/hosts` instead. `build_args` is shared with
-//! sandbox image builds and drops `--cache-from`, with a warning, on runtimes
-//! without it.
+//! `project_id` scopes networks, services and image tags so two config
+//! roots don't collide. Isolated containers, labels and networks carry the
+//! persistent `instance_id`, never the display name, so they survive
+//! renames and `service_refs` keys on it. `ensure_network` moves a new
+//! network that overlaps what the host reaches to a free /24, as a rootless
+//! runtime can't see the host's routes when it picks. Every service
+//! container's final `run` argv goes through the key guard (and a fleet
+//! worker's policy); a required GPU fails before the image is built or
+//! pulled. `build_args` is shared with sandbox image builds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

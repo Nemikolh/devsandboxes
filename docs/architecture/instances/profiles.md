@@ -38,7 +38,8 @@ Code: `src/config.rs` (`Config::profiles`, `Profile`, `check_profile_name`,
 struct has no fields and `deny_unknown_fields`, so any key inside a
 profile table is a parse error. `Config::validate`, run by both
 `Config::parse` and `Config::parse_yaml`, checks every name with
-`check_profile_name`: `[a-z0-9][a-z0-9_.-]*`. A bad name or key fails the
+`check_profile_name`: `[a-z0-9][a-z0-9_.-]*`, safe as a TOML bare key,
+a path segment and a container-name part. A bad name or key fails the
 whole file, so every command that loads the config reports it.
 
 ## Membership

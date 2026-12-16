@@ -1,29 +1,15 @@
 //! The identity probe (docs/architecture/runtimes.md, *Mode detection*): the
 //! user-namespace mode of the runtime context this host's devsandbox talks
-//! to, cached in `state.toml` per context. The cache is consulted first, then
-//! the runtime's metadata (`Backend::identity_fast_path`), then the canary
-//! (`Backend::identity_canary`) when the metadata can't tell or on
-//! `--reprobe`. Probed where the container is created: a machine probes for
-//! itself.
+//! to, cached in `state.toml` per context. Probed where the container is
+//! created: a machine probes for itself.
 //!
 //! Also `run`'s side of the plan (docs/architecture/instances/identity.md):
 //! [`plan_for`] decides it (and whether docker gets devsandbox's seccomp
-//! profile, [`wants_seccomp`]), [`create_args`] turns it into `run` args, and
-//! [`apply_argv`] / [`apply`] run `devsbd identity apply` in the new
+//! profile, [`wants_seccomp`]), [`create_args`] turns it into `run` args,
+//! and [`apply_argv`] / [`apply`] run `devsbd identity apply` in the new
 //! container. `plan_for` never fails: a failed probe plans an unknown mode
-//! (taken literally, nothing relabeled) and `identity = "host"` falls back to
-//! `"image"` when nothing could remap (no helper in this build, or no host ids
-//! where the plan needs them, i.e. rootful).
-//!
-//! Apple `container` is VM-backed, so there is nothing to probe. The docker
-//! socket's group is added only on rootful plans: under a user namespace or a
-//! VM's share the host gid means nothing inside. SELinux relabeling is `z` on
-//! `-v` binds and `relabel=shared` on podman's `--mount` binds; docker's
-//! `--mount` has no relabel option, so its binds are named in a warning. The
-//! canary dir sits next to `state.toml`, under `$HOME`, which the VM file
-//! shares (colima, lima) cover by default and the system temp dir may not;
-//! any uid can write it, as the canary's writers are uid 0 and 1000, mapped
-//! who knows where.
+//! (taken literally, nothing relabeled) and `identity = "host"` falls back
+//! to `"image"` when nothing could remap.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

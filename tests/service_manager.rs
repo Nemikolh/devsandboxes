@@ -3,23 +3,21 @@
 //! `src/serve/install.rs`'s tests only have a fake one. Checks what a fake
 //! can't: the manager parses the unit we write (escapes included), runs the
 //! binary it names, respawns a crash, and does *not* respawn a handoff's
-//! clean exit.
+//! clean exit (the newer client restarts the unit itself, which the test's
+//! hello doesn't). Install brings a stopped unit back and restarts a
+//! running one.
 //!
 //! The unit name is fixed and the manager is per user, so this replaces the
-//! user's daemon: it only runs with `DEVSANDBOX_SERVICE_MANAGER_E2E=1` (CI sets
-//! it), and refuses to touch an already-installed unit. Like the
+//! user's daemon: it only runs with `DEVSANDBOX_SERVICE_MANAGER_E2E=1` (CI
+//! sets it), and refuses to touch an already-installed unit. Like the
 //! `#[test_utils::*]` gates (which this crate can't reach), an unmet
 //! requirement skips locally and fails on CI.
 //!
-//! The scratch root is short (macOS caps socket paths at 104 bytes), holds the
-//! XDG data/state that `install` captures into the unit, and the binary lives
-//! in a dir needing systemd's quoting and specifier escapes. Respawn waits
-//! outlast systemd's `RestartSec=5` and launchd's 10 s throttle. A handoff
-//! exits 0 and the manager must leave it down: the newer client restarts the
-//! unit itself, which the test's hello doesn't. Install brings a stopped unit
-//! back and restarts a running one.
-//! `$XDG_RUNTIME_DIR` is not overridden (systemctl needs the real one), so
-//! the socket lands there, else in the state dir.
+//! The scratch root is short (macOS caps socket paths at 104 bytes), holds
+//! the XDG data/state that `install` captures into the unit, and the binary
+//! lives in a dir needing systemd's quoting and specifier escapes. Respawn
+//! waits outlast systemd's `RestartSec=5` and launchd's 10 s throttle.
+//! `$XDG_RUNTIME_DIR` is not overridden: systemctl needs the real one.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::{BufRead, BufReader, Write};

@@ -1,30 +1,21 @@
-//! What `run` refuses to bind, and the binds it warns of.
+//! What `run` refuses to bind, and the binds it warns of
+//! (docs/architecture/instances/mounts-and-state.md, *What no bind may
+//! reach*).
 //!
-//! Refused on every host, read-only too, with or without credential claims
-//! (an edit could hand a sibling, or the next `rebuild`, claims): a bind
-//! whose source covers a config root (the one running and every one an
-//! instance in `state.toml` came from), covers a whole `shared-volumes/`
-//! dir, or covers or lies in another instance's worktree or per-instance
-//! bind dir; a mount of another instance's per-instance named volume; and,
-//! for an instance on clones (`checkout = "clone"`), a bind that covers a
-//! checkout it clones or reaches into that checkout's `.git` ([`Fence::cloning`]),
-//! so `${localWorkspaceFolder}`, still the checkout, can't bring it back.
-//! Paths are compared in `key_guard`'s forms ([`key_guard::source_forms`]),
-//! which already refuses what it guards.
+//! Refused on every host, read-only too, with or without credential claims,
+//! since an edit could hand a sibling, or the next `rebuild`, claims: a bind
+//! covering a config root, a whole `shared-volumes/` dir, or another
+//! instance's worktree or per-instance bind dir; a mount of another
+//! instance's per-instance named volume; and, for an instance on clones, a
+//! bind that brings back a checkout it clones ([`Fence::cloning`]). Paths
+//! are compared in `key_guard`'s forms ([`key_guard::source_forms`]).
+//! Checked on `folder` and `folders` before anything is created, on
+//! `mounts` before their sources are created, and over the final runtime
+//! argv ([`check_argv`]), the authority.
 //!
-//! Checked on `folder` and `folders` before anything is created
-//! ([`Fence::check_folders`]: a config inside its own `folder` is refused
-//! even when the instance gets a worktree, whose companion `.git` is the
-//! config's), on `mounts` before their sources are created, and over the
-//! final runtime argv ([`check_argv`]), the authority.
-//!
-//! Warnings: a writable bind other instances run code from (a shared cache,
-//! another instance's checkout or its base's `.git`) only for an instance
-//! with credential claims, since without them one sandbox writing what
-//! another runs gains nothing the broker keeps from it. A sandbox whose binds
-//! cover a runtime socket or the host's session sockets (or that is
-//! privileged) can act as its host: read its files, use any instance's
-//! bridge, drive the desktop and answer any instance's asks.
+//! Warnings: a writable bind other instances run code from, only for an
+//! instance with credential claims; and a sandbox that can act as its host
+//! (privileged, or binding a runtime socket or the host's session sockets).
 
 use std::fmt;
 use std::path::{Path, PathBuf};

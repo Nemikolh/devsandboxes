@@ -1,27 +1,18 @@
 //! `devsandbox endpoint [<machine>/]<instance> <name>`: this process's stdin
 //! and stdout piped to an instance's endpoint, through the daemon's
-//! `endpoint.open` (docs/reference/api.md, *Endpoints*), like `ssh -W`: a
-//! transport any client can spawn. With a machine the instance is that
-//! member's (exact name or id), opened by the daemon over the fleet; nothing
-//! of it is read here. Stdout carries the endpoint's bytes and nothing else;
-//! errors and warnings go to stderr. The daemon wakes a stopped instance
-//! first unless `--no-start`; its start's output stays in the daemon
-//! (`serve.log`, the build log), so nothing reaches stdout before the
-//! endpoint's bytes. [`pipe`] ends with the endpoint's stream; the input
-//! thread is left behind, blocked on a read the process's exit ends.
+//! `endpoint.open` (docs/reference/api.md, *Endpoints*;
+//! docs/architecture/daemon/client-server.md), like `ssh -W`: a transport
+//! any client can spawn. Stdout carries the endpoint's bytes and nothing
+//! else: errors and warnings go to stderr, and a woken instance's start
+//! output stays in the daemon. [`pipe`] ends with the endpoint's stream;
+//! the input thread is left behind, blocked on a read the process's exit
+//! ends.
 //!
 //! `--listen <path>` serves the endpoint on a unix socket of this host
 //! instead, for clients that connect rather than spawn (`codex --remote
-//! unix://<path>`): [`serve`] opens one endpoint stream per accepted
-//! connection, on its own daemon connection, and [`splice`]s the two until
-//! both directions end. A refused open closes that connection only; at most
-//! [`MAX_CONNECTIONS`] are spliced at once; a failed accept is logged and
-//! retried. The endpoint's name is checked against a local instance's record
-//! and the daemon reached once up front, so a setup that can't work fails
-//! before listening. [`bind`] refuses a path that holds anything but a stale socket,
-//! and one that appears while it binds; the socket is the fleet link's
-//! ([`Socket`]), removed on exit while still its own. SIGINT and SIGTERM end
-//! it (`run::cancel`).
+//! unix://<path>`): one endpoint stream per accepted connection, a refused
+//! open closing that connection only. A setup that can't work fails before
+//! listening, and [`bind`] never replaces anything but a stale socket.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;

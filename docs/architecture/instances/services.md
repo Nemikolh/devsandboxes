@@ -18,7 +18,8 @@ Code: `src/commands/services.rs` (`project_id`, `network_name`,
 ## Scope and naming
 
 All names carry `project_id` (8 hex chars of the config root's hash), so two
-roots never collide. Isolated names use the instance's persistent
+roots don't collide; a collision (32 bits: about 1 in 4 billion per pair)
+is accepted. Isolated names use the instance's persistent
 `instance_id`, so a renamed instance still owns its services.
 
 | scope | container | network |
@@ -43,15 +44,25 @@ Called by `materialize` (before the instance container is created), by
 1. `resolve_service` (exactly one of `image` / `build`).
 2. Create the scope's network if missing (`ensure_network`, see
    [networks](#networks)).
-3. `ensure_service`: exists → warn on drift, `start` if stopped; absent →
-   create. Creating first decides the service's [GPU](#gpus) flags, then
-   builds a `build` service into
-   `devsandbox-img-svc-<project>-<name>` (`service_image_tag`; `build_args`,
-   shared with sandbox builds),
-   prefers the same host port for bare `-p` specs when it's free
-   (`prefer_same_host_ports`), fails early if another running container
-   publishes a requested host port (`check_port_conflicts`), then `run -d`
-   on its network with `env`, `ports`, the GPU flags, `command`.
+3. `ensure_service`: under a fleet worker's policy (`Policy::for_dir`),
+   the service is checked first (`Policy::check_service`). Exists → warn
+   on drift, `start` if stopped; absent → create. Creating first decides
+   the service's [GPU](#gpus) flags; under a policy, `ports` without a
+   host address publish on loopback only (`worker_policy::loopback_publish`).
+   It prefers the same host port for bare `-p` specs when it's free
+   (`prefer_same_host_ports`: nobody wants `5432` on a random port when
+   `5432` was available), fails early if another running container
+   publishes a requested host port (`check_port_conflicts`), builds a
+   `build` service into `devsandbox-img-svc-<project>-<name>`
+   (`service_image_tag`; `build_args`, shared with sandbox builds), then
+   `run -d` on its network with `env`, `ports`, the GPU flags, `command`,
+   its argv checked by `key_guard::check_argv` and the policy's
+   `check_run`.
+
+The free-port probe is best effort: std's `TcpListener` sets
+`SO_REUSEADDR`, which on macOS lets a wildcard bind coexist with a
+loopback listener, so it also tries to connect; the runtime has the final
+say.
 
 It returns the networks the instance joins and the `ServiceEndpoint`s
 (`alias` = service name) it must resolve.
@@ -90,9 +101,9 @@ doesn't count (`conflict`).
 On overlap, the network is removed and recreated with `--subnet` set to the
 first `/24` of `10.200.0.0/16` (`subnet::FALLBACK`) that is clear of the
 host and of every existing network's subnet (`free_subnets`). It tries up
-to 3 candidates, warns with the conflicting route, gateway or nameserver,
-and fails, pointing at the runtime's `default-address-pools`, when none
-works. Subnets come from `Backend::network_subnets`; Apple `container`
+to 3 candidates (a concurrent create may take one first), warns with the
+conflicting route, gateway or nameserver, and fails, pointing at the
+runtime's `default-address-pools`, when none works. Subnets come from `Backend::network_subnets`; Apple `container`
 reports none, so the check is skipped there.
 
 ## Reaching a service

@@ -56,6 +56,13 @@ touching `web/`; `cargo build` then picks the new output up.
 `DEVSANDBOX_DEVSBD_REQUIRED=1` and `DEVSANDBOX_WEB_REQUIRED=1` make a
 missing helper or page a build error, as CI and releases set them.
 
+A no-change build recompiles nothing. `build.rs` never watches a missing
+path (`rerun-if-changed` on one is always stale): a missing helper arch
+dir or page dir is created empty and watched instead, rather than an
+ancestor like `target/` that every build modifies. It rewrites an output
+only when its bytes differ (`write_if_changed`), as a write bumps the
+mtime `include_bytes!` fingerprints.
+
 A release build is `cargo build --release` (`target/release/devsandbox`),
 after the same two scripts.
 
