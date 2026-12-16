@@ -1,36 +1,21 @@
 //! The Devices tab and the pairing modal
 //! (docs/architecture/dashboard/tabs-and-actions.md, *Tabs* and *Pairing
 //! requests*): open pairing requests first, they want an answer, then the
-//! paired web devices. A revoke asks first, a rename goes through the `:`
-//! prompt's `device-rename`.
+//! paired web devices, under a panel for the web server the daemon runs.
 //!
-//! A pairing request opens its modal by itself the way a permission
-//! request does (`App::open_access`, which tries permission requests
-//! first: they hold a sandbox's call), one at a time, oldest first. Keys
-//! typed within [`super::access::ANSWER_GUARD`] of it opening are dropped,
-//! so a keystroke meant for something else never lands in the code field.
-//! Approving takes the 6 digits the device shows, never a yes.
+//! A pairing request opens its modal by itself, after permission requests
+//! (they hold a sandbox's call), and keys typed within
+//! [`super::access::ANSWER_GUARD`] of it opening are dropped, so a keystroke
+//! meant for something else never lands in the code field. Approving takes
+//! the 6 digits the device shows, never a yes, and at most one answer per
+//! request is in flight. A lost daemon ([`App::pairings_lost`]) empties the
+//! list without saying requests ended.
 //!
-//! At most one answer per request is in flight (`pairing_in_flight`, kept
-//! apart from the modal so a reopened one still waits for it). A lost
-//! daemon ([`App::pairings_lost`]) empties the list without saying requests
-//! ended and keeps the put-off ones put off for after the reconnect.
-//!
-//! Above them, the web server the daemon runs: `s` (off) and `e` open a
-//! picker of where it is reached (`web.status`'s choices, an unavailable
-//! one greyed with why), `network` and a switch while on asking first,
-//! `S` stops it after a y/n (it cuts off every browser), its network
-//! address goes to a QR code. Its status comes whole, as `web.status` and
-//! `web.changed` carry it, through [`App::set_web_server`], with whether
-//! the daemon is a boot service (the worker reads that, a file check); a
-//! lost daemon clears it ([`App::web_server_lost`]).
-//!
-//! I/O-free: the lists come in through [`App::set_web_devices`] and
-//! [`App::set_pairings`], a revoke goes out through
-//! [`App::take_pending_device_revoke`], a pairing answer through
-//! [`App::take_pending_pairing`] and back through [`App::pairing_answered`],
-//! a rename as a `pending_action`, a start or stop through
-//! [`App::take_pending_web`].
+//! I/O-free: the lists and the web server's status come in through
+//! [`App::set_web_devices`], [`App::set_pairings`] and
+//! [`App::set_web_server`]; revokes, pairing answers and starts or stops go
+//! out through [`App::take_pending_device_revoke`],
+//! [`App::take_pending_pairing`] and [`App::take_pending_web`].
 
 use crossterm::event::{KeyCode, KeyEvent};
 

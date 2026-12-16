@@ -89,8 +89,6 @@ h3 {
   flex: 1;
 }
 
-/* Buttons */
-
 button {
   display: inline-flex;
   align-items: center;
@@ -171,8 +169,6 @@ button:disabled {
   height: 18px;
   flex: none;
 }
-
-/* Chips, dots, badges */
 
 .chip {
   display: inline-flex;
@@ -296,8 +292,6 @@ button:disabled {
 .banner.bad {
   background: color-mix(in srgb, var(--bad) 10%, var(--panel));
 }
-
-/* Layout */
 
 .app {
   display: flex;
@@ -437,8 +431,6 @@ button:disabled {
   letter-spacing: 0.06em;
   color: var(--muted);
 }
-
-/* Roots, sandboxes, instance cards */
 
 .root + .root {
   margin-top: 28px;
@@ -612,8 +604,6 @@ button:disabled {
   padding: 0 8px;
 }
 
-/* Activity */
-
 .jobs {
   list-style: none;
   margin: 0;
@@ -668,8 +658,6 @@ button:disabled {
   word-break: break-word;
 }
 
-/* Pair a phone */
-
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -723,8 +711,6 @@ button:disabled {
   word-break: break-all;
   color: var(--muted);
 }
-
-/* The door: connecting, and the pairing page */
 
 .door {
   display: flex;
@@ -801,8 +787,6 @@ button:disabled {
     opacity: 0;
   }
 }
-
-/* The terminal route: the page is the visible box, the terminal fills what the header leaves */
 
 .app.on-terminal {
   position: fixed;
@@ -955,8 +939,6 @@ button:disabled {
   -webkit-user-select: none;
 }
 
-/* Narrow screens: one route per pane, a session picker instead of tabs, bottom-sheet modals. */
-
 @media (max-width: 860px) {
   .topbar .btn.ghost {
     padding: 0;
@@ -1056,8 +1038,6 @@ button:disabled {
     padding: 4px;
   }
 }
-
-/* The session picker (narrow screens) */
 
 .picker {
   flex: 0 1 auto;
@@ -1165,8 +1145,6 @@ a.sheet-row,
   margin: 10px 12px 0;
   font-size: 12px;
 }
-
-/* Sessions on a card */
 
 .sessions summary {
   display: flex;

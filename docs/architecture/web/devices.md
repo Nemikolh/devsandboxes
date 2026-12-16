@@ -94,11 +94,13 @@ them, and the page opens a new one.
 - **Changes.** `Pairings::on_change` sets a hook called when the pending
   set changes: an open, a decision, an expiry noticed by any call. It
   runs with the registry unlocked, so it may read the registry, but must
-  not call `on_change` itself.
+  not call `on_change` itself: the hook runs under its own read lock,
+  which `on_change`'s write would wait on forever.
 - **Debug.** `Opened`, `WaitOutcome` and a request's state print `…` in
   place of the secret and the token.
 - **Clock.** `Pairings::with_clock` takes the clock, so tests expire
-  requests without sleeping.
+  requests without sleeping; tests also swap the code source
+  (`with_codes`) to force a collision.
 
 ## In the daemon
 

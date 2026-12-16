@@ -1,47 +1,23 @@
-//! The Inbox model: container notifications (`devsbd notify`,
-//! docs/architecture/inbox/model.md) and owner threads (`devsbd thread put`,
-//! docs/architecture/inbox/threads-and-feed.md), newest first. This is the persisted half, out of
-//! `src/tui/` because the bridge writes here while any number of dashboards
-//! and API clients read it (see [`store`]); the TUI keeps only view state
-//! (view, selection, the open thread).
+//! The Inbox model, its persisted half (docs/architecture/inbox/model.md):
+//! container notifications (`devsbd notify`), owner threads (`devsbd thread
+//! put`, docs/architecture/inbox/threads-and-feed.md) and the git guard's
+//! questions ([`guard`]). Out of `src/tui/` because the bridge writes it
+//! while any number of dashboards and API clients read it ([`store`]); a
+//! client keeps only its view state.
 //!
-//! Three kinds of thread share the store:
+//! `owner` is the sending instance's `instance_id`, never reused, so a
+//! rename or rebuild keeps the thread and `devsandbox rm` archives a gone
+//! instance's threads instead of deleting them. An owner thread's pending
+//! [`Event`]s are delivery state the owner pulls and acks, never naming the
+//! client that made them; a thread holding unacked ones is never evicted or
+//! aged out, unless its owner is archived.
 //!
-//! - **notify** ([`Kind::Notify`]): records sharing an `(owner, key)`, newest
-//!   first, the newest being the head and the rest its history.
-//! - **thread** ([`Kind::Thread`]): an owner's conversation. A small header
-//!   the owner re-asserts with each put (title, state, status, actions,
-//!   `compose`), and a [`feed`]: its messages, the user's replies and
-//!   actions, and markers for done/reopen and state/status changes.
-//! - **guard** ([`Kind::Guard`]): the host's question about an item the git
-//!   guard set aside ([`guard`]), never shown to its owner.
-//!
-//! `owner` is the sending instance's `instance_id`, not its name, so a rename
-//! or rebuild keeps the thread (`owner_name` is only what to show). Instance
-//! ids are never reused, so `devsandbox rm` can archive a gone instance's
-//! threads instead of deleting them.
-//!
-//! An owner thread also holds its pending **events** ([`Event`]): what the
-//! user did in a client (an action, a reply, done, reopen), held here until
-//! the owner pulls and acks them (`devsbd events`, `commands::dispatch`).
-//! They are delivery state, not history: each thread keeps at most
-//! [`MAX_EVENTS`], oldest dropped, and no put touches them. Events never say
-//! which client made them; the feed records that for the user alone.
-//!
-//! Bounds: threads are capped per owner ([`THREADS_PER_OWNER`]), so a noisy
-//! container never evicts another's, and a thread holding unacked events is
-//! never evicted or aged out, since they are the user's answers not yet
-//! pulled (an archived owner can never pull them, so its threads go
-//! regardless). [`is_url`] passes only http(s): a link comes from inside the
-//! container and ends up as an opener's argv. `apply_sink` is the one write
-//! path every container message takes, so retention and [`sanitize`] run
-//! there, before text is stored or shown in a status line or popup. A
-//! refusal there is never silent: it becomes an `error` record from the same
-//! instance, so the owner's author sees why instead of a message that never
-//! appears.
-//!
-//! Everything here is plain state: threading, caps, unread, retention, the put
-//! transition and the bridge's decision stay unit-testable without a store.
+//! `apply_sink` is the one write path every container message takes, so
+//! caps, retention and [`sanitize`] run there before text is stored or
+//! shown, and a refusal becomes an `error` record to its author, never
+//! silence. [`is_url`] passes only http(s): a link comes from inside the
+//! container and ends up as an opener's argv. Everything here is plain
+//! state, unit-testable without a store.
 
 pub mod clock;
 pub mod feed;

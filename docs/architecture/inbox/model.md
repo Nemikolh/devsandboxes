@@ -137,7 +137,7 @@ and ack by id (`ack`: unknown or foreign ids are skipped). Owner side:
 
 | bound | value | what goes |
 |---|---|---|
-| `THREADS_PER_OWNER` | 200 | per owner (`enforce_cap`, never the thread just written): archived first, then `done` without events, then least recently changed without events. Threads with unacked events stay (the cap goes soft), unless archived; a guard thread awaiting its answer (`awaits_answer`) always stays |
+| `THREADS_PER_OWNER` | 200 | per owner, so a noisy container never evicts another's (`enforce_cap`, never the thread just written): archived first, then `done` without events, then least recently changed without events. Threads with unacked events stay (the cap goes soft), unless archived; a guard thread awaiting its answer (`awaits_answer`) always stays |
 | `MAX_PENDING_GUARD` | 10 | pending guard item threads per owner (`guard_sync`); the rest wait on disk, counted by the owner's one overflow thread. What keeps the exemptions below from growing the store without bound |
 | `MAX_NOTES` | 300 (`MAX_FEED`) | oldest notes of a notify thread |
 | `MAX_FEED` | 300 | see [threads-and-feed.md](threads-and-feed.md#feed) |
@@ -170,21 +170,27 @@ every dashboard, the daemon and the CLI ([why](decisions.md#shared-locked-store)
 
 - Writes: `update_at` takes an exclusive lock on the sibling `inbox.lock`,
   reads, applies, and writes only if the serialized content changed
-  (temp `.inbox.json.<pid>.tmp` + rename), so no-op updates don't move
-  the mtime pollers watch.
+  (temp `.inbox.json.<pid>.tmp` + rename, pid-named so a stale temp is
+  never reused), so a crash mid-write can't leave a truncated file and
+  no-op updates don't move the mtime pollers watch.
+  The lock keeps the name the v2 store used, so an older build writing
+  `inbox.toml` and this one importing it can't interleave.
 - Reads: `load_at` takes a shared lock, best-effort (the atomic rename
   already makes unlocked reads safe). A missing file is an empty Inbox.
 - Change detection: `stamp_at` (mtime + length) for other processes;
   `generation`/`wait_changed`, an in-process counter bumped by every write
   this process makes, wake long-polls like `events --wait` at once. Other
-  processes' writes don't bump it.
+  processes' writes don't bump it. The counter is process-wide rather than
+  per path: there is one store outside tests, and a spurious wake costs a
+  waiter one re-read.
 - Version: `VERSION` 3, JSON (`SavedInbox`). Any other version is an
   error: a store written by a newer build isn't this one's to rewrite.
 - Import: with no `inbox.json` but an `inbox.toml` (v1/v2) beside it,
   `import_v2` carries over **notify threads only** (owner threads are
   re-put by their owners). v1 names map to instance ids through state; an
   unresolved one keeps its thread archived under owner `name:<instance>`.
-  The first write saves `inbox.json`; `inbox.toml` is left in place.
+  The first write, even a no-op one, saves `inbox.json`, so the import
+  happens once; `inbox.toml` is left in place.
 
 ## `ops`
 

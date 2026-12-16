@@ -1,41 +1,19 @@
-//! `serve-web`'s routes, with the status codes, cookies and JSON shapes the
-//! page's `web/shared/wire.ts` types. The page and its assets need no
-//! cookie; under `/api/`, only the door does: `GET /api/me` (is this
-//! browser a paired device), `POST /api/pair` (open a pairing request: its
-//! code in the body, its id and secret in a cookie scoped to `/api/pair`)
-//! and `POST /api/pair/wait` (the device cookie once approved; never the
-//! token in a body). Every other route needs a device cookie the daemon
-//! verifies ([`Devices`]); writes also need the page's own `Origin`, and
-//! every request a `Host` naming this machine (its tailnet name included,
-//! behind `tailscale serve`: [`super::security`]). An unreachable daemon
-//! answers 503, never 401: a browser isn't unpaired because the daemon is
-//! away. A path is routed as a browser's URL parsing leaves it, its `.` and
-//! `..` segments (`%2e` too) resolved, and with empty segments dropped, so
-//! `/x/../api/me` is `/api/me` and no spelling reaches the API past the
-//! device check.
+//! `serve-web`'s routes (docs/architecture/web/server.md, *The door*,
+//! *State*, *Terminals*), with the status codes, cookies and JSON shapes the
+//! page's `web/shared/wire.ts` types. The page, its assets and the door
+//! (`GET /api/me`, `POST /api/pair`, `POST /api/pair/wait`) need no cookie;
+//! every other route needs a device cookie the daemon verifies
+//! ([`Devices`]), writes also the page's own `Origin`, and every request a
+//! `Host` naming this machine ([`super::security`]). The device token only
+//! ever goes out in a cookie, never in a body.
 //!
-//! Past the device check: `GET /api/events` streams the state
-//! ([`super::events`], tracked, so a revoked device's stream is closed),
-//! `POST /api/actions` starts a verb the instance's state offers
-//! (`status::actions`, 409 otherwise or while it runs one), and
-//! `POST /api/sessions/end` ends a terminal's helper session
-//! (`sessions.rm`) and lists the sessions again at once; both bodies are
-//! JSON of at most 4096 bytes.
-//!
-//! A WebSocket handshake on `/api/terminal` gets a write's checks, in this
-//! order and as bare HTTP statuses before any upgrade:
-//! `Host` (421), `Origin` (403), the device (401; 503 when it can't be
-//! verified, too many verifies included), the query (400), an instance a
-//! terminal can open in (409); then [`super::terminal`] runs it, tracked
-//! under the device's token. A plain GET there is a 404 like any unknown
-//! route.
-//!
-//! A pairing wait has its own daemon connection, waited on in one-second
-//! slices so a browser that hangs up has it closed within one, up to the
-//! daemon's own 25 s; a `pending` answered well before its slice ends (a
-//! draining daemon answers every wait at once) is passed on, not asked
-//! again in a loop. One address waits on at most [`MAX_WAITS_PER_ADDRESS`]
-//! at once.
+//! An unreachable daemon answers 503, never 401: a browser isn't unpaired
+//! because the daemon is away. A path is routed as a browser's URL parsing
+//! leaves it, `.` and `..` (`%2e` too) resolved and empty segments
+//! dropped, so no spelling reaches the API past the device check. A
+//! WebSocket handshake on `/api/terminal` gets a write's checks as bare
+//! HTTP statuses before any upgrade, then [`super::terminal`] runs it,
+//! tracked under the device's token so a revocation closes it.
 
 use std::collections::{HashMap, HashSet};
 use std::io;

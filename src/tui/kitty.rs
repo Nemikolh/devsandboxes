@@ -1,30 +1,20 @@
-//! Kitty keyboard protocol emulation for the integrated terminal.
+//! Kitty keyboard protocol emulation for the integrated terminal
+//! (docs/architecture/dashboard/terminal.md, *Kitty keyboard protocol*;
+//! spec: <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>).
 //!
-//! vt100 ignores the protocol's sequences, so an inner app (zidane, helix, …)
-//! asking for it would fall back to legacy encoding, where e.g. ctrl+m and
-//! Enter are the same `\r`. [`KittyState`] is the parser's
-//! [`vt100::Callbacks`]: vt100 hands every CSI it doesn't implement to
-//! `unhandled_csi` with the live screen, which tracks the app's flag stacks
-//! (one per screen, bounded, evicting the oldest, as the spec asks) and queues
-//! the replies to `CSI ? u` and XTVERSION (OpenTUI apps trust the `? u` reply
-//! only after it) for the reader to write once `Parser::process` releases the
-//! lock. Only [`DISAMBIGUATE`] is implemented: the other levels need input the
-//! dashboard never receives, so they are masked off and queries report what is
-//! really in effect.
+//! vt100 ignores the protocol's sequences, so [`KittyState`], the parser's
+//! [`vt100::Callbacks`], tracks the inner app's flag stacks and queues the
+//! replies to its queries. Only [`DISAMBIGUATE`] is implemented: the other
+//! levels need input the dashboard never receives, so they are masked off
+//! and queries report what is really in effect. Only honored when the outer
+//! terminal speaks the protocol too: otherwise devsandbox receives legacy
+//! bytes and could not produce the encodings it would advertise.
+//! [`encode_key`] changes only the keys legacy encoding conflates, and
+//! leaves unmodified Enter, Tab and Backspace legacy.
 //!
-//! Only honored when the outer terminal speaks the protocol too (probed by the
-//! dashboard at startup): otherwise devsandbox itself receives legacy bytes and
-//! could not produce the disambiguated encodings it would advertise.
-//! [`encode_key`] changes only the keys legacy encoding conflates; unmodified
-//! Enter/Tab/Backspace stay legacy, so typing `reset` works after a crashed app
-//! left the mode on.
-//!
-//! Spec: <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>.
-//!
-//! Being the parser's only callbacks, [`KittyState`] also queues the child's
-//! OSC 52 copies (newest wins, still base64), whether or not the emulation is
-//! on. A copy over the dashboard's cap is dropped whole, since cut base64 can
-//! decode to broken UTF-8; OSC 52 reads go unanswered, since an app in a
+//! [`KittyState`] also queues the child's OSC 52 copies, whether or not the
+//! emulation is on. A copy over the cap is dropped whole, since cut base64
+//! can decode to broken UTF-8; OSC 52 reads go unanswered: an app in a
 //! container must not read the host clipboard.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

@@ -1,29 +1,17 @@
 //! A connection switched to WebSocket (RFC 6455), server side, with no
-//! extensions or subprotocols: [`accept`] checks the handshake and answers
-//! 101, then a [`Reader`] yields whole messages on one thread while
-//! [`Writer`]s (cloneable, one mutex over the socket) send from any other.
-//! It checks nothing about who is asking: the caller checks `Host`,
-//! `Origin` and the device before calling [`accept`].
+//! extensions or subprotocols (docs/architecture/web/server.md,
+//! *WebSocket*): [`accept`] checks the handshake and answers 101, then a
+//! [`Reader`] yields whole messages on one thread while [`Writer`]s
+//! (cloneable, one mutex over the socket) send from any other. It checks
+//! nothing about who is asking: the caller checks `Host`, `Origin` and the
+//! device before calling [`accept`].
 //!
-//! The reader enforces the protocol, closing with its code and ending in
-//! an error on a violation: client frames masked, reserved bits and
-//! unknown opcodes unset, control frames whole and at most 125 bytes,
-//! fragments in order (1002); a message at most [`MAX_MESSAGE`], checked
-//! against each frame's declared length before reading it (1009); text
-//! valid UTF-8 (1007); after that close the connection is shut, so a
-//! [`Writer`] still held elsewhere can't keep it open. A ping is answered
-//! with its pong, a close is echoed and the connection shut. Each frame
-//! sent has the connection's write deadline in total
-//! (`http::write_within`), so a peer that stops reading can't hold the
-//! writer's lock, and with it the reader's checks, for longer.
-//!
-//! Time limits, all in [`Timeouts`]: a frame once started must arrive
-//! whole within `frame`, and a peer heard from (any frame) less often than
-//! `idle` is closed (both 1008); while it waits, the reader pings every
-//! `ping`. After [`Writer::close`] the reader shuts the connection if the
-//! peer hasn't answered within `close`; it wakes at least every `close`
-//! to check, so no thread is needed and the shut comes at most two
-//! `close`s after.
+//! The reader enforces the protocol, closing with its code and ending in an
+//! error on a violation, then shuts the connection so a [`Writer`] still
+//! held elsewhere can't keep it open. Each frame sent has the connection's
+//! write deadline in total, so a peer that stops reading can't hold the
+//! writer's lock, and with it the reader's checks, for longer. Every time
+//! limit is in [`Timeouts`], and none needs a thread of its own.
 
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Shutdown, TcpStream};

@@ -1,45 +1,22 @@
-//! The dashboard's link to the host daemon (docs/architecture/daemon/client-server.md, docs/reference/api.md): one
-//! worker thread that owns the [`Conn`], so the UI thread never waits on the
-//! socket or on a lazy start (up to 5 s).
+//! The dashboard's link to the host daemon
+//! (docs/architecture/dashboard/overview.md, *Threads*;
+//! docs/reference/api.md): one worker thread owns the [`Conn`], so the UI
+//! thread never waits on the socket or on a lazy start (up to 5 s).
 //!
-//! Holding the connection makes the dashboard a holder, so the worker
-//! reconnects after a `closing`, an EOF or an error, on the [`Backoff`]
-//! schedule. After a version handoff it first waits for the successor the
-//! newer client is starting rather than race it with a daemon of its own,
-//! which, older, would win the lock and stall that client (see [`connect`]).
-//! A refused subscribe or watch fails the connect: a dashboard without its
-//! pushes isn't one. A watch doesn't survive the connection, so every
-//! (re)connect watches the config root again, refetches the forwards,
-//! pending permission requests, web devices and pairing requests (a new
-//! daemon may hold others), and has the
-//! loop reload the Inbox (changes meanwhile only reached it by the store's
-//! stamp). A lost connection, or one that can't be made, is a
-//! [`DaemonUpdate::Down`]: the tree keeps its last snapshot, marked stale
-//! with why, until the next push, and the Ports, permission and device rows
-//! empty; the pairing requests are left to the `Down`, so the dashboard can
-//! tell a lost connection from requests that ended.
+//! After a version handoff it waits for the successor the newer client is
+//! starting rather than race it with a daemon of its own, which, older,
+//! would win the lock and stall that client ([`connect`]). A refused
+//! subscribe or watch fails the connect: a dashboard without its pushes
+//! isn't one.
 //!
-//! Inbox writes go out as API methods ([`op_call`]) while
-//! [`DaemonWorker::connected`]. Without a daemon the loop applies them itself
-//! through `inbox::ops::apply`, and so does the worker for ops it gets after
-//! losing the connection: the API runs the same ops code, so the owner's
-//! events are the same either way. An op whose call broke the connection may
-//! or may not have landed: an idempotent one is applied locally, an
-//! event-enqueuing one is reported, never sent twice. Reads stay local (the
-//! store file is the truth): an `inbox.changed` only makes the loop reload.
-//!
-//! The quick one-shot calls (modal reads, signals, sessions, rename, profile,
-//! done, cancel, forwards, machines, identity, access, devices, pairing) share this connection,
-//! each answered by one [`DaemonUpdate`] naming its target; disconnected, that
-//! answer says the dashboard needs devsandbox serve ([`needs_serve`]), with no
-//! local fallback for what the daemon owns. The verbs don't go through here:
-//! each holds its own connection until it's answered (`tui::spawn_verb`).
-//!
-//! A command channel plus a `Drop` that closes it (ending the worker within
-//! `POLL`, the latency of a queued write) and waits at most `JOIN_TIMEOUT`
-//! before detaching one mid-connect, so the terminal restore never hangs on
-//! the daemon. Nothing is ever written to stderr; failures are
-//! [`DaemonUpdate::Status`] lines.
+//! Inbox writes go out as API methods ([`op_call`]) while connected, else
+//! through `inbox::ops::apply`: the API runs the same ops code, so the
+//! owner's events are the same either way. An op whose call broke the
+//! connection may or may not have landed: an idempotent one is applied
+//! locally, an event-enqueuing one is reported, never sent twice. What the
+//! daemon owns has no local fallback: disconnected, its answer says the
+//! dashboard needs devsandbox serve ([`needs_serve`]). Nothing is ever
+//! written to stderr, and `Drop` never hangs the terminal restore.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

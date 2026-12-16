@@ -274,7 +274,8 @@ Only a browser that is one of the daemon's paired devices gets past it
   /api/address` (on every
   interface `lan_address`: the first private IPv4 of a non-internal
   interface, else the first IPv4; see *The subcommand*); the daemon's `busy` is 429 with the seconds it
-  names (`retry_after`), `invalid` 400, anything else 503. Past the
+  names (`retry_after`; `retryAfter` in the body, `null` when it names
+  none), `invalid` 400, anything else 503. Past the
   device check: the event stream, actions and session end (*State*).
   A terminal's upgrade has checks of its own (*Terminals*).
 - **Pairing waits.** A wait opens its own daemon connection
@@ -308,7 +309,9 @@ event streams read:
   `merge` gives one row per instance name, the first snapshot's,
   sorted by name (case-insensitive first), a row without `root` taking
   its watched root's; roots as `{root, sandboxes, error,
-  snapshotError}`, `error` the root's own, else its watch's.
+  snapshotError}`, `error` the root's own, else its watch's,
+  `snapshotError` its latest snapshot's collection error (the runtime
+  down, say).
 - **Verbs.** `POST /api/actions {verb, instance}`: `verb` one of
   `start`, `stop`, `rebuild` and a non-empty `instance` (400
   otherwise), a row with a root (404), a verb `status::actions` offers
@@ -327,7 +330,11 @@ event streams read:
   no phase) with a root; `running` keeps a listing's `running` lines
   and `program_of`
   names what the page starts (`env TERM=… COLORTERM=…` then `zidane`, or
-  the login shell's first 24 characters), else `other`. A failed listing
+  the login shell's first 24 characters), else `other`. `state`'s
+  `sessions` maps each instance with running sessions to them, oldest
+  first (`sessions.list`'s order), each `{id, program, command, started}`
+  (`command` space-joined as `session ls` renders it, `started` RFC 3339
+  in UTC); an instance without any is absent. A failed listing
   keeps that instance's last sessions; a poll that can't connect changes
   nothing. `POST /api/sessions/end {instance, session}` (an id
   `<10 digits>-<4 hex>`, 400 otherwise; 404 an unknown instance) calls

@@ -1,25 +1,17 @@
-//! A blocking HTTP/1.1 server: [`serve`] accepts on a listener and runs a
-//! [`Handler`] on a thread of its own per connection, at most
-//! [`Limits::max_connections`] at once; one past it gets a 503 and is
-//! closed. The head and the body each have a total deadline
-//! ([`Limits::head_timeout`], [`Limits::body_timeout`], a 408 past it),
-//! each read's timeout being what is left of it ([`Timed`]), so a client
-//! dripping bytes can't pin a thread. A response, an event or a frame has
-//! [`Limits::write_timeout`] in total to go out ([`write_within`]), else
-//! the socket is shut, so a client that stops reading can't either.
+//! A blocking HTTP/1.1 server (docs/architecture/web/server.md, *HTTP*):
+//! [`serve`] runs a [`Handler`] on a thread of its own per connection, at
+//! most [`Limits::max_connections`] at once, one past it a 503. The head,
+//! the body and every write have a total deadline rather than a per-read
+//! timeout ([`Limits`], [`Timed`], [`write_within`]), so neither a client
+//! dripping bytes nor one that stops reading can pin a thread.
 //!
-//! One request per connection: every answer says `Connection: close`
-//! (event streams and WebSockets hold their connection anyway). Heads are
-//! read by `broker::head::read_upgradable_head`, strict framing with a
-//! WebSocket handshake allowed; a head it refuses is answered with the
+//! One request per connection: every answer says `Connection: close`. A
+//! head `broker::head::read_upgradable_head` refuses is answered with the
 //! refusal's status before the handler sees anything. A handler answers
 //! with one [`Response`], an [`EventStream`] or `ws::accept`; a dropped
-//! [`Conn`] closes unanswered. An [`EventStream`] can be shut from another
-//! thread ([`EventStream::shutter`]: a revoked device's), and a peek tells
-//! whether its client hung up ([`EventStream::hung_up`]). After an answer the server stops writing,
-//! then reads what the client still sends, at most [`LINGER_BYTES`] for at
-//! most [`LINGER`], before closing, so an unread body doesn't reset the
-//! connection under the answer.
+//! [`Conn`] closes unanswered. After an answer the server reads what the
+//! client still sends ([`LINGER_BYTES`], [`LINGER`]), so an unread body
+//! doesn't reset the connection under the answer.
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};

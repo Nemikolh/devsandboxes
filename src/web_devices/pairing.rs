@@ -1,25 +1,18 @@
-//! The pending pairing requests, in memory only: a daemon restart drops
-//! them and the page opens a new one. A request carries a 6-digit code,
-//! for matching by eye, and a secret that only the requesting browser
-//! holds: approving takes the code typed where the device's owner sits,
-//! and the minted token goes only to a [`Pairings::wait`] holding the
-//! secret, so guessing a code gets nothing. A wrong secret and an unknown
-//! id answer alike. Opening is reachable by anyone on the network, so it
-//! is bounded: [`TTL`], [`MAX_PENDING`], [`MAX_PENDING_PER_ADDRESS`] and
-//! one open per address every [`OPEN_EVERY`]. An answered or expired
-//! request stays [`KEEP_ENDED`] for its waiter. The clock is injectable
-//! so tests expire requests without sleeping, the code source so they can
-//! force a collision.
+//! The pending pairing requests, in memory only
+//! (docs/architecture/web/devices.md, *Pairing requests*): a daemon restart
+//! drops them and the page opens a new one. Approving takes the 6-digit
+//! code typed where the device's owner sits, and the minted token goes only
+//! to a [`Pairings::wait`] holding the request's secret, which only the
+//! requesting browser has, so guessing a code gets nothing; a wrong secret
+//! and an unknown id answer alike. Opening is reachable by anyone on the
+//! network, so it is bounded ([`TTL`], [`MAX_PENDING`],
+//! [`MAX_PENDING_PER_ADDRESS`], [`OPEN_EVERY`]).
 //!
-//! `decide` holds the registry's lock across the device's mint (the file
-//! lock and write), so one request can't mint twice; other calls wait for
-//! the write. The [`Pairings::on_change`] hook runs with the registry's
-//! lock released, so it may call back into the registry, but under the
-//! hook's own read lock: it must not call `on_change`. `Debug` never
-//! prints a request secret or a token.
-//!
-//! [`Pairings::drain`] (the daemon exiting) wakes every waiter, which
-//! answers `Pending` at once so the web server re-asks the next daemon,
+//! `decide` holds the registry's lock across the device's mint, so one
+//! request can't mint twice. The [`Pairings::on_change`] hook runs with the
+//! registry's lock released but under the hook's own read lock: it must not
+//! call `on_change`. `Debug` never prints a request secret or a token.
+//! [`Pairings::drain`] (the daemon exiting) answers every waiter `Pending`
 //! and refuses every open: no wait holds the exit.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};

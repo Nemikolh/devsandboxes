@@ -24,8 +24,9 @@ bits, `set_inbox`, `request_inbox`, `sync_inbox_selection`, `set_tab`,
 Reads are always local: the event loop loads `inbox.json`
 (`inbox::ops::load`) at start and whenever its stamp (mtime/size) moves or
 the daemon says `inbox.changed`; any dashboard, CLI or the daemon's notify
-sink may have written it. `App::set_inbox` installs it, keeping the cursor
-on its thread.
+sink may have written it. The stamp is taken before loading: a write in
+between costs one more reload, while stamping after could hide it.
+`App::set_inbox` installs it, keeping the cursor on its thread.
 
 Writes are `Op`s. `request_inbox` applies an op to `App`'s copy at once
 (except ops that enqueue an owner event, whose ids and times are minted
@@ -34,7 +35,8 @@ through the daemon worker as API calls (`op_call`: `inbox.thread.*`,
 `inbox.notify.*`, `inbox.form.*`) while connected, else applies them to
 the store itself (`inbox::ops::apply`, actor `tui`); the worker does the
 same for ops it holds when the connection drops. Both paths run the same
-ops code. A reload follows.
+ops code. A reload follows, through the daemon only once the worker says
+the op landed: an earlier one would undo `App`'s optimistic copy.
 
 `inbox.shown` pushes (a container message's status line from the
 daemon's notify sink) become the status line. Desktop popups are the
@@ -77,6 +79,19 @@ row count for scrolling and each row's `RowMeta` lets a selection copy a
 wrapped paragraph as one line ([selection.md](selection.md)). Times use
 `inbox::clock` with the UTC offset taken once at start.
 
+`inline_spans` keeps only code, emphasis and links as text, folds
+newlines to spaces, and keeps block syntax at its start (`1. `, `- `,
+`# `, `> `) as literal text; the caller wraps it (`markdown::wrap`, the
+pane) or truncates it (a card). Widths are display widths
+(`Span::width`), so a wide glyph counts as the two cells it takes. Code
+has an explicit foreground on a gray tint, so it reads on dark and light
+themes alike and still stands out on the selected card's tint. Tables
+follow GFM's column count, drop link URLs (a cell is a few columns) and
+are separated by whitespace only, so they read like the rest of the pane
+at the fewest columns; too wide, the widest columns shrink first but none
+below `MIN_COLUMN` (a cut cell stops being readable there), and failing
+that the table shows its source lines.
+
 ## Replies and forms
 
 `r`/`i` opens the reply box (`TextArea`: wraps by character, grows to 6
@@ -103,10 +118,14 @@ reuses the dashboard's own plumbing aimed at the thread's target:
 `port` prompt, `pending_open`, `PromptAction::Rm`. The target is the
 thread's `child` (resolved through the owner's `thread_children` entry
 from the snapshot) or else the owner; nothing a container writes can aim
-a host action elsewhere. VS Code, terminal and forward on a stopped
-target start it first and run when a snapshot shows it up
+a host action elsewhere. The `vscode`, `terminal` and `forward` actions
+and the `o`/`t`/`p` keys (`thread_code`, `thread_terminal`,
+`thread_port_prompt`, through `when_up`) on a stopped target start it
+first and run when a snapshot shows it up
 (`after_start`); a failed start request drops the waiting action, and a
 newer such action replaces it (the latest click is what the user wants).
+`logs` and the `l` key don't start their target (logs of a stopped
+container say why it stopped), nor do `open` and `rm`.
 A missing container or one with a phase isn't started: a rebuild isn't
 the dashboard's to run unasked, and a live run owns its instance. A
 child that doesn't resolve is refused, never swapped for the owner (the

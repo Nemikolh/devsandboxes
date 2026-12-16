@@ -1,28 +1,18 @@
 //! The dashboard's per-request read from the host daemon
-//! (docs/architecture/dashboard/overview.md, *Threads*): the expanded instances' processes
-//! (`instances.procs`), per dashboard since each expands its own. The event
-//! loop decides when (`PROC_TICK`, an expand, a snapshot after a change) and
-//! keeps at most one request outstanding; this worker only asks and answers.
-//! The snapshot isn't read here: the daemon pushes it to `tui::daemon`'s
-//! watch (`instances.snapshot`).
+//! (docs/architecture/dashboard/overview.md, *Threads*): the expanded
+//! instances' processes (`instances.procs`). The event loop decides when
+//! and keeps at most one request outstanding; this worker only asks and
+//! answers.
 //!
-//! One thread with its own connection, so a procs fetch (a `docker exec` per
-//! instance) never waits behind `tui::daemon`'s long-lived connection, nor
-//! holds up its notifications. No subscribe.
-//!
-//! Connecting never starts a daemon: it waits up to `START_TIMEOUT` for one
-//! to answer. Starting one is `tui::daemon`'s job (it lazy-starts at once
-//! and after a crash, and after a handoff waits for the newer client's
-//! successor). Without a `closing` hint (only subscribers get one) a lost
-//! connection here can't tell a handoff from a crash, and a start of our own
+//! One thread with its own connection, so a procs fetch (a `docker exec`
+//! per instance) never waits behind `tui::daemon`'s connection nor holds up
+//! its notifications. Connecting never starts a daemon (`tui::daemon`'s
+//! job): with no `closing` hint, which only subscribers get, a lost
+//! connection here can't tell a handoff from a crash, and a start of its own
 //! after a handoff would race the successor with an older daemon. Nothing
-//! answering is an error answer, so the event loop never blocks and the
-//! next request tries again.
-//!
-//! A command channel plus a `Drop` that closes it (ending an idle thread at
-//! once) and waits at most `JOIN_TIMEOUT` before detaching one mid-call, so
-//! the terminal restore never hangs on the daemon. Nothing is ever written
-//! to stderr, failures are [`FetchError`]s.
+//! answering within `START_TIMEOUT` is an error answer ([`FetchError`]), so
+//! the event loop never blocks; nothing is written to stderr, and `Drop`
+//! waits at most `JOIN_TIMEOUT`, so the terminal restore never hangs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

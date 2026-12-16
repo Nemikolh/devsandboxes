@@ -1,27 +1,20 @@
-//! Actions on an Inbox thread (docs/architecture/dashboard/inbox-tab.md, *Thread actions*): the `1`-`9`
-//! buttons and the fixed `o`/`t`/`l`/`p` keys (Inbox list or thread). A host
-//! verb maps onto the plumbing the dashboard already has for a selected instance
-//! (`PromptAction::Code`, the terminal panel, the logs modal, `pending_port`,
-//! `pending_open`, `PromptAction::Rm`), aimed at the thread's target instead
-//! of a table row. A button's dispatcher half (no `host`, `notify`, `done`)
-//! is an [`Op::Act`] for the store, which enqueues the owner's event.
+//! Actions on an Inbox thread (docs/architecture/dashboard/inbox-tab.md,
+//! *Thread actions*): the `1`-`9` buttons and the fixed `o`/`t`/`l`/`p`
+//! keys. A host verb reuses the dashboard's plumbing for a selected
+//! instance, aimed at the thread's target; a button's dispatcher half is an
+//! [`Op::Act`] for the store, which enqueues the owner's event.
 //!
 //! The target is the one thing a thread body can't choose freely: its
-//! `child` (one of the owner's dispatcher children), else the owner itself.
-//! Nothing a container writes can aim a host action at another instance.
-//!
-//! `vscode`, `terminal` and `forward` (and the `o`/`t`/`p` keys) need their
-//! target up: on a stopped one they start it first and run once a snapshot
-//! shows it up ([`Deferred`], [`App::run_after_start`]; a detached start
-//! answers right after spawning, so its answer can't say). `logs` doesn't (logs of
-//! a stopped container say why it stopped), nor do `open` and `rm`.
+//! `child` (one of the owner's dispatcher children), else the owner itself,
+//! so nothing a container writes can aim a host action at another instance.
+//! `vscode`, `terminal` and `forward` on a stopped target start it first
+//! and run once a snapshot shows it up ([`Deferred`]): a detached start
+//! answers right after spawning, so its answer can't say.
 //!
 //! A guard thread's two buttons come from its kind (`inbox::GuardAnswer`),
-//! never from a list a container wrote, and answer the set-aside item on
-//! the host: they queue the answer ([`App::take_pending_guard`]) for the
-//! event loop, which runs `git_guard::keep` and hands back the line or the
-//! refusal ([`App::guard_answered`]). The answer is the host user's, so a
-//! removed owner doesn't stop it.
+//! never from a list a container wrote, and answer on the host
+//! ([`App::take_pending_guard`], [`App::guard_answered`]): the answer is
+//! the host user's, so a removed owner doesn't stop it.
 
 use crate::commands::vscode::Goto;
 use crate::inbox::thread::HostVerb;

@@ -1,24 +1,17 @@
 //! Guard threads ([`Kind::Guard`], docs/architecture/inbox/model.md,
-//! *Threads*): one per item the git guard set aside, keyed by its `G-…` id
-//! and owned by the instance whose pass set it aside, so `rm` archives it
-//! once answered (a pending one stays live: the question outlives the sandbox).
-//! Only the host writes them, always under the git guard's record lock:
-//! [`Inbox::guard_sync`] after a pass or an answer, [`Inbox::guard_done`]
-//! when the user answers from any client, [`Inbox::guard_gone`] when an
-//! answer finds the item gone. Owners never see them (every owner read
-//! filters on [`Kind::Thread`]), since the answer is the host user's and its
-//! actions run on the host. Their two actions are [`GuardAnswer`], fixed by
-//! the kind; no `Action` list a container writes can offer them.
+//! *Threads*): the host's question about an item the git guard set aside,
+//! keyed by its `G-…` id and owned by the instance whose pass set it aside,
+//! so `rm` archives it once answered. Only the host writes them, under the
+//! git guard's record lock, then the Inbox's. Owners never see them (every
+//! owner read matches [`Kind::Thread`]): the answer is the host user's and
+//! its actions run on the host. Their two actions are [`GuardAnswer`],
+//! fixed by the kind; no `Action` list a container writes can offer them.
 //!
-//! A thread still waiting for its answer is never pruned, evicted or
-//! archived ([`Thread::awaits_answer`]), so a sandbox planting again and
-//! again must not be able to add them without bound: an owner has at most
-//! [`MAX_PENDING_GUARD`] pending item threads, and the items past that wait
-//! on disk, counted by one overflow thread per owner ([`OVERFLOW`], no
-//! answers of its own). Every sync recomputes from the pending items on
-//! disk: an open thread whose item isn't among them is closed as gone, so
-//! no dead thread holds a slot, answering one promotes the oldest waiting
-//! item, and the count falls to done at zero.
+//! A thread awaiting its answer ([`Thread::awaits_answer`]) is never pruned,
+//! evicted or archived, so a sandbox planting again and again can't add them
+//! without bound: an owner has at most [`MAX_PENDING_GUARD`] pending item
+//! threads, and one [`OVERFLOW`] thread counts the items that wait. Every
+//! sync recomputes from the pending items on disk, so no count drifts.
 
 use super::{feed, Block, FeedItem, Inbox, ItemKind, Kind, Marker, State, Thread, MAX_FEED};
 

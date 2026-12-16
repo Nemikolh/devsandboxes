@@ -183,7 +183,6 @@ pub enum FeedItemView {
     Marker { seq: u64, at: u64, marker: &'static str, from: Option<String>, to: Option<String> },
 }
 
-/// One block of a message, tagged by `type`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum BlockView {
@@ -204,7 +203,6 @@ pub enum BlockView {
     },
 }
 
-/// One question of a form block, tagged by `type`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum QuestionView {
@@ -248,7 +246,6 @@ pub enum QuestionView {
     },
 }
 
-/// One option of a choice question.
 #[derive(Debug, Serialize)]
 pub struct OptionView {
     pub id: String,
@@ -326,7 +323,6 @@ impl QuestionView {
     }
 }
 
-/// One row of a `fields` block.
 #[derive(Debug, Serialize)]
 pub struct FieldView {
     pub label: String,

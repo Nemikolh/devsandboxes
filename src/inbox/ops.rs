@@ -1,25 +1,16 @@
-//! Every Inbox read and mutation, as a function over a store path: the one
-//! layer the TUI, the bridge's notify sink, `devsandbox rm`, the git guard
-//! and the control handler go through, and what the daemon's API handlers
-//! are thin calls into (docs/architecture/inbox/model.md, *`ops`*). One code
-//! path per verb is what makes every client produce identical events.
+//! Every Inbox read and mutation, as a function over a store path
+//! (docs/architecture/inbox/model.md, *`ops`*): the one layer the TUI, the
+//! bridge's notify sink, `devsandbox rm`, the git guard and the daemon's API
+//! go through, so every client produces identical events.
 //!
-//! Each mutation is one locked read-modify-write ([`store::update_at`]), and
-//! times are minted inside it, so stamps follow the order writers serialize
-//! in rather than the order they happened to read the clock. Reads take the
-//! store's shared lock ([`store::load_at`]). The path is a parameter so tests
-//! and a daemon can point at their own file; callers that want the default
-//! pass [`store::path`].
-//!
-//! `client` (`tui`, `cli`, `api:<name>`) is recorded on the feed items a user
-//! op adds, for the user's audit; owners never see it, so events carry none.
-//! [`apply_if`] runs a check against the store under the same lock as the
-//! write: [`Inbox::apply`] treats a stale id or action as a silent no-op,
-//! and an API client must instead hear `not-found`.
-//!
-//! User ops address threads by their store id ([`super::Thread::id`]),
-//! which is persisted and stable across dashboards; [`thread_id`] maps the
-//! `(owner, key)` pair an external client knows to that id.
+//! Each mutation is one locked read-modify-write ([`store::update_at`]) with
+//! its times minted inside, so stamps follow the order writers serialize in.
+//! `client` (`tui`, `cli`, `api:<name>`) goes on the feed items a user op
+//! adds, for the user's audit, never on events. [`apply_if`] runs a check
+//! under the write's lock: [`Inbox::apply`] treats a stale id or action as a
+//! silent no-op, and an API client must instead hear `not-found`. Threads
+//! are addressed by store id ([`super::Thread::id`]); [`thread_id`] maps an
+//! external client's `(owner, key)` to it.
 
 use std::path::Path;
 use std::time::SystemTime;

@@ -1,34 +1,16 @@
 //! Markdown for the Inbox: dispatcher text is often LLM output, so the
 //! thread pane renders it instead of showing `**`, backticks and `#` raw
-//! (docs/architecture/dashboard/inbox-tab.md, *Thread pane*). Pure: text and a width in,
-//! styled [`Line`]s out, so every rule is unit-testable.
+//! (docs/architecture/dashboard/inbox-tab.md, *Thread pane*). Pure: text and
+//! a width in, styled [`Line`]s out, so every rule is unit-testable.
 //!
-//! Two modes. [`render`] (a thread's `message`, a notify body) renders
-//! blocks: headings, lists, quotes, code blocks, rules, tables. [`inline_spans`]
-//! (titles, statuses, timeline rows, cards) is one line: only code, emphasis
-//! and links as text, newlines folded to spaces, and block syntax at its
-//! start (`1. `, `- `, `# `, `> `) kept as the literal text it is in a title.
-//! The caller wraps it ([`wrap`], the pane) or truncates it (a card).
-//!
+//! [`render`] (a thread's `message`, a notify body) renders blocks;
+//! [`inline_spans`] (titles, statuses, timeline rows, cards) is one line,
+//! block syntax at its start kept as the literal text it is in a title.
 //! Wrapping is ours rather than `Paragraph::wrap`'s: the pane bounds its
 //! scroll by the rows it renders, so it must know them exactly, and a list
 //! item or a quote needs its hanging indent or `│` on every wrapped row.
-//! Widths are display widths (ratatui's `Span::width`), so wide glyphs count
-//! as the two cells they take. Input is [`sanitize`]d first: what's already
-//! in the store predates the apply-boundary pass, and this is cheap.
-//!
-//! The `*_rows` variants also say, per row, how it continues the logical
-//! line before it ([`RowMeta`]), so a mouse selection copies a wrapped
-//! paragraph back as one line (docs/architecture/dashboard/selection.md, *Regions*); the plain
-//! ones drop that.
-//!
-//! Code has an explicit foreground on a gray tint, so it reads on dark and
-//! light themes alike and still stands out on the selected card's tint.
-//! Tables follow GFM's column count, drop link URLs (a cell is a few
-//! columns), and are separated by whitespace only, so they read like the
-//! rest of the pane at the fewest columns. Too wide, the widest columns
-//! shrink first but none below `MIN_COLUMN` (a cut cell stops being
-//! readable there); failing that the table shows its source lines.
+//! Input is [`sanitize`]d first: what's already in the store predates the
+//! apply-boundary pass.
 
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};

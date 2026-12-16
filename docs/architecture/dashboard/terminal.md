@@ -143,13 +143,20 @@ covers vim's jump-to-tag.
 vt100 ignores the protocol, so an inner app asking for it would fall back
 to legacy encoding, where ctrl+m and Enter are both `\r`. `KittyState` is
 the parser's `Callbacks`: `unhandled_csi` tracks one flag stack per screen
-(capped at 16), answers `CSI ? u` queries and XTVERSION, and the reader
-writes the replies to the PTY. Only `DISAMBIGUATE` is implemented; the
-other flags need input the dashboard never receives. Emulation is on only
-when the outer terminal speaks the protocol, probed once in `setup`
-(`supports_keyboard_enhancement`); the dashboard then pushes
-`DISAMBIGUATE_ESCAPE_CODES` on the alternate screen and pops it exactly
-once in `restore` (also run from the panic hook and around `:exec`).
+(capped at 16, evicting the oldest, as the spec asks), answers `CSI ? u`
+queries and XTVERSION (OpenTUI apps trust the `? u` reply only after it),
+and the reader writes the replies to the PTY once `Parser::process`
+releases the lock. Only `DISAMBIGUATE` is implemented; the other flags
+need input the dashboard never receives. `encode_key` leaves unmodified
+Enter, Tab and Backspace legacy, so typing `reset` works after a crashed
+app left the mode on. Emulation is on only when the outer
+terminal speaks the protocol, probed once in `setup`
+(`supports_keyboard_enhancement`; crossterm follows `CSI ? u` with DA1,
+so a terminal without it answers at once); the dashboard then pushes
+`DISAMBIGUATE_ESCAPE_CODES` only (event types would add unwanted
+release and repeat events), after entering the alternate screen since
+kitty keeps a stack per screen, and pops it exactly once in `restore`
+(also run from the panic hook and around `:exec`).
 
 ## Mouse
 

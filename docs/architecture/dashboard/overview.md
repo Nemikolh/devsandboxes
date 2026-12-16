@@ -57,23 +57,37 @@ changed or not, so that age means collection is slow or failing.
 
 - **Main thread**: the event loop in `tui::run`. Each pass: resize PTYs,
   `ui::draw`, write pending clipboard output, poll one crossterm event
-  (250 ms, 30 ms while a terminal is open) into `App::on_key` /
-  `App::on_mouse`, then drain `App`'s pending requests to the workers and
-  the workers' answers back into `App`.
+  (`tui::POLL_INTERVAL`, 250 ms; `tui::TERM_POLL_INTERVAL`, 30 ms, while a terminal
+  is open or a build log is followed, since child output only shows on a
+  draw) into `App::on_key` / `App::on_mouse`, then drain `App`'s pending
+  requests to the workers and the workers' answers back into `App`.
 - **Daemon worker** (`DaemonWorker`): owns the long-lived connection
   (client `tui`), so the dashboard is a holder. Connects lazily (starting
   a daemon if none answers; after a version handoff it waits for the
   successor first), subscribes to `inbox`, `instances`, `forwards`,
   `opens`, `access`, `web`, and watches this root (`instances.watch` with `machines: true`) on every
-  (re)connect. Reconnects on the `Backoff` schedule (at once, then 1 s
-  doubling to 30 s). Relays pushes as `DaemonUpdate`s
+  (re)connect, since a watch doesn't survive the connection; a refused
+  subscribe or watch fails the connect. Each (re)connect also refetches
+  the forwards, pending permission requests, web devices and pairing
+  requests (a new daemon may hold others) and has the loop reload the
+  Inbox (changes meanwhile only reached it by the store's stamp).
+  Reconnects after a `closing`, an EOF or an error on the `Backoff`
+  schedule (at once, then 1 s doubling to 30 s). A lost connection, or
+  one that can't be made, is a `DaemonUpdate::Down`: the tree keeps its
+  last snapshot, marked stale with why, until the next push, and the
+  Ports, permission and device rows empty; the pairing requests are left
+  to the `Down` (`App::pairings_lost`), so the dashboard can tell a lost
+  connection from requests that ended. Relays pushes as `DaemonUpdate`s
   (`Snapshot`, `Down`, `InboxChanged`, `InstancesChanged`, `Shown`,
   `Ports`, `AccessPending`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
   `line_update`) and carries the one-shot `Cmd`s: `Fetch` (logs, config,
   inspect), `BuildLog`, `Signal`, `Rename`, `Done`, `Cancel`, `Inbox`
   ops, `ForwardAdd`/`ForwardRm`, `AccessDecide`,
   `DeviceRevoke`/`DeviceRename`, `PairingDecide`. Disconnected, each answers with a
-  "needs devsandbox serve" line.
+  "needs devsandbox serve" line. Its `Drop` closes the command channel,
+  which ends the worker within `tui::daemon::POLL` (the latency of a
+  queued write), and waits at most `tui::daemon::JOIN_TIMEOUT` before detaching one mid-connect, so
+  the terminal restore never hangs on the daemon.
 - **Poll worker** (`PollWorker`): `instances.procs` on a connection of its
   own, so a slow `docker exec` never delays notifications; at most one
   request outstanding; never starts a daemon.
@@ -130,8 +144,9 @@ keys; the I/O edges split them back (`remote::split`) into the request's
 `<data dir>/devsandbox/dashboard.toml`; every field defaults on its own,
 unknown keys are ignored. The `?` modal's rows, toggling and hit-testing
 derive from `SETTINGS`, so a new setting is a field plus one table entry.
-The event loop loads at start (an invalid file runs on defaults, with a
-status line) and saves after a toggle. The two toggles are described in
+The event loop loads at start, before the Inbox so an Inbox error can't
+hide theirs (an invalid file runs on defaults, with a status line), and
+saves after a toggle. The two toggles are described in
 [selection.md](selection.md#settings).
 
 Further reading: [tabs-and-actions.md](tabs-and-actions.md),

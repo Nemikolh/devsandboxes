@@ -1,29 +1,17 @@
-//! Terminals in the page: a WebSocket on `/api/terminal` runs
-//! `devsandbox exec` on a PTY here, as the dashboard's own terminal does.
-//! Each runs in a helper session the page names, so closing the tab leaves the shell
-//! (and zidane in it) running in the container, and the same id reattaches.
-//! The runtime's `exec` gives the container `TERM=xterm` (8 colours)
-//! whatever the PTY here says, so the program starts under `env` with what
-//! xterm.js renders ([`TERMINAL_ENV`]); the shell is `exec`'s own login
-//! shell ([`LOGIN_SHELL`]).
+//! Terminals in the page (docs/architecture/web/server.md, *Terminals*): a
+//! WebSocket on `/api/terminal` runs `devsandbox exec` on a PTY here, as
+//! the dashboard's own terminal does, in a helper session the page names,
+//! so closing the tab leaves the shell (and zidane in it) running in the
+//! container and the same id reattaches. The runtime's `exec` gives the
+//! container `TERM=xterm` (8 colours) whatever the PTY here says, so the
+//! program starts under `env` with what xterm.js renders ([`TERMINAL_ENV`]).
 //!
-//! The route checks the upgrade first (`app`); [`attach`] then spawns
-//! ([`Spawn`], a trait so tests run a script on a real PTY) and pumps:
-//! PTY output to text frames on a thread of its own, a code point split
-//! across reads held until it is whole; `input` and `resize` messages to
-//! the PTY, anything else ignored, and nothing once the socket is closing.
-//! The program's exit closes the socket 1000 `exit <code>`; the page going
-//! hangs up `exec` (SIGHUP, SIGKILL if it is still there after [`GRACE`])
-//! and reaps it; a spawn that fails closes 1011. A revocation closes 1008
-//! and hangs up through the same [`ChildSlot`]. Signals go to the child's
-//! process group (portable-pty makes it a session leader, so its pid is
-//! the group's), and once a hung-up child's PTY has ended the group is
-//! killed before the child is reaped (its zombie keeps the id from being
-//! reused), so a process it left behind ignoring the hang-up goes too.
-//! The slot keeps a signal asked for before the child exists and sends it
-//! the moment it does, and forgets the group before the child is reaped,
-//! so no signal reaches a recycled pid. A socket already closed (revoked
-//! during the upgrade) spawns nothing.
+//! The route checks the upgrade first (`app`); [`attach`] spawns
+//! ([`Spawn`], a trait so tests run a script on a real PTY) and pumps both
+//! ways. The page going, or a revocation, hangs up `exec`'s process group
+//! through one [`ChildSlot`], which kills a hung-up child's group once its
+//! PTY ended, so a process ignoring the hang-up goes too, and forgets the
+//! group before the child is reaped, so no signal reaches a recycled pid.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;

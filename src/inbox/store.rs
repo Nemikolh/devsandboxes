@@ -1,37 +1,19 @@
 //! `inbox.json`, next to `state.toml`: the one host-wide Inbox, shared by
-//! every dashboard, the daemon and the CLI. It holds the history across
-//! dashboard sessions — the container outbox forgets a record once a bridge
-//! took it — so an in-memory copy per dashboard would mean last writer wins,
-//! bringing back records another one dismissed.
+//! every dashboard, the daemon and the CLI, since an in-memory copy per
+//! dashboard would mean last writer wins (docs/architecture/inbox/model.md,
+//! *Store*). Callers outside tests go through [`super::ops`].
 //!
-//! Every change is a read-modify-write under an exclusive lock ([`update_at`]),
-//! written to a pid-named temp file and renamed, so a crash mid-write can't
-//! leave a truncated file, a stale temp is never reused and a reader never
-//! sees a partial one. The lock is the sibling `inbox.lock`, not the store:
-//! the rename replaces the store's inode, so locking it would lock nothing.
-//! It keeps the name the v2 store used, so an older build writing
-//! `inbox.toml` and this one importing it can't interleave. An update that
-//! changes nothing writes nothing and leaves the mtime alone, so polling
-//! dashboards don't reload.
+//! Every change is a read-modify-write under an exclusive lock
+//! ([`update_at`]), written to a temp file and renamed, so no reader sees a
+//! partial file; an update that changes nothing writes nothing, so polling
+//! dashboards don't reload. The lock is the sibling `inbox.lock`, not the
+//! store: the rename replaces the store's inode, so locking it would lock
+//! nothing.
 //!
-//! A store that doesn't exist yet but has an older `inbox.toml` beside it
-//! starts from that file's notify records ([`Inbox::import_v2`]); the first
-//! write, even a no-op one, creates `inbox.json` so the import happens once.
-//! The old file is left where it is. A v1 file also needs the state file's
-//! name -> instance_id map, read only then. Readers ([`load_at`]) take a
-//! shared lock and are best-effort about it: the atomic rename already makes
-//! an unlocked read safe. [`stamp_at`] is the cheap "did it change" check
-//! dashboards run each tick. Callers outside tests go through
-//! [`super::ops`], which names each read and mutation.
-//!
-//! [`generation`] / [`wait_changed`] are the in-process change notification:
-//! every write [`update_at`] makes bumps a counter and wakes its waiters, so
-//! a long-polling `events --wait` in the daemon hears the notify sink's and
-//! the acks' writes at once. Take the generation *before* reading the store,
-//! so a write in between isn't slept through. The counter is process-wide
-//! rather than per path (there is one store outside tests; a spurious wake
-//! costs a waiter one re-read). Writes by other processes don't reach it;
-//! they still need the [`stamp_at`] check.
+//! [`generation`] / [`wait_changed`] wake in-process waiters on every write
+//! this process makes: take the generation *before* reading the store, so a
+//! write in between isn't slept through. Other processes' writes only show
+//! in [`stamp_at`].
 
 use std::collections::BTreeMap;
 use std::fs::File;

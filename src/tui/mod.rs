@@ -1,40 +1,18 @@
-//! Interactive dashboard (`devsandbox` with no subcommand on a TTY).
+//! Interactive dashboard (`devsandbox` with no subcommand on a TTY,
+//! docs/architecture/dashboard/overview.md). This module owns all terminal
+//! I/O: raw mode, the alternate screen, the panic hook that restores them,
+//! and the crossterm event loop; the state machine ([`app::App`]) and
+//! rendering ([`ui::draw`]) stay I/O-free. Unix-only (`main.rs`): the
+//! dashboard is a client of devsandbox serve, which is; off unix it only
+//! says so.
 //!
-//! This module owns all terminal I/O: raw mode, the alternate screen, the
-//! panic hook that restores them, and the crossterm event loop. The state
-//! machine ([`app::App`]) and rendering ([`ui::draw`]) stay I/O-free.
+//! [`restore`] runs on suspend, on exit and again from the panic hook, and
+//! pops the kitty keyboard flags exactly once: an extra pop would clobber
+//! flags the user's shell pushed on the main screen.
 //!
-//! Unix-only (`main.rs`): the dashboard is a client of devsandbox serve,
-//! which is; off unix it only says so.
-//!
-//! Kitty keyboard flags: probed once in [`setup`] (crossterm follows `CSI ? u`
-//! with DA1, so a terminal without them answers at once), only
-//! `DISAMBIGUATE_ESCAPE_CODES` is pushed (the one level the integrated
-//! terminal emulates; event types would add unwanted release/repeat events),
-//! after entering the alternate screen since kitty keeps a stack per screen.
-//! [`restore`] runs on suspend, on exit and again from the panic hook, hence
-//! statics, and pops exactly once: an extra pop would clobber flags the
-//! user's shell pushed on the main screen.
-//!
-//! The loop redraws every `TERM_POLL_INTERVAL` while a terminal is open or a
-//! build log is followed, since child output only shows on a draw. The exec
-//! CLI's executable resolves per spawn, so an upgrade under a running
-//! dashboard never leaves it pointing at the old, deleted file. Settings load
-//! before the Inbox, so an Inbox error can't hide theirs.
-//!
-//! Inbox ops go through the daemon while it's connected, with no reload until
-//! the worker says they landed (that would undo `App`'s optimistic copy);
-//! else `inbox::ops::apply` writes them here, minting event ids and times under
-//! the store lock where every dashboard's writes serialize. The store reloads
-//! when its stamp moves, stamped before loading: a write in between costs one
-//! more reload, while stamping after could hide it. A guard thread's answer
-//! (`git_guard::keep`) runs here too, on a thread of its own: it waits on the
-//! git guard's record lock, which the daemon's watch holds for a whole pass.
-//!
-//! Process targets come from the snapshot, so after anything that changes
-//! what runs the procs refetch waits for the next push. Every dashboard verb
-//! is sent with `detach` (quitting cancels none) and has no in-process
-//! fallback: a build in the dashboard's process would die with it.
+//! Every dashboard verb is sent with `detach` (quitting cancels none) and
+//! has no in-process fallback: a build in the dashboard's process would die
+//! with it.
 
 mod ansi;
 mod app;
