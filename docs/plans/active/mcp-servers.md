@@ -1,6 +1,7 @@
 # MCP servers
 
-Status: in progress, rollout steps 1-3 built (*Rollout*). Native claims for hosted MCP servers from a
+Status: in progress, rollout steps 1-3 built, step 4 built but for the
+live per-agent check and Codex (*Rollout*). Native claims for hosted MCP servers from a
 list devsandbox ships (Linear, Notion, Slack, Sentry, …), so an agent's
 MCP OAuth token lives on the host and the broker spends it. Reverses the
 rejection of MCP tokens at home in

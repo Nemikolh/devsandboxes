@@ -34,9 +34,9 @@ limitation means editing this file in the same commit.
   `mcp:notion` claims, native in every sandbox, and the broker's record
   of replaced tokens with `run`'s, `rebuild`'s and `start`'s warning
   naming where to revoke them (not yet for a placed instance, whose
-  calls are injected on the member that placed it). Next: the agents' known
-  stores read in the container for that warning, then each server
-  checked per agent (rollout step 4).
+  calls are injected on the member that placed it), shown end to end
+  by a docker test. Next: Linear and Notion checked live with zidane,
+  Claude Code and `mcp-remote`, then Codex (rollout step 4).
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
