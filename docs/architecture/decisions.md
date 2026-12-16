@@ -228,9 +228,13 @@ The dev profile (and so `cargo test`) compiles `curve25519-dalek` at
 Code comments are doc comments on boundary items (the daemon API's wire
 types and `npm/devsandboxes/index.d.ts`, the helper protocol files shared
 with `devsbd/`, the config schema, `test-utils`' macros), module headers
-trimmed to the module's contract and why, and functional ones (clap help
-text, tool directives). A why or a contract anywhere else is a test, a
-name, the module header, or an entry here.
+of at most 20 lines holding the module's contract and why, and functional
+ones (clap help text, tool directives). A why or a contract anywhere else
+is a test, a name, the module header, the area's architecture doc (how it
+works) or a `decisions.md` entry (why it is so). `tests/comments_policy.rs`
+checks it in `cargo test`: a plain Rust comment fails outright, and every
+other exception is counted per file in `tests/comments_baseline.txt`,
+which only a reviewed edit raises.
 
 - Why: an internal comment goes stale silently, often restates the code,
   and stands in for the test or the name that would hold the same fact
@@ -239,8 +243,14 @@ name, the module header, or an entry here.
 - Rejected: comments that say why or state a contract, anywhere: they
   piled up (about 32,000 lines) and drifted from the code; no comments at
   all: the wire docs render as the API reference, clap's `///` is the
-  `--help` text, and a module still needs its contract stated once.
-- Code: `.agents/skills/simplify-comments/SKILL.md`, `AGENTS.md`
+  `--help` text, and a module still needs its contract stated once; the
+  rule as a skill alone: within two weeks of the sweep, the why it moved
+  out piled into module headers (a quarter more lines, one over 100) and
+  manifest and workflow comments, so the check counts them; a hard cap
+  on every file at once: the existing excess shrinks through the baseline
+  instead of one rewrite.
+- Code: `tests/comments_policy.rs`, `.agents/skills/simplify-comments/SKILL.md`,
+  `AGENTS.md`
 
 ## Decisions live with their area
 

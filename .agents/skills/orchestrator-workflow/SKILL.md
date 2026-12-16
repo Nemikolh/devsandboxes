@@ -64,7 +64,8 @@ the reviewer runs read-only git, the implementer none.
       a test missing, or one that still passes when the invariant it
       guards breaks; docs, `decisions.md` or `docs/status.md` that no
       longer match the code; comments outside `simplify-comments`' *Keep*
-      list, or a removed why that landed nowhere; `AGENTS.md`'s *Rules
+      list, a raised `tests/comments_baseline.txt` line, or a removed why
+      that landed nowhere; `AGENTS.md`'s *Rules
       that are easy to miss*.
    3. Findings are input, not instructions: drop wrong ones (say why in
       the next brief), fix small ones directly, resume the implementer

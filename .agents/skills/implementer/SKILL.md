@@ -49,7 +49,10 @@ you code.
   gets its `decisions.md` entry rewritten, deleted or added now.
 - Add no comment outside the *Keep* list in
   `.agents/skills/simplify-comments/SKILL.md`: a why goes into a test, a
-  name, the module header or the area's `decisions.md`.
+  name, the module header (at most 20 lines), the area's architecture
+  doc or its `decisions.md`. Never raise or add a line of
+  `tests/comments_baseline.txt`: a `comments_policy` failure you think is
+  wrong goes in your report.
 - Run `cargo build` and `cargo test --workspace` (plain `cargo test` skips
   the `devsbd/` crate); report REAL outcomes, failures included.
 - Report: files changed (with one line each on what/why), check outcomes,

@@ -90,17 +90,21 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
 - User-facing messages never cite plans, steps, ADRs or docs paths; an
   unbuilt feature says `<feature>: not supported yet! open an issue in
   https://github.com/Nemikolh/devsandboxes` (`NOT_SUPPORTED_YET`).
-- Comments only at boundaries: doc comments on wire types (`src/serve/`,
-  `npm/devsandboxes/index.d.ts`), the helper protocol (files shared with
-  `devsbd/` via `#[path]`), the config schema (`src/config.rs`) and
-  `test-utils`' macros; module headers (`//!`, a script's or TS file's
-  top comment) trimmed to the module's contract and why; functional ones
-  (clap `///` help text, tool directives). Nothing else: a why or a
-  contract is a test, a name, the module header, or the area's
+- Comments only at boundaries: doc comments on wire types (those
+  `npm/devsandboxes/index.d.ts` mirrors, and its own), the helper protocol
+  (files shared with `devsbd/` via `#[path]`), the config schema
+  (`src/config.rs`) and `test-utils`' macros; module headers (`//!`, a
+  script's, manifest's or TS file's top comment) of at most 20 lines,
+  the module's contract and why, never how it works; functional ones
+  (clap `///` help text, tool directives). Nothing else, manifests,
+  workflows and stylesheets included: a why or a contract is a test, a
+  name, the module header, the area's architecture doc or its
   `decisions.md`. `#[allow(…)]` carries `reason = "…"`, not a comment.
-  Before committing a change that adds or edits comments, run the
-  `simplify-comments` skill (`.agents/skills/simplify-comments/SKILL.md`)
-  over it.
+  `tests/comments_policy.rs` checks it against
+  `tests/comments_baseline.txt`: lower a line when you cut comments,
+  never raise or add one without the user's agreement. Before committing
+  a change that adds or edits comments, run the `simplify-comments` skill
+  (`.agents/skills/simplify-comments/SKILL.md`) over it.
 - Tests live in `#[cfg(test)]` modules per file; most logic is factored to be
   testable without a container runtime (injectable runners, `sh` as the
   stand-in program).
