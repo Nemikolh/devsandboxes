@@ -3586,21 +3586,18 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
 
         app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('c')));
         let modal = render(&app, 80, 24);
-        let qr_rows = modal.lines().filter(|l| l.contains(&"▀".repeat(29))).count();
-        assert_eq!(qr_rows, super::super::qr::cells("http://192.168.1.23:7690/", super::super::qr::Scale::ONE).unwrap().len(), "{modal}");
+        let (_, top, w, h) = qr_box(&draw_buffer(&app, 80, 24)).unwrap();
+        assert_eq!((w, h), (29, 15), "{modal}");
         let url = modal.lines().position(|l| l.contains("http://192.168.1.23:7690/") && !l.contains("your network")).unwrap();
-        assert!(modal.lines().nth(url - 1).unwrap().contains('▀'), "the url under the code: {modal}");
+        assert_eq!(url as u16, top + h, "the url under the code: {modal}");
         assert!(modal.contains("esc/q/enter close"), "{modal}");
         let tiny = render(&app, 40, 12);
-        assert!(!tiny.contains('▀') && tiny.contains("enlarge the terminal for the QR code"), "{tiny}");
+        assert!(qr_box(&draw_buffer(&app, 40, 12)).is_none() && tiny.contains("enlarge the terminal for the QR code"), "{tiny}");
 
         app.set_cell_aspect(Some(2.4));
-        let scale = super::super::qr::scale(Some(2.4), 29, (156, 57)).unwrap();
-        assert_ne!(scale, super::super::qr::Scale::ONE);
-        let tall = render(&app, 160, 60);
-        let tall_rows = tall.lines().filter(|l| l.contains(&"▀".repeat(29 * scale.cols))).count();
-        assert_eq!(tall_rows, (29 * scale.half_rows).div_ceil(2), "{tall}");
-        assert!(!render(&app, 40, 12).contains('▀'));
+        let (_, _, w, h) = qr_box(&draw_buffer(&app, 160, 60)).unwrap();
+        assert_eq!((w, h), (73, 29), "5×2 sub-pixel modules");
+        assert!(qr_box(&draw_buffer(&app, 40, 12)).is_none());
         app.set_cell_aspect(None);
         app.modal = Modal::None;
 
@@ -3870,6 +3867,14 @@ See [PR 6900](https://github.com/o/r/pull/6900).";
         app.on_key(KeyEvent::from(KeyCode::Char('4')));
         app.on_key(KeyEvent::from(KeyCode::Enter));
         app
+    }
+
+    fn qr_box(buf: &ratatui::buffer::Buffer) -> Option<(u16, u16, u16, u16)> {
+        let white = super::super::qr::WHITE;
+        let hits: Vec<_> = buf.area.positions().filter(|&p| buf[p].fg == white || buf[p].bg == white).collect();
+        let (x0, x1) = (hits.iter().map(|p| p.x).min()?, hits.iter().map(|p| p.x).max()?);
+        let (y0, y1) = (hits.iter().map(|p| p.y).min()?, hits.iter().map(|p| p.y).max()?);
+        Some((x0, y0, x1 - x0 + 1, y1 - y0 + 1))
     }
 
     fn draw_buffer(app: &App, w: u16, h: u16) -> ratatui::buffer::Buffer {

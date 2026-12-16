@@ -141,17 +141,20 @@ always listed. Each keeps its own selected row.
   `devsandbox serve install` keeps it after a reboot. On, with a network
   or tailnet address (`network_url`, `App::web_qr_url`), the panel says
   `c shows the QR code`, and `c` opens `Modal::Qr`: that address drawn
-  as a QR code (`qr::cells`, low error correction, half-block cells:
-  `▀`, the top module as foreground, indexed black 0 and white 15, a
-  2-module border) centered with the address under it. Each module is
-  `cols` columns by `half_rows` half-rows (`qr::Scale`, 1 to 4 each):
-  `qr::scale` picks, among the sizes that fit the screen, the one closest
-  to square for the cell aspect the event loop reads from the terminal's
-  pixel size at startup and on resize (`App::set_cell_aspect`), the
-  smallest on a tie; with no pixel size reported it draws 1×1. An odd
-  half-row count leaves the last line's bottom half to the terminal's
-  background (`Color::Reset`), keeping the border even. `enlarge the terminal for
-  the QR code` shows when even 1×1 doesn't fit; esc, `q`, enter or `c` close
+  as a QR code (`qr::cells`, low error correction, each cell a 2×2 grid
+  of sub-pixels drawn with the quadrant glyphs (`qr::glyph`), indexed
+  black 0 on white 15, a 2-module border) centered with the address
+  under it. Each module is `sub_cols` by `sub_rows` sub-pixels
+  (`qr::Scale`, 1 to 6 by 1 to 4): `qr::scale` picks, among the sizes
+  that fit the screen, the smallest drawing whose module is within a
+  tenth of square for the cell aspect the event loop reads from the
+  terminal's pixel size at startup and on resize
+  (`App::set_cell_aspect`), else the closest to square, the smallest on a
+  tie; with no pixel size reported it draws 2×1 (`Scale::HALF_BLOCK`).
+  Sub-pixels past an odd-sized drawing's last column or row are the
+  terminal's background (`Color::Reset`), keeping the border even.
+  `enlarge the terminal for the QR code` shows when no size fits; esc,
+  `q`, enter or `c` close
   it, and it follows the address, closing when the server stops or the
   daemon is lost (`App::show_web_qr`). `s` while off, and `e` on or off,
   open the reach picker (`App::pick_web_reach`, `Confirmed::WebReach`):
