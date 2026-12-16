@@ -1,0 +1,279 @@
+# MCP servers
+
+Status: direction agreed (native support ships, and works for every
+agent), design not agreed. Native claims for hosted MCP servers from a
+list devsandbox ships (Linear, Notion, Slack, Sentry, …), so an agent's
+MCP OAuth token lives on the host and the broker spends it. Reverses the
+rejection of MCP tokens at home in
+[Claims in feature metadata](../../architecture/credentials/decisions.md#claims-in-feature-metadata).
+Builds on the [broker](../../architecture/credentials/broker.md)'s
+intercept mode, the [login](../../architecture/credentials/login.md)
+flows and the native claims of [npm-registry](../active/npm-registry.md).
+
+## Goal
+
+- An agent in a sandbox (Claude Code, Codex, zidane, `mcp-remote`, any
+  MCP client) uses a listed server with its token on the host only. The
+  agent's MCP config names the vendor's own URL, unchanged: no agent,
+  feature or checked-in `.mcp.json` needs devsandbox-specific config.
+- One host login per server and profile (`devsandbox login mcp-linear`)
+  reaches every sandbox the profile grants, with no rebuild.
+- With no host login, an agent's MCP use is as today (its own OAuth, its
+  token in the sandbox).
+- Not in the first rollout: a server off the list, by URL (*Rollout*,
+  last step). Out of scope: stdio servers' own vendor-API tokens (an
+  `@notionhq/notion-mcp-server` with `NOTION_TOKEN` calls
+  `api.notion.com`: an API claim, the `github` / `sentry` model);
+  Claude's connectors through `mcp-proxy.anthropic.com` and Codex's
+  apps MCP server, which ride the model logins
+  ([providers](../../architecture/credentials/providers.md)).
+
+Today every agent keeps these logins in the sandbox, each in its own
+store: zidane in its config dir, Claude Code in `~/.claude`, Codex in
+`~/.codex`, `mcp-remote` in `~/.mcp-auth`. Most are workspace-wide
+tokens (Linear, Notion, Slack, Atlassian), at least as wide as gh's.
+
+## Why the rejection doesn't hold for a list
+
+The rejection's reasons, against built-in claims, one per server:
+
+- a credential name or kind can't hold `:`
+  (`credentials::check_name`, `claim::check_kind`): the kinds are
+  `mcp-<server>` (`mcp-linear`, `mcp-notion`);
+- one claim per kind allows one server per instance
+  (`credentials::instance::select`): one kind per server;
+- upstreams from a login rework the claim contract: each server's hosts,
+  resource paths and auth endpoints are pinned in its built-in JSON
+  (`src/credentials/builtin/`), versioned by `Claim::version` like
+  `anthropic.json`; nothing comes from the login;
+- "a leaked MCP token is that server's account, leakage the user
+  accepts": the user doesn't, and the tokens are workspace-wide.
+
+## Every agent: answer before the 401
+
+Every MCP client found starts OAuth only on a `401` from the server: the
+TypeScript SDK's `StreamableHTTPClientTransport`, Claude Code (or an
+explicit `/mcp` login), Codex (an explicit `codex mcp login`). None does
+it on a `200` to `initialize`. So the broker intercepts the server's
+host and puts the host's token on a request that carries none. The
+server answers, and the agent takes the server as one that needs no
+login, stores nothing and needs no change.
+
+That needs each agent to route the host through `HTTPS_PROXY` and trust
+the member CA. devsandbox already does both for every intercept
+instance: `credentials::instance::intercept_env` (`HTTPS_PROXY`,
+`NODE_USE_ENV_PROXY`, `NODE_EXTRA_CA_CERTS`, …) and
+`commands::run::claims::install_trust` (the system store). What each
+agent does with them, for MCP traffic, is to be checked per agent
+(*Rollout*, step 4):
+
+- Claude Code documents the proxy and CA variables for MCP sign-in;
+  tool calls after it, unconfirmed;
+- Codex: `CODEX_CA_CERTIFICATE`, else `SSL_CERT_FILE`, and only the
+  `chatgpt` wiring sets the first; its MCP client's proxy use,
+  unconfirmed;
+- zidane (Bun) and `mcp-remote` (Node, through `NODE_USE_ENV_PROXY`):
+  unconfirmed.
+
+A client that ignores the proxy goes direct, gets the `401` and logs in
+in the sandbox: the limit of
+[Credentials, not the network](../../architecture/credentials/decisions.md#credentials-not-the-network).
+
+### Injection without a phantom
+
+Today the phantom is the only trigger (broker.md *Policy*, step 4;
+`broker::policy::decide`): a call with no phantom goes upstream
+uninjected. A pinned claim field (name to pick, `inject.bare`) makes a
+call on the claim's resource paths with no `Authorization` count as
+carrying the instance's phantom; the instance is known from the
+connection (`Service::open_intercept`), not the token. A phantom is
+still minted, as for every claim (`instance::plan`), and written
+nowhere unless a feature wires it.
+
+- Why it's safe: the phantom sits in the sandbox's env or files,
+  readable by every process there, so a bare call gains nothing a
+  process in the sandbox can't already get. A browser's call is still
+  refused (`broker::guard::refuse_browser`).
+- Rejected: a phantom in each agent's MCP config (Claude Code's
+  `headers`, Codex's `bearer_token_env_var`), since it is per agent
+  and a repo's checked-in `.mcp.json` doesn't have it. Also rejected: a
+  devsandbox MCP gateway on a loopback URL, which rewrites every
+  agent's config.
+
+A call carrying a token that isn't the phantom is the user's own today
+(forwarded uninjected). Here, that's an agent that logged in in the
+sandbox before the host login, and it keeps using and refreshing that
+token there (*Open questions*).
+
+### Auth on the resource host
+
+Linear, Notion, Sentry, Cloudflare, Intercom and PayPal serve
+`/authorize`, `/token`, `/register` and the `/.well-known/` metadata on
+the MCP host itself, while `auth` is per upstream host today
+([claims](../../architecture/credentials/claims.md), *Fields*). These
+claims need auth routes on a resource host: npm's
+([npm-registry](../active/npm-registry.md), *Minting and login*), shared.
+The routes are refused while a credential is granted and passed without
+one, so the in-sandbox login of *Goal* keeps working. The `GET`s of the
+protected-resource and authorization-server metadata always pass.
+
+### No credential, broken, refused
+
+As npm's native claim (*Native claims*):
+
+- no credential: relayed as is, the `401` included, so the agent's own
+  OAuth runs as today;
+- broken (version unrecorded, config unreadable, …): an upstream `401`
+  becomes the broker's refusal naming the fix;
+- injected and answered `401` (a revoked grant, Notion's `invalid_grant`
+  on a refresh): `Renewer::after_401`, then a refusal naming
+  `devsandbox login mcp-<server>`, never the bare `401`, which would
+  start an in-sandbox login into refused auth routes;
+- `403` with `insufficient_scope`: a refusal naming the login with the
+  scope the server asked for.
+
+Refusals use the `mcp` shape, unused today (`claim::Refusal::Mcp`,
+`broker::refusal::Refusal::body`). It answers `"id": null`; it should
+echo the request's JSON-RPC id so the client matches the error to its
+call.
+
+## Login on the host
+
+`devsandbox login mcp-<server> [--profile p]`, following the MCP
+authorization spec (revision 2026-07-28): protected resource metadata
+(RFC 9728), authorization server metadata (RFC 8414), registration
+(pre-registered, then Client ID Metadata Documents, then dynamic client
+registration, RFC 7591, deprecated but common), PKCE S256, `resource`
+(RFC 8707) on the authorize and token requests, and `iss` checked on
+the callback (RFC 9207). devsandbox's `browser` login
+(`credentials::oauth::browser::login`: auth code, PKCE, loopback
+redirect) covers the flow. It lacks:
+
+- `resource`, pinned per server, on authorize, token and refresh
+  requests;
+- registration: a client metadata document on `devsandboxes.com` (the
+  site), with loopback redirects, and dynamic registration for servers
+  without it. The registered `client_id` (and secret) is stored with the
+  credential and reused for refresh;
+- endpoints pinned, not discovered: the login fetches the live metadata
+  only to check it still names the pinned endpoints, and fails naming a
+  devsandbox upgrade when a server has moved;
+- `paste` for servers that take a static bearer (Linear API key, GitHub
+  PAT, Stripe and Cloudflare keys, Atlassian service key), for users who
+  want a narrower key than an OAuth grant.
+
+Refresh is the existing `Renewer` (`credentials::oauth::refresh`). Its
+one refresher per credential, under the store's lock, is what Notion's
+rotation needs: replaying an old refresh token there can revoke the
+grant.
+
+## The list
+
+From vendors' docs and live metadata, December 2026. "?" means
+unconfirmed.
+
+| kind | resource | auth server | registration | static bearer |
+|---|---|---|---|---|
+| `mcp-linear` | `mcp.linear.app` `/mcp` (`/mcp/readonly`) | same host | DCR, CIMD | API key |
+| `mcp-notion` | `mcp.notion.com` `/mcp` | same host | DCR, CIMD | ? |
+| `mcp-sentry` | `mcp.sentry.dev` `/mcp`, `/mcp/{org}[/{project}]` | same host | DCR, CIMD | ? |
+| `mcp-atlassian` | `mcp.atlassian.com` `/v2/mcp` | `auth.atlassian.com` | DCR | service key, API token (Basic) |
+| `mcp-cloudflare` | `mcp.cloudflare.com` `/mcp`, `*.mcp.cloudflare.com` | same host | DCR | API token |
+| `mcp-stripe` | `mcp.stripe.com` | `access.stripe.com` | DCR | API key |
+| `mcp-intercom` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp` | same host | DCR | token |
+| `mcp-paypal` | `mcp.paypal.com` `/http` | same host | DCR | token |
+| `mcp-slack` | `mcp.slack.com` `/mcp` | `slack.com` | registered app, confidential | ? |
+| `mcp-github` | `api.githubcopilot.com` `/mcp/` | `github.com/login/oauth` | registered app | PAT |
+| `mcp-asana` | `mcp.asana.com` `/v2/mcp` | `app.asana.com` | registered app, confidential | ? |
+| `mcp-figma` | `mcp.figma.com` `/mcp` | `api.figma.com` | catalog only? | ? |
+| `mcp-vercel` | `mcp.vercel.com` | `vercel.com` | CIMD or reviewed client | none |
+
+What shapes the claims:
+
+- Sentry, GitHub and Atlassian publish their resource metadata only
+  path-scoped (`/.well-known/oauth-protected-resource/<path>`).
+- A Linear token covers one workspace, and Sentry's paths pin an org or
+  a project, so two workspaces are two credentials, picked by
+  `access.mcp.<server>.credential` as npm's `access.npm.credential`.
+- Slack, Asana and GitHub need a registered app, and Slack's and Asana's
+  are confidential clients. A secret shipped in an open-source binary
+  isn't one, so there the user brings an app (`--client-id`,
+  `--client-secret`, as for `github`), or pastes a token where the
+  server takes one.
+- Atlassian's `/v1` endpoints move to v2 tools on 2027-03-01; only `/v2`
+  is pinned.
+- `mcp-github` is its own kind, not the `github` claim, whose repo
+  fences can't read a JSON-RPC body.
+
+## Which sandboxes
+
+Native, as npm's: `run` wires the claims with no feature, under npm's
+skip conditions (*When `run` wires it*: not unix, no helper, a proxy
+from any layer, …) but without its image condition, since MCP clients
+aren't tied to an image fact. The whole list is wired at once, so a
+later login needs no rebuild, at npm's cost: every call to a listed
+host goes through the broker. Grants follow the profile
+(`Entry::profiles`); `access.mcp.<server>.enabled = false` opts a
+sandbox out.
+
+## Policy
+
+In the first rollout, the resource paths only: streamable HTTP's `POST`,
+`GET` and `DELETE`, and the legacy SSE paths where a listed server
+still serves them. `other: deny`. No per-tool fence: the tools are the
+server's API and the token is the user's. Later, one of these:
+
+- a per-tool policy read from JSON-RPC `tools/call`
+  (`access.mcp.<server>.tools`);
+- presence asks on writes;
+- a vendor's read-only resource (Linear's `/mcp/readonly`, GitHub's
+  `/readonly`) chosen with a pinned `rewrite`.
+
+The broker streams SSE (`broker::redact::Redactor` holds only a
+possible-secret tail), but `broker::upstream::IDLE` (300 s) cuts a
+silent stream. Streamable HTTP's `GET` notification stream can idle
+longer: either clients reconnect (to check per client), or MCP claims
+get a longer bound. The broker's HTTP/1.1-only limit doesn't matter
+here.
+
+## Rollout (proposed)
+
+1. Claim contract: bare injection, auth routes on a resource host
+   (with npm), `resource` in the browser login and refresh, the `mcp`
+   shape echoing the id.
+2. Login: the client metadata document on the site, dynamic
+   registration with the registration stored, `paste`.
+3. Native wiring: npm's `builtin::NATIVE` (npm-registry, step 1), or
+   this ships it first and npm reuses it.
+4. `mcp-linear` and `mcp-notion`, each checked against Claude Code,
+   Codex, zidane and `mcp-remote`: recorded calls per agent as in
+   `tests/fixtures/agents/`, plus docker tests with each agent's proxy
+   and CA use.
+5. The rest of the dynamic-registration servers.
+6. The registered-app servers (Slack, GitHub, Asana, Figma, Vercel),
+   with a user-supplied app or a pasted token.
+7. A server off the list, by URL: config-supplied upstreams, the same
+   change npm-registry's step 11 needs.
+
+On shipping, the rejection in *Claims in feature metadata* is rewritten
+and the status limitation on MCP logins goes.
+
+## Open questions
+
+- **Foreign tokens while granted**: keep forwarding an in-sandbox token
+  as the user's own, or put the host's in its place on the resource
+  paths? Replacing stops a stale sandbox login from being used, and
+  matches refusing the auth routes while granted. Either way the
+  in-sandbox stores aren't cleaned: say how per agent, or have `run`
+  warn when one exists?
+- **Wire the whole list, or only what the home holds**: the second
+  routes fewer calls through the broker but needs a `start` after a
+  login.
+- **Order with npm**: which plan ships native claims and auth routes
+  first.
+- **Registered-app servers**: a devsandbox-registered app with the code
+  exchange behind a devsandbox service would spare users their own app,
+  but puts a service in the path. Likely rejected.
+- **Codex**: whether its MCP client honors `HTTPS_PROXY` and the system
+  store. If not, the `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a
+  proxy setting in its config, set by devsandbox for every sandbox.

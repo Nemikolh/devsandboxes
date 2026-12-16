@@ -555,8 +555,8 @@ is frozen: no new work on it.
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
 - MCP servers an agent runs in the sandbox keep their own logins there:
-  only the agents' model logins go through the broker (not planned).
-  → [providers](architecture/credentials/providers.md)
+  only the agents' model logins go through the broker.
+  → [explore](plans/explore/mcp-servers.md)
 - A Console login brokered from Claude Code isn't usable: its API key
   comes from `create_api_key`, a `never` route of the `anthropic` claim;
   only a claude.ai login is.
