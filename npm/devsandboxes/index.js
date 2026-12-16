@@ -9,13 +9,13 @@
 //   dropped, and a dead relay's EPIPE on stdin surfaces as its `close`.
 // - `module.exports` stays a plain `{ ident }` object so Node's CJS lexer exposes
 //   the ESM named imports.
+// - `SCHEMA` and `PROTOCOL` mirror `commands::SCHEMA` and `serve::proto::PROTOCOL`.
 'use strict';
 
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const path = require('node:path');
 
-/** JSON envelope version this shim understands (`commands::SCHEMA`). */
 const SCHEMA = 1;
 
 const PUBLISHED_PLATFORMS = ['darwin-arm64', 'linux-arm64', 'linux-x64', 'win32-x64'];
@@ -154,7 +154,6 @@ const service = {
   rebuild: (name, opts) => cli(['service', 'rebuild', name], opts).then(unit),
 };
 
-/** The API protocol this client speaks (`serve::proto::PROTOCOL`). */
 const PROTOCOL = 1;
 const EXIT_DAEMON_GONE = 75;
 const STDERR_TAIL_BYTES = 4096;
@@ -223,7 +222,6 @@ class Api extends EventEmitter {
     return this.call('unsubscribe', { topics: [...topics] }).then(unit);
   }
 
-  /** Hang up: EOF on the relay's stdin; it exits once the daemon answered what's in flight. */
   close() {
     if (!this.closed) this._child.stdin.end();
     return this._exit;
@@ -298,7 +296,6 @@ class Api extends EventEmitter {
   }
 }
 
-/** Spawn the relay, say hello, check the protocol. */
 async function connect(opts = {}) {
   if (process.platform === 'win32') {
     throw new DevsandboxApiError('devsandbox: the API needs the host daemon, which is unix only', {

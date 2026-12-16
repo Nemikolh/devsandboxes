@@ -6,7 +6,9 @@
  * row; narrow (the component under 640px, a container query, so the sidebar
  * counts): each row a card with labeled fields. The filter box is JS-only.
  * Cells are short trusted HTML inside `<summary>`: keep links out of them
- * (a click would toggle the row), put them in the card instead.
+ * (a click would toggle the row), put them in the card instead. The header
+ * row is `aria-hidden`, so each cell's `.arc-cmd-label` stays in the markup,
+ * visually hidden when wide, as its screen-reader name.
  */
 import { ChevronDown } from '@lucide/astro';
 import Drill from './Drill.astro';

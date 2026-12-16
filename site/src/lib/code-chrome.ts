@@ -8,7 +8,8 @@
 // Shiki, not Astro. A `collapsed` fence longer than `COLLAPSED_LINES` gets a
 // show-all toggle; its markup is the collapsed state, but CSS only clips while
 // `<html data-js>` (set before first paint), so without JS the block reads in
-// full and the toggle is hidden.
+// full and the toggle is hidden. The CSS clips the `pre` rather than hiding
+// lines, so copy (`pre.innerText`) still gets every line.
 import type { Element, ElementContent } from 'hast';
 import type { ShikiTransformer } from 'shiki';
 

@@ -6,6 +6,4 @@ description = "In-container helper for devsandbox (embedded in the devsandbox bi
 license = "MIT"
 publish = false
 
-# No dependencies: size is the product, and no C deps keeps the rust-lld
-# cross-build working (see docs/architecture/helper/overview.md).
 [dependencies]

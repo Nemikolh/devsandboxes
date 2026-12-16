@@ -47,7 +47,6 @@
   display: inline-block;
   margin-bottom: 8px;
   font: 10.5px / 1.3 var(--font-mono);
-  /* Not uppercased: tags are often commit hashes. */
   letter-spacing: 0.06em;
   color: var(--lime);
 }
@@ -56,7 +55,6 @@
   margin: 0 0 6px;
 }
 
-/* Room for the expand-all button in the corner. */
 :root[data-js] .arc-drill:has(> .arc-drill-all) > .arc-drill-head {
   padding-right: 110px;
 }
@@ -100,7 +98,6 @@
   outline-offset: 2px;
 }
 
-/* Each layer is indented inside the previous one, with a rail on the left. */
 .arc-layer {
   margin-top: 10px;
   border-left: 2px solid var(--border-strong);
@@ -164,7 +161,6 @@
   margin-top: 12px;
 }
 
-/* The code head holds the title and copy button; the rev badge sits between. */
 .arc-snippet > .arc-rev {
   position: absolute;
   z-index: 1;
@@ -378,8 +374,6 @@
   overflow-wrap: anywhere;
 }
 
-/* The header row names the columns when wide; each cell keeps its label for
-   screen readers (the header is `aria-hidden`) and shows it when narrow. */
 .arc-cmd-label {
   position: absolute;
   width: 1px;
@@ -503,7 +497,6 @@ details[open] > summary .arc-cmd-chevron {
   display: none;
 }
 
-/* With the switcher, its selected tab is the heading. */
 :root[data-js] .arc-tm-heading {
   position: absolute;
   width: 1px;
@@ -548,7 +541,6 @@ details[open] > summary .arc-cmd-chevron {
   display: none;
 }
 
-/* Flex drops the native marker: draw one. */
 .arc-tm-arrows summary {
   list-style: none;
 }

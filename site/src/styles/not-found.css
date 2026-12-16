@@ -174,7 +174,6 @@
     padding: 56px var(--gutter) 64px;
   }
 
-  /* Touch keyboards have no `/` shortcut to advertise. */
   .not-found-search kbd {
     display: none;
   }

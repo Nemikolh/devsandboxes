@@ -1,7 +1,8 @@
+// Derived from the prototype's hand-coloured config window (`.syntax-*`) so
+// fenced blocks, generated signatures and the landing visuals share one look;
+// `tokens.css`'s `--code-*` colours repeat these for CSS.
 import type { ThemeRegistration } from 'shiki';
 
-// Derived from the prototype's hand-coloured config window (`.syntax-*`) so
-// fenced blocks, generated signatures and the landing visuals share one look.
 const base = '#c9e0d7';
 const key = '#85dce0';
 const string = '#b7ea89';

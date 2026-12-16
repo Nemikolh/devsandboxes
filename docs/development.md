@@ -45,6 +45,12 @@ scripts/build-web.sh      # the page, into target/web/dist/
 cargo build               # target/debug/devsandbox
 ```
 
+`.cargo/config.toml` points `build.rs` at both outputs
+(`DEVSANDBOX_DEVSBD_DIR`, `DEVSANDBOX_WEB_DIR`; CI points the helper's at
+its downloaded artifacts) and links the musl targets with `rust-lld`:
+they ship their own CRT objects, so both arches cross-build from any host
+without a C toolchain.
+
 Skip a script and the binary embeds what an earlier run left in
 `target/devsbd` or `target/web/dist` (stale), or nothing: without the
 helper everything helper-based is off (the runtime treats an empty blob

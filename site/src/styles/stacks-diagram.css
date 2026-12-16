@@ -1,15 +1,15 @@
 /*
  * `StacksDiagram.astro`. Same colours as the landing diagram
- * (`how-it-works.css`): cyan containers, green worktrees,
- * lime you and your agent, purple devsandbox's own requests; yellow is
- * notify, green the brokered credentials. Desktop is a 4-column grid inside the host
- * box: links are CSS arrows in their own cells, so they always meet the
- * nodes; narrow screens stack it. Breakpoints are container queries: the
- * figure sits in a docs column, far narrower than the viewport.
+ * (`how-it-works.css`): cyan containers, green worktrees, lime you and your
+ * agent, purple devsandbox's own requests; yellow is notify, green the
+ * brokered credentials. Desktop is a 4-column grid inside the host box:
+ * links are CSS arrows in their own cells, so they always meet the nodes;
+ * narrow screens stack it. Breakpoints are container queries: the figure
+ * sits in a docs column, far narrower than the viewport. Selectors are two
+ * classes deep where `.prose ul` / `.prose li` would otherwise win.
  */
 .sd {
   container-type: inline-size;
-  /* Vertical links' x: centred on desktop, the icon rail when stacked. */
   --lx: 50%;
   --dash: #af87ff;
   --dash-line: #7f65c4;
@@ -232,7 +232,6 @@
   color: var(--text-subtle);
 }
 
-/* Your agent: lime like the agents in the sandboxes of section 01. */
 .sd-agent {
   position: relative;
   z-index: 1;
@@ -303,7 +302,6 @@
   height: 14px;
 }
 
-/* The runtime: where the stacks run. */
 .sd-runtime {
   position: relative;
   z-index: 1;
@@ -328,7 +326,6 @@
   border-radius: 4px;
 }
 
-/* The workspace's config, every sandbox's source: a file, not a runtime chip. */
 .sd-runtime-label > span.sd-config {
   margin-left: auto;
   border: 0;
@@ -341,7 +338,6 @@
   color: var(--text-faint);
 }
 
-/* `.sd` twice: beats `.prose ul` / `.prose li` should this land in a page. */
 .sd .sd-stacks {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -405,7 +401,6 @@
   color: #c4b1ff;
 }
 
-/* Bottom row: what crosses the sandbox boundary. */
 .sd-edge {
   position: relative;
   z-index: 1;
@@ -446,12 +441,10 @@
   color: var(--push);
 }
 
-/* The edge's label inside the node: only when the arrows are gone. */
 .sd-edge-via {
   display: none;
 }
 
-/* A CSS arrow: `::before` the line, `::after` the head; `--c` its colour. */
 .sd-link {
   --c: var(--dash-line);
   --label: var(--dash);
@@ -564,7 +557,6 @@
 
 @container (max-width: 800px) {
   .sd-host {
-    /* One rail through the icons: card border + padding + half an icon. */
     --lx: 24px;
 
     padding: 40px 12px 12px;
@@ -592,7 +584,6 @@
     display: none;
   }
 
-  /* Order: you → your agent → ~/code → runtime → the edges. */
   .sd-ask {
     order: 1;
   }
@@ -636,7 +627,6 @@
     padding-left: 8px;
   }
 
-  /* Horizontal links turn down; each gets a row of its own. */
   .sd-link--left {
     min-height: 44px;
   }

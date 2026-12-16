@@ -14,12 +14,8 @@
  * `white-space: pre`. Hints marked `wide` only fit a widget wider than the
  * landing page's (the `?` overlay lists every key). The Ports tab keeps an
  * empty Detail box, like the real one, so the terminal split stays aligned.
- *
- * Regions port these `src/tui/ui.rs` functions: tabs `draw_tabs`, instances
- * `draw_tree`, detail `draw_detail`, services `draw_services_table`, ports
- * `draw_ports_table`, terminal `draw_terminal_panel`, prompt `draw_prompt`,
- * hints and status `draw_help`, help `draw_help_modal`, logs
- * `draw_text_modal`, config `draw_config_modal`, confirm `draw_confirm_modal`.
+ * Each region ports a `draw_*` function of `src/tui/ui.rs` (`site/README.md`,
+ * *Mini dashboard*).
  */
 import { SquareTerminal } from '@lucide/astro';
 import {

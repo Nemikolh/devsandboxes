@@ -26,14 +26,16 @@ build hash already matches. Mechanism: [overview](overview.md#embedding).
 
 ## Dependency-free helper
 
-The `devsbd` crate has an empty `[dependencies]` table (std only, size
-profile), and every format it shares with the host is a plain Rust file
-included on both sides with `#[path]` rather than a shared crate. JSON the
-helper only relays is syntax-checked in the helper and carried opaque; the
-host owns the schema. Mechanism: [protocol](protocol.md).
+The `devsbd` crate has an empty `[dependencies]` table (std only) and a
+size profile of its own (`[profile.devsbd]`: lto and panic can't be set
+per package), and every format it shares with the host is a plain Rust
+file included on both sides with `#[path]` rather than a shared crate.
+JSON the helper only relays is syntax-checked in the helper and carried
+opaque; the host owns the schema. Mechanism: [protocol](protocol.md).
 
 - Why: `devsbd` is copied into every container, so its size is the product;
-  serde and a shared crate would cost a lot of it.
+  serde and a shared crate would cost a lot of it. Without C dependencies,
+  `rust-lld` cross-links both arches from any host.
 - Rejected: serde + a shared crate (the size); checking relayed JSON schemas
   in the helper (would pull in serde and duplicate the host's schema).
 - Code: `devsbd::proto`, `devsbd::escape`, `devsbd::notify`,

@@ -212,16 +212,42 @@ rewrite guarded by a file hash. The choice is asked before
 
 ## Optimized crypto in dev builds
 
-The dev profile (and so `cargo test`) compiles `curve25519-dalek` at
-`opt-level = 3`; every other crate stays unoptimized.
+The dev profile (and so `cargo test`) compiles `curve25519-dalek` and
+`sha2` at `opt-level = 3`; every other crate stays unoptimized.
 
 - Why: unoptimized, each ed25519 verify takes milliseconds, and every fleet
   call verifies the membership log entry by entry, so signature checks
   dominated the debug test suite's membership, proof and link tests.
+  `fleet::update::own_sha256` hashes the running binary (hundreds of MB in
+  a debug build) in every daemon and `fleet-link` process: unoptimized
+  sha2 takes seconds over it, slowing every link's handshake.
 - Rejected: shrinking what those tests verify (they would no longer prove
   the log is checked); optimizing the whole dev profile (slower builds and
   worse debugging for every crate).
-- Code: `[profile.dev.package.curve25519-dalek]` in `Cargo.toml`
+- Code: `[profile.dev.package.curve25519-dalek]` and
+  `[profile.dev.package.sha2]` in `Cargo.toml`
+
+## Small crypto and lean features
+
+TLS and certificates run on `ring`: `rustls` (the broker's upstream TLS,
+against the host's native roots) and `rcgen` (the member CA) take it
+instead of their default `aws-lc-rs`, and the agent relay checks ecdsa and
+rsa host key signatures with `ring` directly. Random bytes come from
+`getrandom`, not `rand`. An image's trust bundle comes from
+`webpki-root-certs`, the Mozilla set as whole certificates. Crates come
+without the default features we don't use (`pulldown-cmark` without its
+CLI and HTML output).
+
+- Why: `ring` is small, pure Rust plus assembly, and cross-builds for every
+  shipped target without a C toolchain beyond `cc`; one backend serves
+  rustls, rcgen and the relay. A PEM bundle needs whole certificates.
+  Unused features cost build time and binary size.
+- Rejected: `aws-lc-rs` (larger, needs cmake and on some targets clang to
+  build); `rand` (more crates for what `getrandom` gives); `webpki-roots`
+  (trust anchors only, not certificates a bundle can hold).
+- Code: `[dependencies]` in `Cargo.toml`, `broker::upstream`,
+  `credentials::ca`, `credentials::trust`, `devsbd::agent_filter`,
+  `serve::fleet::identity`
 
 ## Comments only at boundaries
 

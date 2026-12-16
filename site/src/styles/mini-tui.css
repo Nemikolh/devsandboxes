@@ -29,7 +29,6 @@
     0 0 60px #af87ff0d;
 }
 
-/* Elements toggled with `hidden` also get a `display` below. */
 .tui-window [hidden] {
   display: none !important;
 }
@@ -38,7 +37,6 @@
   margin-left: 0;
 }
 
-/* The widget is one tab stop (when interactive); keys only work while focused. */
 .tui-window:focus-within {
   border-color: #6f9f5a;
 }
@@ -49,7 +47,6 @@
 }
 
 .tui-screen {
-  /* The suspended screen covers it. */
   position: relative;
   padding: 12px 14px 12px;
   font: 12px/1.65 var(--font-mono);
@@ -109,10 +106,8 @@
   min-height: 290px;
 }
 
-/* The `?` overlay, a bordered ratatui modal over the tables. */
 .tui-modal {
   position: absolute;
-  /* Below the Instances box title, so it reads as a modal over the table. */
   inset: 16px 3ch auto;
   z-index: 1;
   padding: 12px 2ch 10px;
@@ -127,7 +122,6 @@
   overflow: hidden;
 }
 
-/* Two key columns, like HELP_BODY's paired lines, so it fits the body. */
 .tui-modal dl {
   display: grid;
   grid-template-columns: 9ch minmax(0, 1fr) 9ch minmax(0, 1fr);
@@ -161,7 +155,6 @@
   line-height: 1.5;
 }
 
-/* `draw_confirm_modal`: a small centred box, the question over `[y] yes  [n] no`. */
 .tui-confirm {
   inset: 50% auto auto 50%;
   transform: translate(-50%, -50%);
@@ -189,7 +182,6 @@
   gap: 14px;
 }
 
-/* A ratatui `Block` with `Borders::ALL`: the title sits in the top border. */
 .tui-box {
   position: relative;
   padding: 11px 1ch 8px;
@@ -211,11 +203,9 @@
   display: flex;
   flex-direction: column;
   min-height: 158px;
-  /* Room for four instances plus the sandbox row before the body would grow. */
   max-height: 180px;
 }
 
-/* Rows past the box clip; the driver keeps the selected one in view. */
 .tui-rows {
   min-height: 0;
   overflow: hidden;
@@ -271,7 +261,6 @@
   background: #ffffff07;
 }
 
-/* ratatui's `row_highlight_style`: the whole row in the selection colour. */
 .tui-row[data-selected],
 .tui-row[data-selected] span {
   color: var(--tui-sel);
@@ -330,11 +319,6 @@
   text-overflow: ellipsis;
 }
 
-/*
- * With a terminal open, like the real layout: the bottom half of the body
- * splits Detail 30% | terminal 70% and the table shrinks above. The body keeps
- * its height so the stage doesn't jump. Panels dissolve into the body's grid.
- */
 .tui-body[data-terms] {
   height: 290px;
   grid-template-columns: minmax(0, 3fr) minmax(0, 7fr);
@@ -361,7 +345,6 @@
   display: none;
 }
 
-/* Terminal focus: the pane's border in the accent, the dashboard's dimmed. */
 .tui-body[data-focus='terminal'] .tui-box:not(.tui-term) {
   border-color: #2c3d40;
 }
@@ -406,7 +389,6 @@
   font-weight: 500;
 }
 
-/* Newest line at the bottom; long lines wrap like a real terminal, the oldest clip. */
 .tui-term-screen {
   display: flex;
   flex-direction: column;
@@ -427,13 +409,8 @@
   background: #c5d8d6;
 }
 
-/*
- * `l` logs and the `enter` config explorer: full-body views over the tables
- * (the real ones take the whole screen), above an open terminal too.
- */
 .tui-view {
   position: absolute;
-  /* From above the tables' box titles, so none shows through. */
   inset: -1em 0 0;
   z-index: 2;
   display: grid;
@@ -441,7 +418,6 @@
   background: #10191b;
 }
 
-/* The config pane wider than the real 50%, so its title keeps `(t: …)`. */
 .tui-view--split {
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
   column-gap: 0;
@@ -478,7 +454,6 @@
   text-overflow: ellipsis;
 }
 
-/* The `:` prompt in the hint bar's place: two lines, the same height as the bar. */
 .tui-prompt {
   margin-top: 2px;
   font-size: 11px;
@@ -508,7 +483,6 @@
   color: var(--tui-accent);
 }
 
-/* A suspending command's output: the plain shell the dashboard left for a moment. */
 .tui-suspended {
   position: absolute;
   inset: 0;
@@ -539,7 +513,6 @@
   white-space: nowrap;
 }
 
-/* Keycaps already separate the hints; the dots only when they fit on one line. */
 @container (min-width: 560px) {
   .tui-help {
     column-gap: 0;
@@ -577,7 +550,6 @@
   color: var(--lime);
 }
 
-/* Step 3 flashes a key when the autoplay "presses" it. */
 .tui-screen .tui-key[data-flash] {
   border-color: var(--lime);
   background: var(--lime);
@@ -589,21 +561,18 @@
   letter-spacing: 0.06em;
 }
 
-/* An `o` / `t` result, in the case the TUI prints it (not uppercased). */
 .tui-hint-slot[data-kind='message'] {
   color: #d8f7c0;
   letter-spacing: 0;
   text-transform: none;
 }
 
-/* The hint bar stays one line: the extra hints only where they fit (`?` lists them all). */
 @container (max-width: 699px) {
   .tui-hint--wide {
     display: none !important;
   }
 }
 
-/* Like the real header: totals only when they fit next to the tabs. */
 @container (max-width: 660px) {
   .tui-totals {
     display: none;

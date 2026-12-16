@@ -30,13 +30,11 @@
   position: relative;
 }
 
-/* The step's own heading is its first child: no big top margin inside the tour. */
 .prose .dash-step > h2:first-child {
   margin-top: 0;
 }
 
 .prose .dash-step h2 {
-  /* On top of the page's scroll-padding (the header): clear the pinned narrow widget. */
   scroll-margin-top: calc(var(--tour-stage-h, 0px) + 16px);
 }
 
@@ -61,18 +59,10 @@
   display: none;
 }
 
-/* The key tables after the tour: keys on one line. */
 .docs-main:has(.dash-tour) .prose td:first-child {
   white-space: nowrap;
 }
 
-/* Highlight: the scene's regions outlined, the rest of the widget dimmed. */
-
-/*
- * Down every level that holds a region, the children that neither are nor
- * hold one dim; a dimmed box's own children are left alone, so the opacity
- * never compounds.
- */
 .dash-tour .tui-window :is(.tui-screen, .tui-body, .tui-panel, .terminal-status) > *,
 .dash-tour .tui-window > * {
   transition: opacity 0.25s;
@@ -86,11 +76,6 @@
   opacity: 0.3;
 }
 
-/*
- * A ring 3px out (a screen-coloured gap, then the accent) and a glow. A shadow,
- * not an outline: it paints under the element's children, so box titles
- * sitting on the border stay on top of it.
- */
 .dash-tour [data-tour-hl] {
   border-radius: var(--radius-sm);
   box-shadow:
@@ -99,8 +84,6 @@
     0 0 26px 4px #a9f36d2e;
   transition: box-shadow 0.25s;
 }
-
-/* Wide: text left, the playable widget sticky right; the TOC gives way. */
 
 @media (min-width: 1100px) {
   .docs-shell:has(.dash-tour) {
@@ -115,7 +98,6 @@
     max-width: 1180px;
   }
 
-  /* Prose outside the tour keeps the usual docs measure. */
   .docs-main:has(.dash-tour) :is(.article-lead, .prose > :not(.dash-tour), .article-bottom) {
     max-width: 706px;
   }
@@ -138,7 +120,6 @@
 
   .dash-tour-steps {
     grid-column: 1;
-    /* The last section can still reach the activation line. */
     padding-bottom: 30vh;
   }
 
@@ -164,8 +145,6 @@
     column-gap: 32px;
   }
 }
-
-/* Narrow: a small picture pinned above the text (zoom set by the script). */
 
 @media (max-width: 1099px) {
   .dash-tour-stage {

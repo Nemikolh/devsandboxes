@@ -1,5 +1,3 @@
-import ts from 'typescript';
-
 // A declaration-file model for the Node API page, parsed straight from
 // `npm/devsandboxes/index.d.ts` (no Program: the file is self-contained and a
 // syntax-level read keeps the build fast). Anything the renderer wouldn't know
@@ -7,6 +5,7 @@ import ts from 'typescript';
 // behind the typings. Declarations are grouped under the file's `// ----` /
 // `// Title` banners. Type text is whitespace-collapsed, but a type alias
 // keeps its source layout: multi-line unions read better in their own.
+import ts from 'typescript';
 
 export interface Member {
   name: string;

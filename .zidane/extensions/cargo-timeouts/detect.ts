@@ -5,9 +5,13 @@
  * operators, skips env assignments and transparent wrappers, and recurses
  * into `sh -c '…'` / `$( … )` bodies. Good enough for the commands an agent
  * writes; anything it can't follow is treated as uncovered (the safe side).
+ *
+ * `uncoveredCargo` reports each call's words from `cargo` on and its
+ * subcommand: `''` for a bare `cargo`, the flag for an info flag that makes
+ * cargo print and exit (`--version`, `--help`, …). A subcommand in `exempt`
+ * is not reported.
  */
 
-/** Tokens: words, or a control operator that ends a simple command. */
 type Token = { kind: 'word'; text: string } | { kind: 'op' }
 
 const OPS = ['&&', '||', ';;', '|&', ';', '|', '&', '\n', '(', ')', '{', '}']
@@ -65,14 +69,12 @@ function lex(src: string): Token[] {
       i++
       continue
     }
-    // `$(` and backticks open a nested command: treat them as boundaries.
     if (c === '`' || (c === '$' && src[i + 1] === '(')) {
       flush()
       out.push({ kind: 'op' })
       i += c === '`' ? 1 : 2
       continue
     }
-    // `2>&1`, `>&2`, `<&0`: a redirection's `&`, not a control operator.
     if (c === '&' && /[<>]$/.test(word)) {
       word += c
       i++
@@ -95,31 +97,22 @@ function lex(src: string): Token[] {
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh'])
-/** Wrappers that run their argument as the command; their own flags are skipped. */
 const WRAPPERS = new Set(['env', 'time', 'nice', 'nohup', 'exec', 'command', 'sudo', 'stdbuf', 'ionice', 'xargs', 'unbuffer'])
 const TIMEOUTS = new Set(['timeout', 'gtimeout'])
-/** Reserved words that may precede a command on the same line. */
 const KEYWORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!'])
-
-/** Global flags that make cargo print and exit; reported as the subcommand. */
 const INFO_FLAGS = new Set(['-V', '--version', '-h', '--help', '--list'])
 
 const base = (w: string) => w.slice(w.lastIndexOf('/') + 1)
 
-/** A `cargo` call found without a timeout around it. */
 export interface Uncovered {
-  /** The cargo subcommand (`test`, `run`, …), `''` for a bare `cargo`. */
   subcommand: string
-  /** The words of the call, from `cargo` on. */
   words: string[]
 }
 
-/** The cargo subcommand: the first word after `cargo` that isn't a `+toolchain` or a flag. */
 function subcommandOf(args: string[]): string {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!
     if (a.startsWith('+')) continue
-    // Global flags that take a value.
     if (['-C', '--config', '-Z', '--manifest-path', '--color'].includes(a)) {
       i++
       continue
@@ -143,7 +136,6 @@ function scanCommand(words: string[], covered: boolean, found: Uncovered[]): voi
     if (TIMEOUTS.has(name)) {
       covered = true
       i++
-      // Options, `-k DUR` / `-s SIG` taking a value, then the duration.
       while (i < words.length && words[i]!.startsWith('-')) {
         const opt = words[i]!
         i += opt === '-k' || opt === '-s' || opt === '--kill-after' || opt === '--signal' ? 2 : 1
@@ -154,7 +146,6 @@ function scanCommand(words: string[], covered: boolean, found: Uncovered[]): voi
     if (WRAPPERS.has(name)) {
       i++
       while (i < words.length && (words[i]!.startsWith('-') || (name === 'env' && ASSIGNMENT.test(words[i]!)))) {
-        // `nice -n 5`, `stdbuf -o L`: short options with a separate value.
         const opt = words[i]!
         i += /^-[nuoeiI]$/.test(opt) && name !== 'env' ? 2 : 1
       }
@@ -173,7 +164,6 @@ function scanCommand(words: string[], covered: boolean, found: Uncovered[]): voi
   }
 }
 
-/** Every `cargo` call in `src` with no `timeout` around it. */
 function scan(src: string, covered: boolean, found: Uncovered[]): void {
   let words: string[] = []
   for (const t of [...lex(src), { kind: 'op' } as Token]) {

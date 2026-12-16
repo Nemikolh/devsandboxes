@@ -1,52 +1,11 @@
 /**
  * The mini dashboard as a pure state machine: what the widget driver renders
  * (`scripts/mini-tui.ts`, markup `components/MiniTui.astro`) and what the
- * autoplay drives. Keys follow the real TUI (`on_key` in `src/tui/app/mod.rs`,
- * `HELP_BODY` in `src/tui/app/view.rs`), with deliberate differences, all
- * spelled out in the `?` overlay:
- *
- * - Tab is left to the browser so keyboard users can always leave the widget;
- *   ←/→ (and 1-4, like the real thing) switch tabs, and the `tab` keycap still
- *   works when clicked. The one exception is the open `:` prompt, an explicit
- *   mode where Tab completes; Esc closes it first.
- * - Esc closes VS Code, so the demo can be replayed; the dashboard can't close
- *   an editor window.
- * - Esc also leaves a focused terminal: browsers deliver `ctrl-]` unreliably
- *   across keyboard layouts and F12 opens devtools, so both still work where
- *   they arrive but Esc is the one the hints teach. Tab is not sent to the
- *   fake shell either, for the same leave-the-widget reason.
- * - The sandbox row (`▾ web`) is selected by clicking it; ↑ stops at the first
- *   instance. `r` there prefills `run web `, like the real one.
- * - Background work (`s`, `:start`, `:stop`, `:rm`, `d`, forwards) lands at
- *   once, with the message the real one shows when it finishes. `:run` runs
- *   in the background like the real one: its row shows `building` until a
- *   `built` event (the driver sends it after a pause) makes it `running`.
- *   Questions (rm's branch, cancelling a build) are a Confirm modal over the
- *   dashboard, like the real one's; the demo's `sandbox/<name>` branches were
- *   never pushed, so rm asks on every worktree instance. A Confirm question
- *   takes only its answers, other keys stay the page's. `exec`, the one
- *   command that suspends the real dashboard, shows its output in a
- *   "suspended" overlay until a key is pressed, as the real one waits for one.
- * - Cancelling a build removes the row: a cancelled `rebuild` would leave it
- *   `failed`, but the preview has no `rebuild`.
- *
- * Helpers repeat the real TUI's messages; nothing checks them against it, so
- * each names what it ports:
- *
- * - `pressKey` ← `on_key` (its precedence) in `src/tui/app/mod.rs`;
- *   `promptKey` ← `on_key_prompt` in `src/tui/app/command_line.rs`.
- * - `openTerm` ← `term_target` in `src/tui/app/terminal.rs`, with
- *   `no_container_yet` in `src/commands/mod.rs`.
- * - `scrolled` ← `scroll_key`, `openConfig` ← `open_config`, `cancelQuestion`
- *   ← `confirm_cancel_build`, all in `src/tui/app/view.rs`.
- * - `stillBuilding` ← `not_ready`, `inFlight` ← `in_flight`, both in
- *   `src/commands/mod.rs`; `noMatch` ← `commands::resolve_instance`.
- * - `buildFailed`, `heldFailed` ← `verb_status` in `src/tui/mod.rs`.
- * - `rmBranchQuestion` ← `question` in `src/commands/rm.rs`.
- * - `addForward` ← `Root::start` in `src/serve/forwards.rs`; its walk up from
- *   a taken port is `HostPort::Prefer`.
- * - The span builders (`instanceCells`, `detailLines`, `portCells`, …) ←
- *   the `draw_*` functions in `src/tui/ui.rs`.
+ * autoplay drives. Keys and messages follow the real TUI (`on_key` in
+ * `src/tui/app/mod.rs`, `HELP_BODY` in `src/tui/app/view.rs`), except for
+ * deliberate differences, all spelled out in the `?` overlay. Nothing checks
+ * the ported messages against the real ones: `site/README.md` (*Mini
+ * dashboard*) lists the differences and what each helper ports.
  *
  * No DOM here: `reduce` is a plain function over plain data (unit-tested).
  */

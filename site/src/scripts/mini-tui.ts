@@ -8,17 +8,15 @@
  *
  * `autoplay` and `interactive` default to the root's `data-tui-autoplay` /
  * `data-tui-interactive`. The autoplay plays `TIMELINE` only while `observe`
- * (default: the root) is at least 45% visible, re-arming the pending step's
- * full pause when it comes back; reduced motion or no IntersectionObserver
- * skip it, and the first user input (a `dispatch` with `user`) ends it for
- * good. `setState` lets a running autoplay carry on from the state's `step`;
- * `subscribe` calls back at once with the current state as both arguments.
+ * (default: the root) is at least 45% visible; reduced motion or no
+ * IntersectionObserver skip it, and the first user input (a `dispatch` with
+ * `user`) ends it for good. `setState` lets a running autoplay carry on from
+ * the state's `step`; `subscribe` calls back at once with the current state
+ * as both arguments.
  *
- * The widget is one tab stop: its buttons stay out of the tab order but work
- * with a pointer, and Tab, `/`, ⌘K and other modified keys fall through to
- * the page, even from the terminal; only ctrl-] is the widget's. Rendering
- * only writes, text as text nodes, never HTML; the one layout read, keeping
- * the selected row in view, waits for a frame.
+ * The widget is one tab stop: Tab, `/`, ⌘K and other modified keys fall
+ * through to the page, even from the terminal; only ctrl-] is the widget's.
+ * Rendering writes text as text nodes, never HTML.
  */
 import {
   buildLogFor,

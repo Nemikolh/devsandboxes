@@ -3,9 +3,9 @@
  * one step 3 animates) and a lighter stacked flow for tablet/mobile. The
  * colours tie them together: purple is the real TUI's accent (the dashboard),
  * green its selection (the selected sandbox), cyan the service, blue VS Code.
+ * `--u` is one unit of the 640 × 560 design grid, the SVG viewBox's unit.
  */
 .hiw {
-  /* The TUI colours the diagram shares with the dashboard (`mini-tui.css`). */
   --tui-sel: #00d787;
   --tui-green: #7fd67a;
   --tui-yellow: #e8c66f;
@@ -19,7 +19,6 @@
   margin-top: 68px;
 }
 
-/* Elements toggled with `hidden` also get a `display` below. */
 .hiw [hidden] {
   display: none !important;
 }
@@ -49,7 +48,6 @@
   justify-self: center;
 }
 
-/* One unit of the 640 × 560 design grid; the SVG viewBox uses the same units. */
 .hiw-canvas {
   --u: calc(100cqw / 640);
 
@@ -85,7 +83,6 @@
   z-index: 2;
 }
 
-/* Connectors. `pathLength="1"` makes dash maths length-independent. */
 .hiw-link {
   stroke-width: 1.4;
   stroke-linecap: round;
@@ -106,7 +103,6 @@
   stroke: #26494d;
 }
 
-/* Drawn from VS Code down to the sandbox when it attaches; erased on close. */
 .hiw-link--vscode {
   stroke: var(--vsc-blue);
   stroke-width: 1.6;
@@ -223,7 +219,6 @@
   margin-right: calc(var(--u) * 4);
 }
 
-/* Generic node: icon box + two-line copy. */
 .hiw-node {
   display: flex;
   align-items: center;
@@ -521,7 +516,6 @@
   }
 }
 
-/* VS Code, attached to one sandbox. Shown by step 3 (`data-open`). */
 .hiw-vscode {
   display: flex;
   flex-direction: column;
@@ -638,10 +632,7 @@
   white-space: nowrap;
 }
 
-/* Stacked flow (≤ 980px) */
-
 .hiw-flow {
-  /* The shared sandbox/agent styles are written in canvas units; 1:1 here. */
   --u: 1px;
 
   display: none;
@@ -683,11 +674,9 @@
   gap: 16px;
 }
 
-/* The rail: one travelling dashed line through every node's icon. */
 .flow-host::before {
   content: '';
   position: absolute;
-  /* Through the icon centres: host padding + card border + padding + half an icon. */
   left: 39px;
   top: 0;
   bottom: 40px;
@@ -940,7 +929,6 @@
     gap: 32px;
   }
 
-  /* The narrower gutter leaves the dashboard less room than above 1180px. */
   .hiw-stage .tui-screen {
     padding: 10px 11px;
   }

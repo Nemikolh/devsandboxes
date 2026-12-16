@@ -1,12 +1,12 @@
-import { defineExtension } from 'zidane'
-import { uncoveredCargo } from './detect'
-
 /**
  * cargo-timeouts: refuses `shell` calls that run `cargo` without a `timeout`
  * wrapper. A deadlocked test otherwise hangs the call (or a background task
  * the agent waits on) and the agent stops making progress; the block reason
  * tells it how to rerun the command bounded.
  */
+
+import { defineExtension } from 'zidane'
+import { uncoveredCargo } from './detect'
 
 const DEFAULT_EXEMPT = '-V, --version, -h, --help, --list, help, version, fmt, metadata, tree, pkgid, locate-project, search, add, remove'
 

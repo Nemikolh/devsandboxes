@@ -1,5 +1,7 @@
 /* Node API reference (src/pages/docs/node-api.astro). Builds on docs.css:
-   prose, .table-scroll and heading anchors come from there. */
+   prose, .table-scroll and heading anchors come from there. Narrow screens
+   stack each table row into a card, so docs.css's 600px scroll floor for
+   wide tables is lifted there. */
 
 .prose h2 .api-h2-code {
   font: 500 0.9em var(--font-mono);
@@ -10,7 +12,6 @@
   padding: 0;
 }
 
-/* Section divider inside Types: the typings' own `// Payloads` banners. */
 .prose .api-group {
   display: flex;
   align-items: center;
@@ -142,7 +143,6 @@
   }
 }
 
-/* Linked type names keep their token colour; the link shows as an underline. */
 .prose .api-sig a.api-ref,
 .prose .api-type a.api-ref {
   color: inherit;
@@ -243,7 +243,6 @@
   padding: 9px 16px;
 }
 
-/* Same column rhythm in every table, whatever its content. */
 .prose table.api-table td.api-cell-name {
   white-space: nowrap;
   width: 29%;
@@ -307,7 +306,6 @@
   color: #4f6264;
 }
 
-/* `opts.all` under `opts`: the parent path dims, a rule shows the nesting. */
 .prose .api-row-sub .api-cell-name {
   padding-left: 30px;
   position: relative;
@@ -345,8 +343,6 @@
   white-space: nowrap;
 }
 
-/* Narrow screens: rows become stacked cards (name + type, then the
-   description) instead of a sideways-scrolling three-column grid. */
 @media (max-width: 700px) {
   .prose .api-table thead {
     position: absolute;
@@ -356,7 +352,6 @@
     clip-path: inset(50%);
   }
 
-  /* Stacked, so docs.css's 600px scroll floor for wide tables doesn't apply. */
   .prose .api-table,
   .prose .api-table:has(th:nth-child(3)),
   .prose .api-table tbody,
@@ -369,7 +364,6 @@
     min-width: 0;
   }
 
-  /* Name and type share a line; the description wraps under them. */
   .prose .api-table tbody tr {
     display: flex;
     flex-wrap: wrap;
@@ -443,7 +437,6 @@
     font-size: 15.5px;
   }
 
-  /* The inline `#` sits in the flex gap already. */
   .prose h3.api-name .heading-anchor {
     margin-right: -4px;
   }

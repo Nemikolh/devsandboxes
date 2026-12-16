@@ -336,11 +336,6 @@
   font: inherit;
 }
 
-/*
- * `collapsed` fences: the first 10 lines, the last one fading out. A clip, not
- * hidden lines, so copy (`pre.innerText`) still gets everything. Gated on
- * `html[data-js]` so the block reads in full without JS.
- */
 :root[data-js] .code-block[data-collapsed] pre {
   max-height: calc(17px + 10lh);
   padding-bottom: 0;
@@ -476,7 +471,6 @@
   margin: 0 0 8px;
 }
 
-/* Only the picked agent's variants show (one rule per agent in src/lib/agents.ts). */
 html[data-agent='claude'] [data-agent-only]:not([data-agent-only='claude']),
 html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   display: none !important;
@@ -490,7 +484,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   --agent-color: var(--agent-codex);
 }
 
-/* An agent word (prose, code, prompt): its colour, dotted underline on hover, click to switch. */
 .agent-ref {
   display: inline;
   padding: 0;
@@ -809,7 +802,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   font-size: 11px;
 }
 
-/* Prev/next in reading order; a lone next card still sits on the right. */
 .pager {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -838,7 +830,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   }
 }
 
-/* A modal <dialog> covering the viewport; the panel inside is the visible box. */
 .dialog-overlay {
   margin: 0;
   width: 100%;
@@ -1125,9 +1116,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   color: var(--lime-soft);
 }
 
-/* Sidebar nav: shared by the docs sidebar and the mobile drawer, which
-   appears on pages that do not load docs.css. */
-
 .sidebar-heading {
   display: flex;
   justify-content: space-between;
@@ -1165,7 +1153,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  /* Vertical room for titles that wrap in the narrower sidebars. */
   padding: 7px 11px;
   line-height: 1.35;
   border-radius: 4px;
@@ -1317,8 +1304,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   }
 }
 
-/* The fake app window around the landing's hero terminal and every mini
-   dashboard (`MiniTui.astro`, on the landing and in the docs). */
 .window-bar {
   height: 46px;
   border-bottom: 1px solid #293e43;
@@ -1425,7 +1410,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   color: var(--lime-hover);
 }
 
-/* Arriving from the link: the prompt pulses once so the eye lands on it. */
 :target + .agent-prompt {
   animation: agent-prompt-pop 1.2s ease-out;
 }
@@ -1458,7 +1442,6 @@ html[data-agent='codex'] [data-agent-only]:not([data-agent-only='codex']) {
   overflow: hidden;
 }
 
-/* The whole head is the button: one big target, Enter/Space copy. */
 .agent-prompt-copy {
   display: flex;
   align-items: center;

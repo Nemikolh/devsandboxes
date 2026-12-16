@@ -1,8 +1,10 @@
 /*
- * `components/architecture/*`. The landing diagrams' palette: purple the host daemon, cyan the container side,
- * lime you and the CLI, green the ssh-agent, yellow notify. Each tone sets
- * `--c` (lines) and `--label` (text) so one rule per tone covers lanes,
- * arrows and chips.
+ * `components/architecture/*`. The landing diagrams' palette: purple the
+ * host daemon, cyan the container side, lime you and the CLI, green the
+ * ssh-agent, yellow notify. Each tone sets `--c` (lines) and `--label`
+ * (text) so one rule per tone covers lanes, arrows and chips. Selectors are
+ * two classes deep where `.prose ul` / `.prose li` / `.prose p` would
+ * otherwise win.
  */
 [data-tone] {
   --c: #4f6a6d;
@@ -54,8 +56,6 @@
   text-align: center;
 }
 
-/* A CSS arrow: `::before` the line, `::after` the head (`.arc-link--both`
-   adds a tail head on `> i`). Same construction as `.bsd-link`. */
 .arc-link {
   position: relative;
   min-width: 0;
@@ -120,8 +120,6 @@
   rotate: -135deg;
 }
 
-/* Two-way: a second head at the start, drawn by the label's `::before`
-   (the link's own pseudo-elements are taken). */
 .arc-link--both > span::before {
   content: '';
   position: absolute;
@@ -265,7 +263,6 @@
   color: #948bbd;
 }
 
-/* `.arc-card` twice: beats `.prose ul` / `.prose li`. */
 .arc-card .arc-tags,
 .arc-card .arc-sockets {
   display: flex;
@@ -413,9 +410,6 @@
   justify-self: center;
 }
 
-/* From the host column's centre, so the line starts under the centred
-   pill (opaque, above it); the labels stay in the gap between the zones
-   (cols 3-5: 12 + 116 + 12px). */
 .arc-h-install {
   grid-area: 2 / 2 / 3 / 6;
 }
@@ -545,9 +539,6 @@
   height: 12px;
 }
 
-/* Narrow (the figure, not the viewport: the sidebar takes its share up to
-   700px): one column, top to bottom; horizontal arrows turn vertical
-   (towards the daemon: up from its clients, down along the chain). */
 @container (max-width: 880px) {
   .arc-helper-grid {
     grid-template-columns: 12px minmax(0, 1fr) 12px;
@@ -561,7 +552,6 @@
     margin-bottom: 10px;
   }
 
-  /* On the rail with the arrows, not centred. */
   .arc-helper .arc-you {
     justify-self: start;
   }
@@ -626,8 +616,6 @@
     translate: 0 -110%;
   }
 
-  /* Host first, then the container, then back on the host where the
-     streams end. The install row is the prose's job here. */
   .arc-h-install,
   .arc-h-binary {
     display: none !important;
@@ -664,9 +652,6 @@
   }
 }
 
-/* `FleetDiagram.astro`: a row of host zones, the links in the gaps between
-   them. `.arc-fd` twice where it must beat `.prose ul` / `.prose p` and the
-   host-and-helper rules (`.arc-zone` hidden in its narrow query). */
 .arc-fd {
   container-type: inline-size;
 }
@@ -685,7 +670,6 @@
   padding: 12px;
 }
 
-/* A host with nothing drawn on it but its label. */
 .arc-fd .arc-fd-host:has(> :only-child) {
   flex-grow: 0.6;
 }
@@ -697,7 +681,6 @@
   white-space: normal;
 }
 
-/* `words()` in the component: one span per word (a flag with its value). */
 .arc-fd .arc-name > span,
 .arc-fd-text > span,
 .arc-fd-label > span,
@@ -793,8 +776,6 @@
   vertical-align: 1px;
 }
 
-/* The arrow: `::before` the line (double when held), `::after` the head,
-   pointing right; `.arc-fd-hop`'s points down. */
 .arc-fd-line {
   position: relative;
   display: block;
@@ -835,7 +816,6 @@
   height: 9px;
 }
 
-/* Between two cards on one host; the rail under the card's icon. */
 .arc-fd-hop {
   position: relative;
   display: flex;
@@ -913,9 +893,6 @@
   width: 26px;
 }
 
-/* Narrow: hosts stacked, each gap one rail down from the dialer with its
-   links as labels beside it, each tied to the rail by a short stroke in its
-   own tone and style. */
 @container (max-width: 720px) {
   .arc-fd-row {
     flex-direction: column;
@@ -1209,8 +1186,6 @@
   flex-direction: column;
 }
 
-/* Left edge at 50%, like the arrow's `::before` below it (centring the
-   0-width box would put the border half a stroke to the left). */
 .arc-state-tail {
   flex: 1;
   align-self: flex-start;
@@ -1271,7 +1246,6 @@
   background: var(--c);
 }
 
-/* The transition to the next state: a down arrow under the card column. */
 .arc-step {
   display: grid;
   grid-template-columns: minmax(0, 220px) minmax(0, 1fr);
@@ -1326,8 +1300,6 @@
     max-width: calc(100% - 40px);
   }
 
-  /* Stacked, the notes sit between the card and the arrow: the tail would
-     cut through them. */
   .arc-state-tail {
     display: none;
   }
