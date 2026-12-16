@@ -91,7 +91,7 @@ impl std::str::FromStr for WebReach {
         WebReach::ALL.into_iter().find(|r| r.as_str() == s).ok_or_else(|| {
             let accepted: Vec<String> = WebReach::ALL.iter().map(|r| format!("`{r}`")).collect();
             let (last, rest) = accepted.split_last().expect("WebReach::ALL is not empty");
-            format!("`reach` must be {} or {last}, got `{}`", rest.join(", "), crate::open::printable(s))
+            format!("`reach` must be {} or {last}, got `{}`", rest.join(", "), s.escape_debug())
         })
     }
 }
