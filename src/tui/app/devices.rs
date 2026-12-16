@@ -69,6 +69,8 @@ pub enum WebPower {
     Stop,
 }
 
+pub const LAST_ERROR: &str = "last error: ";
+
 pub const BOOT_NOTE: &str =
     "the web dashboard runs while the devsandbox daemon does; `devsandbox serve install` keeps it running after a reboot";
 
@@ -212,8 +214,11 @@ impl App {
     pub(super) fn show_web_qr(&mut self) {
         match self.web_qr_url().map(String::from) {
             Some(url) => self.modal = Modal::Qr(url),
-            None if self.web_server.as_ref().is_some_and(|s| s.enabled) => {
-                self.status = Some("no network address: no QR code".into());
+            None if let Some(s) = self.web_server.as_ref().filter(|s| s.enabled) => {
+                self.status = Some(match &s.error {
+                    Some(e) => format!("no network address: no QR code ({LAST_ERROR}{e})"),
+                    None => "no network address: no QR code".into(),
+                });
             }
             None => self.status = Some("the web dashboard is off: s starts it".into()),
         }
@@ -325,6 +330,9 @@ impl App {
                 s.reach.as_str()
             };
             lines.push(format!("{url}  {reach}"));
+        }
+        if let (true, Some(e)) = (s.running, &s.error) {
+            lines.push(format!("{LAST_ERROR}{e}"));
         }
         if !self.web_boot_start {
             lines.push(BOOT_NOTE.to_string());
@@ -1279,6 +1287,15 @@ mod tests {
         app.set_web_server(Some(local), true);
         assert_eq!(app.web_server_lines().len(), 2);
         assert_eq!(app.web_qr_url(), None, "a loopback address only: no QR code");
+
+        let mut unserved = web(true, true, Some("tailscale serve: access denied"));
+        unserved.urls.truncate(1);
+        app.set_web_server(Some(unserved), true);
+        assert_eq!(
+            app.web_server_lines(),
+            ["running · S stops it", "http://127.0.0.1:7690/  this machine", "last error: tailscale serve: access denied"],
+            "running with an error: said under its addresses"
+        );
     }
 
     #[test]
@@ -1294,6 +1311,11 @@ mod tests {
         app.on_key(key(KeyCode::Char('c')));
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.status.as_deref(), Some("no network address: no QR code"));
+        let mut unserved = web(true, true, Some("tailscale serve: access denied"));
+        unserved.urls.truncate(1);
+        app.set_web_server(Some(unserved), true);
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.status.as_deref(), Some("no network address: no QR code (last error: tailscale serve: access denied)"));
 
         app.set_web_server(Some(web(true, true, None)), true);
         for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter, KeyCode::Char('c')] {

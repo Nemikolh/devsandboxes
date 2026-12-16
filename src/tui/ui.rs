@@ -750,6 +750,7 @@ fn draw_web_server(frame: &mut Frame, app: &App, lines: &[String], urls: &[Strin
             (0, _) => Line::from(Span::styled(l.clone(), Style::default().add_modifier(Modifier::BOLD))),
             (_, Some(url)) => Line::from(vec![link_span(&url), Span::raw(l[url.len()..].to_string())]),
             _ if l == crate::tui::app::BOOT_NOTE => Line::from(Span::styled(l.clone(), dim)),
+            _ if l.starts_with(crate::tui::app::LAST_ERROR) => Line::from(Span::styled(l.clone(), Style::default().fg(Color::Yellow))),
             _ => Line::from(l.clone()),
         })
         .collect();
@@ -3712,6 +3713,16 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(qr_box(&draw_buffer(&app, 40, 12)).is_none());
         app.set_cell_aspect(None);
         app.modal = Modal::None;
+
+        let mut unserved = status(true, true);
+        unserved.urls.truncate(1);
+        unserved.error = Some("tailscale serve: access denied".into());
+        app.set_web_server(Some(unserved), true);
+        let buf = draw_buffer(&app, 160, 40);
+        let (x, y) = find_cell(&rows_of(&buf), "last error: tailscale serve: access denied");
+        let (_, url_y) = find_cell(&rows_of(&buf), "http://127.0.0.1:7690/  this machine");
+        assert_eq!(y, url_y + 1, "right under the addresses");
+        assert_eq!(buf[(x, y)].fg, Color::Yellow);
 
         app.web_server_lost();
         let lost = render(&app, 160, 40);

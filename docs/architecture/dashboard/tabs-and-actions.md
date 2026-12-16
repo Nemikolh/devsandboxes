@@ -135,7 +135,10 @@ always listed. Each keeps its own selected row.
   the `choices` entry for `reach`, the one a start would use; `no address
   now` when it has none) and the last run's error; on, `running`,
   `starting…` or `restarting (<n>), <error>`, `S stops it`, each address
-  with its reach (`this machine` for loopback, else from `reach`), and, when there is no unit file where `devsandbox serve
+  with its reach (`this machine` for loopback, else from `reach`),
+  running with an error (a failed `tailscale serve`, or why the run
+  before this one ended) `last error: <error>` in yellow under the
+  addresses (`LAST_ERROR`, the CLI's `web status` wording), and, when there is no unit file where `devsandbox serve
   install` writes it (`serve::install::unit_installed`, checked by the
   worker with each status; an OS without a service manager counts as
   installed), that the web dashboard lives as long as the daemon and
@@ -161,7 +164,9 @@ always listed. Each keeps its own selected row.
   `enlarge the terminal for the QR code` shows when no size fits; esc,
   `q`, enter or `c` close
   it, and it follows the address, closing when the server stops or the
-  daemon is lost (`App::show_web_qr`). `s` while off, and `e` on or off,
+  daemon is lost (`App::show_web_qr`); on without such an address, `c`
+  says `no network address: no QR code`, with `(last error: <error>)`
+  when there is one. `s` while off, and `e` on or off,
   open the reach picker (`App::pick_web_reach`, `Confirmed::WebReach`):
   a row per `web.status` choice, `<reach>  <address or no address
   now>`, the cursor on `reach`, the running one marked `(current)`; an
