@@ -431,7 +431,7 @@ impl Mux {
         let Some(lookup) = self.port_lookup.lock().unwrap().clone() else { return };
         let admitted = self
             .port_lookups
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_PORT_LOOKUPS).then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_PORT_LOOKUPS).then_some(n + 1))
             .is_ok();
         if !admitted {
             return;

@@ -300,7 +300,7 @@ struct HandlerSlot(Arc<AtomicUsize>);
 impl HandlerSlot {
     fn acquire(count: &Arc<AtomicUsize>, max: usize) -> Option<HandlerSlot> {
         count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
             .ok()
             .map(|_| HandlerSlot(Arc::clone(count)))
     }
