@@ -73,11 +73,16 @@ exit, autostart notes, feature updates run and failed.
 `devsandbox serve [--keep-alive] [--socket-dir]` runs in the foreground,
 but it's plumbing: `client::connect` sends a `hello`, and when nothing
 answers it starts one and polls the socket up to `START_TIMEOUT` (5 s).
-Without a unit, `spawn_detached`: `setsid`, cwd `/`, stdin `/dev/null`,
-output appended to `serve.log`, every other fd close-on-exec
-(`cloexec_above_stdio`: one the CLI inherited without CLOEXEC would keep
-its caller's pipe open for the daemon's life). With a unit installed it goes through the
-service manager (*Boot start*).
+Without a unit, `spawn_detached`: `setsid` (the terminal's hangup and
+Ctrl-C don't reach it), cwd `/`, stdin `/dev/null`, output appended to
+`serve.log`, every other fd close-on-exec
+(`cloexec_above_stdio`: one the CLI inherited without CLOEXEC, as a
+shell's `exec 7>&1`, would keep its caller's pipe open for the daemon's
+life). Between fork and exec the child runs only `setsid` and
+`cloexec_above_stdio` (async-signal-safe, no allocation: `sysconf` is
+called before the fork); fds are marked CLOEXEC rather than closed, as
+std's exec-error pipe must stay open up to the exec. With a unit
+installed it goes through the service manager (*Boot start*).
 
 The daemon holds an exclusive lock on `serve.lock` for its life
 (`acquire_lock`). A second daemon that finds it held and the socket
@@ -156,7 +161,8 @@ at each pass of the loop).
 ## Drain
 
 Idle exit, handoff and `shutdown` share one exit path (`daemon::run`):
-listener and socket go, subscribers get `closing` (`reason`: `handoff`,
+listener and socket go first (so a handoff or `shutdown` reply is only
+read once nothing answers), subscribers get `closing` (`reason`: `handoff`,
 `shutdown`, `idle`), the permission requests drain (`Registry::drain`:
 held calls and `access wait` answered `pending`,
 [broker](../credentials/broker.md#permission-requests)), and so do the
@@ -169,11 +175,12 @@ running one skips what is left of its reads), and every bridge is quiesced
 (`Host::quiesce`: `Caps(0)`, so the
 helper opens no new stream on it, and the broker drained;
 [bridges](../helper/bridges.md#a-draining-daemons-bridges)), connections
-drain up to `DRAIN_TIMEOUT` (5 s, `Shared::drain`), then the machine
-links stop (ssh killed), then the forwards. State-writing control ops in
-flight are waited for, up to `SETTLE_TIMEOUT` (4 s, so the drain and the
-settle stay under a successor's `LOCK_WAIT`; `Bridges::settle_writes`); one
-still running then makes the process exit at once, cutting everything,
+drain up to `DRAIN_TIMEOUT` (5 s, `Shared::drain`), then each part stops
+before what it calls through: `serve-watch`, `CRED` sync, agent routes,
+routes, the publisher, the machine links (ssh killed), then the forwards.
+State-writing control ops in flight are waited for, up to
+`SETTLE_TIMEOUT` (4 s, so the drain and the settle stay under a
+successor's `LOCK_WAIT`; `Bridges::settle_writes`); one still running then makes the process exit at once, cutting everything,
 with the start lock held until it has, so no successor runs a control op
 beside it (`drain: <n> state-writing control op(s) still running …` in
 `serve.log`). Otherwise the bridges carrying no open stream go
@@ -225,25 +232,33 @@ Other unix systems get an error. The unit runs the installing binary's
 absolute, symlink-resolved path with `serve --keep-alive --socket-dir
 <dir>`, output appended to `serve.log`, and carries `CAPTURED_ENV` as set
 at install time: `PATH`, `DEVSANDBOX_RUNTIME`, `DOCKER_HOST`,
-`DOCKER_CONTEXT`, `CONTAINER_HOST`, `XDG_DATA_HOME`, `XDG_STATE_HOME`. Not
-`SSH_AUTH_SOCK` (clients report theirs via `bridges.ensure`), not
-`DISPLAY`: the unit starts with `default.target`, before a desktop session
-imports its display into the user manager, so the URL opener reads the
-manager's env when it opens (`open::open_here`,
+`DOCKER_CONTEXT`, `CONTAINER_HOST`, `XDG_DATA_HOME`, `XDG_STATE_HOME`
+(services start with a minimal `PATH`, where the runtime CLIs wouldn't
+resolve, and the XDG dirs keep the same `state.toml`, `inbox.json` and
+`serve.log` as the shell's clients). Not `SSH_AUTH_SOCK` (it rotates;
+clients report theirs via `bridges.ensure`), not `DISPLAY`: the unit
+starts with `default.target`, before a desktop session imports its
+display into the user manager, so the URL opener reads the manager's env
+when it opens (`open::open_here`,
 [bridges.md](../helper/bridges.md#opening-urls-kind-open)).
 
 `install`: write the unit; if a daemon answers, send it `shutdown` and wait
-up to `STOP_WAIT` (10 s); the manager calls; wait up to `START_WAIT` (5 s)
-for an answer. Restart policy `Restart=on-failure` / `KeepAlive
+up to `STOP_WAIT` (10 s); the manager calls (`restart`, not `enable
+--now`: a managed daemon still draining after the `shutdown` counts as
+active, so a start would no-op); wait up to `START_WAIT` (5 s) for an
+answer. Restart policy `Restart=on-failure` / `KeepAlive
 {SuccessfulExit false}` ([newest binary wins](decisions.md#newest-binary-wins)).
 
 With a unit installed, every lazy start goes through `install::plan`: a
 handoff always rewrites the unit from the client's binary and env (newest
-binary wins, dev builds included) then restarts it (`install::manager_start`:
-the old daemon may still be draining, which counts as running, so `start`
-would no-op; the new one waits for its lock); a plain start leaves a
-working unit alone and only rewrites one whose binary is gone. Any manager
-failure is one `serve.log` line and a detached start instead.
+binary wins, dev builds included) then restarts it
+(`install::manager_start`, as `install` does; the new one waits for its
+lock); a plain start leaves a
+working unit alone, so an older binary doesn't take it over, and only
+rewrites one whose binary is gone (a Homebrew `Cellar` or npm path an
+upgrade removed). Any manager failure is one `serve.log` line and a
+detached start instead; the client's poll connects to whichever daemon
+comes up.
 
 `uninstall`: systemd `disable --now` + remove + `daemon-reload`; launchd
 `bootout` + remove. The manager stops the daemon by signal, so clients see

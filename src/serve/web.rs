@@ -1,32 +1,16 @@
 //! The web dashboard's server as the daemon's child
 //! (docs/architecture/web/server.md, *Supervision*): `serve-web` from this
-//! binary, run while wanted ([`Web::start`], `[web] enabled` at start),
-//! started again after it dies ([`Backoff`]), stopped by [`Web::stop`]
-//! (stdin closed, `SIGTERM`, `SIGKILL` after [`Timing::grace`], reaped).
-//! Its stdin is a pipe this process holds and never writes, so its end
-//! (this process gone, `SIGKILL` included) ends the child too
-//! (`--exit-with-stdin`).
-//! Its first stdout line (the address line) marks it running; its output
-//! goes to the daemon's log, `web: `-prefixed, the last stderr line naming
-//! why a run ended. A start's first run takes the saved port; later runs
-//! take the first free one from it ([`Free`]), which the status and the
-//! `tailscale serve` rule follow while the saved port stays wanted.
+//! binary, run while wanted, started again after it dies ([`Backoff`]).
+//! Its stdin is a pipe this process holds and never writes, so this
+//! process ending, `SIGKILL` included, ends the child too. [`Web::shutdown`]
+//! (the daemon's exit) stops the child but leaves it wanted, as the config
+//! does, and leaves the `tailscale serve` rule for the next daemon.
 //!
-//! A start where it is already wanted (running, starting or waiting out
-//! its backoff) keeps that run; [`Web::shutdown`] (the daemon's exit)
-//! stops the child but leaves it wanted, as the config does.
-//!
-//! With reach `tailscale`, each run asks [`Tailscale::readiness`] for the
-//! tailnet name (not ready: the run fails with why and is tried again),
-//! and once the child is running sets the `tailscale serve` rule on its
-//! port; [`Web::stop`] and a start elsewhere remove a rule this wanted
-//! period set, after the child is halted, and [`Web::shutdown`] leaves it
-//! for the next daemon. Statuses use the last readiness: only
-//! [`Web::refresh`] and a run's own check ask the CLI, never under a lock.
-//!
-//! One thread per wanted period owns the [`Child`]: only it signals and
-//! reaps it, so no signal reaches a recycled pid. [`Spawn`] builds the
-//! command, so tests run `sh` stand-ins.
+//! Statuses use the last Tailscale readiness: only [`Web::refresh`] and a
+//! run's own check ask the CLI, never under a lock. One thread per wanted
+//! period owns the [`Child`]: only it signals and reaps it, so no signal
+//! reaches a recycled pid. [`Spawn`] builds the command, so tests run `sh`
+//! stand-ins.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::Ipv4Addr;

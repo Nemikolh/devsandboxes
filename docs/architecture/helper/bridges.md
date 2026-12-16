@@ -82,9 +82,13 @@ CLI callers (`AgentRelay`, unix only):
   only in relay mode with a host agent.
 - `run`'s lifecycle chain and `start`'s `postStartCommand`:
   `AgentRelay::ready` waits up to 12 s (they may `git clone` over ssh at
-  once); not ready is one `note:`, the command runs anyway.
+  once): within the daemon's cap and a bit over the 10 s handshake
+  timeout, so a timed-out handshake is still reported rather than read as
+  a hang. Not ready is one `note:`, the command runs anyway.
 - Dispatcher child ops inside the daemon: `AgentRelay::wait_in_daemon`
-  (`ensure_bridge_running`, never lazy-starts a daemon).
+  (`ensure_bridge_running`, never lazy-starts a daemon: from a draining
+  daemon a lazy start would spawn this binary, maybe outdated, to race
+  the successor, or undo a `shutdown`).
 
 The client holds its connection while the command runs, which makes it a
 daemon holder. `ensure_bridge` lazy-starts the daemon unless `--in-process`.
@@ -399,8 +403,15 @@ is the one way in:
   (16) per container in flight, the rest queued in arrival order, each
   checking `abandoned` while it waits. Each host-opened stream counts
   against the bridge's 256 host streams (`MAX_HOST_STREAMS`, shared with
-  port forwards' `Connect`s), so RPC keeps well clear of them. Then
-  `Link::open_rpc` (`Mux::open_host` on `RPC`), the `call` record with
+  port forwards' `Connect`s, of which one browser tab can open dozens), so
+  RPC keeps well clear of them; the cap also bounds the in-container
+  daemon's threads (one per stream). Held streams (a `run.wait`) count, so
+  a caller that holds many queues the rest. Only a lane's queue head may
+  start, and the next in line may fit too, so every lane change wakes all
+  its waiters (`notify_all`): waking one could wake a caller that isn't
+  next and leave the head to its `TICK` (50 ms) timeout. After the wait
+  the link is looked up again (the bridge may have gone or been replaced
+  meanwhile). Then `Link::open_rpc` (`Mux::open_host` on `RPC`), the `call` record with
   `meta.caller` stamped over whatever `meta` had (who asked; for
   `helper.call` the connection's client, `cli`, `tui` or `api:<name>`), and
   `Eof`: calls send no input.

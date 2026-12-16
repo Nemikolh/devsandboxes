@@ -22,7 +22,9 @@ JSON lines over `serve.sock`; the first request is `hello` (`version`,
 package's `npm:<name>`, audited as `api:<name>`). The reply carries the
 daemon's version and `protocol` (`proto::PROTOCOL`), or `handoff: true`
 when the client is newer ([role.md](role.md#version-handoff)). Lines are
-capped at `proto::MAX_LINE` (1 MiB). Wire details:
+capped at `proto::MAX_LINE` (1 MiB). The client reads the `hello` reply
+byte by byte (`client::reply_line`, an `EINTR` read again), so nothing
+past its newline is consumed before `Conn` buffers. Wire details:
 [api.md](../../reference/api.md).
 
 `Conn` is sync and single-threaded: `call` sets aside notifications that
@@ -224,9 +226,11 @@ extensions). It parses nothing: framing, `hello` and the protocol check
 stay with the client; diagnostics go to stderr. It lazy-starts the daemon
 and holds it while it runs. Exit 0 on stdin EOF (after up to `GRACE`, 5 s,
 for answers in flight) or when stdout is gone; 75 (`EXIT_NO_HOST`) when the
-daemon closed first (reconnect to start a new one). `--sentinel`, used
-only by `machine add`'s probe over ssh, writes one sentinel line before
-the daemon's bytes so the probe can skip the remote login shell's noise.
+daemon closed first (reconnect to start a new one). A failing stdin read
+counts as its EOF, a refused socket write as the daemon leaving, a refused
+stdout write as the client leaving. `--sentinel`, used only by `machine
+add`'s probe over ssh, writes one sentinel line before the daemon's bytes
+so the probe can skip the remote login shell's noise.
 
 The npm package `devsandboxes` spawns this relay (`DEVSANDBOX_BINARY`
 overrides the binary). Its typings `index.d.ts` are hand-written;

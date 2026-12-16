@@ -1,45 +1,21 @@
 //! Verbs as requests (docs/reference/api.md, *Verbs*;
 //! docs/architecture/daemon/verbs.md): `run`, `rebuild`, `start`, `stop`,
-//! `rm`, `services.rebuild` and `gc` as API methods (the last two name no
-//! instance: `service rebuild <name>`, `gc [--force]`). The daemon runs each
-//! as a `devsandbox --in-process -C <root> <verb> …` subprocess built from
-//! the request's typed params ([`argv`]), so a verb that panics or hangs
-//! takes down one request, not the daemon, and a handoff doesn't wait for a
-//! build (docs/architecture/daemon/verbs.md, *Why a subprocess*). [`argv`]
-//! always puts the target in, so no pick prompt can come up, and writes
-//! `--flag=value` and `--` so a value starting with `-` stays a value. The
-//! program is re-resolved per spawn ([`Runner::program`]), so verbs run the
-//! upgraded binary.
+//! `rm`, `services.rebuild` and `gc` as API methods. The daemon runs each as
+//! a `devsandbox --in-process` subprocess built from the request's typed
+//! params ([`argv`]), so a verb that panics or hangs takes down one request,
+//! not the daemon, and a handoff doesn't wait for a build.
 //!
-//! The subprocess gets the request's env and nothing of the daemon's
-//! (`${localEnv:…}`, `SSH_AUTH_SOCK`, `GIT_*` must be the caller's), its own
-//! process group (a cancel reaches docker and git under it, and nothing aimed
-//! at the daemon's group reaches it), null stdin (no prompt can block) and
-//! `GIT_TERMINAL_PROMPT=0`. Its stdout and stderr go to 0600 spool files (verb
-//! output can carry secrets), `<data-dir>/devsandbox/logs/verbs/<pid>.out|.err`,
-//! not pipes: a daemon exiting mid-verb (handoff, crash) would EPIPE a pipe,
-//! and `stop`/`rm` have no build-log tee to fall back on. Until the pid is
-//! known they are `.<daemon-pid>-<seq>.out|.err.tmp`; the daemon's pid keeps a
-//! draining daemon's and its successor's apart. The files are removed once
-//! the exit is reported; a successor finds live verbs by them
-//! ([`InFlight::adopt`], only for a daemon holding the start lock: no
-//! predecessor is still draining, so every file is a leftover or a live
-//! orphan) and holds itself open until they exit. Adopted verbs aren't its
-//! children: they're polled with `pid_alive`, never waited on. An unreadable
-//! spool loses output, not the verb.
+//! [`argv`] always puts the target in, so no pick prompt can come up, and a
+//! value starting with `-` stays a value. The subprocess gets the request's
+//! env and nothing of the daemon's, its own process group and null stdin.
+//! Its output goes to spool files, not pipes, so a daemon exiting mid-verb
+//! doesn't break it; a successor adopts live verbs by them
+//! ([`InFlight::adopt`]).
 //!
-//! One loop on the connection's thread per request ([`serve`]): copy new
-//! spool bytes into `output` notifications, re-read `state.toml` for
-//! `progress`, reap the child, and watch the socket ([`Peer`]): a hang-up
-//! SIGINTs the group (the verb rolls back; the child leads its own group and
-//! isn't reaped yet, so its pid can't have been reused), unless the request
-//! is `detach` or the daemon is draining, whose read-side shutdown looks the
-//! same and must not cancel anything. A client that stops reading (the write
-//! timeout: a paused `devsandbox run | less`) doesn't cancel either, but its
-//! connection is cut: a timed-out write may have left half a line.
-//! [`Peer::notify`] writes a notification whole, and an error means the client
-//! is gone; a pipelined request pending on the socket is not a hang-up.
-//! Socket-free, so the loop is tested with a fake [`Peer`] and `sh` scripts.
+//! A hang-up before the answer cancels the verb, unless the request is
+//! `detach` or the daemon is draining; a client that stops reading is cut,
+//! not cancelled. [`serve`] is socket-free behind [`Peer`], so the loop is
+//! tested with a fake [`Peer`] and `sh` scripts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

@@ -1,42 +1,23 @@
 //! The daemon side of `devsandbox serve`: start lock, accept loop, version
 //! handoff and idle exit (docs/architecture/daemon/role.md).
 //!
-//! Contract:
-//! - The calling thread runs the accept loop, waking every [`TICK`] to
-//!   re-check the idle countdown and the stop request; each connection gets
-//!   its own thread reading JSON lines. [`Options`] holds every seam a test
-//!   replaces; `None` is the production default.
-//! - Exit (idle, handoff, `shutdown`) goes in this order: listener closed
-//!   and socket removed (so a handoff or shutdown reply is only read once
-//!   nothing answers), `closing` to subscribers, held asks released, the
-//!   [`Host`] poll stopped, its git guard watch told to stop and its
-//!   bridges quiesced (no new stream reaches them), read side of every
-//!   connection shut down and up to [`DRAIN_TIMEOUT`] waited; then each
-//!   part stops before what it calls through (`CRED` sync, agent routes,
-//!   routes, publisher, machine links), then the forward [`Registry`].
-//!   State-writing control ops in flight get their own
-//!   [`SETTLE_TIMEOUT`]: one still running then returns at once
-//!   and leaks the start lock to the process's end, so no successor writes
-//!   beside it. Then the bridges with no open stream go, the [`Host`]'s
-//!   other threads are joined, and the start lock goes, so a successor
-//!   binds only once this one holds nothing but open streams. A lame duck
-//!   carries those (the kept bridges', its channels) until they end or
-//!   [`Options::lame_duck_max`] passes.
-//! - A drain sets `draining` first, so a verb's connection ending is not a
-//!   hang-up: the verb keeps running and the successor adopts it by its spool
-//!   files. A verb forwarded to a machine has no spool here and is cut.
-//! - Notifications are flags on each connection's [`Outbox`], set by the
-//!   daemon-wide `serve-watch` thread, which never does I/O: a slow client
-//!   can't hold up the others, and coalescing bounds the queue ([`OPENS_KEPT`]
-//!   for `opens.done`). Every write to a connection goes through its one
-//!   writer lock; a client that doesn't drain its socket for
-//!   [`WRITE_TIMEOUT`] is disconnected.
-//! - The daemon is `member.toml`'s only writer: `control_plane` is read once
-//!   at start and kept by [`Shared::set_control_plane`], never re-read.
-//! - The machine hooks (`service::Hooks`, `machines::api::Ctx`) reach
-//!   [`Shared`] through a `Weak`: `Shared` holds the `Ctx` itself, so a
-//!   strong reference would be a cycle keeping a stopped daemon's `Shared`
-//!   alive for good.
+//! The calling thread runs the accept loop, waking every [`TICK`] to
+//! re-check the stop request and the idle countdown; each connection gets
+//! its own thread. [`Options`] holds every seam a test replaces, `None`
+//! being the production default.
+//!
+//! Exit (idle, handoff, `shutdown`) drains in the documented order: a
+//! successor takes the start lock only once this daemon holds nothing but
+//! open streams, and never while a state-writing control op still runs (the
+//! lock then leaks to the process's end). A drain sets `draining` first, so
+//! a verb's connection ending is not a hang-up: the successor adopts it.
+//!
+//! Notifications are flags on each connection's [`Outbox`], set by a
+//! watcher that never does I/O, so a slow client can't hold up the others
+//! (docs/architecture/daemon/host-poll.md). The daemon is `member.toml`'s
+//! only writer: `control_plane` is read once at start and kept by
+//! [`Shared::set_control_plane`]. The machine hooks reach [`Shared`] through
+//! a `Weak`, as `Shared` holds their `Ctx`: a strong one would leak it.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

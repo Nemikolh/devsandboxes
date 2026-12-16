@@ -4,31 +4,17 @@
 //! process, so a build survives its terminal and runs with this shell's env
 //! either way.
 //!
-//! Every prompt happens here, on the user's TTY, before the verb is sent
-//! (the daemon's subprocess has no stdin): the sandbox and location picks
-//! and the example config (`sandboxes.list`), the instance pick
-//! (`instances.resolve`), the
-//! identity prompt ([`identity`], `config.findings`; with no daemon too),
-//! rm's branch question (`ask` → `confirm` → resend). Then the request streams:
-//! `output` goes to our stdout/stderr as it comes, and the answer decides the
-//! exit code. One question comes after: a claim version `run` found its
-//! credential hasn't approved, known only once the features image is built
-//! (`ask` → `approve` → resend, [`with_answers`]). Once the verb succeeded
-//! and isn't left running detached ([`asks_after`]), `main` asks about what the
-//! git guard set aside in the checkouts of its local instance, which
-//! [`note_set_aside`] notes before and after the request
-//! (`commands::guard::ask_noted`); otherwise the daemon's tells already
-//! named the commands that answer. Ctrl-C cancels through a
-//! second connection (`instances.cancel`) so the rollback still streams; when
-//! there's nothing to name yet, or the cancel is refused, it hangs up, which
-//! the daemon takes as a cancel. A second Ctrl-C kills this process: a
-//! hang-up too. Several requests (a machine's roots) go one after the other:
-//! the first failure's exit is the exit, and a Ctrl-C or a lost daemon stops.
+//! Every prompt happens here, on the user's TTY, before the verb is sent:
+//! the daemon's subprocess has no stdin. One question can only come after,
+//! as a resend: a claim version `run` found its credential hasn't approved,
+//! known only once the features image is built ([`with_answers`]). The
+//! answer decides the exit code. Ctrl-C cancels the verb and still streams
+//! its rollback; a second Ctrl-C kills this process, a hang-up too.
 //!
-//! With machines registered ([`Fed`], docs/architecture/daemon/machines.md
-//! *The CLI: `cli.rs`*) a name is looked up on every machine too, and the
-//! request carries the match's `machine` and its root there; without any,
-//! every request is as before.
+//! With machines registered ([`Fed`], docs/architecture/daemon/machines.md)
+//! a name is looked up on every machine too, and the request carries the
+//! match's `machine` and its root there; without any, every request is
+//! local.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

@@ -2,39 +2,20 @@
 //! (the lazy start), and handle a version handoff. Commands that need live
 //! features call [`connect`] ([`ensure_bridge`] for the ssh-agent relay).
 //!
-//! A [`Conn`] is sync and single-threaded: `call` sets aside any notification
-//! that arrives before its response and `next_notification` hands them out,
-//! oldest first. A `call_within` that timed out leaves its response coming
-//! out of turn for the next call, so the caller drops the connection.
+//! A [`Conn`] is sync and single-threaded: notifications that arrive before
+//! a `call`'s response are handed out later, oldest first. A `call_within`
+//! that timed out leaves its response coming out of turn for the next call,
+//! so the caller drops the connection.
 //!
-//! [`set_in_process`] marks a verb run by the daemon (or the dispatcher, or a
-//! client's fallback): it never lazy-starts a daemon, as a subprocess of a
-//! draining daemon would race the successor for `serve.lock`, and in the
-//! fallback nothing answers anyway, at 5 s per start. It is a process-wide
-//! flag, as the bridge waits sit deep in `run`/`start` and the mode is fixed
-//! for the process's life. [`ensure_bridge_running`] is the in-daemon variant:
-//! a lazy start from a draining daemon would spawn this binary (maybe
-//! outdated) to race the successor, or undo a `shutdown`.
-//!
-//! [`attach_hold`] never starts a daemon and says hello as the lowest version,
-//! so it never triggers a handoff either: an attach record isn't worth a
-//! daemon's restart. Its connection is attach-only, so it doesn't hold the
-//! daemon up, and a drain ending it ends only the record.
+//! No lazy start under [`set_in_process`], a process-wide flag (the bridge
+//! waits sit deep in `run`/`start`, and the mode is fixed for the process's
+//! life), nor from [`ensure_bridge_running`], the in-daemon variant.
+//! [`attach_hold`] neither starts a daemon nor triggers a handoff: an
+//! attach record isn't worth a daemon's restart.
 //!
 //! [`ensure_running`] is best effort: a failure is one warning line on stderr
 //! (stdout stays clean for `run --json`), never an error. `log_line` never
 //! prints either, as the TUI calls it.
-//!
-//! `spawn_detached` makes the daemon a session of its own (the terminal's
-//! hangup and Ctrl-C don't reach it) with every fd above stdio close-on-exec:
-//! an fd the CLI inherited without CLOEXEC (a shell's `exec 7>&1`) would hold
-//! its caller's pipe open and the pipeline never ends. Between fork and exec
-//! the child only runs `setsid` and `cloexec_above_stdio` (async-signal-safe,
-//! no allocation), so `sysconf` is called before the fork; fds are marked
-//! CLOEXEC rather than closed, as std's exec-error pipe must stay open up to
-//! the exec. A hello reply is read
-//! byte by byte, so nothing past its newline is consumed before [`Conn`]
-//! buffers, and an `EINTR` is read again, not taken for the connection's end.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};

@@ -65,14 +65,11 @@ pub struct Sender {
     pub log: fn(&str),
 }
 
-/// `opens.done`'s params: an [`OpenDone`] on the wire, `line` so clients
-/// show it without composing text (like `inbox.shown`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoneParams {
     pub instance: String,
     pub url: String,
     pub profile: Option<String>,
-    /// `opened`, `refused` or `failed`.
     pub outcome: &'static str,
     pub why: Option<String>,
     pub line: String,

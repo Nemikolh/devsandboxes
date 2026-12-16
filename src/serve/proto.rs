@@ -13,17 +13,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Longest request line the daemon reads; longer ones close the connection.
 pub const MAX_LINE: u64 = 1 << 20;
 
-/// The API's protocol number, sent in every hello reply. Changes within one
-/// number are additive only (new methods, new fields, new error codes); a
-/// breaking change bumps it.
 pub const PROTOCOL: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
-    /// Echoed back on the response. Absent on notifications.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
     pub method: String,
@@ -43,11 +38,8 @@ pub struct Response {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
-    /// Stable machine code: `unknown-method`, `invalid`, …
     pub code: String,
     pub message: String,
-    /// Machine-readable details some codes carry (`failed`: the verb's exit
-    /// and instance). Additive: absent unless a code documents it.
     #[serde(default, skip_serializing_if = "no_data")]
     pub data: Option<Value>,
 }
@@ -100,8 +92,6 @@ pub struct HelloResult {
     pub handoff: bool,
 }
 
-/// A daemon-to-client message with no `id`: `inbox.changed`,
-/// `inbox.shown`, `instances.changed`, `closing`. A line with a `method` is one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notification {
     pub method: String,

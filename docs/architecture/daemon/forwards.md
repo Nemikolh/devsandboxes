@@ -62,7 +62,8 @@ call and tries them in order:
   instance of the config root.
 - **Injection fallback**, always last for a service: install the helper in
   the service container and dial `127.0.0.1:<port>` there (needs `/bin/sh`,
-  root `exec`, writable `/run`).
+  root `exec`, writable `/run`). The resolver caches the helper arch
+  `devsbd::ensure` found there for the forward's life, across respawns.
 
 An instance's credential broker listeners
 ([images and features](../instances/images-and-features.md#credential-claims))
@@ -157,7 +158,9 @@ config behind them); ids are daemon-wide. `forwards.list` shows the remote
 ones only with `machines`. Changes go out as `forwards.changed`,
 status lines as `forwards.status` and to `serve.log`. Every live forward is
 an idle holder ([role.md](role.md#holders-and-idle-exit)). Dropping the
-registry closes every listener and kills every bridge.
+registry sends an explicit stop (its `Handle`s outlive it, so a closed
+channel is no signal) and, before it returns, closes every listener and
+kills every bridge.
 
 ### Ad-hoc forwards and `forwards.toml`
 
@@ -165,12 +168,15 @@ registry closes every listener and kills every bridge.
 `<data-dir>/devsandbox/forwards.toml` with the host port actually bound;
 `forwards.rm` removes it. A daemon exiting leaves the file alone. At
 start the registry restores each entry first thing: on its saved port
-(`Fixed`, retried for `RESTORE_PORT_WAIT`, 1 s, while `AddrInUse`), else
+(`Fixed`, retried for `RESTORE_PORT_WAIT`, 1 s, while `AddrInUse`: right
+after a handoff, or while a fork briefly holds the old listener, the port
+frees within moments and moving the forward would surprise), else
 `Prefer` from it, saving the new port. Entries whose instance is gone from
 `state.toml` are dropped; a stopped instance's forward comes back and heals
 when it runs. Writes are read-modify-writes under an exclusive lock on
-`forwards.lock`, temp file + rename (`serve::locked_file::update`), since
-two daemons overlap during a handoff.
+`forwards.lock`, temp file + rename (`serve::locked_file::update`), each
+applying its change as a diff to the file as read under the lock
+(`Daemon::persist`), since two daemons overlap during a handoff.
 
 `forwards.add` with `machine` (`Daemon::add_remote`) checks the machine is
 in `machines.toml` (the path `Registry::spawn` gets), then binds a
@@ -206,10 +212,14 @@ own; each tried `Fixed`. The chosen port is saved in `state.toml`
 (`Instance.forwarded_ports`, kept across `rebuild`, gone with `rm`; or
 `State.global_forwarded_ports[project]`), keyed by the entry's canonical
 form, at once, so the forwards started after it in the same sync skip it.
-Each sync prunes ports of entries no longer declared (`prune_saved`): an
-instance's only when its sandbox resolves, the root's global ones only
-when every sandbox does, as an entry may just be unreadable for now. `forwardPorts`
-is excluded from `config_hash`: editing it is never drift.
+The sync's changes are reapplied to `state.toml` as freshly loaded
+(`State::update`), so a `run`/`rm` since its load isn't undone.
+Each sync first prunes ports of entries no longer declared (`prune_saved`,
+before any candidates are computed, or a stale saved port would stay
+reserved forever): an instance's only when its sandbox resolves, the
+root's global ones only when every sandbox does, as an entry may just be
+unreadable for now. `forwardPorts` is excluded from `config_hash`: editing
+it is never drift.
 
 ### Open forwards
 
@@ -289,8 +299,11 @@ machine goes (`drop_unregistered`, with no store write for it).
 `devsandbox port [<instance>] [--service <svc>] [--address <ip>]
 <[host:]port>...` runs forwards in its own process, without the daemon:
 it waits up to 20 s in total for every forward's first outcome, exits
-non-zero on any error or timeout, else prints the mappings and blocks until Ctrl-C. Its forwards
-are invisible to the daemon, the Ports tab and API clients.
+non-zero on any error or timeout, else prints the mappings and blocks
+until Ctrl-C. It installs no SIGINT handler: the terminal's SIGINT
+reaches its whole process group, so the forwards' bridge `exec`s (which
+stay in that group) die with it. Its forwards are invisible to the
+daemon, the Ports tab and API clients.
 
 The instance may be a machine's (`box/api`, or a bare name that resolves
 there), as may a global service (`--machine box --service redis`):

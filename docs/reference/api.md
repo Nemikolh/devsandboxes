@@ -541,7 +541,8 @@ then:
 }
 ```
 
-`processes` is `ps -eo pid,ppid,args` in the container, strings as printed.
+`processes` is `ps -eo pid,ppid,args` in the container, strings as printed
+(the runtime's `top` fallback's aren't guaranteed numeric).
 `signalable`: the pids are the container's own; `false` when the image has
 no `ps` and the runtime's host-side `top` listed it instead (host pids,
 which can't be signalled from inside). `runs` are the helper's tracked runs
@@ -908,7 +909,8 @@ Result: the call's last record, one key:
 ```
 
 An RPC `error` record is a result, not an API error: the call went
-through. Errors: `invalid` (missing or empty `instance` or `method`,
+through. The call, and its `serve.log` line, are done before the result
+goes out. Errors: `invalid` (missing or empty `instance` or `method`,
 `params` outside the subset, a `machine`), `not-found` (no such instance,
 or no live bridge to it: not running, no helper, handshake not done),
 `unsupported` (its helper has no RPC: restart the instance), `failed` (the

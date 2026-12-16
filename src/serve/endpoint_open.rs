@@ -31,7 +31,6 @@ use crate::state::State;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
-    /// An exact instance name or id, as `instances.attach`'s.
     instance: String,
     name: String,
     machine: Option<String>,

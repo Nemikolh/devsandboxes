@@ -5,28 +5,17 @@
 //! (`guard/`); plus the once-per-boot `autostart = true` pass at start and the
 //! scheduled feature updates (`updates.rs`).
 //!
-//! A `serve-poll` thread is the daemon's one container poll: it lists every
-//! devsandbox container once per tick and feeds that one listing to the bridge
-//! worker, the git guard watch, the holder count, the forward registry and the
-//! watched roots' snapshots (`snapshots.rs`, with the capacity report), bridges
-//! first so an urgent bridge never waits on stats. [`Observers::on_snapshot`]
-//! and [`OnRunning`] run on that thread and must not block. The sleep is
-//! [`tick`]; a [`Waker`] or a container event cuts it short.
+//! A `serve-poll` thread is the daemon's one container poll: one listing per
+//! pass feeds everything that reads it, bridges first so an urgent bridge
+//! never waits on stats. [`Observers::on_snapshot`] and [`OnRunning`] run on
+//! that thread and must not block. A failing runtime or state load keeps the
+//! last list and count: bridges and holders aren't torn down on a blip.
 //!
-//! A failing runtime or state load keeps the last list and count: bridges and
-//! holders aren't torn down on a blip. The event watcher is declared after
-//! the bridge worker, so it drops first (child killed, thread joined). Its
-//! down transition wakes the loop, and `quiet` is read before the sleep's
-//! lock so a stream lost after that read still sets `refresh`: a stale
-//! `live` never holds the sleep at [`QUIET_POLL`]. The autostart pass holds
-//! the daemon while it runs ([`Host::autostarting`]): killing it mid-`run`
-//! would leave a half-made instance. Dropping [`Host`] stops the poll and
-//! joins the threads; a running update is killed and its claim kept, retried
-//! after `updates::RETRY`. [`Host::quiesce`] stops only the poll, tells the
-//! git guard watch to stop, and hands back the live bridges, quiesced
-//! (`Bridges::quiesce`), for a draining daemon's lame duck
-//! (docs/architecture/daemon/role.md, *Drain*); the watch (its running pass
-//! finished), autostart and update threads are joined when the [`Host`] drops.
+//! The event watcher is declared after the bridge worker, so it drops first
+//! (child killed, thread joined). [`Host::quiesce`] stops only the poll and
+//! hands back the live bridges, quiesced, for a draining daemon's lame duck
+//! (docs/architecture/daemon/role.md, *Drain*); the other threads are joined
+//! when the [`Host`] drops.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

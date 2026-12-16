@@ -1,37 +1,14 @@
 //! Host → container requests (docs/architecture/helper/bridges.md, *Host →
 //! container requests*): every call into a container's `devsbd daemon` goes
-//! through a [`HelperClient`], one per serve daemon. It finds the container's
-//! live bridge link on the [`BridgeBoard`] (looked up again after the queue
-//! wait: the bridge may have gone or been replaced meanwhile), checks the
-//! helper serves `RPC`, queues the call behind that container's [`MAX_CALLS`], opens one `RPC`
-//! stream per call (`Mux::open_host`), stamps `meta.caller`, and logs one line
-//! per call. [`Call`] reads the reply records; cancelling is closing the
-//! stream. A call that carries input ([`HelperClient::call_with_input`], e.g.
-//! `session.attach`) also gets an [`Input`] writing `stdin` / `resize` /
-//! `stdin-eof` records into the same stream. What a container's daemon offers
-//! (`rpc.methods`) is cached per bridge attach ([`HelperClient::offers`]).
+//! through a [`HelperClient`], one per serve daemon; the internal
+//! `helper.call` API method ([`parse`], [`serve`]) is one more caller.
 //!
-//! [`MAX_CALLS`] is 16 because each call is a host-opened stream, and those
-//! share the bridge's `MAX_HOST_STREAMS` (256, `src/devsbd/mux.rs`) with the
-//! port forwards' `Connect`s, of which one browser tab can open dozens; it
-//! also bounds the in-container daemon's threads (one per stream). Held
-//! streams (a `run.wait`) count, so a caller that holds many queues the rest.
-//! Only a lane's queue head may start, and the next in line may fit too, so
-//! every lane change wakes all its waiters (`notify_all`): waking one could
-//! wake a caller that isn't next and leave the head to its `TICK` timeout.
+//! At most [`MAX_CALLS`] calls per container are in flight, the rest queued
+//! in arrival order: each is a host-opened stream, and those share the
+//! bridge's host-stream cap with the port forwards.
 //!
-//! Endpoint streams ([`HelperClient::open_endpoint`]) take the same link but
-//! no lane: each is one connection to an in-container socket (or one spawned
-//! command, on a helper with `caps::ENDPOINT_COMMAND`), held as long as its
-//! client, not a call, logged only for the reason the helper's `Eof` carries
-//! after the answer (a failed command's), cut to `endpoint::MAX_REASON`. Each endpoint stream and each call with input (a
-//! terminal session) holds its link (`Link::hold`) while open, so a draining
-//! daemon keeps that bridge for it.
-//!
-//! Also the internal `helper.call` API method ([`parse`], [`serve`]): a held
-//! request like a verb, the call's records relayed as `helper.record`
-//! notifications, its last one the answer; a hang-up cancels the call. The
-//! call, and its log line, are done before the answer goes.
+//! Endpoint streams ([`HelperClient::open_endpoint`]) take no lane: each is
+//! a connection, held as long as its client, not a call.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

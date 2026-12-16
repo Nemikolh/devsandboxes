@@ -4,31 +4,18 @@
 //! against that one pass, and the daemon pushes each root's snapshot as
 //! `instances.snapshot`. With nothing watched, nothing is collected.
 //!
-//! The per-root cache holds the last pushed params and each running
-//! container's last cpu/mem, so a listing-only tick still pushes a complete
-//! snapshot. Stats run at most every [`STATS_INTERVAL`]: `stats --no-stream`
-//! samples every running container twice, the bulk of the runtime load a
-//! dashboard causes. The join is injected ([`Join`]), so tests never ask the
-//! runtime or read the user's state. Who watches what lives with the
-//! connections (`daemon.rs`'s `Pending`).
+//! Every push is a complete snapshot, a listing-only tick's too. Stats run
+//! at most every [`STATS_INTERVAL`]: `stats --no-stream` samples every
+//! running container twice, the bulk of the runtime load a dashboard causes.
+//! The join is injected ([`Join`]), so tests never ask the runtime or read
+//! the user's state.
 //!
 //! The cache is keyed by config root only: this host's rows. [`Remotes`]
-//! holds each registered machine's link state and its last snapshot per
-//! remote root (docs/architecture/daemon/machines.md, *Federated
-//! snapshots*), kept while its link is down; the links write it and the
+//! holds each machine's link state and its last snapshot per root
+//! (docs/architecture/daemon/machines.md); the links write it and the
 //! daemon reads it, so its lock covers only short in-memory work. A watcher
 //! with `machines: true` gets [`merge`] of a local root's params and every
-//! machine's rows; any other watcher gets the local params untouched. Remote
-//! `thread_children` aren't merged: the Inbox is this host's only.
-//!
-//! A fleet member also keeps its control plane's federated view
-//! ([`Machine::fleet`], [`fleet_view`]; kept while the link is down, never
-//! saved): the control plane's other machines, which [`merge`] lifts into
-//! machines of their own, `via` the control plane
-//! (docs/architecture/daemon/fleet.md, *Control-plane mode*). A [`Routed`]
-//! machine has no link of this host's own: its rows stay the control plane's
-//! view's and nothing here watches it. A control plane serving a peer's
-//! federated watch leaves that peer out (`merge`'s `except`).
+//! machine's rows; any other watcher gets the local params untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

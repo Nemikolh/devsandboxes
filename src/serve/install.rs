@@ -8,26 +8,15 @@
 //! and the command runner as a [`Setup`], so tests never touch the real
 //! service manager or `~/.config/systemd` / `~/Library/LaunchAgents`.
 //!
-//! Also the manager-aware side of the lazy start ([`lazy_start`],
-//! docs/architecture/daemon/role.md, *Lazy start*): with a unit installed,
-//! clients start (and after a handoff, repoint and restart) it through the
-//! manager instead of spawning an unmanaged daemon. A handoff (this client is
-//! newer) always repoints the unit at this binary: the newest binary wins, dev
-//! builds included. A plain start leaves a working unit alone, so an older
-//! binary doesn't take it over, and only repoints one whose binary is gone (a
-//! Homebrew `Cellar` or npm path an upgrade removed). Failing that, the start
-//! is a detached one and the client's poll connects to whichever daemon comes
-//! up.
+//! Also the manager-aware side of the lazy start ([`lazy_start`]): with a
+//! unit installed, clients start (and after a handoff, repoint and restart)
+//! it through the manager instead of spawning an unmanaged daemon. A handoff
+//! always repoints the unit at this binary; a plain start leaves a working
+//! unit alone, so an older binary doesn't take it over. A manager failure
+//! falls back to a detached start.
 //!
 //! The unit restarts on failure only: a version handoff exits 0, and the
 //! manager must not respawn the now stale binary against the newer daemon.
-//! Install uses `restart`, not `enable --now`: a managed daemon still draining
-//! after the shutdown counts as active, and `start` would no-op. The unit
-//! carries `PATH` (services start with a minimal one, so the runtime CLIs
-//! wouldn't resolve) and the XDG data/state dirs (the same `state.toml`,
-//! `inbox.json` and `serve.log` as the shell's clients), never
-//! `SSH_AUTH_SOCK`: it rotates, and clients report theirs through
-//! `bridges.ensure`.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

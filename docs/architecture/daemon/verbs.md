@@ -18,7 +18,8 @@ Code: `src/serve/verbs.rs` (`is_verb`, `*Params`, `parse`, `argv`,
 
 The daemon turns typed params into an argv (`argv`: `--in-process -C
 <root> <verb> --flag=value … -- <target>`; the target always goes in, so
-no pick prompt can come up) and spawns this binary, re-resolved per spawn
+no pick prompt can come up, and `--flag=value` and `--` keep a value
+starting with `-` a value) and spawns this binary, re-resolved per spawn
 (`exe::devsandbox`) so verbs run an upgraded binary
 ([why a subprocess](decisions.md#verbs-as-subprocesses)). `--in-process` makes the child take `main`'s local arms and
 never lazy-start a daemon (`client::set_in_process`) or route to a machine.
@@ -27,10 +28,17 @@ The child gets:
 
 - the request's `env` and nothing of the daemon's (`${localEnv:…}`,
   `SSH_AUTH_SOCK`, `GIT_*` must be the caller's); `env` is required;
-- its own process group (a cancel reaches docker and git under it), null
-  stdin, `GIT_TERMINAL_PROMPT=0`;
+- its own process group (a cancel reaches docker and git under it, and
+  nothing aimed at the daemon's group reaches it), null stdin (no prompt
+  can block), `GIT_TERMINAL_PROMPT=0`;
 - stdout/stderr to spool files `<data-dir>/devsandbox/logs/verbs/<pid>.out|.err`
-  (0600), not pipes;
+  (0600: verb output can carry secrets), not pipes: a daemon exiting
+  mid-verb would EPIPE a pipe, and `stop`/`rm` have no build-log tee to
+  fall back on ([why](decisions.md#verbs-as-subprocesses)). Until the pid
+  is known they are
+  `.<daemon-pid>-<seq>.out|.err.tmp`, the daemon's pid keeping a draining
+  daemon's and its successor's apart. The files are removed once the exit
+  is reported; an unreadable spool loses output, not the verb;
 - for `run`/`rebuild`/`start`, an optional `tty` size its build log tees
   through (coloured output, docker's TTY progress).
 
@@ -58,10 +66,15 @@ rolled back.
   `rebuild --all` right after the spawn (`DetachAt`). The verb runs on.
 - **Held verbs** (`stop`, `rm`, `services.rebuild`, `gc`) always answer at the
   exit; `detach` only means a hang-up doesn't cancel them.
-- **Hang-up** before the answer SIGINTs the group (the verb rolls back),
-  unless `detach`, or the client merely stopped reading for the write
-  timeout (a paused `run | less`), or the daemon is draining (its read-side
-  shutdown looks the same; `Shared::draining` tells them apart).
+- **Hang-up** before the answer SIGINTs the group (the verb rolls back;
+  the child leads its group and isn't reaped yet, so its pid can't have
+  been reused), unless `detach`, or the client merely stopped reading for
+  the write timeout (a paused `run | less`: not cancelled, but the
+  connection is cut, as a timed-out write may have left half a line), or
+  the daemon is draining (its read-side shutdown looks the same;
+  `Shared::draining` tells them apart). `Peer::notify` writes a
+  notification whole, an error meaning the client is gone; a pipelined
+  request pending on the socket is not a hang-up.
 
 The dashboard sends `run`/`rebuild`/`start` detached and
 `stop`/`rm`/`services.rebuild` with `detach` (a quit mustn't interrupt
@@ -84,10 +97,12 @@ the CLI says the verb keeps running and, for a build with a known
 instance, follows its build log and exits by its phase (`lost`).
 
 The successor, holding the start lock, sweeps the spool dir before serving
-(`InFlight::adopt`): a live pid's files make it *adopted* (a `verbs`
-holder, polled with `kill(0)` every accept tick, never waited on), a dead
-one's files and dead daemons' temp files go. Adopted verbs can still be
-cancelled by `instances.cancel`, but nobody streams their output.
+(`InFlight::adopt`; with the lock held no predecessor is still draining,
+so every file is a leftover or a live orphan): a live pid's files make it
+*adopted* (a `verbs` holder, polled with `kill(0)` every accept tick,
+never waited on), a dead one's files and dead daemons' temp files go.
+Adopted verbs can still be cancelled by `instances.cancel`, but nobody
+streams their output.
 
 ## The CLI side
 
@@ -97,14 +112,16 @@ cancelled by `instances.cancel`, but nobody streams their output.
 (`CliVerb::Gc`, on any machine): one request per config root there
 (`machines::cli::config_roots` of each registered root, as its `ls`),
 each after its `==> m:<root>` line, answered under the machine's `full`
-trust only. A local `gc` runs in
-the CLI's process. Sent as a verb, `gc` has no TTY: without `force` its
-shell-history prompt answers no, so those files stay. Every prompt happens on the user's TTY before
-the send, since the child has no stdin: sandbox and location picks and
-example config (`sandboxes.list`; `member.get` for whether `auto` is a
-location), instance pick (`instances.resolve`; a missing name was already
-picked in `main`, `commands::target`), the identity
-prompt (below), rm's branch question (`ask` → `confirm` → resend). One
+trust only. Several requests (a machine's roots) go one after the other:
+the first failure's exit is the exit, and a Ctrl-C or a lost daemon stops
+the rest. A local `gc` runs in the CLI's process. Sent as a verb, `gc`
+has no TTY: without `force` its shell-history prompt answers no, so those
+files stay. Every prompt happens on the user's TTY before the send, since
+the child has no stdin: sandbox and location picks and example config
+(`sandboxes.list`; `member.get` for whether `auto` is a location),
+instance pick (`instances.resolve`; a missing name was already picked in
+`main`, `commands::target`), the identity prompt (below), rm's branch
+question (`ask` → `confirm` → resend). One
 question can't come first: a claim version the run's credential hasn't
 approved, known once the features image is built. A `run` here (not a
 machine's, not `--json`, `-d` or `--place`) on a TTY is sent with `ask`;

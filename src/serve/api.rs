@@ -185,28 +185,14 @@ pub(crate) fn parse<T: DeserializeOwned>(params: Value) -> Result<T, ApiError> {
     serde_json::from_value(params).map_err(|e| ApiError::invalid(format!("bad params: {e}")))
 }
 
-/// A notification topic for `subscribe` / `unsubscribe`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Topic {
-    /// `inbox.changed`: the store changed, re-fetch.
     Inbox,
-    /// `instances.changed`: the running containers or `state.toml` changed,
-    /// re-fetch.
     Instances,
-    /// `forwards.changed`: the forwards' rows changed, re-fetch; and
-    /// `forwards.status` lines.
     Forwards,
-    /// `opens.done`: what became of each URL a container opened.
     Opens,
-    /// `roots.changed`: what `roots.list` lists moved, re-fetch.
     Roots,
-    /// `access.changed`: what `access.pending` lists changed, re-fetch.
-    /// Local clients only.
     Access,
-    /// `web.changed`: the web server's status, whole;
-    /// `webPairing.changed`: what `webPairing.pending` lists changed;
-    /// `webDevices.changed`: a device was paired, renamed or revoked
-    /// (re-fetch). Local clients only.
     Web,
 }
 
@@ -283,23 +269,13 @@ pub struct ForwardRemoved {
     pub configured: bool,
 }
 
-/// `instances.resolve`'s answer.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Resolved {
-    /// Every instance the name could mean, sorted: one, or the choices.
-    /// A federated resolve qualifies a machine's as `<machine>/<name>`.
     pub matches: Vec<String>,
-    /// `matches` again, in order, with where each one lives: what a client
-    /// needs to route a verb (docs/architecture/daemon/machines.md,
-    /// *Forwarded requests*). Additive: an older daemon's answer has none.
     #[serde(default)]
     pub found: Vec<Found>,
 }
 
-/// One `instances.resolve` match: its name on its own host (unqualified),
-/// the machine (`None`: this host), its config root (`None`: an
-/// instance that predates `config_dir`, or an older machine) and its
-/// sandbox (what the CLI's identity prompt checks; `None` when unknown).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Found {
     pub name: String,
@@ -311,11 +287,9 @@ pub struct Found {
     pub sandbox: Option<String>,
 }
 
-/// `instances.cancel`'s answer.
 #[derive(Debug, Serialize)]
 pub struct Cancelled {
     pub ok: bool,
-    /// The pid SIGINTed.
     pub pid: u32,
 }
 
@@ -651,7 +625,6 @@ struct RenameParams {
     new_name: String,
 }
 
-/// `instances.rename`'s answer: the new (trimmed) name.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Renamed {
     pub instance: String,
@@ -673,7 +646,6 @@ struct SetProfileParams {
     profile: String,
 }
 
-/// `instances.setProfile`'s answer: the instance and the profile it's in now.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProfileSet {
     pub instance: String,
@@ -696,14 +668,10 @@ struct DoneParams {
     done: bool,
 }
 
-/// `instances.done`'s answer: the instance's flag as it now is.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DoneSet {
     pub instance: String,
     pub done: bool,
-    /// A `done` with `machine` of an instance this host placed there: why
-    /// fetching it back first failed (the daemon's `remote_done`; the flag
-    /// is set anyway).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -915,8 +883,6 @@ struct ProcsParams {
     instances: Vec<String>,
 }
 
-/// One process of an `instances.procs` listing. Strings as `ps` printed
-/// them: the runtime's `top` fallback isn't guaranteed numeric.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Process {
     pub pid: String,
@@ -1130,7 +1096,6 @@ struct ForwardsAddParams {
     #[serde(default)]
     address: Option<String>,
     spec: String,
-    /// A machine's instance or service: the forward still binds here.
     #[serde(default)]
     machine: Option<String>,
 }

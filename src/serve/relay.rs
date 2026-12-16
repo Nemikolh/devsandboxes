@@ -1,7 +1,6 @@
 //! `devsandbox api --stdio`: a stateless relay between stdin/stdout and the
 //! daemon's socket, for clients that can only spawn a process (editor
-//! extensions, Electron apps, the npm package). docs/reference/api.md, *Relay:
-//! `devsandbox api --stdio`*.
+//! extensions, Electron apps, the npm package; docs/reference/api.md).
 //!
 //! It parses nothing: bytes from stdin go to the socket, bytes from the socket
 //! go to stdout (flushed per read), so the JSON-lines framing, the `hello` and
@@ -9,21 +8,16 @@
 //! stdout; diagnostics go to stderr.
 //!
 //! The one addition is `--sentinel` (docs/architecture/daemon/machines.md,
-//! *ssh*), for `machine add`'s probe over ssh: one line of the relay's own
-//! ([`write_sentinel`], `devsandbox-api <SENTINEL_VERSION>`) before the
-//! daemon's bytes, so the probe can tell them from whatever the remote login
-//! shell printed first. Its leading newline ends a motd printed without a
-//! final one. The reader (`machines::link::handshake` with `Over::Ssh`)
-//! refuses any other version; the version is bumped only on an incompatible
-//! change to what follows the line. The connection is a local client's
-//! there (the user's own ssh login).
+//! *Link handshake*), for `machine add`'s probe over ssh: one line of the
+//! relay's own before the daemon's bytes, so the probe can tell them from
+//! whatever the remote login shell printed first. The reader refuses any
+//! other `SENTINEL_VERSION`, bumped only on an incompatible change to what
+//! follows the line.
 //!
 //! Exit: 0 once stdin hits EOF (after the daemon has answered what was in
 //! flight, up to [`GRACE`]) or stdout is gone; [`EXIT_NO_HOST`] (75) when the
-//! daemon closes the connection first (it exited: reconnect, which starts a
-//! new one). A failing stdin read counts as its EOF, a refused socket write
-//! as the daemon leaving, a refused stdout write as the client leaving. The
-//! stdin thread may stay blocked in a read: the caller exits the process.
+//! daemon closes the connection first. The stdin thread may stay blocked in
+//! a read: the caller exits the process.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;

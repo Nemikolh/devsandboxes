@@ -65,6 +65,11 @@ down. The sleep between passes is `tick`:
   can't even start (`BridgeBoard::set` from `reconcile`) doesn't wake it:
   with no live entry there's no retry gap, so a wake would loop.
 
+The pass reads whether the stream is live before taking the sleep's lock,
+and the stream going down sets `refresh` under that lock, so a stream lost
+after that read still cuts the sleep: a stale reading never holds it at
+`QUIET_POLL`.
+
 With no stream the poll is the plain `POLL` timer: Apple `container` has
 no `events_argv`, and podman with `events_logger = "none"`, a runtime
 that's down or a child that died all leave the stream not live; the
@@ -251,7 +256,8 @@ per 7 s. The cache (`Snapshots`) keeps the last push per watched root and
 drops roots nobody watches. A new watch gets the cached snapshot at once,
 or a disk-only one (no runtime call) and a `refresh` of the poll. With
 `machines: true` every push is merged with the machines' rows
-(`snapshots::merge`, [machines.md](machines.md)). `instances.list` stays
+(`snapshots::merge`, [machines.md](machines.md)), but not their
+`thread_children`: the Inbox is this host's only. `instances.list` stays
 per request and uncached, for the CLI and scripts.
 
 ## Notifications
@@ -297,10 +303,12 @@ are never pruned before it lands.
 
 At start a `serve-autostart` thread runs the `autostart = true` pass once
 for every config root recorded in `state.toml`; its notes go to
-`serve.log`, and it's an `autostart` holder while it runs, counted from
-before its thread starts (`Host::start`) so the first idle check sees it. The pass is
-once per boot per root (`State.autostart_boot`), so `run`/`rebuild`/`start`
-calling it too is harmless. Detail: the automations docs.
+`serve.log`, and it's an `autostart` holder while it runs (an idle exit
+killing it mid-`run` would leave a half-made instance), counted from
+before its thread starts (`Host::start`) so the first idle check sees
+it. The pass is once per boot per root (`State.autostart_boot`), so
+`run`/`rebuild`/`start` calling it too is harmless. Detail: the
+automations docs.
 
 A `serve-updates` thread runs the scheduled feature updates beside it
 (`updates_loop`, not on the poll): [updates.md](updates.md).

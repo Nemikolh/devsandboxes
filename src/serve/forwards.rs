@@ -5,49 +5,18 @@
 //! instance or service), owned by one `serve-forwards` thread so they outlive
 //! any dashboard and count as idle holders.
 //!
-//! The [`Registry`] thread blocks on its command channel with a [`POLL`]
-//! timeout, so it wakes both for requests ([`Handle`]: the API's `forwards.*`
-//! and the host poll's running containers) and for the periodic status poll.
-//! All config/state work, route resolution and binding happens there, never on
-//! a connection thread; a request only waits for its reply (up to
-//! `REPLY_TIMEOUT`). Dropping the [`Registry`] sends an explicit stop (the
-//! [`Handle`]s outlive it, so a closed channel is no signal) and drops every
-//! forward, closing its listener and killing its bridge, before it returns.
-//! The `on_event` callback runs on that thread and must not block. Status goes
-//! out through [`Event`]s and `serve.log`; nothing else is printed.
+//! All config/state work, route resolution and binding happens on the
+//! [`Registry`] thread, never on a connection thread; a [`Handle`] request
+//! only waits for its reply. The `on_event` callback runs on that thread and
+//! must not block. Status goes out through [`Event`]s and `serve.log`;
+//! nothing else is printed.
 //!
-//! Forwards are grouped per config root ([`Root`], keyed by the canonical
-//! `dir`); ids are unique daemon-wide. Configured forwards are reconciled for
-//! every config root recorded in `state.toml` against the host's poll of the
-//! running containers, reusing the host port saved in state: state is updated
-//! in place, so a `run`/`rm` since the load isn't undone, and stale saved
-//! ports are pruned before reservations are computed, or they would block
-//! allocation forever.
-//!
-//! Ad-hoc forwards persist in `forwards.toml` ([`forward_store`]): the thread
-//! restores them first thing, on their saved host ports, so they survive a
-//! handoff or restart; stopping the thread leaves the file alone, as dropping
-//! forwards on exit isn't removal. A restore retries a taken saved port for
-//! `RESTORE_PORT_WAIT` before falling back to a free one: right after a
-//! handoff, or while a fork briefly holds the old listener, the port frees
-//! within moments and moving the forward would surprise. Its store changes are
-//! applied as diffs, so a write by an overlapping daemon since the load isn't
-//! undone.
-//!
-//! Open forwards ([`Handle::open_forward`]) reuse any forward of the same
-//! instance port, are never persisted, never take a host port saved for a
-//! configured forward of their root, and stop after [`OPEN_FORWARD_IDLE`]
-//! without a connection or when their instance stops. Open forwards stop
-//! before a sync reconciles the root's configured ones, as that bails when
-//! config or state don't load.
-//!
-//! Remote forwards ([`Remote`]) live apart from the [`Root`]s (which load
-//! local config): bound here, each bridge a `TUNNEL` stream through the
-//! machine's link socket in the socket dir, served under the machine's trust
-//! there. `machines.toml` is re-read on every spawn, so a removed machine is
-//! the bridge's error until the next sync drops its forwards (open ones
-//! included). A remote instance stopping isn't seen here: an open one stops on
-//! idle or when its machine goes.
+//! Ad-hoc forwards survive a handoff or restart on their saved host ports;
+//! a daemon exiting leaves `forwards.toml` alone, as dropping forwards on
+//! exit isn't removal. Neither a configured forward's `state.toml` write
+//! nor an ad-hoc one's store write undoes what another process wrote since
+//! the load. Open forwards never take a host port saved for a configured
+//! forward of their root.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -131,13 +100,10 @@ pub struct OpenForward {
     pub reused: bool,
 }
 
-/// `forwards.add`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Added {
     pub id: u64,
-    /// The bound host address.
     pub local: String,
-    /// Route label, best effort this early (see [`route_label_or`]).
     pub target: String,
 }
 

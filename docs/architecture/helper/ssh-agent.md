@@ -186,7 +186,11 @@ where nothing is checked, `devsandbox vscode` refuses it unless
 VS Code window is running with the user's logins
 (`commands::vscode::leak_refusal`). The dashboard's `o` and `:code` get
 the refusal as `commands::vscode::LeakRefused` and ask whether to open
-anyway (`App::code_refused`), a yes resending the launch allowed;
+anyway (`App::code_refused`), a yes resending the launch allowed. Its
+`exposed` is true when a running extension host was found lacking an
+override, false when nothing could be checked (off Linux, `/proc`
+unreadable); only an exposed one adds "close VS Code first" to the
+question;
 `:code --allow-credential-leak` skips the question. The overrides apply
 in every case, allowed included.
 
