@@ -100,10 +100,21 @@ nowhere unless a feature wires it.
   devsandbox MCP gateway on a loopback URL, which rewrites every
   agent's config.
 
+### Foreign tokens are replaced while granted
+
 A call carrying a token that isn't the phantom is the user's own today
-(forwarded uninjected). Here, that's an agent that logged in in the
-sandbox before the host login, and it keeps using and refreshing that
-token there (*Open questions*).
+(forwarded uninjected). On these claims, while a credential is granted
+to the instance, a call on the resource paths carrying any other bearer
+gets the host's in its place; another claim's or instance's phantom
+stays a `leak`. With no credential granted, the user's own token goes
+as today.
+
+- Why: such a token is an agent's login from the sandbox before the
+  host login, and replacing it is what moves that agent onto the host's
+  credential without touching its store. It matches refusing the auth
+  routes while granted: the host login is the one the user chose.
+- Rejected: forwarding it as the user's own, which keeps the sandbox
+  login in use and refreshed there until the user finds and deletes it.
 
 ### Auth on the resource host
 
@@ -111,8 +122,9 @@ Linear, Notion, Sentry, Cloudflare, Intercom and PayPal serve
 `/authorize`, `/token`, `/register` and the `/.well-known/` metadata on
 the MCP host itself, while `auth` is per upstream host today
 ([claims](../../architecture/credentials/claims.md), *Fields*). These
-claims need auth routes on a resource host: npm's
-([npm-registry](../active/npm-registry.md), *Minting and login*), shared.
+claims need auth routes on a resource host, the mechanism
+[npm-registry](../active/npm-registry.md) plans (*Minting and login*),
+built here first and reused by npm.
 The routes are refused while a credential is granted and passed without
 one, so the in-sandbox login of *Goal* keeps working. The `GET`s of the
 protected-resource and authorization-server metadata always pass.
@@ -210,11 +222,16 @@ What shapes the claims:
 Native, as npm's: `run` wires the claims with no feature, under npm's
 skip conditions (*When `run` wires it*: not unix, no helper, a proxy
 from any layer, …) but without its image condition, since MCP clients
-aren't tied to an image fact. The whole list is wired at once, so a
-later login needs no rebuild, at npm's cost: every call to a listed
-host goes through the broker. Grants follow the profile
+aren't tied to an image fact. Every listed server's host is wired in
+every such sandbox, credential or not. Grants follow the profile
 (`Entry::profiles`); `access.mcp.<server>.enabled = false` opts a
 sandbox out.
+
+- Why: a login after `run` then needs no rebuild or `start`. The cost,
+  every call to a listed host going through the broker, is small: MCP
+  calls are an agent's tool calls, not bulk traffic.
+- Rejected: wiring only the servers the home holds a credential for,
+  which needs a `start` after each login.
 
 ## Policy
 
@@ -238,13 +255,13 @@ here.
 
 ## Rollout (proposed)
 
-1. Claim contract: bare injection, auth routes on a resource host
-   (with npm), `resource` in the browser login and refresh, the `mcp`
-   shape echoing the id.
+1. Claim contract: bare injection, foreign tokens replaced while
+   granted, auth routes on a resource host, `resource` in the browser
+   login and refresh, the `mcp` shape echoing the id.
 2. Login: the client metadata document on the site, dynamic
    registration with the registration stored, `paste`.
-3. Native wiring: npm's `builtin::NATIVE` (npm-registry, step 1), or
-   this ships it first and npm reuses it.
+3. Native wiring: the `builtin::NATIVE` npm-registry's step 1
+   describes, shipped here; npm, later, reuses it and the auth routes.
 4. `mcp-linear` and `mcp-notion`, each checked against Claude Code,
    Codex, zidane and `mcp-remote`: recorded calls per agent as in
    `tests/fixtures/agents/`, plus docker tests with each agent's proxy
@@ -260,17 +277,9 @@ and the status limitation on MCP logins goes.
 
 ## Open questions
 
-- **Foreign tokens while granted**: keep forwarding an in-sandbox token
-  as the user's own, or put the host's in its place on the resource
-  paths? Replacing stops a stale sandbox login from being used, and
-  matches refusing the auth routes while granted. Either way the
-  in-sandbox stores aren't cleaned: say how per agent, or have `run`
-  warn when one exists?
-- **Wire the whole list, or only what the home holds**: the second
-  routes fewer calls through the broker but needs a `start` after a
-  login.
-- **Order with npm**: which plan ships native claims and auth routes
-  first.
+- **In-sandbox stores**: replaced tokens stay in each agent's store,
+  unused. Say how to drop them per agent, or have `run` warn when one
+  exists?
 - **Registered-app servers**: a devsandbox-registered app with the code
   exchange behind a devsandbox service would spare users their own app,
   but puts a service in the path. Likely rejected.
