@@ -140,10 +140,19 @@ fn install_panic_hook() {
     }));
 }
 
+fn cell_aspect() -> Option<f32> {
+    let size = crossterm::terminal::window_size().ok()?;
+    if size.rows == 0 || size.columns == 0 || size.width == 0 || size.height == 0 {
+        return None;
+    }
+    Some((size.height as f32 / size.rows as f32) / (size.width as f32 / size.columns as f32))
+}
+
 fn run(terminal: &mut Term, mut app: App) -> Result<()> {
     let dir = app.dir.clone();
     app.utc_offset = inbox::clock::local_utc_offset();
     app.kitty = KITTY.load(Ordering::Relaxed);
+    app.set_cell_aspect(cell_aspect());
     app.exec_cli = Ok(ExecCli { exe: None, root: daemon::root_dir(dir.clone()) });
     app.copy_key_intercepted = app::copy_key_intercepted(|var| std::env::var(var).ok());
     match settings::load() {
@@ -214,6 +223,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
             match read {
                 Event::Key(key) if key.kind == event::KeyEventKind::Press => app.on_key(key),
                 Event::Mouse(ev) => app.on_mouse(&ev, area),
+                Event::Resize(..) => app.set_cell_aspect(cell_aspect()),
                 _ => {}
             }
         }

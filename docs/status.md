@@ -1460,6 +1460,9 @@ is frozen: no new work on it.
 - Copies are cut at 1 MiB, and terminal app copies over the base64 bound
   are dropped silently.
   → [selection](architecture/dashboard/selection.md); `clipboard::MAX_COPY`
+- The web dashboard's QR code isn't square when the terminal doesn't
+  report its pixel size: it falls back to one module per cell half.
+  → [tabs](architecture/dashboard/tabs-and-actions.md); `qr::scale`
 
 ### web
 

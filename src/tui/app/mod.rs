@@ -182,6 +182,7 @@ pub struct App {
     pub focus: Focus,
     pub terms: TermTabs,
     pub kitty: bool,
+    pub cell_aspect: Option<f32>,
     pub exec_cli: Result<ExecCli, String>,
     selection: Option<Selection>,
     candidate: Option<Candidate>,
@@ -262,6 +263,7 @@ impl App {
             focus: Focus::Dashboard,
             terms: TermTabs::default(),
             kitty: false,
+            cell_aspect: None,
             exec_cli: Err("the devsandbox executable isn't known yet".into()),
             selection: None,
             candidate: None,
@@ -289,6 +291,10 @@ impl App {
     pub fn set_ports(&mut self, ports: Vec<PortRow>) {
         self.ports = ports;
         self.clamp_selection();
+    }
+
+    pub fn set_cell_aspect(&mut self, aspect: Option<f32>) {
+        self.cell_aspect = aspect;
     }
 
     pub fn set_machines(&mut self, machines: Vec<crate::serve::snapshots::SnapshotMachine>) {
