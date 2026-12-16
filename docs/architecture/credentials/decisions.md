@@ -331,13 +331,20 @@ refused there and needs no row.
 
 ## Built-in provider claims
 
-The claims for model access (`anthropic` and `chatgpt`) ship in devsandbox, one
-per provider, as data in the feature-claim format
+Some claims ship in devsandbox, as data in the feature-claim format
 (`credentials::builtin`), parsed by the same rules a feature's claim
-takes (`claim::parse_builtin`) but with no wiring. Each is an intercept
-claim on the provider's own hosts, OAuth only, its auth hosts refused
-but a brokered login's code exchange, and every route its scope table doesn't name denied. Agent features
-wire it: `credentials.<builtin-kind>` with wiring fields only
+takes (`claim::parse_builtin`) but with no wiring: one per model
+provider (`anthropic`, `chatgpt`), which agent features wire, and one
+per hosted MCP server (`mcp:linear`, `mcp:notion`), which `run` wires
+itself ([Native claims](#native-claims)). Each is an intercept claim on
+the provider's own hosts, every route its scope table doesn't name
+denied. A model provider's is OAuth only, its auth hosts refused but a
+brokered login's code exchange; an MCP server's injects calls carrying
+no token on its resource routes
+([Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes)),
+its OAuth endpoints auth routes on that host, refused only while a
+credential is granted. Features
+wire a built-in: `credentials.<builtin-kind>` with wiring fields only
 (`phantom.env`, `phantom.files`, `ca`, each optional: a tool writing its
 own token file after a brokered login needs no phantom wiring); any other field there is
 refused, `git` and `baseUrl` included, and so is a feature's own claim
@@ -352,7 +359,7 @@ devsandbox ships when the versions match; an instance pinned to a
 version that is neither (it ran on an older devsandbox, no credential
 resolved then) is refused, naming `devsandbox rebuild <instance>`,
 which pins and records the shipped version.
-One login is code per provider: `openai-device` (`chatgpt`'s), OpenAI's
+One model login is code per provider: `openai-device` (`chatgpt`'s), OpenAI's
 device login on the home, a built-in's only. It names only its sign-in
 page; it runs the claim's `brokered.device`, `clientId`, `token` and
 encodings, so the home and a sandbox's brokered login call the same
@@ -361,7 +368,9 @@ endpoints from one copy.
 - Why: two agents in one sandbox (Claude Code and zidane) would both
   claim the provider's model host in intercept mode, which `run` refuses
   (one intercept claim per upstream); one claim per provider, owned by
-  devsandbox, is the one both use. A built-in is the home's own code, so
+  devsandbox, is the one both use. So with an MCP server, which every
+  agent in a sandbox may call: one claim per server, its hosts, routes
+  and endpoints pinned in devsandbox, not taken from a login. A built-in is the home's own code, so
   asking the user to approve it would be approving devsandbox itself.
   The recorded copy keeps an instance on what it ran with after an
   upgrade, as for any claim, without an approval nobody could refuse.
@@ -409,7 +418,8 @@ endpoints from one copy.
   issuer, Anthropic's workload identity federation, an agent identity
   per process: no static secret at home, but nothing needs them yet.
 - Code: `credentials::builtin::by_kind`, `src/credentials/builtin/anthropic.json`,
-  `src/credentials/builtin/chatgpt.json`, `credentials::oauth::openai_device`,
+  `src/credentials/builtin/chatgpt.json`, `src/credentials/builtin/mcp-linear.json`,
+  `src/credentials/builtin/mcp-notion.json`, `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
   `broker::anthropic_claim`, `broker::chatgpt_claim`

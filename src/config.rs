@@ -1428,13 +1428,7 @@ impl Config {
             }
             if access.enabled.is_some() && !crate::credentials::builtin::native().any(|c| c.kind == *kind) {
                 let natives: Vec<String> = crate::credentials::builtin::native().map(|c| format!("`{}`", c.kind)).collect();
-                match natives.is_empty() {
-                    true => bail!("sandbox `{name}`: `access.{key}.enabled`: {}", crate::NOT_SUPPORTED_YET),
-                    false => bail!(
-                        "sandbox `{name}`: `access.{key}.enabled`: only devsandbox's native claims take it ({})",
-                        natives.join(", ")
-                    ),
-                }
+                bail!("sandbox `{name}`: `access.{key}.enabled`: only devsandbox's native claims take it ({})", natives.join(", "));
             }
             for list in [&mut access.scopes, &mut access.ask, &mut access.repos, &mut access.branches, &mut access.orgs] {
                 let mut seen = std::collections::BTreeSet::new();
@@ -2404,9 +2398,14 @@ folder = "../web"
         assert_eq!(app.config_hash, off);
 
         let err = format!("{:#}", Config::parse("[sandbox.s.access.sentry]\nenabled = true\n").unwrap().resolve_sandbox("s").unwrap_err());
-        assert_eq!(err, "sandbox `s`: `access.sentry.enabled`: only devsandbox's native claims take it (`native-test`)");
-        let err = format!("{:#}", Config::parse("[sandbox.s.access.\"mcp:linear\"]\nenabled = false\n").unwrap().resolve_sandbox("s").unwrap_err());
-        assert!(err.contains("`access.\"mcp:linear\".enabled`"), "{err}");
+        assert_eq!(
+            err,
+            "sandbox `s`: `access.sentry.enabled`: only devsandbox's native claims take it (`mcp:linear`, `mcp:notion`, `native-test`)"
+        );
+        let linear = Config::parse("[sandbox.s.access.\"mcp:linear\"]\nenabled = false\n").unwrap().resolve_sandbox("s").unwrap();
+        assert_eq!(linear.properties.access.as_ref().unwrap()["mcp:linear"].enabled, Some(false));
+        let err = format!("{:#}", Config::parse("[sandbox.s.access.\"mcp:slack\"]\nenabled = false\n").unwrap().resolve_sandbox("s").unwrap_err());
+        assert!(err.contains("`access.\"mcp:slack\".enabled`"), "{err}");
     }
 
     #[test]

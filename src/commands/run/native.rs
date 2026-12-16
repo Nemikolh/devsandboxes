@@ -170,7 +170,7 @@ fn skip_note(kinds: &[&str], skip: &Skip) -> String {
 
 pub(super) fn gather<'a>(dir: &Path, sandbox: &Sandbox<'a, '_>) -> Input<'a> {
     let helper = helper();
-    if !helper || crate::credentials::builtin::native().next().is_none() {
+    if !helper {
         return sandbox.input(helper);
     }
     let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"));
@@ -290,7 +290,7 @@ mod tests {
     }
 
     fn natives() -> Vec<&'static Claim> {
-        crate::credentials::builtin::native().collect()
+        crate::credentials::builtin::native().filter(|c| c.kind == "native-test").collect()
     }
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -380,6 +380,20 @@ mod tests {
         assert!(got.is_empty());
         assert_eq!(lines.len(), 1, "one note for every kind: {lines:?}");
         assert!(lines[0].starts_with("note: devsandbox's `native-test`, `native-two` wirings are skipped (`access.<kind>.enabled`"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn every_shipped_native_kind_is_wired_and_each_opts_out_alone() {
+        let kinds = |got: &[&Claim]| got.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+        let (got, lines) = capture(|| wired(&clear(), None));
+        assert_eq!((kinds(&got), lines), (vec!["mcp:linear".to_string(), "mcp:notion".into(), "native-test".into()], vec![]));
+        let off = access("[\"mcp:linear\"]\nenabled = false\n");
+        let (got, lines) = capture(|| wired(&clear(), Some(&off)));
+        assert_eq!((kinds(&got), lines), (vec!["mcp:notion".to_string(), "native-test".into()], vec![]));
+        let (got, lines) = capture(|| wired(&with_layer("`containerEnv`", &[("HTTPS_PROXY", "x")]), Some(&off)));
+        assert!(got.is_empty());
+        let [line] = &lines[..] else { panic!("{lines:?}") };
+        assert!(line.starts_with("note: devsandbox's `mcp:notion`, `native-test` wirings are skipped"), "{line}");
     }
 
     #[test]

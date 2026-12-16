@@ -118,7 +118,7 @@ impl Sources for Src {
         Ok(self.home.clone())
     }
     fn access(&self, _: &Instance, kind: &str) -> Result<Option<Access>> {
-        assert!(["sentry", "github", "mcp:example"].contains(&kind), "{kind}");
+        assert!(["sentry", "github", "mcp:example", "mcp:linear", "mcp:notion"].contains(&kind), "{kind}");
         Ok(self.access.clone())
     }
 }
@@ -2656,4 +2656,49 @@ fn off_its_auth_routes_a_resource_host_is_decided_as_before() {
     }
     let o = to_mcp(&state, &src, "GET", "/token", "");
     assert!(matches!(o.action, Action::Uninjected { private: false }), "another method: {:?}", o.action);
+}
+
+#[test]
+fn the_shipped_mcp_claims_inject_bare_calls_refuse_auth_routes_while_granted_and_pass_their_metadata() {
+    let linear: &[(&str, &str)] = &[
+        ("POST", "/mcp"),
+        ("GET", "/mcp"),
+        ("DELETE", "/mcp"),
+        ("POST", "/mcp/readonly"),
+        ("GET", "/mcp/readonly"),
+        ("DELETE", "/mcp/readonly"),
+    ];
+    let notion: &[(&str, &str)] =
+        &[("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("GET", "/sse"), ("POST", "/sse/message?sessionId=x")];
+    for (kind, host, resource) in [("mcp:linear", "mcp.linear.app", linear), ("mcp:notion", "mcp.notion.com", notion)] {
+        let claim = crate::credentials::builtin::by_kind(kind).unwrap().clone();
+        let name = format!("{}-work", kind.replace(':', "-"));
+        let mut e = Entry::new(kind, Some(vec!["work".into()]));
+        e.approve(Version::of(&claim));
+        let granted = Src { home: Home::from([(name.clone(), e)]), access: None };
+        let none = Src { home: Home::default(), access: None };
+        let state = state_with(claim);
+        let uninjected = |o: &Outcome, what: &str| assert!(matches!(o.action, Action::Uninjected { private: false }), "{kind}: {what}: {:?}", o.action);
+
+        for &(method, path) in resource {
+            let o = exchange_at(&state, &granted, method, host, path, "");
+            assert_eq!((injected(&o).credential.as_str(), o.context.phantom), (name.as_str(), Some(Phantom::Bare)), "{kind}: {method} {path}");
+            assert_eq!(o.context.scope.as_deref(), Some("mcp"));
+            uninjected(&exchange_at(&state, &none, method, host, path, ""), path);
+            let o = exchange_at(&state, &granted, method, host, path, &bearer("sandbox-own-token"));
+            assert_eq!((injected(&o).credential.as_str(), o.context.phantom), (name.as_str(), Some(Phantom::Replaced)), "{kind}: {method} {path}");
+        }
+        for (method, path) in [("POST", "/token"), ("GET", "/authorize?client_id=c"), ("POST", "/register")] {
+            let o = exchange_at(&state, &granted, method, host, path, "Content-Length: 2\r\n");
+            let r = auth_route_refused(&o, &format!("on `{host}` is an auth route of the `{kind}` claim"));
+            assert_eq!(r.todo, Some(format!("devsandbox login {kind}")), "{kind}: {method} {path}");
+            uninjected(&exchange_at(&state, &none, method, host, path, "Content-Length: 2\r\n"), path);
+        }
+        for path in ["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"] {
+            uninjected(&exchange_at(&state, &granted, "GET", host, path, ""), path);
+            uninjected(&exchange_at(&state, &none, "GET", host, path, ""), path);
+        }
+        uninjected(&exchange_at(&state, &granted, "GET", host, "/elsewhere", ""), "a path off the list");
+        refused(&exchange_at(&state, &granted, "GET", host, "/elsewhere", &bearer(OWN)), "and the claim denies");
+    }
 }

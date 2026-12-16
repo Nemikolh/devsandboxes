@@ -29,10 +29,12 @@ limitation means editing this file in the same commit.
   contract (`bare` routes, replaced tokens, `authRoutes`,
   `insufficient_scope` refusals) and the host login (`mcp:` names,
   `resource`, a client registered per login, the pinned endpoints
-  checked), and native claims wired by `run` with no feature (none
-  listed yet), with their skip conditions and `access.<kind>.enabled`.
-  Next: `mcp:linear` and `mcp:notion`, checked per agent (rollout
-  step 4). → [plan](plans/active/mcp-servers.md)
+  checked), native claims wired by `run` with no feature, with their
+  skip conditions and `access.<kind>.enabled`, and the `mcp:linear` and
+  `mcp:notion` claims, native in every sandbox. Next: the broker's
+  record of replaced tokens and `run`'s warning naming each agent's
+  store, then each server checked per agent (rollout step 4).
+  → [plan](plans/active/mcp-servers.md)
 
 ## Planned
 
@@ -579,8 +581,20 @@ is frozen: no new work on it.
   entitlement check (`/backend-api/accounts/verified_access`) and the
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
-- MCP servers an agent runs in the sandbox keep their own logins there:
-  only the agents' model logins go through the broker.
+- MCP servers off devsandbox's list (any but Linear's and Notion's
+  hosted ones) keep an agent's own login in the sandbox, and so do
+  Linear and Notion with no host login.
+  → [plan](plans/active/mcp-servers.md)
+- On `mcp.linear.app` and `mcp.notion.com`, a path off the claim's
+  resource routes (Linear's `/mcp` and `/mcp/readonly`, Notion's `/mcp`,
+  `GET /sse` and `POST /sse/message`) goes uninjected: the server's
+  `401` reaches the agent, and while a host login exists the agent
+  can't log in itself there, the auth routes refused.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- An MCP listening stream (`GET /mcp`, Notion's `GET /sse`) silent for
+  5 minutes is cut by the broker (`broker::upstream::IDLE`), in every
+  sandbox wired for Linear and Notion, logged in or not; whether each
+  client reconnects is to be checked per client.
   → [plan](plans/active/mcp-servers.md)
 - An auth route on a resource host (`authRoutes`) matches the path as
   written: a spelling it doesn't match (`/token/`, `%74oken`) goes

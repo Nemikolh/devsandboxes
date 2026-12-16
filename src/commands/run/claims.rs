@@ -872,6 +872,10 @@ pub(crate) mod tests {
     use crate::credentials::builtin::native as all_natives;
     use crate::credentials::instance::sel;
 
+    fn test_native() -> impl Iterator<Item = &'static Claim> {
+        all_natives().filter(|c| c.kind == "native-test")
+    }
+
     fn props_of(toml: &str) -> SandboxProperties {
         crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\n{toml}")).unwrap().resolve_sandbox("s").unwrap().properties
     }
@@ -882,8 +886,11 @@ pub(crate) mod tests {
         assert_eq!(add_native(sentry.clone(), []), sentry);
         let added = add_native(sentry.clone(), all_natives());
         let labels: Vec<(&str, &str)> = added.iter().map(|(l, c)| (l.as_str(), c.kind.as_str())).collect();
-        assert_eq!(labels, [("./s", "sentry"), (NATIVE_WIRING, "native-test")]);
-        assert_eq!(added[1].1, crate::credentials::builtin::tests::native_claim());
+        assert_eq!(
+            labels,
+            [("./s", "sentry"), (NATIVE_WIRING, "mcp:linear"), (NATIVE_WIRING, "mcp:notion"), (NATIVE_WIRING, "native-test")]
+        );
+        assert_eq!(added[3].1, crate::credentials::builtin::tests::native_claim());
 
         let input = |helper, enabled: &str| {
             let props = props_of(enabled);
@@ -898,9 +905,9 @@ pub(crate) mod tests {
             };
             with_native(Vec::new(), &props, &input).len()
         };
-        assert_eq!(input(true, ""), 1);
+        assert_eq!(input(true, ""), 3);
         assert_eq!(input(false, ""), 0);
-        assert_eq!(input(true, "[sandbox.s.access.native-test]\nenabled = false\n"), 0, "opted out");
+        assert_eq!(input(true, "[sandbox.s.access.native-test]\nenabled = false\n"), 2, "opted out");
         #[cfg(unix)]
         {
             let found = found_at(&props_of(""), Path::new("/nonexistent")).unwrap();
@@ -934,7 +941,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn natives_only() -> Vec<Selected> {
-        instance::select(add_native(Vec::new(), all_natives())).unwrap()
+        instance::select(add_native(Vec::new(), test_native())).unwrap()
     }
 
     #[cfg(unix)]
@@ -1021,7 +1028,7 @@ pub(crate) mod tests {
         let err = check_credentials_at(&path, &props_of(""), None, &sentry, Unapproved::Refuse, None, &mut no_term()).unwrap_err();
         assert!(err.to_string().contains("are all `sentry` credentials granted here"), "{err}");
         let wired = crate::credentials::claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
-        let joined = instance::select(add_native(vec![("./agent".into(), wired)], all_natives())).unwrap();
+        let joined = instance::select(add_native(vec![("./agent".into(), wired)], test_native())).unwrap();
         assert!(joined.len() == 1 && joined[0].native() && joined[0].wired_by_feature());
         let err = check_credentials_at(&path, &props_of(""), None, &joined, Unapproved::Refuse, None, &mut no_term()).unwrap_err();
         assert!(err.to_string().contains("are all `native-test` credentials granted here"), "a feature wiring the kind fails like any built-in: {err}");

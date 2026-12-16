@@ -1,5 +1,6 @@
-//! The provider claims devsandbox ships (`anthropic`, `chatgpt`), one per provider,
-//! for model access (docs/architecture/credentials/providers.md). Each is
+//! The claims devsandbox ships: one per model provider (`anthropic`,
+//! `chatgpt`) and one per hosted MCP server (`mcp:linear`, `mcp:notion`)
+//! (docs/architecture/credentials/providers.md). Each is
 //! a JSON file under `builtin/` in exactly the format of a feature's
 //! `customizations.devsandbox.credentials.<kind>`, parsed once by
 //! `claim::parse_builtin`, so it obeys every rule a feature's claim does,
@@ -21,9 +22,11 @@ use super::claim::{self, Claim};
 const SOURCES: &[(&str, &str)] = &[
     ("anthropic", include_str!("builtin/anthropic.json")),
     ("chatgpt", include_str!("builtin/chatgpt.json")),
+    ("mcp:linear", include_str!("builtin/mcp-linear.json")),
+    ("mcp:notion", include_str!("builtin/mcp-notion.json")),
 ];
 
-const NATIVE: &[&str] = &[];
+const NATIVE: &[&str] = &["mcp:linear", "mcp:notion"];
 
 #[cfg(not(test))]
 const TEST_SOURCES: &[(&str, &str)] = &[];
@@ -110,7 +113,7 @@ pub(crate) mod tests {
         }
         assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
         let n = native_claim();
-        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), [NATIVE_KIND]);
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", NATIVE_KIND]);
         assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
         assert_eq!(n.pinned.bare.len(), 3);
         assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -188,5 +191,113 @@ pub(crate) mod tests {
         assert_eq!(p.prefix.as_deref(), Some("dsbx_chatgpt_"));
         assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
         assert_ne!(c.version(), by_kind("anthropic").unwrap().version());
+    }
+
+    fn sorted(routes: &[claim::Route]) -> Vec<String> {
+        let mut out: Vec<String> = routes.iter().map(ToString::to_string).collect();
+        out.sort();
+        out
+    }
+
+    #[track_caller]
+    fn mcp_claim(kind: &str, host: &str, scope: &str, resource: &[&str]) -> &'static Claim {
+        let c = by_kind(kind).unwrap();
+        let p = &c.pinned;
+        assert_eq!(p.mode, claim::Mode::Intercept);
+        let [u] = &p.upstreams[..] else { panic!("one host: {:?}", p.upstreams) };
+        assert_eq!((u.host.as_str(), u.auth, u.private), (host, false, false), "the auth endpoints share the resource host");
+        assert!(u.pass.is_empty());
+        assert_eq!(sorted(&u.auth_routes), ["GET /authorize", "POST /register", "POST /token"]);
+        assert_eq!(p.inject, [claim::Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }]);
+        assert_eq!(sorted(&p.bare), resource, "a call with no token is injected on every resource route the server serves");
+        assert_eq!(p.scopes.keys().collect::<Vec<_>>(), ["mcp"]);
+        assert_eq!(sorted(&p.scopes["mcp"].routes), resource);
+        assert_eq!(p.other, claim::Other::Deny);
+        assert!(p.never.is_empty() && p.websocket.is_empty() && p.brokered.is_none() && p.check.is_none());
+        assert_eq!(p.refusal, Some(claim::Refusal::Mcp {}));
+        assert_eq!(p.prefix.as_deref(), Some(format!("dsbx_{}_", kind.replace(':', "_")).as_str()));
+        let base = format!("https://{host}");
+        let browser = claim::Login::Browser {
+            client_id: None,
+            authorize_url: format!("{base}/authorize"),
+            token_url: format!("{base}/token"),
+            register_url: Some(format!("{base}/register")),
+            scope: Some(scope.into()),
+            resource: Some(format!("{base}/mcp")),
+            metadata: Some(format!("{base}/.well-known/oauth-protected-resource/mcp")),
+            broad: false,
+        };
+        assert!(p.login.contains(&browser), "{:?}", p.login);
+        assert!(p.note.as_deref().is_some_and(|n| n.contains("every agent in every sandbox") && n.contains(host)), "{:?}", p.note);
+        assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
+        c
+    }
+
+    #[test]
+    fn mcp_linear_injects_on_its_resource_routes_and_takes_a_browser_login_or_an_api_key() {
+        let resource = [
+            "DELETE /mcp",
+            "DELETE /mcp/readonly",
+            "GET /mcp",
+            "GET /mcp/readonly",
+            "POST /mcp",
+            "POST /mcp/readonly",
+        ];
+        let p = &mcp_claim("mcp:linear", "mcp.linear.app", "read write", &resource).pinned;
+        assert_eq!(p.login.len(), 2);
+        assert!(matches!(&p.login[0], claim::Login::Paste { hint: Some(h), create: None } if h.contains("lin_api_")), "{:?}", p.login);
+        assert_eq!(p.tokens, None, "`tokens.accept` would refuse the browser login's OAuth token too");
+    }
+
+    #[test]
+    fn mcp_notion_injects_on_its_resource_routes_and_takes_a_browser_login() {
+        let resource = ["DELETE /mcp", "GET /mcp", "GET /sse", "POST /mcp", "POST /sse/message"];
+        let p = &mcp_claim("mcp:notion", "mcp.notion.com", "default", &resource).pinned;
+        assert_eq!(p.login.len(), 1);
+        assert_eq!(p.tokens, None);
+    }
+
+    #[test]
+    fn the_mcp_claims_versions_are_pinned() {
+        for (kind, version) in [
+            ("mcp:linear", "6271c112f18d462194d6aaefb141612b47bdc5bff7ac9d5543ae31c2bd17e90c"),
+            ("mcp:notion", "193d7ccac195c9f7538b505e42b00ae09f8d7d1fda84073eb2c4cdd4de9f0090"),
+        ] {
+            assert_eq!(
+                by_kind(kind).unwrap().version(),
+                version,
+                "a change to `{kind}`'s JSON or to the canonical form moves every instance's pinned version: \
+                 update this only for a change meant to"
+            );
+        }
+    }
+
+    fn live_metadata_names_the_pinned_endpoints(kind: &str) {
+        use crate::broker::upstream::Timeouts;
+        use crate::credentials::oauth::{Http, metadata};
+        let browser = by_kind(kind).unwrap().pinned.login.iter().find(|l| matches!(l, claim::Login::Browser { .. }));
+        let Some(claim::Login::Browser { authorize_url, token_url, register_url, resource: Some(resource), metadata: Some(url), .. }) =
+            browser
+        else {
+            panic!("`{kind}` has a browser login checked against its metadata")
+        };
+        let probe = std::process::Command::new("curl").args(["-fs", "-o", "/dev/null", "--max-time", "10", url]).status();
+        if !matches!(probe, Ok(s) if s.success() || s.code() == Some(22)) {
+            eprintln!("skipping `{kind}`'s live metadata check: {url} unreachable");
+            return;
+        }
+        let http = Http::from_host().unwrap().within(Timeouts { connect: metadata::TIMEOUT, idle: metadata::TIMEOUT });
+        let pinned = metadata::Pinned { resource, authorize_url, token_url, register_url: register_url.as_deref() };
+        assert_eq!(metadata::verify(&http, url, &pinned), Ok(None), "the server moved `{kind}`'s endpoints: update its claim");
+    }
+
+    #[test]
+    fn mcp_linears_endpoints_match_the_live_server_when_it_is_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:linear");
+    }
+
+    #[test]
+    fn mcp_notions_endpoints_match_the_live_server_when_it_is_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:notion");
     }
 }

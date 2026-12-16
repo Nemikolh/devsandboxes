@@ -1,7 +1,7 @@
 # Provider claims
 
-The credential claims devsandbox ships for model access, one per
-provider, and what each one lets an agent reach. The generic claim
+The credential claims devsandbox ships, one per model provider and one
+per hosted MCP server, and what each one lets an agent reach. The generic claim
 schema, and how the broker decides a call against it, are in
 [broker](broker.md) (*Policy*, *Intercept mode*, *Refusals*) and the claim
 contract ([claims](claims.md)).
@@ -10,15 +10,17 @@ Why these ship in devsandbox and not in agent features:
 
 Code: `src/credentials/builtin.rs` (`all`, `by_kind`, `is_builtin`,
 `native`),
-`src/credentials/builtin/` (one JSON file per claim),
+`src/credentials/builtin/` (one JSON file per claim; an `mcp:` kind's
+file drops the namespace's `:`, `mcp-linear.json`),
 `src/broker/anthropic_claim.rs` and `src/broker/chatgpt_claim.rs` (the
 route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
 `tests/fixtures/agents/codex-calls.json`.
 
 ## The registry
 
-Two ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's). Each
-built-in claim is a JSON file under `src/credentials/builtin/`,
+Four ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
+model access, `mcp:linear` and `mcp:notion` for those hosted MCP
+servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
 every file once (a `LazyLock`) through `claim::parse_builtin`, so a
@@ -32,7 +34,8 @@ never ships. `is_builtin` answers from the file list, parsed or not.
 
 `builtin::NATIVE` lists the built-ins `run` wires itself in every
 sandbox it can, with no feature (`builtin::native`; *How a claim reaches an
-instance* in [claims](claims.md#how-a-claim-reaches-an-instance)). A
+instance* in [claims](claims.md#how-a-claim-reaches-an-instance)):
+`mcp:linear` and `mcp:notion`. A
 test build adds one test-only kind to both lists (`TEST_SOURCES`,
 `TEST_NATIVE`), `native-test`, an intercept claim on `native.example.com` with `bare`
 routes.
@@ -45,15 +48,33 @@ routes.
   `auth` (authorize, token, revoke, device, registration hosts), each
   refused every request ([broker](broker.md#policy), step 2) but the
   probes its `pass` lists, forwarded uninjected when sent with no query
-  and no body.
+  and no body. An MCP server's one host instead lists its OAuth
+  endpoints as `authRoutes` (built-ins only): the routes on a resource
+  host refused while a credential is granted and passed as they came
+  with none ([broker](broker.md#policy)), none of them a scoped,
+  `never` or `bare` route.
 - `inject`: the one slot the provider's OAuth access token goes in.
-- `tokens.accept`: the prefixes a pasted token must have.
-- `login`: how `devsandbox login` gets the token: a `paste`, or
+- `tokens.accept`: the prefixes a pasted token must have (every
+  login's token is held to them, an OAuth one included).
+- `login`: how `devsandbox login` gets the token: a `paste`;
   `openai-device` (built-ins only), OpenAI's device login run on the
   home with the claim's `brokered.device`, `clientId`, `token` and
   encodings, naming only the sign-in `page` it shows
   ([login](login.md#openais-device-login),
-  [decisions](decisions.md#built-in-provider-claims)).
+  [decisions](decisions.md#built-in-provider-claims)); or `browser`, an
+  MCP server's, with no `clientId` but its `registerUrl` (a client
+  registered per login), its `resource` (sent on the authorize, token
+  and refresh requests) and its `metadata` document (the endpoints
+  checked against it first) ([login](login.md#browser),
+  [decisions](decisions.md#a-client-registered-per-login)).
+- `note` (`Pinned::note`, built-ins only): one line `devsandbox login`
+  and a login request's confirmation show about the provider's tokens;
+  out of the canonical form, so a wording edit keeps the version.
+- `bare` (`Pinned::bare`, built-ins only): an MCP server's resource
+  routes, where a call carrying none of the claim's slots is decided as
+  carrying the instance's phantom, and one carrying another bearer gets
+  the host's in its place while a credential is granted
+  ([decisions](decisions.md#bare-calls-on-a-claims-resource-routes)).
 - `refusal`: the provider's API error shape, so the agent prints the
   reason as it prints the provider's errors.
 - `scopes`: the model routes and the reads the client makes to start;
@@ -185,6 +206,69 @@ mount shared between instances gets no phantom file there (skipped with
 a warning), so the feature mounting it keys that mount per instance
 ([images and features](../instances/images-and-features.md#credential-claims),
 *Phantom files*).
+
+## The MCP claims
+
+`mcp:linear` (`src/credentials/builtin/mcp-linear.json`) and
+`mcp:notion` (`src/credentials/builtin/mcp-notion.json`), native: `run`
+wires both in every sandbox it can, credential or not
+([decisions](decisions.md#native-claims)), so a host login reaches
+every agent in every sandbox the credential's profiles grant, with no
+rebuild and no MCP config in the agent. Each pins the same shape on its
+one host, `mcp.linear.app` or `mcp.notion.com`:
+
+- **Resource routes**, the scope `mcp`, each path the server serves an
+  MCP transport on:
+  - both: `POST /mcp`, `GET /mcp` and `DELETE /mcp`, streamable HTTP
+    (a message, the listening stream, the session's end);
+  - Linear: the same three on `/mcp/readonly`, its read-only server
+    (Linear's legacy `/sse` is gone, a `404`);
+  - Notion: `GET /sse`, the legacy SSE transport's stream, and `POST
+    /sse/message`, its message endpoint (called with a `sessionId`
+    query, which the route ignores).
+
+  `other: deny` refuses any other route called with the phantom. A path
+  off the list goes uninjected as it came, so the server's `401` reaches
+  the agent, and while a host login exists the agent can't log in
+  itself there, its auth routes refused (below).
+- **`bare`**: the same routes. An MCP client starts its own OAuth
+  only on the server's `401`, so the broker puts the host's token on a
+  call carrying none and the agent takes the server as one needing no
+  login; with no credential granted the call goes as it came, the
+  `401` included, and the agent's own login runs as before. A call
+  carrying another bearer (an agent's earlier login in the sandbox) gets
+  the host's in its place while a credential is granted
+  ([decisions](decisions.md#bare-calls-on-a-claims-resource-routes)).
+- **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
+  on the resource host itself, where both servers serve their OAuth
+  endpoints. Refused while a credential is granted, so no agent logs in
+  past the host's login, and passed with none; the `/.well-known/`
+  metadata `GET`s always pass ([broker](broker.md#policy)).
+- **Slot**: `Authorization: Bearer {token}`; the phantom's prefix is
+  `dsbx_mcp_linear_` or `dsbx_mcp_notion_`, the default start with the
+  `:` as `_`. No feature needs the phantom: a bare call stands for it.
+- **Login**: `devsandbox login mcp:linear` (or `mcp:notion`) on the
+  host, a `browser` login with no client of devsandbox's: it registers
+  one per login at `/register`, sends `resource` (`https://<host>/mcp`)
+  on the authorize, token and refresh requests, and first checks the
+  pinned endpoints against the server's metadata at
+  `/.well-known/oauth-protected-resource/mcp`
+  ([login](login.md#browser), [decisions](decisions.md#endpoints-pinned-checked-against-the-server)).
+  Its `scope` is what the server's `401` challenge asks: `read write`
+  for Linear, `default` for Notion. Linear also takes a `paste` of a
+  personal API key (`lin_api_…`), sent as the same bearer, for a key
+  narrower than an OAuth grant; no `tokens.accept` holds it to that
+  prefix, since `accept` applies to every login's token and the OAuth
+  one has no prefix to name. The claim's `note`, shown before the
+  login, says the login reaches every agent in every sandbox with no MCP
+  config.
+- **Refusal**: `mcp`, a JSON-RPC error with `"id": null`.
+
+A feature's own claim on either host is refused (*How a feature wires a
+built-in*); `access."mcp:linear".enabled = false` keeps one off a
+sandbox. `builtin::tests` holds each claim's shape and version, and
+checks its pinned endpoints against the live server's metadata when it
+is reachable, the canary for a server that moved them.
 
 ## `anthropic`
 
