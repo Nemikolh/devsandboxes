@@ -116,6 +116,20 @@ as today.
 - Rejected: forwarding it as the user's own, which keeps the sandbox
   login in use and refreshed there until the user finds and deletes it.
 
+A replaced token still sits in its agent's store, readable by anything
+in the sandbox, and its refresh token stays valid at the vendor until it
+expires or the user revokes the grant; deleting the file doesn't revoke
+it. So `run` (and `start`, `rebuild`) warns, per server with a granted
+credential: the store holding the old login and where to revoke it.
+Two sources, either enough:
+
+- the broker records each server it replaced a token for, per instance:
+  it sees every agent's, whatever its store;
+- the known stores, read before any call: zidane's `mcp-credentials` in
+  its config dir, Claude Code's `~/.claude/.credentials.json`, Codex's
+  `~/.codex/` (when it isn't the keyring), `mcp-remote`'s `~/.mcp-auth/`.
+  Exact paths and how each keys a server, confirmed in step 4.
+
 ### Auth on the resource host
 
 Linear, Notion, Sentry, Cloudflare, Intercom and PayPal serve
@@ -256,7 +270,8 @@ here.
 ## Rollout (proposed)
 
 1. Claim contract: bare injection, foreign tokens replaced while
-   granted, auth routes on a resource host, `resource` in the browser
+   granted (recorded for `run`'s warning), auth routes on a resource
+   host, `resource` in the browser
    login and refresh, the `mcp` shape echoing the id.
 2. Login: the client metadata document on the site, dynamic
    registration with the registration stored, `paste`.
@@ -265,7 +280,8 @@ here.
 4. `mcp-linear` and `mcp-notion`, each checked against Claude Code,
    zidane and `mcp-remote`: recorded calls per agent as in
    `tests/fixtures/agents/`, plus docker tests with each agent's proxy
-   and CA use. Then Codex, once both work: whether its MCP client
+   and CA use, and each agent's store in `run`'s warning. Then Codex,
+   once both work: whether its MCP client
    honors `HTTPS_PROXY` and the system store, and if not, the
    `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a proxy setting in its
    config, set by devsandbox for every sandbox.
@@ -277,12 +293,6 @@ here.
 
 On shipping, the rejection in *Claims in feature metadata* is rewritten
 and the status limitation on MCP logins goes.
-
-## Open questions
-
-- **In-sandbox stores**: replaced tokens stay in each agent's store,
-  unused. Say how to drop them per agent, or have `run` warn when one
-  exists?
 
 ## Parked
 
