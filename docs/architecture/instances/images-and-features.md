@@ -322,6 +322,14 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   keeps its instance as `failed`, and its refusal (`claims::refusal`)
   names `devsandbox rebuild <instance>`. Which
   credential serves a claim isn't kept: the broker resolves it per call.
+- **Approval before the build** (`claims::approve_before_build`):
+  `materialize` settles every unapproved version as above before
+  `initializeCommand`, the services and the image, reading the claims
+  from the features' metadata (`claims::found_at`), so a refusal or a
+  question comes before the long wait. It skips the claims with no
+  credential and the built-ins silently, and a placed instance
+  entirely: the wiring later warns, records or asks the placer, and finds
+  every version here already approved.
 - **Phantoms and ports** (`instance::plan`): per claim a phantom, however
   many features wire it: a built-in's pinned prefix (`Pinned::prefix`),
   else the feature claim's `phantom.prefix`, else `dsbx_<kind>_`, and 24 random base62

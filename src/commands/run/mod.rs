@@ -648,6 +648,9 @@ pub(crate) fn materialize(
         notes::warn(warning);
     }
 
+    let rebuilt = state.instances.get(instance).map(|_| instance);
+    claims::approve_before_build(dir, props, profile.as_deref(), rebuilt, extras.unapproved)?;
+
     if let Some(cmd) = &props.initialize_command {
         run_host_commands(dir, cmd).context("initializeCommand failed")?;
     }
@@ -2344,17 +2347,18 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+            std::fs::write(cfg.join("Dockerfile"), "FROM alpine:3.20\nRUN exit 1\n").unwrap();
 
             let err = run(&cfg, Some(name.clone()), Some(refused.clone()), None, None, RunExtras::default()).unwrap_err();
             let msg = format!("{err:#}");
-            assert!(msg.ends_with("run `devsandbox access approve sentry-work`, then try again"), "{msg}");
+            assert!(msg.ends_with("run `devsandbox access approve sentry-work`, then try again"), "refused before the failing build: {msg}");
             assert!(!State::load().unwrap().instances.contains_key(&refused), "refused run rolled back");
             assert!(backend().is_running(&format!("{NAME_PREFIX}{refused}")).unwrap().is_none(), "no container");
             assert!(!cfg.join(".worktrees").join(&refused).exists(), "worktree left behind");
 
             let err = crate::commands::rebuild::rebuild(&cfg, Some(name.clone()), false, true, false).unwrap_err();
             let msg = format!("{err:#}");
-            assert!(msg.contains(&format!("then `devsandbox rebuild {name}`")), "{msg}");
+            assert!(msg.contains(&format!("then `devsandbox rebuild {name}`")), "refused before the failing build: {msg}");
             assert!(!msg.contains("try again"), "{msg}");
             let state = State::load().unwrap();
             let info = state.instances.get(&name).expect("rebuilt instance kept");

@@ -749,7 +749,9 @@ is frozen: no new work on it.
   placer): an instance removed on the worker, or left pending, keeps
   its entry and its answers there. A wiring sent again from the worker's daemon that the placer refuses
   (an unapproved version) leaves every claim `none` until a `rebuild`,
-  even once approved there. Its base-URL claims, and
+  even once approved there. The placer is asked about approval only once
+  the image is built, so a version it refuses stops the run after the
+  build. Its base-URL claims, and
   every claim of one whose run carries no placement id, are skipped with
   a warning (`NOT_SUPPORTED_YET`; no shipped claim is base-URL).
   → [images and features](architecture/instances/images-and-features.md#credential-claims),

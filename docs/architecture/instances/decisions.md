@@ -584,6 +584,24 @@ was cancelled or stopped for an unapproved claim version rolls back, and a
   builds); cleaning up every failure (loses what you'd debug).
 - Code: `commands::run::progress::on_failure`, `commands::run::progress::rollback`
 
+## Approve before build
+
+`run` and `rebuild` settle a feature claim's unapproved version before
+`initializeCommand`, the services and the image build, not where the
+claims are wired. Mechanism:
+[images and features](images-and-features.md#credential-claims).
+
+- Why: a refused or asked run otherwise waits through the whole build
+  first, minutes for a real image, and a question asked after it finds
+  the user gone. The check needs only the features' metadata, never the
+  image.
+- Rejected: moving the whole wiring before the build (its phantom files,
+  listeners and env need the image's home and user); checking a placed
+  instance early too (a round trip to the placer before every build; it
+  stays at wiring); checking before `rebuild` removes the old container
+  (a refused rebuild keeps its instance `failed`, as any other failure).
+- Code: `commands::run::claims::approve_before_build`
+
 ## Drift by hash labels
 
 Containers carry `config_hash` (the merged sandbox table minus host-side

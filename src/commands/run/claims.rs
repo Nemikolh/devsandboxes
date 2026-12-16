@@ -637,23 +637,84 @@ pub(crate) fn check_credentials_for(
         if s.builtin && entry.approved_claim(&version).is_none() {
             home::update(path, |h| home::record_builtin(h, name, &claim.canonical()))?;
         } else if entry.approved_claim(&version).is_none() {
-            let canonical = claim.canonical();
-            home::update(path, |h| home::record_pending_from(h, name, &canonical, asked.map(|a| a.origin)))?;
-            let what = unapproved(name, &s.wirings[0].0, kind, &version);
-            match mode {
-                Unapproved::FailOnAsk => return Err(NeedsApproval(what).into()),
-                Unapproved::Ask if term.tty() => {
-                    if !crate::commands::access::ask_approve(path, name, Some(&version), term)? {
-                        return Err(Refused(refusal(&what, name, rebuilt)).into());
-                    }
-                }
-                Unapproved::Ask | Unapproved::Refuse => return Err(Refused(refusal(&what, name, rebuilt)).into()),
-            }
+            settle_unapproved(path, name, s, mode, rebuilt, term, asked.map(|a| a.origin))?;
         }
         tokens::pick(claim.pinned.tokens.as_ref(), &tokens::offered(&entry.as_)?, wanted, kind, name)?;
         resolved.push(Some(name.to_string()));
     }
     Ok(resolved)
+}
+
+#[cfg(unix)]
+fn settle_unapproved(
+    path: &Path,
+    name: &str,
+    s: &Selected,
+    mode: Unapproved,
+    rebuilt: Option<&str>,
+    term: &mut dyn crate::commands::login::Term,
+    origin: Option<&crate::credentials::home::Origin>,
+) -> Result<()> {
+    use crate::credentials::home;
+    let (canonical, version) = (s.claim.canonical(), s.claim.version());
+    home::update(path, |h| home::record_pending_from(h, name, &canonical, origin))?;
+    let what = unapproved(name, &s.wirings[0].0, &s.claim.kind, &version);
+    match mode {
+        Unapproved::FailOnAsk => Err(NeedsApproval(what).into()),
+        Unapproved::Ask if term.tty() => match crate::commands::access::ask_approve(path, name, Some(&version), term)? {
+            true => Ok(()),
+            false => Err(Refused(refusal(&what, name, rebuilt)).into()),
+        },
+        Unapproved::Ask | Unapproved::Refuse => Err(Refused(refusal(&what, name, rebuilt)).into()),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn approve_before_build(
+    dir: &Path,
+    props: &SandboxProperties,
+    profile: Option<&str>,
+    rebuilt: Option<&str>,
+    unapproved: Unapproved,
+) -> Result<()> {
+    let data = data_dir()?;
+    if crate::worker_policy::fleet_root_of(&data, dir)?.is_some() {
+        return Ok(());
+    }
+    let found = found_at(props, dir)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let path = crate::credentials::home::path(&data);
+    approve_pending(&path, props, profile, &instance::select(found)?, unapproved, rebuilt, &mut crate::commands::login::Stdio)
+}
+
+#[cfg(not(unix))]
+pub(super) fn approve_before_build(_: &Path, _: &SandboxProperties, _: Option<&str>, _: Option<&str>, _: Unapproved) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn approve_pending(
+    path: &Path,
+    props: &SandboxProperties,
+    profile: Option<&str>,
+    kept: &[Selected],
+    mode: Unapproved,
+    rebuilt: Option<&str>,
+    term: &mut dyn crate::commands::login::Term,
+) -> Result<()> {
+    use crate::credentials::home;
+    let creds = home::load(path)?;
+    for s in kept.iter().filter(|s| !s.builtin) {
+        let kind = s.claim.kind.as_str();
+        let named = props.access.as_ref().and_then(|a| a.get(kind)).and_then(|a| a.credential.as_deref());
+        let Some((name, entry)) = home::resolve(&creds, kind, named, profile)? else { continue };
+        if entry.approved_claim(&s.claim.version()).is_none() {
+            settle_unapproved(path, name, s, mode, rebuilt, term, None)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -1061,6 +1122,47 @@ pub(crate) mod tests {
         check(Unapproved::Ask, &mut Script::new(true, &["Approve"], None)).unwrap();
         assert!(approved());
         assert!(home::load(&path).unwrap()["sentry-work"].pending.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approval_before_build_settles_only_unapproved_versions_and_warns_nothing() {
+        use crate::credentials::home::{self, Entry, Home, Version};
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = home::path(&dir);
+        let sentry = crate::credentials::home::tests::sentry();
+        let anthropic =
+            crate::credentials::claim::parse("anthropic", &serde_json::json!({ "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"] } })).unwrap();
+        let kept = instance::select(vec![
+            ("./s".into(), sentry.clone()),
+            ("./gh".into(), crate::credentials::home::tests::github()),
+            ("./cc".into(), anthropic),
+        ])
+        .unwrap();
+        let props = crate::config::Config::parse("[sandbox.s]\nimage = \"x\"\n").unwrap().resolve_sandbox("s").unwrap().properties;
+        home::update(&path, |h: &mut Home| {
+            h.insert("sentry-work".into(), Entry::new("sentry", None));
+            h.insert("claude".into(), Entry::new("anthropic", None));
+            Ok(())
+        })
+        .unwrap();
+        let early = |mode| approve_pending(&path, &props, None, &kept, mode, None, &mut no_term());
+
+        let (err, lines) = crate::commands::run::notes::capture(|| early(Unapproved::FailOnAsk).unwrap_err());
+        assert!(err.is::<NeedsApproval>(), "{err}");
+        assert!(lines.is_empty(), "the wiring warns about the missing `github` credential, not this pass: {lines:?}");
+        let loaded = home::load(&path).unwrap();
+        assert_eq!(loaded["sentry-work"].pending.len(), 1);
+        assert!(loaded["claude"].approved.is_empty(), "a built-in is left to the wiring");
+
+        home::update(&path, |h: &mut Home| {
+            h.get_mut("sentry-work").unwrap().approve(Version::of(&sentry));
+            Ok(())
+        })
+        .unwrap();
+        early(Unapproved::Refuse).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

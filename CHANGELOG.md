@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- **An unapproved credential claim stops `run` and `rebuild` before the build.** A feature whose claim version your credential hasn't approved used to be refused, or asked about, only after the whole image built, often minutes later. The question or refusal now comes first, before `initializeCommand`, the services and the image.
+
 - **Credentials after a stop and start.** Restarting a sandbox could leave its brokered credential files missing or out of date: zidane came up signed out of Anthropic, for example, while other sandboxes were fine. The sandbox's helper could start before devsandbox had written the instance's current credential setup, and then kept the old one. devsandbox now replaces it as soon as the setup changes, and the helper's own errors go to `/run/devsandbox/boot.log` instead of nowhere.
 
 - **Reattaching to a session redraws the screen.** `exec --attach`, the dashboard and the web dashboard reattached to a shell to a blank screen until you typed: the redraw nudge gave the shell a new size and took it back at once, so a shell like zsh saw no change and didn't redraw. The size change is now held a moment. Sessions started before the upgrade keep the old behaviour until they end.
