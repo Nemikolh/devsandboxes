@@ -8,7 +8,8 @@ contract ([claims](claims.md)).
 Why these ship in devsandbox and not in agent features:
 [decisions](decisions.md#built-in-provider-claims).
 
-Code: `src/credentials/builtin.rs` (`all`, `by_kind`, `is_builtin`),
+Code: `src/credentials/builtin.rs` (`all`, `by_kind`, `is_builtin`,
+`native`),
 `src/credentials/builtin/` (one JSON file per claim),
 `src/broker/anthropic_claim.rs` and `src/broker/chatgpt_claim.rs` (the
 route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
@@ -28,6 +29,13 @@ like any claim's. A file that doesn't parse leaves its
 kind absent (`by_kind` answers `None`, `all` skips it) rather than
 panicking; `builtin::tests::every_builtin_parses` fails on it, so one
 never ships. `is_builtin` answers from the file list, parsed or not.
+
+`builtin::NATIVE` lists the built-ins `run` wires itself in every
+sandbox, with no feature (`builtin::native`; *How a claim reaches an
+instance* in [claims](claims.md#how-a-claim-reaches-an-instance)). A
+test build adds one test-only kind to `SOURCES` and `NATIVE`,
+`native-test`, an intercept claim on `native.example.com` with `bare`
+routes.
 
 ## The fields a built-in uses
 

@@ -562,6 +562,7 @@ mod tests {
             kind: c.kind.clone(),
             features: vec![],
             builtin: true,
+            native: false,
             version: c.version(),
             claim: c.canonical(),
             phantom: "sk-ant-phantom".into(),

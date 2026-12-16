@@ -262,6 +262,15 @@ What a feature's claim (`credentials::claim`; the contract is
 turns into on the instance, in `materialize` once the identity plan is
 known (`claims::wire`, the pure parts in `credentials::instance`):
 
+- **Native claims** (`claims::with_native`): on unix with an embedded
+  helper, `run` adds each built-in `credentials::builtin::native` lists
+  to the features' claims with no feature, under the reserved wiring
+  label `instance::NATIVE_WIRING` (`devsandbox`, which no feature
+  reference can be: every one holds a `/`). It is wired whatever the
+  home holds, and recorded `InstanceClaim::native`. A feature naming
+  the kind joins its wiring as for any built-in. Messages word the
+  label as "devsandbox's `<kind>` wiring" (`instance::wiring_label`).
+  Why: [decisions](../credentials/decisions.md#native-claims).
 - **Which apply** (`instance::select`, into `instance::Selected`): a
   second feature claiming a kind another feature claims is refused,
   naming both, and so is a second `intercept` claim of an upstream
@@ -276,7 +285,8 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   another member (its config root under the fleet dir,
   `worker_policy::fleet_root_of`) its base-URL claims are skipped with a
   warning, and so is every claim when the run carries no placement id
-  (`Instance::placement`, `run --placement`).
+  (`Instance::placement`, `run --placement`). A native claim no feature
+  wires is skipped there without a warning (`claims::skipped`).
 - **A placed instance's claims** (`claims::wire_placed`): its home is the
   member that placed it, so the worker reads no home of its own. It plans
   phantoms and ports as below, then sends that member its claims over
@@ -306,7 +316,14 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   is a warning naming `devsandbox login`: the claim is wired anyway, so a
   later login needs no rebuild, but for a phantom file filled from the
   login (*Phantom files*), which the warning says the next rebuild writes
-  while the tool can log in itself now (`claims::no_credential`). A built-in claim's version is recorded
+  while the tool can log in itself now (`claims::no_credential`). A
+  native claim no feature wires warns nothing with no credential, and
+  every other failure here (several granted, `credentials.toml`
+  unreadable or unwritable, `access.<kind>.as` refused) is a warning:
+  it is wired with no credential and the run goes on, where a feature's
+  claim fails the run. Its credential counts toward the claims clause of
+  the global-cache and shared-bind warnings only when the home resolves
+  one (`claims::has_claims`). A built-in claim's version is recorded
   approved for it on its own (`home::record_builtin`): never pending, never
   asked. One that hasn't approved a feature's claim's
   version gets it recorded pending (`home::record_pending`), then
@@ -325,8 +342,10 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
 - **Approval before the build** (`claims::approve_before_build`):
   `materialize` settles every unapproved version as above before
   `initializeCommand`, the services and the image, reading the claims
-  from the features' metadata (`claims::found_at`), so a refusal or a
-  question comes before the long wait. It skips the claims with no
+  from the features' metadata and the native claims `run` wires
+  (`claims::found_at`; a placer reads it with every native claim, since
+  the worker decides which it wires), so a refusal or a question comes
+  before the long wait. It skips the claims with no
   credential and the built-ins silently, and a placed instance
   entirely: the wiring later warns, records or asks the placer, and finds
   every version here already approved.

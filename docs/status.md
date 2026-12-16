@@ -29,7 +29,9 @@ limitation means editing this file in the same commit.
   contract (`bare` routes, replaced tokens, `authRoutes`,
   `insufficient_scope` refusals) and the host login (`mcp:` names,
   `resource`, a client registered per login, the pinned endpoints
-  checked). Next: native wiring (rollout step 3). → [plan](plans/active/mcp-servers.md)
+  checked), and native claims wired by `run` with no feature (none
+  listed yet). Next: their skip conditions and
+  `access.<kind>.enabled` (rollout step 3). → [plan](plans/active/mcp-servers.md)
 
 ## Planned
 

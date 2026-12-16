@@ -451,6 +451,7 @@ mod tests {
             kind: "github".into(),
             features: vec!["./gh".into()],
             builtin: false,
+            native: false,
             version: "v".into(),
             claim: "{}".into(),
             phantom: "p".into(),

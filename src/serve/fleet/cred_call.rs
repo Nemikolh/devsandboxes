@@ -121,6 +121,7 @@ pub fn claims(entry: &Entry) -> Vec<InstanceClaim> {
             kind: c.kind.clone(),
             features: c.features.clone(),
             builtin: c.builtin,
+            native: c.native,
             version: c.version.clone(),
             claim: c.claim.clone(),
             phantom: c.phantom.clone(),

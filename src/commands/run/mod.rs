@@ -834,7 +834,8 @@ pub(crate) fn materialize(
     let run_volumes: Vec<String> =
         std::iter::once(format!("{}:{workspace}", source.display())).chain(extra_mounts.iter().cloned()).collect();
     let all_binds = binds::binds_of(&run_volumes, &mounts);
-    let has_claims = !feature.claims.is_empty();
+    let found = claims::with_native(feature.claims);
+    let has_claims = claims::has_claims(props, profile.as_deref(), &found);
     for (name, source) in &caches.global {
         notes::warn(global_cache_warning(instance, name, source, has_claims));
     }
@@ -871,7 +872,7 @@ pub(crate) fn materialize(
         profile.as_deref(),
         instance,
         state.instances.get(instance),
-        feature.claims,
+        found,
         &facts::home(props, &facts),
         owner,
         &claims::mount_targets(&workspace, &extra_mounts, &mounts, &own_volumes, &own_dirs),
@@ -1413,6 +1414,7 @@ mod tests {
             kind: "chatgpt".into(),
             features: vec!["./codex".into()],
             builtin: true,
+            native: false,
             version: "v".into(),
             claim: "{}".into(),
             phantom: "dsbx_chatgpt_x".into(),

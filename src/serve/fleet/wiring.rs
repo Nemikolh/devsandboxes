@@ -146,7 +146,7 @@ pub fn matched(sent: &WireClaim, own: &[Selected], taken: &BTreeSet<String>, lfs
     let s = own
         .iter()
         .find(|s| s.claim.kind == *kind)
-        .ok_or_else(|| format!("the sandbox's features here wire no `{kind}` claim"))?;
+        .ok_or_else(|| format!("no feature and no devsandbox wiring here wires the `{kind}` claim"))?;
     if s.claim.pinned.mode == Mode::BaseUrl {
         return Err(format!("the `{kind}` claim is a base-URL claim, which isn't brokered on a placed instance"));
     }
@@ -162,7 +162,7 @@ pub fn matched(sent: &WireClaim, own: &[Selected], taken: &BTreeSet<String>, lfs
         });
     }
     if sent.features != s.features() {
-        return Err(format!("the `{kind}` claim is wired by {} here", quoted(&s.features())));
+        return Err(format!("the `{kind}` claim is wired by {} here", claims::features_label(&s.features(), kind)));
     }
     let own_files: Vec<(&str, &claim::PhantomFile)> =
         s.wirings.iter().flat_map(|(f, w)| w.phantom.files.iter().map(move |p| (f.as_str(), p))).collect();
@@ -196,10 +196,6 @@ fn check_phantoms(s: &Selected, sent: &WireClaim, taken: &BTreeSet<String>) -> R
         }
     }
     Ok(())
-}
-
-fn quoted(features: &[String]) -> String {
-    features.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
 }
 
 fn phantoms_of(c: &WireClaim) -> impl Iterator<Item = String> + '_ {
@@ -243,7 +239,7 @@ pub fn answer(
         .and_then(|c| c.resolve_sandbox(&entry.sandbox))
         .map_err(|e| format!("{e:#}"))?
         .properties;
-    let own = claims::found_at(&props, &entry.root).and_then(instance::select).map_err(|e| format!("{e:#}"))?;
+    let own = claims::found_at(&props, &entry.root, true).and_then(instance::select).map_err(|e| format!("{e:#}"))?;
     let mut taken = taken_phantoms(&entries, placement, at.state)?;
     let mut answers: Vec<Option<ClaimAnswer>> = vec![None; wire.claims.len()];
     let mut accepted: Vec<(usize, Selected)> = Vec::new();
@@ -290,6 +286,7 @@ pub fn answer(
             kind: s.claim.kind.clone(),
             features: s.features(),
             builtin: s.builtin,
+            native: s.native(),
             version: s.claim.version(),
             claim: s.claim.canonical(),
             phantom: sent.phantom.clone(),
@@ -309,7 +306,7 @@ pub fn answer(
         }
         let rendered = instance::render_files(s, &record, &wire.home, "", &[], &held, now);
         lines.extend(rendered.warnings.iter().map(|w| format!("warning: {w}")));
-        lines.extend(rendered.unwritten.iter().map(|u| format!("note: feature `{}`: `{}` isn't written: {}", u.feature, u.path, u.why)));
+        lines.extend(rendered.unwritten.iter().map(|u| format!("note: {}: `{}` isn't written: {}", u.label(), u.path, u.why)));
         let state = state_of(credential.as_deref());
         let files = match state {
             ClaimState::Granted => rendered.files.into_iter().map(|f| Filled { path: f.path, content: f.content }).collect(),
@@ -320,6 +317,7 @@ pub fn answer(
             kind: record.kind,
             features: record.features,
             builtin: record.builtin,
+            native: record.native,
             version: record.version,
             claim: record.claim,
             phantom: record.phantom,
@@ -640,7 +638,7 @@ mod tests {
         assert_eq!(again.claims[0].minted, c.minted, "a rebuild's prior phantoms are kept");
 
         let unwritten = instance::Rendered {
-            unwritten: vec![instance::Unwritten { feature: "./codex".into(), path: "/p".into(), why: "w".into() }],
+            unwritten: vec![instance::Unwritten { feature: "./codex".into(), kind: "chatgpt".into(), path: "/p".into(), why: "w".into() }],
             ..Default::default()
         };
         assert!(unwritten.notes()[0].contains("its tool logs in itself"), "the local wording, which the placer doesn't send");
@@ -662,13 +660,13 @@ mod tests {
         let a = p.answer(&wire).unwrap();
         assert_eq!(refused_claim(&a, 0), "the `chatgpt` claim isn't the built-in one this devsandbox ships", "version skew: that claim only");
         assert_eq!(refused_claim(&a, 1), "the `sentry` claim isn't the one the sandbox's features wire here", "a claim failing parse never matches one parsed here");
-        assert_eq!(refused_claim(&a, 2), "the sandbox's features here wire no `github` claim");
+        assert_eq!(refused_claim(&a, 2), "no feature and no devsandbox wiring here wires the `github` claim");
         assert_eq!(refused_claim(&a, 3), "the `chatgpt` claim is sent twice");
         assert!(p.kept().is_empty(), "a refused claim isn't kept");
 
         let mut renamed = wire_of(codex());
         renamed.claims[0].features = vec!["./other".into()];
-        assert_eq!(refused_claim(&p.answer(&renamed).unwrap(), 0), "the `chatgpt` claim is wired by `./codex` here");
+        assert_eq!(refused_claim(&p.answer(&renamed).unwrap(), 0), "the `chatgpt` claim is wired by feature `./codex` here");
         let mut edited = wire_of(codex());
         edited.claims[0].files[0].template.push(' ');
         assert_eq!(refused_claim(&p.answer(&edited).unwrap(), 0), "the `chatgpt` claim's phantom file `.codex/auth.json` isn't the one feature `./codex` writes here");
@@ -678,6 +676,38 @@ mod tests {
         p.with_base_url();
         let base_url = wire_of(vec![("./sentry-cli".into(), crate::credentials::home::tests::sentry_cli())]);
         assert_eq!(refused_claim(&p.answer(&base_url).unwrap(), 0), "the `sentry` claim is a base-URL claim, which isn't brokered on a placed instance");
+    }
+
+    #[test]
+    fn a_native_claim_the_worker_sends_is_accepted_alone_or_joined_with_a_features_wiring() {
+        use crate::credentials::builtin::tests::native_claim;
+        let p = Placed::new("native");
+        let native = || (instance::NATIVE_WIRING.to_string(), native_claim());
+        assert!(!claims::wires_natives(), "the placer accepts natives whatever its own run would wire");
+        let alone = p.answer(&wire_of(vec![native()])).unwrap();
+        assert_eq!((alone.claims[0].state, &alone.claims[0].why), (ClaimState::None, &None), "{alone:?}");
+        assert!(alone.notes.is_empty(), "no credential, nothing warned: {:?}", alone.notes);
+        let kept = p.kept();
+        assert!(kept[0].native && kept[0].builtin && kept[0].features == [instance::NATIVE_WIRING], "{kept:?}");
+
+        let root = p.data.join("root");
+        std::fs::create_dir_all(root.join("agent")).unwrap();
+        let feature = serde_json::json!({
+            "id": "agent",
+            "version": "1.0.0",
+            "customizations": { "devsandbox": { "credentials": { "native-test": { "phantom": { "env": ["NATIVE_TOKEN"] } } } } },
+        });
+        std::fs::write(root.join("agent/devcontainer-feature.json"), feature.to_string()).unwrap();
+        let toml = std::fs::read_to_string(root.join("devsandboxes.toml")).unwrap() + "\"./agent\" = true\n";
+        std::fs::write(root.join("devsandboxes.toml"), toml).unwrap();
+        let wired = claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
+        let joined = p.answer(&wire_of(vec![("./agent".into(), wired), native()])).unwrap();
+        assert_eq!(joined.claims[0].why, None, "{joined:?}");
+        assert_eq!(p.kept()[0].features, ["./agent", instance::NATIVE_WIRING]);
+        assert_eq!(
+            refused_claim(&p.answer(&wire_of(vec![native()])).unwrap(), 0),
+            "the `native-test` claim is wired by feature `./agent` and devsandbox's `native-test` wiring here"
+        );
     }
 
     #[test]
@@ -703,6 +733,7 @@ mod tests {
             kind: "chatgpt".into(),
             features: Vec::new(),
             builtin: false,
+            native: false,
             version: "v".into(),
             claim: String::new(),
             phantom: base.claims[0].phantom.clone(),

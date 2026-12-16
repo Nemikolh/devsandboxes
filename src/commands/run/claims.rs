@@ -1,12 +1,12 @@
 //! `run`'s side of credential claims
 //! (docs/architecture/instances/images-and-features.md, *Credential claims*):
-//! which of the features' claims apply here, the home's credential and
-//! approval each resolves to, and the phantoms, listeners, env and phantom
-//! files the instance gets (`credentials::instance`, pure); for intercept
-//! claims and the package cache's hosts the shared proxy port, its env, and
-//! the member CA's trust in the container (`credentials::trust`); for
-//! git-host claims git's own port, its settings and the boot check
-//! (`credentials::git`).
+//! which of the features' and devsandbox's native claims ([`with_native`])
+//! apply here, the home's credential and approval each resolves to, and the
+//! phantoms, listeners, env and phantom files the instance gets
+//! (`credentials::instance`, pure); for intercept claims and the package
+//! cache's hosts the shared proxy port, its env, and the member CA's trust
+//! (`credentials::trust`); for git-host claims git's own port, its settings
+//! and the boot check (`credentials::git`).
 //!
 //! `Unapproved` is what `run` does with a claim version its credential hasn't
 //! approved, once recorded pending: `Refuse` (off a TTY, `--json`, the
@@ -15,16 +15,16 @@
 //! run go on; `FailOnAsk` (`run --fail-on-ask`, the daemon's `run` with
 //! `ask`) fails with `NeedsApproval` so the verb client asks on its own
 //! terminal and resends. A claim with no credential here is wired anyway,
-//! so a later `login` works without a rebuild. An instance placed here by
-//! another member gets its claims answered by its placer (`wire_placed`),
-//! never by a home here.
+//! so a later `login` works without a rebuild; a native one no feature
+//! wires warns nothing then, nor fails the run on a broken credential. A placed instance's
+//! claims are answered by its placer (`wire_placed`), never a home here.
 
 use std::path::Path;
 
 use anyhow::Result;
 
 use crate::config::{parse_shorthand, SandboxProperties};
-use crate::credentials::instance::{self, Intercept, InstanceClaim, Mount, Selected};
+use crate::credentials::instance::{self, Intercept, InstanceClaim, Mount, NATIVE_WIRING, Selected};
 use crate::runtime::backend;
 use crate::state::Instance;
 
@@ -398,8 +398,8 @@ enum Home {
 }
 
 fn skipped(kept: &[Selected], why: &str) {
-    for s in kept {
-        super::notes::noted!("warning: {}: the `{}` claim {why}: skipped", features_label(&s.features()), s.claim.kind);
+    for s in kept.iter().filter(|s| s.wired_by_feature()) {
+        super::notes::noted!("warning: {}: the `{}` claim {why}: skipped", features_label(&s.features(), &s.claim.kind), s.claim.kind);
     }
 }
 
@@ -500,7 +500,7 @@ fn wire_placed(
         if let Some(why) = why {
             super::notes::noted!(
                 "warning: {}: the `{}` claim is wired with no credential: `{}` refused it: {why}",
-                features_label(&selected.features()),
+                features_label(&selected.features(), &record.kind),
                 record.kind,
                 at.placer
             );
@@ -536,7 +536,7 @@ fn held(_: &Selected, _: Option<&str>) -> instance::Held {
 }
 
 #[cfg(unix)]
-pub(crate) fn found_at(props: &SandboxProperties, root: &Path) -> Result<instance::Found> {
+pub(crate) fn found_at(props: &SandboxProperties, root: &Path, natives: bool) -> Result<instance::Found> {
     use anyhow::Context;
     let enabled = super::image::enabled_features(props, |reference, source| {
         crate::features::resolve(source, root).with_context(|| format!("fetching feature `{reference}`"))
@@ -545,7 +545,61 @@ pub(crate) fn found_at(props: &SandboxProperties, root: &Path) -> Result<instanc
     for (reference, feature) in enabled {
         found.extend(feature?.metadata.credentials.iter().map(|c| (reference.clone(), c.clone())));
     }
-    Ok(found)
+    Ok(add_native(found, natives))
+}
+
+pub(crate) fn with_native(found: instance::Found) -> instance::Found {
+    add_native(found, wires_natives())
+}
+
+fn add_native(mut found: instance::Found, wired: bool) -> instance::Found {
+    if wired {
+        found.extend(crate::credentials::builtin::native().map(|c| (NATIVE_WIRING.to_string(), c.clone())));
+    }
+    found
+}
+
+#[cfg(not(test))]
+pub(crate) fn wires_natives() -> bool {
+    cfg!(unix) && crate::devsbd::embedded()
+}
+
+#[cfg(test)]
+pub(crate) fn wires_natives() -> bool {
+    tests::WIRES_NATIVES.get()
+}
+
+#[cfg(unix)]
+pub(super) fn has_claims(props: &SandboxProperties, profile: Option<&str>, found: &instance::Found) -> bool {
+    let home = || data_dir().map(|data| crate::credentials::home::path(&data));
+    has_claims_at(home, props, profile, found)
+}
+
+#[cfg(not(unix))]
+pub(super) fn has_claims(_: &SandboxProperties, _: Option<&str>, found: &instance::Found) -> bool {
+    found.iter().any(|(label, _)| label != NATIVE_WIRING)
+}
+
+#[cfg(unix)]
+fn has_claims_at(
+    home: impl FnOnce() -> Result<std::path::PathBuf>,
+    props: &SandboxProperties,
+    profile: Option<&str>,
+    found: &instance::Found,
+) -> bool {
+    use crate::credentials::home as creds;
+    if found.iter().any(|(label, _)| label != NATIVE_WIRING) {
+        return true;
+    }
+    let natives: Vec<&str> = found.iter().map(|(_, c)| c.kind.as_str()).collect();
+    if natives.is_empty() {
+        return false;
+    }
+    let Ok(loaded) = home().and_then(|path| creds::load(&path)) else { return false };
+    natives.into_iter().any(|kind| {
+        let named = props.access.as_ref().and_then(|a| a.get(kind)).and_then(|a| a.credential.as_deref());
+        matches!(creds::resolve(&loaded, kind, named, profile), Ok(Some(_)))
+    })
 }
 
 #[cfg(unix)]
@@ -611,11 +665,17 @@ pub(crate) fn check_credentials_for(
     asked: Option<&Asked>,
 ) -> Result<Vec<Option<String>>> {
     use crate::credentials::home;
-    let creds = home::load(path)?;
+    let creds = match home::load(path) {
+        Ok(creds) => creds,
+        Err(e) if kept.iter().all(native_only) => {
+            kept.iter().for_each(|s| wired_without(s, &e));
+            return Ok(vec![None; kept.len()]);
+        }
+        Err(e) => return Err(e),
+    };
     use crate::credentials::{claim::TokenKind, tokens};
-    let mut resolved = Vec::new();
-    for s in kept {
-        let (claim, label) = (&s.claim, features_label(&s.features()));
+    let mut check = |s: &Selected| -> Result<Option<String>> {
+        let (claim, label) = (&s.claim, features_label(&s.features(), &s.claim.kind));
         let kind = claim.kind.as_str();
         let access = props.access.as_ref().and_then(|a| a.get(kind));
         let named = access.and_then(|a| a.credential.as_deref());
@@ -624,14 +684,14 @@ pub(crate) fn check_credentials_for(
             let any = [TokenKind::App, TokenKind::User];
             tokens::pick(claim.pinned.tokens.as_ref(), &any, wanted, kind, named.unwrap_or(kind))?;
             match asked {
+                _ if !s.wired_by_feature() => {}
                 Some(a) => super::notes::noted!(
                     "warning: {label}: no `{kind}` credential on `{}`, which placed this sandbox: the claim is wired with none",
                     a.placer
                 ),
                 None => super::notes::noted!("warning: {label}: no `{kind}` credential here: {}", no_credential(s, named.unwrap_or(kind))),
             }
-            resolved.push(None);
-            continue;
+            return Ok(None);
         };
         let version = claim.version();
         if s.builtin && entry.approved_claim(&version).is_none() {
@@ -640,9 +700,31 @@ pub(crate) fn check_credentials_for(
             settle_unapproved(path, name, s, mode, rebuilt, term, asked.map(|a| a.origin))?;
         }
         tokens::pick(claim.pinned.tokens.as_ref(), &tokens::offered(&entry.as_)?, wanted, kind, name)?;
-        resolved.push(Some(name.to_string()));
+        Ok(Some(name.to_string()))
+    };
+    let mut resolved = Vec::new();
+    for s in kept {
+        match check(s) {
+            Ok(credential) => resolved.push(credential),
+            Err(e) if native_only(s) => {
+                wired_without(s, &e);
+                resolved.push(None);
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(resolved)
+}
+
+#[cfg(unix)]
+fn native_only(s: &Selected) -> bool {
+    s.native() && !s.wired_by_feature()
+}
+
+#[cfg(unix)]
+fn wired_without(s: &Selected, why: &anyhow::Error) {
+    let kind = &s.claim.kind;
+    super::notes::noted!("warning: {}: the `{kind}` claim is wired with no credential: {why:#}", features_label(&s.features(), kind));
 }
 
 #[cfg(unix)]
@@ -681,7 +763,7 @@ pub(super) fn approve_before_build(
     if crate::worker_policy::fleet_root_of(&data, dir)?.is_some() {
         return Ok(());
     }
-    let found = found_at(props, dir)?;
+    let found = found_at(props, dir, wires_natives())?;
     if found.is_empty() {
         return Ok(());
     }
@@ -705,8 +787,12 @@ fn approve_pending(
     term: &mut dyn crate::commands::login::Term,
 ) -> Result<()> {
     use crate::credentials::home;
+    let approvable: Vec<&Selected> = kept.iter().filter(|s| !s.builtin).collect();
+    if approvable.is_empty() {
+        return Ok(());
+    }
     let creds = home::load(path)?;
-    for s in kept.iter().filter(|s| !s.builtin) {
+    for s in approvable {
         let kind = s.claim.kind.as_str();
         let named = props.access.as_ref().and_then(|a| a.get(kind)).and_then(|a| a.credential.as_deref());
         let Some((name, entry)) = home::resolve(&creds, kind, named, profile)? else { continue };
@@ -739,10 +825,17 @@ fn no_credential(selected: &Selected, name: &str) -> String {
     }
 }
 
-fn features_label(features: &[String]) -> String {
-    match features {
-        [one] => format!("feature `{one}`"),
-        many => format!("features {}", many.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")),
+pub(crate) fn features_label(features: &[String], kind: &str) -> String {
+    let refs: Vec<&String> = features.iter().filter(|f| *f != NATIVE_WIRING).collect();
+    let by_features = match refs[..] {
+        [] => None,
+        [one] => Some(instance::wiring_label(one, kind)),
+        ref many => Some(format!("features {}", many.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "))),
+    };
+    let native = features.iter().any(|f| f == NATIVE_WIRING).then(|| instance::wiring_label(NATIVE_WIRING, kind));
+    match (by_features, native) {
+        (Some(f), Some(n)) => format!("{f} and {n}"),
+        (f, n) => f.or(n).unwrap_or_default(),
     }
 }
 
@@ -795,6 +888,192 @@ pub(super) fn warn_foreign_files(container: &str, claims: &[InstanceClaim]) {
 pub(crate) mod tests {
     use super::*;
     use crate::credentials::instance::sel;
+
+    thread_local! {
+        pub(super) static WIRES_NATIVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn props_of(toml: &str) -> SandboxProperties {
+        crate::config::Config::parse(&format!("[sandbox.s]\nimage = \"x\"\n{toml}")).unwrap().resolve_sandbox("s").unwrap().properties
+    }
+
+    #[test]
+    fn natives_are_added_after_the_features_claims_only_where_run_wires_them() {
+        let sentry = vec![("./s".to_string(), crate::credentials::home::tests::sentry())];
+        assert_eq!(add_native(sentry.clone(), false), sentry);
+        let added = add_native(sentry.clone(), true);
+        let labels: Vec<(&str, &str)> = added.iter().map(|(l, c)| (l.as_str(), c.kind.as_str())).collect();
+        assert_eq!(labels, [("./s", "sentry"), (NATIVE_WIRING, "native-test")]);
+        assert_eq!(added[1].1, crate::credentials::builtin::tests::native_claim());
+
+        assert!(with_native(Vec::new()).is_empty(), "test runs wire no native kind unless a test asks");
+        WIRES_NATIVES.set(true);
+        assert_eq!(with_native(Vec::new()).len(), 1);
+        WIRES_NATIVES.set(false);
+        #[cfg(unix)]
+        {
+            let labels = |natives| {
+                let found = found_at(&props_of(""), Path::new("/nonexistent"), natives).unwrap();
+                found.into_iter().map(|(l, _)| l).collect::<Vec<_>>()
+            };
+            assert_eq!(labels(true), [NATIVE_WIRING], "asked for, as the placer does whatever it would wire itself");
+            assert!(labels(false).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_skipped_native_claim_no_feature_wires_warns_nothing() {
+        let natives = instance::select(add_native(Vec::new(), true)).unwrap();
+        let ((), lines) = crate::commands::run::notes::capture(|| skipped(&natives, "isn't brokered here"));
+        assert!(lines.is_empty(), "{lines:?}");
+        let wired = crate::credentials::claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
+        let joined = instance::select(add_native(vec![("./agent".into(), wired)], true)).unwrap();
+        let ((), lines) = crate::commands::run::notes::capture(|| skipped(&joined, "isn't brokered here"));
+        assert_eq!(
+            lines,
+            ["warning: feature `./agent` and devsandbox's `native-test` wiring: the `native-test` claim isn't brokered here: skipped"]
+        );
+    }
+
+    #[test]
+    fn a_label_names_the_features_and_devsandboxs_own_wiring() {
+        let label = |f: &[&str]| features_label(&f.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "native-test");
+        assert_eq!(label(&["./a"]), "feature `./a`");
+        assert_eq!(label(&["./a", "./b"]), "features `./a`, `./b`");
+        assert_eq!(label(&[NATIVE_WIRING]), "devsandbox's `native-test` wiring");
+        assert_eq!(label(&["./a", NATIVE_WIRING]), "feature `./a` and devsandbox's `native-test` wiring");
+        assert_eq!(label(&["./a", "./b", NATIVE_WIRING]), "features `./a`, `./b` and devsandbox's `native-test` wiring");
+    }
+
+    #[cfg(unix)]
+    fn natives_only() -> Vec<Selected> {
+        instance::select(add_native(Vec::new(), true)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_native_claim_is_wired_with_its_credential_and_silently_without_one() {
+        use crate::credentials::home::{self, Entry, Home};
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = home::path(&dir);
+        let kept = natives_only();
+        let check = |props: &SandboxProperties| {
+            crate::commands::run::notes::capture(|| check_credentials_at(&path, props, None, &kept, Unapproved::Refuse, None, &mut no_term()).unwrap())
+        };
+        assert_eq!(check(&props_of("")), (vec![None], vec![]), "no credential: wired, nothing warned");
+
+        home::update(&path, |h: &mut Home| Ok(h.insert("n".into(), Entry::new("native-test", None)))).unwrap();
+        assert_eq!(check(&props_of("")), (vec![Some("n".to_string())], vec![]));
+        let native = crate::credentials::builtin::tests::native_claim();
+        assert!(home::load(&path).unwrap()["n"].approved_claim(&native.version()).is_some(), "recorded as any built-in");
+
+        let planned = instance::plan(&kept, &[], None, None, None, &[], instance::mint_phantom).unwrap();
+        let rec = &planned.claims[0];
+        assert!(rec.native && rec.builtin && rec.features == [NATIVE_WIRING], "{rec:?}");
+        let shared = planned.proxy.expect("an intercept claim takes the shared port");
+        assert_eq!(shared.hosts, ["native.example.com"]);
+        let i = Intercept {
+            port: shared.port,
+            hosts: shared.hosts,
+            caches: planned.caches,
+            git: None,
+            lfs: None,
+            proxy_env: Vec::new(),
+            bundle: "/b".into(),
+            installed: None,
+        };
+        let env = side_env(&i, &kept, &[]);
+        assert!(env.contains(&("HTTPS_PROXY".into(), format!("http://127.0.0.1:{}", shared.port))), "{env:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_credential_warns_and_wires_a_native_claim_with_none_while_a_feature_claim_still_fails() {
+        use crate::credentials::home::{self, Entry, Home};
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-native-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = home::path(&dir);
+        let natives = natives_only();
+        let check = |props: &SandboxProperties| {
+            crate::commands::run::notes::capture(|| check_credentials_at(&path, props, None, &natives, Unapproved::Refuse, None, &mut no_term()).unwrap())
+        };
+        let warned = |lines: &[String], why: &str| {
+            let [line] = lines else { panic!("one warning: {lines:?}") };
+            assert!(line.starts_with("warning: devsandbox's `native-test` wiring: the `native-test` claim is wired with no credential: "), "{line}");
+            assert!(line.contains(why), "{why:?} not in {line}");
+        };
+
+        let mut bogus = props_of("[sandbox.s.access.native-test]\nas = \"user\"\n");
+        bogus.access.as_mut().unwrap().get_mut("native-test").unwrap().as_ = Some("bogus".into());
+        let (got, lines) = check(&bogus);
+        assert_eq!(got, [None]);
+        warned(&lines, "bogus");
+        let (got, lines) = check(&props_of("[sandbox.s.access.native-test]\nas = \"user\"\n"));
+        assert_eq!(got, [None], "with no credential, a bad `as` still warns");
+        warned(&lines, "declares no token kinds");
+
+        home::update(&path, |h: &mut Home| {
+            h.insert("n1".into(), Entry::new("native-test", None));
+            h.insert("n2".into(), Entry::new("native-test", None));
+            Ok(())
+        })
+        .unwrap();
+        let (got, lines) = check(&props_of(""));
+        assert_eq!(got, [None], "two granted: the run goes on");
+        warned(&lines, "are all `native-test` credentials granted here");
+
+        home::update(&path, |h: &mut Home| {
+            h.insert("s1".into(), Entry::new("sentry", None));
+            h.insert("s2".into(), Entry::new("sentry", None));
+            Ok(())
+        })
+        .unwrap();
+        let sentry = sel(&[("./s".to_string(), crate::credentials::home::tests::sentry())]);
+        let err = check_credentials_at(&path, &props_of(""), None, &sentry, Unapproved::Refuse, None, &mut no_term()).unwrap_err();
+        assert!(err.to_string().contains("are all `sentry` credentials granted here"), "{err}");
+        let wired = crate::credentials::claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
+        let joined = instance::select(add_native(vec![("./agent".into(), wired)], true)).unwrap();
+        assert!(joined.len() == 1 && joined[0].native() && joined[0].wired_by_feature());
+        let err = check_credentials_at(&path, &props_of(""), None, &joined, Unapproved::Refuse, None, &mut no_term()).unwrap_err();
+        assert!(err.to_string().contains("are all `native-test` credentials granted here"), "a feature wiring the kind fails like any built-in: {err}");
+
+        std::fs::write(&path, "not = [toml").unwrap();
+        let (got, lines) = check(&props_of(""));
+        assert_eq!(got, [None], "an unreadable home: wired with none");
+        warned(&lines, "invalid");
+        let mut both = sentry.clone();
+        both.extend(natives.iter().cloned());
+        assert!(check_credentials_at(&path, &props_of(""), None, &both, Unapproved::Refuse, None, &mut no_term()).is_err(), "a feature claim beside it still fails");
+        assert!(check_credentials_at(&path, &props_of(""), None, &joined, Unapproved::Refuse, None, &mut no_term()).is_err(), "and so does a jointly wired one");
+        let (approved, lines) = crate::commands::run::notes::capture(|| approve_pending(&path, &props_of(""), None, &natives, Unapproved::Refuse, None, &mut no_term()));
+        assert!(approved.is_ok() && lines.is_empty(), "nothing to approve before the build reads no home: {approved:?} {lines:?}");
+        assert!(approve_pending(&path, &props_of(""), None, &both, Unapproved::Refuse, None, &mut no_term()).is_err(), "a feature claim's approval still reads it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_native_claim_counts_toward_the_claims_warnings_only_with_a_credential() {
+        use crate::credentials::home::{self, Entry, Home};
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-native-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = home::path(&dir);
+        let natives = add_native(Vec::new(), true);
+        let counts = |found: &instance::Found| has_claims_at(|| Ok(path.clone()), &props_of(""), None, found);
+        assert!(!counts(&Vec::new()));
+        assert!(!counts(&natives), "nobody logged in: no new warnings");
+        assert!(counts(&vec![("./s".to_string(), crate::credentials::home::tests::sentry())]), "a feature's claim counts as before");
+        assert!(!has_claims_at(|| anyhow::bail!("no data dir"), &props_of(""), None, &natives));
+
+        home::update(&path, |h: &mut Home| Ok(h.insert("n".into(), Entry::new("native-test", Some(vec!["work".into()]))))).unwrap();
+        assert!(!counts(&natives), "granted to another profile");
+        assert!(has_claims_at(|| Ok(path.clone()), &props_of(""), Some("work"), &natives));
+        std::fs::write(&path, "not = [toml").unwrap();
+        assert!(!has_claims_at(|| Ok(path.clone()), &props_of(""), Some("work"), &natives), "an unreadable home counts nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn mount_targets_cover_workspace_volumes_and_mounts() {

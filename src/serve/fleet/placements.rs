@@ -56,6 +56,8 @@ pub struct PlacedClaim {
     pub features: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
     pub version: String,
     pub claim: String,
     pub phantom: String,
@@ -232,6 +234,7 @@ mod tests {
                 kind: "sentry".into(),
                 features: vec!["./sentry".into()],
                 builtin: false,
+                native: false,
                 version: "ab12".into(),
                 claim: "{}".into(),
                 phantom: "sntrys_x".into(),

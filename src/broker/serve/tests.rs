@@ -2327,6 +2327,7 @@ fn real_placement(placer: &Rig, lfs: Option<u16>) -> Arc<crate::serve::fleet::cr
         kind: "github".into(),
         features: vec!["./github".into()],
         builtin: false,
+        native: false,
         version: claim.version(),
         claim: claim.canonical(),
         phantom: GH.into(),

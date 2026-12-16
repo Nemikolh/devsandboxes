@@ -387,6 +387,7 @@ fn a_gate_applies_only_under_a_git_host_claim_and_reads_ssh_keys_per_connection(
         kind: "github".into(),
         features: vec!["./gh".into()],
         builtin: false,
+        native: false,
         version: "v".into(),
         claim: "{}".into(),
         phantom: "p".into(),

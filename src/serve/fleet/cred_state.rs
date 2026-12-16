@@ -221,6 +221,7 @@ mod tests {
             kind: "sentry".into(),
             features: Vec::new(),
             builtin: false,
+            native: false,
             version: version.into(),
             claim: String::new(),
             phantom: "sntrys_x".into(),

@@ -445,6 +445,7 @@ mod tests {
                     kind: "sentry".into(),
                     features: vec!["./features/sentry".into()],
                     builtin: false,
+                    native: false,
                     version: "ab12".into(),
                     claim: "{\"kind\":\"sentry\"}".into(),
                     phantom: "sntrys_x".into(),

@@ -31,6 +31,15 @@ pub const PORTS: RangeInclusive<u16> = 29000..=29999;
 
 pub type Found = Vec<(String, Claim)>;
 
+pub const NATIVE_WIRING: &str = "devsandbox";
+
+pub fn wiring_label(label: &str, kind: &str) -> String {
+    match label == NATIVE_WIRING {
+        true => format!("devsandbox's `{kind}` wiring"),
+        false => format!("feature `{label}`"),
+    }
+}
+
 const PHANTOM_RANDOM: usize = 24;
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BASE62_UNBIASED_BELOW: u8 = (256 / BASE62.len() * BASE62.len()) as u8;
@@ -42,6 +51,8 @@ pub struct InstanceClaim {
     pub features: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
     pub version: String,
     pub claim: String,
     pub phantom: String,
@@ -276,6 +287,14 @@ impl Selected {
         self.wirings.iter().map(|(f, _)| f.clone()).collect()
     }
 
+    pub fn native(&self) -> bool {
+        self.wirings.iter().any(|(f, _)| f == NATIVE_WIRING)
+    }
+
+    pub fn wired_by_feature(&self) -> bool {
+        self.wirings.iter().any(|(f, _)| f != NATIVE_WIRING)
+    }
+
     pub fn git_hosts(&self) -> Vec<String> {
         let mut hosts: Vec<String> = Vec::new();
         for h in self.wirings.iter().flat_map(|(_, w)| w.git.iter().flat_map(|g| &g.hosts)) {
@@ -297,11 +316,12 @@ impl Selected {
                 let ca = w.ca.iter().map(|c| c.env.clone());
                 w.phantom.env.iter().cloned().chain(ca).collect()
             };
+            let (first, second) = (wiring_label(first, kind), wiring_label(feature, kind));
             if let Some(name) = names(&wiring).into_iter().find(|n| names(w).contains(n)) {
-                bail!("features `{first}` and `{feature}` both wire `{name}` for the `{kind}` claim: one sets it");
+                bail!("{first} and {second} both wire `{name}` for the `{kind}` claim: one sets it");
             }
             if let Some(f) = wiring.phantom.files.iter().find(|f| w.phantom.files.iter().any(|o| o.path == f.path)) {
-                bail!("features `{first}` and `{feature}` both write `{}` for the `{kind}` claim: one writes it", f.path);
+                bail!("{first} and {second} both write `{}` for the `{kind}` claim: one writes it", f.path);
             }
         }
         self.wirings.push((feature.to_string(), wiring));
@@ -318,6 +338,7 @@ pub fn select(found: Found) -> Result<Vec<Selected>> {
     let mut out: Vec<Selected> = Vec::new();
     let mut intercepted: BTreeMap<String, String> = BTreeMap::new();
     for (feature, claim) in found {
+        let label = wiring_label(&feature, &claim.kind);
         if let Some(same) = out.iter_mut().find(|s| s.claim.kind == claim.kind) {
             if !same.builtin {
                 let first = &same.wirings[0].0;
@@ -331,11 +352,8 @@ pub fn select(found: Found) -> Result<Vec<Selected>> {
         }
         if claim.pinned.mode == Mode::Intercept {
             for u in &claim.pinned.upstreams {
-                if let Some(first) = intercepted.insert(u.host.clone(), feature.clone()) {
-                    bail!(
-                        "features `{first}` and `{feature}` both intercept `{}`: one intercept claim per upstream in a sandbox",
-                        u.host
-                    );
+                if let Some(first) = intercepted.insert(u.host.clone(), label.clone()) {
+                    bail!("{first} and {label} both intercept `{}`: one intercept claim per upstream in a sandbox", u.host);
                 }
             }
         }
@@ -431,6 +449,7 @@ pub fn plan(
             kind: claim.kind.clone(),
             features: s.features(),
             builtin: s.builtin,
+            native: s.native(),
             version: claim.version(),
             claim: claim.canonical(),
             phantom,
@@ -609,15 +628,22 @@ pub struct Rendered {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unwritten {
     pub feature: String,
+    pub kind: String,
     pub path: String,
     pub why: String,
+}
+
+impl Unwritten {
+    pub fn label(&self) -> String {
+        wiring_label(&self.feature, &self.kind)
+    }
 }
 
 impl Rendered {
     pub fn notes(&self) -> Vec<String> {
         self.unwritten
             .iter()
-            .map(|u| format!("feature `{}`: `{}` isn't written, so its tool logs in itself: {}", u.feature, u.path, u.why))
+            .map(|u| format!("{}: `{}` isn't written, so its tool logs in itself: {}", u.label(), u.path, u.why))
             .collect()
     }
 }
@@ -778,8 +804,9 @@ pub fn render_files(
                     ),
                 };
                 out.warnings.push(format!(
-                    "feature `{feature}`: `{path}` is under mount `{target}`, which isn't this instance's own: the `{}` \
-                     phantom file is skipped{env}",
+                    "{}: `{path}` is under mount `{target}`, which isn't this instance's own: the `{}` phantom file is \
+                     skipped{env}",
+                    wiring_label(feature, &record.kind),
                     record.kind
                 ));
                 continue;
@@ -795,7 +822,7 @@ pub fn render_files(
                 match filled {
                     Ok(more) => vars.extend(more),
                     Err(why) => {
-                        out.unwritten.push(Unwritten { feature: feature.clone(), path: path.clone(), why });
+                        out.unwritten.push(Unwritten { feature: feature.clone(), kind: record.kind.clone(), path: path.clone(), why });
                         continue;
                     }
                 }
@@ -1026,10 +1053,10 @@ pub(crate) mod tests {
         let err = select(vec![("./claude-code".into(), claude_code()), one(serde_json::json!({ "phantom": { "env": ["CLAUDE_CODE_OAUTH_TOKEN"] } }))])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("features `./claude-code` and `./other` both wire `CLAUDE_CODE_OAUTH_TOKEN` for the `anthropic` claim"), "{err}");
+        assert!(err.contains("feature `./claude-code` and feature `./other` both wire `CLAUDE_CODE_OAUTH_TOKEN` for the `anthropic` claim"), "{err}");
         let file = |env: &str| serde_json::json!({ "phantom": { "env": [env], "files": [{ "path": ".t", "template": "{phantom}" }] } });
         let err = select(vec![("./a".into(), wires(file("A"))), ("./b".into(), wires(file("B")))]).unwrap_err().to_string();
-        assert!(err.contains("features `./a` and `./b` both write `.t` for the `anthropic` claim"), "{err}");
+        assert!(err.contains("feature `./a` and feature `./b` both write `.t` for the `anthropic` claim"), "{err}");
         let ca = |env: &str, ca: &str| serde_json::json!({ "phantom": { "env": [env] }, "ca": { "env": ca } });
         let err = select(vec![("./a".into(), wires(ca("A", "X"))), ("./b".into(), wires(ca("B", "X")))]).unwrap_err().to_string();
         assert!(err.contains("both wire `X`"), "{err}");
@@ -1046,10 +1073,61 @@ pub(crate) mod tests {
 
         let other = intercept_of("ghe", serde_json::json!(["example.com", "api.github.com"]), None);
         let err = select(vec![("./gh".into(), intercept("github")), ("./ghe".into(), other)]).unwrap_err().to_string();
-        assert!(err.contains("features `./gh` and `./ghe` both intercept `api.github.com`"), "{err}");
+        assert!(err.contains("feature `./gh` and feature `./ghe` both intercept `api.github.com`"), "{err}");
         let base = sentry_cli();
         let shared = intercept_of("x", serde_json::json!([base.pinned.upstreams[0].host.clone()]), None);
         select(vec![("./s".into(), base), ("./x".into(), shared)]).unwrap();
+
+        let mut own = intercept_of("own", serde_json::json!(["own.example.com"]), None);
+        own.pinned.upstreams[0].host = "native.example.com".into();
+        let native = crate::credentials::builtin::tests::native_claim();
+        let err = select(vec![("./own".into(), own), (NATIVE_WIRING.into(), native)]).unwrap_err().to_string();
+        assert!(err.contains("feature `./own` and devsandbox's `native-test` wiring both intercept `native.example.com`"), "{err}");
+    }
+
+    #[test]
+    fn a_wiring_label_names_a_feature_or_devsandboxs_own_wiring() {
+        assert_eq!(wiring_label("./zidane", "anthropic"), "feature `./zidane`");
+        assert_eq!(wiring_label("ghcr.io/x/f/claude-code:1", "anthropic"), "feature `ghcr.io/x/f/claude-code:1`");
+        assert_eq!(wiring_label(NATIVE_WIRING, "native-test"), "devsandbox's `native-test` wiring");
+    }
+
+    #[test]
+    fn the_native_wiring_label_is_no_feature_reference() {
+        assert!(!NATIVE_WIRING.contains('/'), "every feature reference, OCI or local, holds a `/`");
+        assert!(crate::features::FeatureSource::parse(NATIVE_WIRING).is_err());
+        assert!(crate::features::FeatureRef::parse(NATIVE_WIRING).is_err());
+    }
+
+    #[test]
+    fn a_native_claim_joins_a_features_wiring_and_is_recorded_native() {
+        let native = crate::credentials::builtin::tests::native_claim();
+        let wired = claim::parse("native-test", &serde_json::json!({ "phantom": { "env": ["NATIVE_TOKEN"] } })).unwrap();
+        let selected = select(vec![("./agent".into(), wired), (NATIVE_WIRING.into(), native.clone())]).unwrap();
+        let [s] = &selected[..] else { panic!("one claim for both wirings: {selected:?}") };
+        assert!(s.builtin && s.native() && s.wired_by_feature());
+        assert_eq!(s.features(), ["./agent", NATIVE_WIRING]);
+        let planned = plan(&selected, &[], None, None, None, &[], counter()).unwrap();
+        let rec = &planned.claims[0];
+        assert!(rec.native && rec.builtin, "{rec:?}");
+        assert_eq!(env(s, rec), [("NATIVE_TOKEN".to_string(), rec.phantom.clone())]);
+        assert_eq!(planned.proxy.unwrap().hosts, ["native.example.com"]);
+
+        let alone = select(vec![(NATIVE_WIRING.into(), native)]).unwrap();
+        assert!(alone[0].native() && !alone[0].wired_by_feature());
+        let planned = plan(&alone, &[], None, None, None, &[], counter()).unwrap();
+        assert!(planned.claims[0].native && env(&alone[0], &planned.claims[0]).is_empty(), "no wiring: a phantom written nowhere");
+
+        #[derive(Serialize, Deserialize)]
+        struct Saved {
+            claims: Vec<InstanceClaim>,
+        }
+        let text = toml::to_string(&Saved { claims: planned.claims.clone() }).unwrap();
+        assert!(text.contains("native = true"), "{text}");
+        assert_eq!(toml::from_str::<Saved>(&text).unwrap().claims, planned.claims);
+        let feature = select(vec![("./s".into(), sentry())]).unwrap();
+        let text = toml::to_string(&Saved { claims: plan(&feature, &[], None, None, None, &[], counter()).unwrap().claims }).unwrap();
+        assert!(!text.contains("native"), "a feature's claim leaves it out: {text}");
     }
 
     #[test]

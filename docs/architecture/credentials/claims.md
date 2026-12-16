@@ -19,6 +19,19 @@ Code: `src/credentials/claim.rs` (`parse`, `parse_all`,
 `Claim::version`, `from_canonical`), `src/features.rs`
 (`FeatureMetadata::credentials`).
 
+## How a claim reaches an instance
+
+| | its pinned part | who wires it (env, files, `ca`) | what selects it at `run` | approval |
+|---|---|---|---|---|
+| feature claim (`github`, `sentry`) | the feature's `customizations.devsandbox.credentials.<kind>` (`claim::from_customizations`) | the feature | the feature in the config | the user approves each version |
+| built-in claim (`anthropic`, `chatgpt`) | devsandbox (`credentials::builtin`) | a feature naming the kind (`claim::parse`) | a feature naming it; with none, nothing is wired | none (`home::record_builtin`) |
+| native claim | devsandbox, a built-in listed in `builtin::NATIVE` | nothing of its own, plus any feature naming the kind | `run` itself, credential or not, on unix with an embedded helper (`commands::run::claims::with_native`) | none, as a built-in |
+
+A native claim's wiring is labeled `instance::NATIVE_WIRING` in
+`Selected::wirings` and `InstanceClaim::features`, and the instance
+records it as `InstanceClaim::native`. Why:
+[decisions](decisions.md#native-claims).
+
 ## Fields
 
 `credentials` is an object keyed by the credential's kind (`sentry`,
@@ -85,7 +98,8 @@ in the container and the container could ignore anyway (`Wiring`).
   version changes with its meaning, never with its layout.
 - **One claim per kind** on an instance: a second feature claiming a kind
   is refused at `run`, but for a built-in's, which any number of
-  features wire ([providers](providers.md#how-a-feature-wires-a-built-in)).
+  features wire ([providers](providers.md#how-a-feature-wires-a-built-in)),
+  devsandbox's native wiring among them.
 
 ## Versions
 

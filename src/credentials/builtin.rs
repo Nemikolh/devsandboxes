@@ -7,6 +7,10 @@
 //! pinned. A feature naming the kind wires it (`claim::parse`). A
 //! built-in that fails to parse is absent (`by_kind` answers `None`), never
 //! a panic: `tests::every_builtin_parses` keeps that from shipping.
+//!
+//! [`NATIVE`] lists the built-ins `run` wires itself, with no feature
+//! (docs/architecture/credentials/decisions.md, *Native claims*); test
+//! builds add one test-only kind to both lists.
 
 use std::sync::LazyLock;
 
@@ -19,11 +23,32 @@ const SOURCES: &[(&str, &str)] = &[
     ("chatgpt", include_str!("builtin/chatgpt.json")),
 ];
 
+const NATIVE: &[&str] = &[];
+
+#[cfg(not(test))]
+const TEST_SOURCES: &[(&str, &str)] = &[];
+
+#[cfg(test)]
+const TEST_SOURCES: &[(&str, &str)] = &[(tests::NATIVE_KIND, tests::NATIVE_JSON)];
+
+#[cfg(not(test))]
+const TEST_NATIVE: &[&str] = &[];
+
+#[cfg(test)]
+const TEST_NATIVE: &[&str] = &[tests::NATIVE_KIND];
+
+fn sources() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    SOURCES.iter().chain(TEST_SOURCES)
+}
+
+fn native_kinds() -> impl Iterator<Item = &'static &'static str> {
+    NATIVE.iter().chain(TEST_NATIVE)
+}
+
 static CLAIMS: LazyLock<Vec<Claim>> = LazyLock::new(|| parsed().into_iter().filter_map(Result::ok).collect());
 
 fn parsed() -> Vec<Result<Claim>> {
-    SOURCES
-        .iter()
+    sources()
         .map(|(kind, src)| {
             let value: serde_json::Value = serde_json::from_str(src).with_context(|| format!("built-in `{kind}` isn't JSON"))?;
             claim::parse_builtin(kind, &value).with_context(|| format!("built-in claim `{kind}`"))
@@ -40,12 +65,32 @@ pub fn by_kind(kind: &str) -> Option<&'static Claim> {
 }
 
 pub fn is_builtin(kind: &str) -> bool {
-    SOURCES.iter().any(|(k, _)| *k == kind)
+    sources().any(|(k, _)| *k == kind)
+}
+
+pub fn native() -> impl Iterator<Item = &'static Claim> {
+    native_kinds().filter_map(|kind| by_kind(kind))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) const NATIVE_KIND: &str = "native-test";
+
+    pub(crate) const NATIVE_JSON: &str = r#"{
+        "upstreams": ["native.example.com"],
+        "mode": "intercept",
+        "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
+        "login": [{ "method": "paste" }],
+        "scopes": { "mcp": ["POST /mcp", "GET /mcp", "DELETE /mcp"] },
+        "bare": ["POST /mcp", "GET /mcp", "DELETE /mcp"],
+        "other": "deny"
+    }"#;
+
+    pub(crate) fn native_claim() -> Claim {
+        by_kind(NATIVE_KIND).unwrap().clone()
+    }
 
     #[test]
     fn every_builtin_parses() {
@@ -54,12 +99,21 @@ mod tests {
                 panic!("{e:#}");
             }
         }
-        assert_eq!(all().len(), SOURCES.len());
-        for (kind, _) in SOURCES {
+        assert_eq!(all().len(), SOURCES.len() + TEST_SOURCES.len());
+        for (kind, _) in SOURCES.iter().chain(TEST_SOURCES) {
             assert_eq!(by_kind(kind).map(|c| c.kind.as_str()), Some(*kind));
             assert!(is_builtin(kind));
         }
         assert!(by_kind("github").is_none() && !is_builtin("github"));
+        for kind in NATIVE {
+            assert!(SOURCES.iter().any(|(k, _)| k == kind), "native `{kind}` is a shipped built-in");
+        }
+        assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
+        let n = native_claim();
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), [NATIVE_KIND]);
+        assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
+        assert_eq!(n.pinned.bare.len(), 3);
+        assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
     }
 
     #[test]

@@ -27,6 +27,7 @@ fn builtin(kind: &str, phantom: &str, minted: &[(&str, &str)]) -> PlacedClaim {
         kind: c.kind.clone(),
         features: vec![format!("./{kind}")],
         builtin: true,
+        native: false,
         version: c.version(),
         claim: c.canonical(),
         phantom: phantom.into(),

@@ -1328,6 +1328,7 @@ forwardPorts = ["redis:6379"]
             kind: "sentry".into(),
             features: vec!["./s".into()],
             builtin: false,
+            native: false,
             version: "v".into(),
             claim: "{}".into(),
             phantom: "p".into(),

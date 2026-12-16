@@ -5,7 +5,8 @@ and who it is there, what it doesn't guard, why claims ship in feature metadata,
 its remotes' URLs; how a broad GitHub token is granted
 and how the broker fences what any GitHub credential can read, how a
 claim's auth hosts and unscoped routes are refused, why provider claims
-ship in devsandbox, how a sandbox's own login is brokered, why a placed
+ship in devsandbox, which built-ins every sandbox gets with no feature,
+how a sandbox's own login is brokered, why a placed
 sandbox's home is the member that placed it, where its logins run,
 which of its calls that member decides, how
 permission requests outlive their daemon, where a secret is stored,
@@ -412,6 +413,36 @@ endpoints from one copy.
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
   `broker::anthropic_claim`, `broker::chatgpt_claim`
+
+## Native claims
+
+devsandbox wires its own built-ins listed in `builtin::NATIVE` in every
+sandbox `run` creates on unix with an embedded helper, credential or
+not, with no feature: a native claim is a
+[built-in](#built-in-provider-claims) whose wiring is devsandbox's own
+(`instance::NATIVE_WIRING`, a label no feature reference can take), and
+a feature naming the kind joins it as any built-in wiring does. A later
+`devsandbox login` reaches it with no rebuild or `start`. While no
+feature wires the kind, `run` warns nothing with no credential or when
+it skips the claim, and a broken credential (several granted,
+`credentials.toml` unreadable or unwritable, `access.<kind>.as`
+refused) is a warning, the claim wired with none, never a failed run;
+a feature wiring it fails the run as for any built-in.
+
+- Why: an MCP server needs no feature, and its login comes later; the
+  broker resolves the credential per call, so wiring without one costs
+  nothing but routing the listed hosts through the broker. A sandbox
+  that never uses the kind mustn't warn or fail over it; a feature
+  wiring the kind says the sandbox does use it.
+- Rejected: a feature per server (every sandbox config edited, a
+  feature release per server); wiring only once the home holds a
+  credential (a `start` after each login); failing the run on a broken
+  credential as for a feature's claim (the run may have nothing to do
+  with the kind).
+- Code: `credentials::builtin::native`, `commands::run::claims::with_native`,
+  `commands::run::claims::check_credentials_for`,
+  `commands::run::claims::has_claims`, `credentials::instance::wiring_label`,
+  `credentials::instance::InstanceClaim::native`
 
 ## Phantom files on per-instance mounts
 
