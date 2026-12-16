@@ -40,6 +40,7 @@
 //! hosts keep the env they started with, hence the [`Safety`] check of them.
 //! These switches are host-side user settings devsandbox can't set.
 
+#[cfg(any(target_os = "linux", test))]
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -233,8 +234,10 @@ enum Safety {
     Unverified,
 }
 
+#[cfg(any(target_os = "linux", test))]
 const EXT_HOST_ENTRYPOINT: (&str, &str) = ("VSCODE_ESM_ENTRYPOINT", "vs/workbench/api/node/extensionHostProcess");
 
+#[cfg(any(target_os = "linux", test))]
 fn verdict<'a>(environs: impl IntoIterator<Item = &'a HashMap<String, String>>) -> Safety {
     let (key, value) = EXT_HOST_ENTRYPOINT;
     let exposed = environs
@@ -244,6 +247,7 @@ fn verdict<'a>(environs: impl IntoIterator<Item = &'a HashMap<String, String>>) 
     if exposed { Safety::Exposed } else { Safety::Safe }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_environ(bytes: &[u8]) -> HashMap<String, String> {
     bytes
         .split(|&b| b == 0)

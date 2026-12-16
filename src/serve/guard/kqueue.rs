@@ -48,6 +48,7 @@ const NOTES: u32 = libc::NOTE_WRITE
 const GONE: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
 
 struct Watched {
+    #[allow(dead_code, reason = "held open: closing it ends the kevent watch")]
     fd: OwnedFd,
     path: PathBuf,
     node: (u64, u64),

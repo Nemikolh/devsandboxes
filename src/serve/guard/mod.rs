@@ -45,6 +45,7 @@ mod kqueue;
 
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(200);
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(super) const MAX_INOTIFY_WATCHES: usize = 1024;
 
 #[cfg(target_os = "macos")]
@@ -64,6 +65,10 @@ pub(super) type Id = i64;
 pub(super) enum Raw {
     Changed(Id, Option<OsString>),
     Gone(Id),
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        allow(dead_code, reason = "only inotify reports a lost event queue")
+    )]
     Overflow,
 }
 
