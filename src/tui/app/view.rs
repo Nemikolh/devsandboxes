@@ -68,7 +68,7 @@ Machines tab (listed while a machine is registered)
   a           turn the selected machine's agent on/off
 
 Devices tab (browsers paired with the web dashboard)
-  The web server comes first: its state, addresses and QR code. Devices
+  The web server comes first: its state and addresses. Devices
   asking to pair are listed next (the header counts them).
   ↑/k ↓/j     move selection
   s           start the web dashboard's server: pick where it is reached

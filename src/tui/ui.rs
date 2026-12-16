@@ -695,11 +695,10 @@ fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
     let top = if server.is_empty() {
         top
     } else {
-        let qr = app.web_qr_url().and_then(super::qr::cells);
-        let size = qr.as_ref().map(|c| (c.first().map_or(0, Vec::len) as u16, c.len() as u16));
-        let panel = web_panel_layout(top, &server, size);
-        let [server_area, list] = Layout::vertical([Constraint::Length(panel.height), Constraint::Min(0)]).areas(top);
-        draw_web_server(frame, &server, qr.as_ref(), panel.qr, server_area, panel_focused);
+        let qr_hint = app.web_qr_url().is_some();
+        let height = web_panel_height(top, &server, qr_hint);
+        let [server_area, list] = Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(top);
+        draw_web_server(frame, &server, qr_hint, server_area, panel_focused);
         list
     };
     let rows = app.device_rows();
@@ -719,43 +718,19 @@ fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QrFit {
-    NoCode,
-    Beside,
-    OnKey,
-}
-
 const QR_ON_KEY: &str = "c shows the QR code";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WebPanel {
-    height: u16,
-    qr: QrFit,
-}
-
-const QR_GAP: u16 = 2;
-const QR_MIN_TEXT: u16 = 40;
-const QR_MIN_LIST: u16 = 5;
 
 fn wrapped_height(lines: &[String], width: u16) -> u16 {
     let width = usize::from(width.max(1));
     lines.iter().map(|l| l.chars().count().div_ceil(width).max(1) as u16).sum()
 }
 
-fn web_panel_layout(area: Rect, lines: &[String], qr: Option<(u16, u16)>) -> WebPanel {
-    let inner = area.width.saturating_sub(2);
-    let (text, qr) = match qr {
-        None => (wrapped_height(lines, inner), QrFit::NoCode),
-        Some((w, h)) if inner >= w + QR_GAP + QR_MIN_TEXT && area.height >= h + 2 + QR_MIN_LIST => {
-            (wrapped_height(lines, inner - w - QR_GAP).max(h), QrFit::Beside)
-        }
-        Some(_) => (wrapped_height(lines, inner) + 1, QrFit::OnKey),
-    };
-    WebPanel { height: (text + 2).min(area.height), qr }
+fn web_panel_height(area: Rect, lines: &[String], qr_hint: bool) -> u16 {
+    let text = wrapped_height(lines, area.width.saturating_sub(2)) + u16::from(qr_hint);
+    (text + 2).min(area.height)
 }
 
-fn draw_web_server(frame: &mut Frame, lines: &[String], qr: Option<&super::qr::Cells>, fit: QrFit, area: Rect, term_focused: bool) {
+fn draw_web_server(frame: &mut Frame, lines: &[String], qr_hint: bool, area: Rect, term_focused: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(dash_border_style(term_focused))
@@ -772,21 +747,10 @@ fn draw_web_server(frame: &mut Frame, lines: &[String], qr: Option<&super::qr::C
             _ => Line::from(l.clone()),
         })
         .collect();
-    let text_area = match (fit, qr) {
-        (QrFit::Beside, Some(cells)) => {
-            let width = cells.first().map_or(0, Vec::len) as u16;
-            let [text_area, _, qr_area] =
-                Layout::horizontal([Constraint::Min(0), Constraint::Length(QR_GAP), Constraint::Length(width)]).areas(inner);
-            frame.render_widget(Paragraph::new(super::qr::lines(cells)), qr_area);
-            text_area
-        }
-        (QrFit::OnKey, _) => {
-            text.push(Line::from(Span::styled(QR_ON_KEY, dim)));
-            inner
-        }
-        _ => inner,
-    };
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), text_area);
+    if qr_hint {
+        text.push(Line::from(Span::styled(QR_ON_KEY, dim)));
+    }
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_devices_empty(frame: &mut Frame, area: Rect, term_focused: bool) {
@@ -3561,18 +3525,12 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
     }
 
     #[test]
-    fn the_qr_code_goes_beside_the_text_when_it_fits_else_behind_a_key() {
+    fn the_web_panel_fits_its_text_and_the_qr_hint() {
         let lines = vec!["running · S stops it".to_string(), "http://192.168.1.23:7690/  your network, plain HTTP".to_string()];
-        let qr = Some((29, 15));
-        let at = |w, h| web_panel_layout(Rect::new(0, 0, w, h), &lines, qr);
-        assert_eq!(at(120, 40), WebPanel { height: 17, qr: QrFit::Beside });
-        assert_eq!(at(72, 40), WebPanel { height: 5, qr: QrFit::OnKey });
-        assert_eq!(at(120, 21), WebPanel { height: 5, qr: QrFit::OnKey });
-        assert_eq!(at(80, 12).qr, QrFit::OnKey, "80x24, the detail panel and the bars taken");
-        assert_eq!(at(120, 22).qr, QrFit::Beside);
-        assert_eq!(web_panel_layout(Rect::new(0, 0, 120, 40), &lines, None), WebPanel { height: 4, qr: QrFit::NoCode });
-        assert_eq!(web_panel_layout(Rect::new(0, 0, 32, 40), &lines, None).height, 5, "a wrapped line counts");
-        assert_eq!(web_panel_layout(Rect::new(0, 0, 120, 3), &lines, None).height, 3, "never past the area");
+        assert_eq!(web_panel_height(Rect::new(0, 0, 120, 40), &lines, true), 5);
+        assert_eq!(web_panel_height(Rect::new(0, 0, 120, 40), &lines, false), 4);
+        assert_eq!(web_panel_height(Rect::new(0, 0, 32, 40), &lines, false), 5, "a wrapped line counts");
+        assert_eq!(web_panel_height(Rect::new(0, 0, 120, 3), &lines, true), 3, "never past the area");
     }
 
     #[test]
@@ -3604,7 +3562,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         app.set_web_server(Some(status(false, false)), false);
         let off = render(&app, 160, 40);
         assert!(off.contains("Web dashboard") && off.contains("off · s starts the web dashboard on http://192.168.1.23:7690/"), "{off}");
-        assert!(!off.contains('▀') && !off.contains("serve install"), "{off}");
+        assert!(!off.contains('▀') && !off.contains("serve install") && !off.contains("c shows the QR code"), "{off}");
         assert!(off.find("off · s starts").unwrap() < off.find("No paired devices").unwrap(), "{off}");
         assert!(off.contains("s start web · e web reach · S stop web"), "{off}");
         app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('s')));
@@ -3617,8 +3575,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
 
         app.set_web_server(Some(status(true, true)), false);
         let on = render(&app, 160, 40);
-        let line = on.lines().find(|l| l.contains("running · S stops it")).unwrap();
-        assert!(line.contains('▀'), "the QR code beside the text: {on}");
+        assert!(!on.contains('▀') && on.contains("c shows the QR code"), "the panel never draws the code: {on}");
         assert!(on.contains("`devsandbox serve install` keeps it running"), "{on}");
         assert!(on.lines().next().unwrap().contains("Devices"), "{on}");
 
