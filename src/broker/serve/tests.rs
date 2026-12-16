@@ -1143,6 +1143,91 @@ fn a_sandbox_token_on_a_bare_route_is_replaced_by_the_real_one() {
     assert_eq!((l["verdict"].as_str(), l["phantom"].as_str(), l["credential"].as_str()), (Some("allow"), Some("replaced"), Some("mcp-example-work")));
 }
 
+fn replaced_recorded(data: &std::path::Path, incarnation: &str) -> Vec<String> {
+    use crate::credentials::replaced;
+    for _ in 0..100 {
+        let kinds: Vec<String> =
+            replaced::load(&replaced::path(data)).unwrap().kinds_of("web-1-id", incarnation).into_iter().map(String::from).collect();
+        if !kinds.is_empty() {
+            return kinds;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Vec::new()
+}
+
+fn claimed(rig: &Rig) -> Vec<(String, String)> {
+    rig.service.replaced.lock().unwrap().iter().cloned().collect()
+}
+
+const SANDBOX_TOKEN: &str = "Authorization: Bearer sandbox-own-token\r\nContent-Type: application/json\r\n";
+
+#[test]
+fn a_replaced_call_sent_injected_is_recorded_once_per_incarnation_and_kind() {
+    use crate::credentials::replaced;
+    let (port, _) = upstream_server(mcp_server);
+    let rig = mcp_rig("replaced-record", port, mcp_home(&mcp()));
+    let data = rig.dir.join("data");
+    let file = replaced::path(&data);
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("POST", "/mcp", "Content-Type: application/json\r\n", INITIALIZE).status, 200);
+    assert_eq!(c.call("POST", "/mcp", &format!("Authorization: Bearer {OWN}\r\n"), INITIALIZE).status, 200);
+    assert!(claimed(&rig).is_empty(), "neither a bare call nor one carrying the phantom is recorded");
+    assert_eq!(c.call("POST", "/mcp", SANDBOX_TOKEN, INITIALIZE).status, 200);
+    assert_eq!(claimed(&rig), [("inc-web-1".to_string(), "mcp:example".to_string())]);
+    assert_eq!(replaced_recorded(&data, "inc-web-1"), ["mcp:example"]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("sandbox-own-token") && !text.contains(TOKEN), "{text}");
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(c.call("POST", "/mcp", SANDBOX_TOKEN, INITIALIZE).status, 200);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!file.exists(), "recorded once per incarnation and daemon: the next replaced call writes nothing");
+
+    replaced::forget_instance(&data, "web-1-id").unwrap();
+    let mut reused: State = toml::from_str(&toml::to_string(&rig.state).unwrap()).unwrap();
+    reused.instances.get_mut("web-1").unwrap().incarnation = Some("inc-web-1-again".into());
+    std::fs::write(data.join("state.toml"), toml::to_string(&reused).unwrap()).unwrap();
+    assert_eq!(c.call("POST", "/mcp", SANDBOX_TOKEN, INITIALIZE).status, 200);
+    assert_eq!(replaced_recorded(&data, "inc-web-1-again"), ["mcp:example"], "`rm`, then `run` reusing the id: recorded again");
+}
+
+#[test]
+fn a_replaced_call_refused_unsent_or_uninjected_records_nothing() {
+    let (port, _) = upstream_server(mcp_server);
+    let rig = mcp_rig("replaced-none", port, Home::default());
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("POST", "/mcp", SANDBOX_TOKEN, INITIALIZE).status, 200, "the sandbox's own token goes as it came");
+    assert!(claimed(&rig).is_empty(), "with no credential nothing is replaced");
+
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("replaced-refused", port, mcp_home(&mcp()));
+    Store::in_data(&rig.dir.join("data")).remove("mcp-example-work").unwrap();
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/mcp", SANDBOX_TOKEN, INITIALIZE);
+    assert_ne!(a.status, 200, "{a:?}");
+    assert!(seen.lock().unwrap().is_empty(), "refused before the upstream");
+    assert!(claimed(&rig).is_empty(), "a refusal records nothing");
+
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("replaced-placed", port, mcp_home(&mcp()));
+    let placing = Placing::of(&rig.dir.join("cfg"), &mcp(), "p");
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {MCP_HOST}\r\n{SANDBOX_TOKEN}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        INITIALIZE.len()
+    );
+    let a = served_placed(&rig, &placing, MCP_HOST, &[head.as_bytes(), INITIALIZE].concat());
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "injected on the placer");
+    assert!(claimed(&rig).is_empty(), "a placement's replaced call records nothing: no run here reads it");
+
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let rig = mcp_rig("replaced-unsent", closed, mcp_home(&mcp()));
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("POST", "/mcp", SANDBOX_TOKEN, INITIALIZE).status, 502);
+    assert!(claimed(&rig).is_empty(), "a send that failed records nothing");
+    assert!(!crate::credentials::replaced::path(&rig.dir.join("data")).exists());
+}
+
 #[test]
 fn an_auth_route_of_a_resource_host_is_the_brokers_refusal_while_granted_and_the_upstreams_without() {
     let (port, seen) = upstream_server(mcp_server);

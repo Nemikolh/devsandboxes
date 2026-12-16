@@ -791,7 +791,39 @@ past `held_until_ms`, a grant at `until_ms`. Another `version` or an
 unknown key fails the file: the daemon logs it and starts with no open
 requests, and its next write replaces the file.
 
-Both credential files, their locks, `access.json`, `asks.json` and the member CA's
+## `replaced.json`
+
+Next to `access.json` (`replaced::path`, `daemon_config::REPLACED`),
+written under `replaced.lock` (`replaced::update`, a temp file renamed):
+each claim kind the broker replaced a sandbox's own token for, per
+instance and incarnation, recorded the first time such a call went
+upstream injected. No token, no header, and no entry for a placement's
+call injected on the member that placed it. `run`, `rebuild` and
+`start` read it to warn, for each kind wired on the instance and still
+granted to it:
+
+```text
+warning: web-1 still holds its own login from before the host's (mcp:linear): devsandbox uses the host's, but the sandbox's token stays valid until you revoke it (Linear: Settings → Security & access → Authorized applications, then Revoke access); deleting the agent's token file doesn't revoke it
+```
+
+`rm` drops the instance's entries, `gc` those of instances gone; a
+rebuild keeps them.
+
+```json
+{
+  "version": 1,
+  "replaced": [
+    { "instance_id": "…", "incarnation": "…", "kind": "mcp:linear" }
+  ]
+}
+```
+
+Another `version` or an unknown key fails the file: `run`, `rebuild` and
+`start` warn that it can't be read (when a granted claim has `bare`
+routes), and the next write (the broker's, `rm`'s or `gc`'s) replaces
+it, its entries lost, saying so in the daemon's log or as a warning.
+
+Both credential files, their locks, `access.json`, `asks.json`, `replaced.json` and the member CA's
 `member-ca.key` and `member-ca.toml` ([member CA](../architecture/credentials/ca.md)), and the web dashboard's `web-devices.json` ([web devices](../architecture/web/devices.md)) are refused as bind and build sources in every container,
 like `member.key` (`key_guard`, `daemon_config::credential_files`;
 [fleet](../architecture/daemon/fleet.md), *Key at rest*).

@@ -103,6 +103,7 @@ pub struct Service {
     waits: placed::Slots,
     max_push_drain: u64,
     answer_wait: std::time::Duration,
+    replaced: Mutex<BTreeSet<(String, String)>>,
 }
 
 struct Lull<'a> {
@@ -232,6 +233,7 @@ impl Service {
             waits: placed::Slots::default(),
             max_push_drain: MAX_PUSH_DRAIN,
             answer_wait: placed::ANSWER_WAIT,
+            replaced: Mutex::default(),
         })
     }
 
@@ -791,6 +793,20 @@ impl Service {
                 }
             }
         }
+    }
+
+    fn record_replaced(&self, line: &Line, cx: &Context) {
+        let (Some(incarnation), Some(kind)) = (cx.incarnation.clone(), cx.kind.clone()) else { return };
+        let claimed = self.replaced.lock().unwrap_or_else(|e| e.into_inner()).insert((incarnation.clone(), kind.clone()));
+        if !claimed {
+            return;
+        }
+        let (data, log, instance, instance_id) = (self.data.clone(), self.log, line.instance.clone(), line.instance_id.clone());
+        std::thread::spawn(move || match crate::credentials::replaced::record(&data, &instance_id, &incarnation, &kind) {
+            Ok(None) => {}
+            Ok(Some(why)) => log(&format!("broker: {why}")),
+            Err(e) => log(&format!("broker: cannot record `{instance}`'s replaced `{kind}` token: {e:#}")),
+        });
     }
 
     fn hold(&self, ask: &Ask, line: &mut Line) -> Result<(), Refusal> {
@@ -1431,6 +1447,9 @@ impl Service {
             Ok(resp) => resp,
             Err(e) => return self.failed(w, upstream_host, &e, cx, keep, line),
         };
+        if inject.is_some() && cx.phantom == Some(policy::Phantom::Replaced) && !cx.on_placer {
+            self.record_replaced(line, cx);
+        }
 
         if strip.is_some() && resp.status == 401 {
             let repo = cx.outside.as_deref().unwrap_or_default();

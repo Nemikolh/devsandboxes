@@ -145,6 +145,10 @@ pub(super) fn wire(
         (Home::Here, false) => check_credentials(props, profile, &kept, unapproved, prior.map(|_| instance))?,
         _ => Vec::new(),
     };
+    #[cfg(unix)]
+    if let Some(prior) = prior {
+        warn_replaced(instance, prior, &granted_of(&kept, &credentials));
+    }
     let prior_claims = prior.map(|i| i.claims.as_slice()).unwrap_or_default();
     let prior_port = prior.and_then(|i| i.intercept.as_ref()).map(|i| i.port);
     let prior_git_port = prior.and_then(|i| i.intercept.as_ref()).and_then(|i| i.git.as_ref()).map(|g| g.port);
@@ -337,6 +341,88 @@ pub(crate) fn refresh_trust(key: &str, info: &Instance) {
     if cert.grew {
         reinstall_running(key, &cert.pem);
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn warn_replaced_on_start(key: &str, info: &Instance, props: &SandboxProperties) {
+    let Ok(data) = data_dir() else { return };
+    for line in replaced_on_start(&data, key, info, props) {
+        super::notes::noted!("{line}");
+    }
+}
+
+#[cfg(unix)]
+fn replaced_on_start(data: &Path, key: &str, info: &Instance, props: &SandboxProperties) -> Vec<String> {
+    let Some(incarnation) = info.incarnation.as_deref().filter(|_| info.placement.is_none()) else { return Vec::new() };
+    let wired: Vec<&str> = info.claims.iter().map(|c| c.kind.as_str()).collect();
+    let home = crate::credentials::home::path(data);
+    let granted = |kinds: &[&str]| granted_in(&home, props, info.profile.as_deref(), kinds);
+    replaced_lines(data, key, &info.instance_id, incarnation, &wired, granted)
+}
+
+#[cfg(unix)]
+fn granted_of<'a>(kept: &'a [Selected], credentials: &[Option<String>]) -> Vec<&'a str> {
+    kept.iter().zip(credentials).filter(|(_, c)| c.is_some()).map(|(s, _)| s.claim.kind.as_str()).collect()
+}
+
+#[cfg(unix)]
+fn warn_replaced(instance: &str, prior: &Instance, granted: &[&str]) {
+    let (Some(incarnation), Ok(data)) = (prior.incarnation.as_deref(), data_dir()) else { return };
+    let all = |kinds: &[&str]| kinds.iter().map(|k| k.to_string()).collect();
+    for line in replaced_lines(&data, instance, &prior.instance_id, incarnation, granted, all) {
+        super::notes::noted!("{line}");
+    }
+}
+
+#[cfg(unix)]
+fn replaced_lines(
+    data: &Path,
+    instance: &str,
+    instance_id: &str,
+    incarnation: &str,
+    wired: &[&str],
+    granted: impl FnOnce(&[&str]) -> Vec<String>,
+) -> Vec<String> {
+    use crate::credentials::{builtin, replaced};
+    match replaced::load(&replaced::path(data)) {
+        Ok(recorded) => {
+            let kinds: Vec<&str> = recorded.kinds_of(instance_id, incarnation).into_iter().filter(|k| wired.contains(k)).collect();
+            if kinds.is_empty() {
+                return Vec::new();
+            }
+            let granted = granted(&kinds);
+            kinds.into_iter().filter(|k| granted.iter().any(|g| g == k)).map(|k| replaced_warning(instance, k)).collect()
+        }
+        Err(e) => {
+            let bare: Vec<&str> =
+                wired.iter().copied().filter(|k| builtin::by_kind(k).is_some_and(|c| !c.pinned.bare.is_empty())).collect();
+            if bare.is_empty() || granted(&bare).is_empty() {
+                return Vec::new();
+            }
+            vec![format!("warning: {e:#}: the logins `{instance}` held before the host's aren't known")]
+        }
+    }
+}
+
+#[cfg(unix)]
+fn granted_in(home: &Path, props: &SandboxProperties, profile: Option<&str>, kinds: &[&str]) -> Vec<String> {
+    use crate::credentials::home as creds;
+    let Ok(loaded) = creds::load(home) else { return Vec::new() };
+    let granted = |kind: &str| {
+        let named = props.access.as_ref().and_then(|a| a.get(kind)).and_then(|a| a.credential.as_deref());
+        matches!(creds::resolve(&loaded, kind, named, profile), Ok(Some(_)))
+    };
+    kinds.iter().filter(|k| granted(k)).map(|k| k.to_string()).collect()
+}
+
+#[cfg(unix)]
+fn replaced_warning(instance: &str, kind: &str) -> String {
+    let revoke = crate::credentials::builtin::by_kind(kind).and_then(|c| c.pinned.revoke.as_deref());
+    format!(
+        "warning: {instance} still holds its own login from before the host's ({kind}): devsandbox uses the host's, \
+         but the sandbox's token stays valid until you revoke it ({}); deleting the agent's token file doesn't revoke it",
+        revoke.unwrap_or("in the provider's connected apps")
+    )
 }
 
 #[cfg(unix)]
@@ -937,6 +1023,63 @@ pub(crate) mod tests {
         assert_eq!(label(&[NATIVE_WIRING]), "devsandbox's `native-test` wiring");
         assert_eq!(label(&["./a", NATIVE_WIRING]), "feature `./a` and devsandbox's `native-test` wiring");
         assert_eq!(label(&["./a", "./b", NATIVE_WIRING]), "features `./a`, `./b` and devsandbox's `native-test` wiring");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_login_warns_on_start_while_its_wired_kind_is_granted_to_this_incarnation() {
+        use crate::broker::policy::tests::{claims, instance as recorded};
+        use crate::credentials::home::{self, Entry, Home};
+        use crate::credentials::{builtin, replaced};
+        let data = std::env::temp_dir().join(format!("dsv-run-claims-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let path = home::path(&data);
+        let props = props_of("");
+        let inst = recorded("web-1", claims(&[builtin::by_kind("mcp:linear").unwrap().clone()], &["p"]));
+        let lines = |i: &Instance| replaced_on_start(&data, "web-1", i, &props);
+        let work = || Some(vec!["work".to_string()]);
+        assert!(lines(&inst).is_empty(), "nothing recorded");
+        replaced::record(&data, "web-1-id", "inc-web-1", "mcp:linear").unwrap();
+        replaced::record(&data, "web-1-id", "inc-web-1", "mcp:notion").unwrap();
+        assert!(lines(&inst).is_empty(), "no credential: the agent's own login is the one in use");
+        home::update(&path, |h: &mut Home| {
+            h.insert("lin".into(), Entry::new("mcp:linear", work()));
+            Ok(h.insert("notion".into(), Entry::new("mcp:notion", work())))
+        })
+        .unwrap();
+        let warning = "warning: web-1 still holds its own login from before the host's (mcp:linear): devsandbox uses the host's, \
+                       but the sandbox's token stays valid until you revoke it (Linear: Settings → Security & access → \
+                       Authorized applications, then Revoke access); deleting the agent's token file doesn't revoke it";
+        assert_eq!(lines(&inst), [warning], "`mcp:notion` is granted but not wired (`enabled = false`): no line");
+        let reused = Instance { incarnation: Some("inc-after-rm".into()), ..inst.clone() };
+        assert!(lines(&reused).is_empty(), "a reused id's new incarnation inherits nothing");
+        let placed = Instance { placement: Some("P-0123456789AB".into()), ..inst.clone() };
+        assert!(lines(&placed).is_empty(), "a placed instance's logins are its placer's");
+
+        std::fs::write(replaced::path(&data), "{").unwrap();
+        let corrupt = lines(&inst);
+        assert!(matches!(&corrupt[..], [w] if w.contains("invalid") && w.contains("aren't known")), "once: {corrupt:?}");
+        let sentry = recorded("web-1", claims(&[crate::credentials::home::tests::sentry()], &["p"]));
+        assert!(lines(&sentry).is_empty(), "no claim with bare routes: nothing to warn about");
+        home::update(&path, |h: &mut Home| Ok(h.remove("lin"))).unwrap();
+        assert!(lines(&inst).is_empty(), "none granted: nothing to warn about");
+        home::update(&path, |h: &mut Home| Ok(h.insert("lin".into(), Entry::new("mcp:linear", work())))).unwrap();
+
+        replaced::record(&data, "web-1-id", "inc-web-1", "mcp:linear").unwrap();
+        assert_eq!(lines(&inst), [warning]);
+        replaced::forget_instance(&data, "web-1-id").unwrap();
+        assert!(lines(&inst).is_empty(), "rm dropped the instance's record");
+        assert!(replaced_warning("w", "sentry").contains("(in the provider's connected apps)"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_warns_for_the_kinds_its_credential_check_granted() {
+        let kept = instance::select(add_native(Vec::new(), all_natives())).unwrap();
+        let credentials = [Some("lin".to_string()), None, Some("n".to_string())];
+        assert_eq!(granted_of(&kept, &credentials), ["mcp:linear", "native-test"]);
+        assert!(granted_of(&kept, &[]).is_empty(), "a placer's claims: no check here");
     }
 
     #[cfg(unix)]

@@ -70,6 +70,10 @@ routes.
 - `note` (`Pinned::note`, built-ins only): one line `devsandbox login`
   and a login request's confirmation show about the provider's tokens;
   out of the canonical form, so a wording edit keeps the version.
+- `revoke` (`Pinned::revoke`, built-ins only): one line naming the
+  provider, then where in its settings a login is revoked, which the warning about a
+  replaced token names ([broker](broker.md#replaced-tokens)); out of the
+  canonical form, as `note`.
 - `bare` (`Pinned::bare`, built-ins only): an MCP server's resource
   routes, where a call carrying none of the claim's slots is decided as
   carrying the instance's phantom, and one carrying another bearer gets
@@ -239,6 +243,14 @@ one host, `mcp.linear.app` or `mcp.notion.com`:
   carrying another bearer (an agent's earlier login in the sandbox) gets
   the host's in its place while a credential is granted
   ([decisions](decisions.md#bare-calls-on-a-claims-resource-routes)).
+  The broker records the kind for the instance once it replaced one, and
+  `run`, `rebuild` and `start` warn while the credential stays granted:
+  the sandbox's token stays valid until revoked
+  ([broker](broker.md#replaced-tokens)).
+- **`revoke`**: where to revoke it, the provider first: `Linear:
+  Settings → Security & access → Authorized applications, then Revoke
+  access`; `Notion: Settings → Connections, then the connection's •••
+  menu → Disconnect`.
 - **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
   on the resource host itself, where both servers serve their OAuth
   endpoints. Refused while a credential is granted, so no agent logs in

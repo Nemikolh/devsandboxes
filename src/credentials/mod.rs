@@ -1,5 +1,5 @@
 //! Platform-neutral, but for the home's files ([`home`], [`store`],
-//! [`ca`], [`answers`], [`open_asks`]), which take `serve::locked_file`'s
+//! [`ca`], [`answers`], [`open_asks`], [`replaced`]), which take `serve::locked_file`'s
 //! unix write discipline, and the logins that fill them ([`oauth`]), which
 //! open URLs as `open` does.
 
@@ -19,6 +19,8 @@ pub mod jwt;
 pub mod oauth;
 #[cfg(unix)]
 pub mod open_asks;
+#[cfg(unix)]
+pub mod replaced;
 pub mod review;
 #[cfg(unix)]
 pub mod store;

@@ -1272,6 +1272,19 @@ in any slot is still a `leak`, checked first.
   before the host login; replacing it moves that agent onto the host's
   credential without touching its store. It matches refusing auth
   routes while granted: the host login is the one the user chose.
+- Warned, not deleted: once the broker replaced a kind's token for an
+  instance it records it (`replaced.json`), and `run`, `rebuild` and
+  `start` warn, per recorded kind whose credential is still granted,
+  that the sandbox holds its own login and where the vendor revokes it.
+  Why: the replaced token stays in the agent's store, readable by
+  anything in the sandbox, and its refresh token stays valid at the
+  vendor until it expires or the user revokes the grant, so the
+  replacement alone leaves it live. With no credential granted the
+  agent's own login is the one in use, so nothing is warned. Keyed by
+  the instance's incarnation, not its id: `rm` frees an id for the next
+  `run`, whose sandbox holds no such login. Rejected:
+  deleting the agent's store, a file devsandbox doesn't own and whose
+  removal wouldn't revoke the grant.
 - Rejected: a phantom in each agent's MCP config (Claude Code's
   `headers`, Codex's `bearer_token_env_var`): it is per agent, and a
   repo's checked-in `.mcp.json` lacks it; a devsandbox MCP gateway on a
@@ -1280,7 +1293,9 @@ in any slot is still a `leak`, checked first.
   and refreshed there until the user finds and deletes it.
 - Code: `credentials::claim::Pinned::bare`, `broker::policy::steps`,
   `broker::policy::bare_slot`, `broker::policy::inject`,
-  `broker::policy::Phantom::Bare`, `broker::policy::Phantom::Replaced`
+  `broker::policy::Phantom::Bare`, `broker::policy::Phantom::Replaced`,
+  `broker::serve::Service::record_replaced`, `credentials::replaced`,
+  `commands::run::claims::replaced_lines`
 
 ## The `mcp:` namespace
 

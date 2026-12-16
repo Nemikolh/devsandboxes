@@ -115,6 +115,8 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     archive_inbox(&key, &instance_id);
     #[cfg(unix)]
     forget_answers(&key, &instance_id);
+    #[cfg(unix)]
+    forget_replaced(&key, &instance_id);
     println!("{}", crate::style::Style::stdout().ok(&format!("removed {key}")));
     Ok(())
 }
@@ -273,6 +275,15 @@ fn forget_answers(key: &str, instance_id: &str) {
     let forgot = super::login::data_dir().and_then(|data| crate::credentials::answers::forget_instance(&data, instance_id));
     if let Err(e) = forgot {
         crate::warning!("cannot drop `{key}`'s kept access answers: {e:#}");
+    }
+}
+
+#[cfg(unix)]
+fn forget_replaced(key: &str, instance_id: &str) {
+    match super::login::data_dir().and_then(|data| crate::credentials::replaced::forget_instance(&data, instance_id)) {
+        Ok(None) => {}
+        Ok(Some(why)) => crate::warning!("{why}"),
+        Err(e) => crate::warning!("cannot drop `{key}`'s record of replaced tokens: {e:#}"),
     }
 }
 

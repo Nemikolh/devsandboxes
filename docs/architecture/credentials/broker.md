@@ -258,7 +258,9 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    from a login in the sandbox, another auth scheme, a value not in the
    slot's `format`), is decided as a bare one, marked `replaced`; on an
    injection `policy::inject` overwrites the header's value, so the
-   sandbox's token never goes upstream while a credential is granted.
+   sandbox's token never goes upstream while a credential is granted,
+   and once sent the kind is recorded for the instance's incarnation
+   ([Replaced tokens](#replaced-tokens)).
    Off those routes such a call goes uninjected. An uninjected
    call to an upstream the claim marks `private` gets a bare `401` from
    the broker and is never dialed; a git smart-HTTP call's carries
@@ -1963,6 +1965,40 @@ rule, the request left;
 A hand-written rule (no `id`) may also name a `profile`; a rule's
 fields, all optional but `scope`, each must equal the call's (`repo`
 case-insensitively).
+
+## Replaced tokens
+
+A replaced call ([Policy](#policy), step 4) that went upstream injected
+records its claim's kind for the instance's incarnation in
+`replaced.json` beside `access.json` (`credentials::replaced`,
+`daemon_config::REPLACED`): `Service::forward` calls
+`Service::record_replaced` once the upstream took the request,
+whatever it answers (a `401` and a renewal failing after it included:
+the sandbox's login was replaced all the same). A refusal before the
+send (no secret, a renewal failing before injection, a broken
+credential), a send that failed, and an uninjected call (no credential
+granted) record nothing. A placement's call injected on the member that
+placed it records nothing either (`Context::on_placer`): no `run` there
+reads it. An entry is the instance id, its incarnation and the kind,
+never a token or a header; keyed by incarnation, an instance id reused
+after `rm` starts with none.
+
+`Service::replaced` holds the (incarnation, kind) pairs this daemon
+claimed: the first replaced call of a pair inserts it, then a detached
+thread writes the entry under the sibling `replaced.lock`, temp file and
+rename (`serve::locked_file`), off the call's path. A failed write is
+one log line, the pair kept claimed so it isn't retried per call; a
+write over a file that doesn't parse replaces it and logs so, as `rm`'s
+and `gc`'s writes warn.
+
+`run`, `rebuild` and `start` read it: for each kind recorded for the
+instance's incarnation, wired on it and still granted, they warn that
+the sandbox holds its own login and where to revoke it
+([lifecycle](../instances/lifecycle.md#build-notes)). The entries end
+with the instance: `rm` (`replaced::forget_instance`) and `gc` for an
+instance id not in `state.toml` (`replaced::retain`). A rebuild keeps
+them, as it keeps the incarnation: the agent's store survives in its
+mounted config dir.
 
 ## Refusals
 

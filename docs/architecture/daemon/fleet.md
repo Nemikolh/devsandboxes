@@ -1988,7 +1988,7 @@ signatures, signed statements and the rollback rule.
   `member::key_path` and `FileKeyStore` share) and, the same way, the
   credential broker's files beside it (`daemon_config::credential_files`:
   `credentials.toml`, the file store `credentials-store.toml`, the
-  reserved `access.json`, `asks.json`, the member CA's `member-ca.key` and
+  reserved `access.json`, `asks.json`, `replaced.json`, the member CA's `member-ca.key` and
   `member-ca.toml` ([member CA](../credentials/ca.md)), the web
   dashboard's `web-devices.json` ([web devices](../web/devices.md)), and
   their `.lock`s;

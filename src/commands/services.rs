@@ -529,6 +529,8 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
     gc_caches(dir, &state, force)?;
     gc_bind_dirs(dir, &state, force)?;
     gc_agent_links(&state)?;
+    #[cfg(unix)]
+    gc_replaced();
     Ok(())
 }
 
@@ -844,6 +846,25 @@ fn gc_bind_dirs_at(
     crate::bind_dirs::forget_at(record, &gone)
 }
 
+#[cfg(unix)]
+fn gc_replaced() {
+    match super::login::data_dir().and_then(|data| gc_replaced_at(&data, State::load)) {
+        Ok(None) => {}
+        Ok(Some(why)) => crate::warning!("{why}"),
+        Err(e) => crate::warning!("cannot drop the record of replaced tokens of removed instances: {e:#}"),
+    }
+}
+
+#[cfg(unix)]
+fn gc_replaced_at(data: &Path, reload: impl FnOnce() -> Result<State>) -> Result<Option<String>> {
+    use crate::credentials::replaced;
+    if !replaced::path(data).exists() {
+        return Ok(None);
+    }
+    let state = reload()?;
+    replaced::retain(data, |id| state.instances.values().any(|i| i.instance_id == id))
+}
+
 fn gc_agent_links(state: &State) -> Result<()> {
     let Some(agent_dir) = crate::commands::run::ssh_agent_dir() else {
         return Ok(());
@@ -1088,6 +1109,32 @@ ports = ["5432:5432"]
         assert!(std::fs::symlink_metadata(&orphan).is_err(), "orphan link kept");
 
         std::fs::remove_dir_all(&agent_dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gc_drops_replaced_tokens_of_instances_gone_from_the_state_read_last() {
+        use crate::credentials::replaced;
+        let data = std::env::temp_dir().join(format!("devsandbox-gc-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        gc_replaced_at(&data, || panic!("no record: the state isn't read")).unwrap();
+        assert!(!replaced::path(&data).exists(), "no record, nothing written");
+        for id in ["live-1", "gone-1", "made-meanwhile-1"] {
+            replaced::record(&data, id, "inc", "mcp:linear").unwrap();
+        }
+        let reload = || {
+            let mut state = State::default();
+            state.instances.insert("live".into(), instance("web", "live-1"));
+            state.instances.insert("made-meanwhile".into(), instance("web", "made-meanwhile-1"));
+            Ok(state)
+        };
+        assert_eq!(gc_replaced_at(&data, reload).unwrap(), None);
+        let left = replaced::load(&replaced::path(&data)).unwrap();
+        let ids: Vec<&str> = left.entries.iter().map(|e| e.instance_id.as_str()).collect();
+        assert_eq!(ids, ["live-1", "made-meanwhile-1"]);
+        std::fs::write(replaced::path(&data), "{").unwrap();
+        assert!(gc_replaced_at(&data, || Ok(State::default())).unwrap().is_some_and(|why| why.contains("invalid")));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     fn instance(sandbox: &str, id: &str) -> crate::state::Instance {

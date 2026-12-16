@@ -386,6 +386,8 @@ mod tests {
             "access.json",
             "asks.json",
             "asks.lock",
+            "replaced.json",
+            "replaced.lock",
             "member-ca.key",
             "member-ca.toml",
             "web-devices.json",

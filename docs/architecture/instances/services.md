@@ -170,7 +170,11 @@ config and whose container is running, or that are mid-`run` (in flight).
   it can be reaped safely, `Refusal::permanent`); one refused otherwise,
   or whose delete failed, is kept with a warning. Also reaps
   dangling `<data-dir>/devsandbox/agent/<id>.sock` links (left by an `rm`
-  that crashed midway; no prompt, as a dangling symlink carries no data).
+  that crashed midway; no prompt, as a dangling symlink carries no data),
+  and drops the entries of `replaced.json` whose instance id isn't in
+  `state.toml`, read again right before the write (`gc_replaced`,
+  [broker](../credentials/broker.md#replaced-tokens); no prompt, a
+  failure or a replaced unparseable file a warning).
   `rm` keeps history so it survives rebuilds; this is the explicit reaping
   path.
 

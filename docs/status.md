@@ -31,9 +31,12 @@ limitation means editing this file in the same commit.
   `resource`, a client registered per login, the pinned endpoints
   checked), native claims wired by `run` with no feature, with their
   skip conditions and `access.<kind>.enabled`, and the `mcp:linear` and
-  `mcp:notion` claims, native in every sandbox. Next: the broker's
-  record of replaced tokens and `run`'s warning naming each agent's
-  store, then each server checked per agent (rollout step 4).
+  `mcp:notion` claims, native in every sandbox, and the broker's record
+  of replaced tokens with `run`'s, `rebuild`'s and `start`'s warning
+  naming where to revoke them (not yet for a placed instance, whose
+  calls are injected on the member that placed it). Next: the agents' known
+  stores read in the container for that warning, then each server
+  checked per agent (rollout step 4).
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned

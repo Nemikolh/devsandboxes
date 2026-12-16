@@ -229,6 +229,7 @@ pub(crate) mod tests {
         };
         assert!(p.login.contains(&browser), "{:?}", p.login);
         assert!(p.note.as_deref().is_some_and(|n| n.contains("every agent in every sandbox") && n.contains(host)), "{:?}", p.note);
+        assert!(p.revoke.as_deref().is_some_and(|r| r.contains(": Settings → ")), "the provider, then where `run`'s warning sends the user: {:?}", p.revoke);
         assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
         c
     }
@@ -247,6 +248,7 @@ pub(crate) mod tests {
         assert_eq!(p.login.len(), 2);
         assert!(matches!(&p.login[0], claim::Login::Paste { hint: Some(h), create: None } if h.contains("lin_api_")), "{:?}", p.login);
         assert_eq!(p.tokens, None, "`tokens.accept` would refuse the browser login's OAuth token too");
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Linear: ")), "{:?}", p.revoke);
     }
 
     #[test]
@@ -255,6 +257,7 @@ pub(crate) mod tests {
         let p = &mcp_claim("mcp:notion", "mcp.notion.com", "default", &resource).pinned;
         assert_eq!(p.login.len(), 1);
         assert_eq!(p.tokens, None);
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Notion: ")), "{:?}", p.revoke);
     }
 
     #[test]

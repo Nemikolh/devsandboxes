@@ -94,6 +94,8 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             }
             #[cfg(unix)]
             run::refresh_trust(key, info);
+            #[cfg(unix)]
+            run::claims::warn_replaced_on_start(key, info, &sandbox.properties);
             let project = services::project_id(dir)?;
             let service_names = sandbox.properties.services.clone().unwrap_or_default();
             let (_, endpoints) =

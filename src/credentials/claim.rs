@@ -48,7 +48,7 @@ pub const GRAPHQL_PATH: &str = "/graphql";
 const FIELDS: &[&str] = &[
     "upstreams", "mode", "inject", "phantom", "git", "baseUrl", "rewrite", "login", "check",
     "checkShows", "mint", "scopes", "never", "other", "presence", "hold", "refusal", "fence", "ca", "lfs",
-    "tokens", "orgs", "note", "brokered", "browserRefused", "websocket", "bare",
+    "tokens", "orgs", "note", "revoke", "brokered", "browserRefused", "websocket", "bare",
 ];
 
 const MAX_NOTE: usize = 1024;
@@ -133,6 +133,8 @@ pub struct Pinned {
     pub bare: Vec<Route>,
     #[serde(skip)]
     pub note: Option<String>,
+    #[serde(skip)]
+    pub revoke: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,6 +704,9 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     if !builtin && obj.contains_key("note") {
         bail!("`note` is for a built-in claim: what `devsandbox login` says about its provider");
     }
+    if !builtin && obj.contains_key("revoke") {
+        bail!("`revoke` is for a built-in claim: where its provider revokes a login devsandbox replaced");
+    }
     if !builtin && obj.contains_key("brokered") {
         bail!("`brokered` is for a built-in claim: the provider login devsandbox brokers");
     }
@@ -770,6 +775,12 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
     {
         bail!("`note`: one line of up to {MAX_NOTE} bytes, no control characters");
     }
+    let revoke: Option<String> = field(obj, "revoke")?;
+    if let Some(r) = &revoke
+        && (r.trim().is_empty() || r.len() > MAX_NOTE || r.chars().any(char::is_control))
+    {
+        bail!("`revoke`: one line of up to {MAX_NOTE} bytes, no control characters");
+    }
     let refusal: Option<Refusal> = field(obj, "refusal")?;
     if let Some(Refusal::Json { field }) = &refusal {
         check_field_path(field).context("`refusal.field`")?;
@@ -806,6 +817,7 @@ fn parse_claim(kind: &str, value: &Value, builtin: bool) -> Result<Claim> {
             websocket,
             bare,
             note,
+            revoke,
         },
         wiring: Wiring { phantom, base_url, ca, git },
     })
@@ -2837,6 +2849,29 @@ mod tests {
         let mut no_phantom = with_auth_host();
         no_phantom.as_object_mut().unwrap().remove("phantom");
         assert_eq!(parse_builtin("example", &no_phantom).unwrap().pinned.prefix, None);
+    }
+
+    #[test]
+    fn revoke_is_a_builtins_one_line_outside_the_version() {
+        let mut bare = with_auth_host();
+        bare.as_object_mut().unwrap().remove("phantom");
+        let mut v = bare.clone();
+        v["revoke"] = json!("Settings → Authorized applications");
+        let c = parse_builtin("example", &v).unwrap();
+        assert_eq!(c.pinned.revoke.as_deref(), Some("Settings → Authorized applications"));
+        assert_eq!(c.version(), parse_builtin("example", &bare).unwrap().version(), "a revoke-only edit keeps the version");
+        assert_eq!(from_canonical(&c.canonical()).unwrap().1.revoke, None);
+        assert_eq!(parse_builtin("example", &bare).unwrap().pinned.revoke, None, "optional");
+        let mut feature = with_auth_host();
+        feature["revoke"] = json!("x");
+        assert_err_of("example", feature, "`revoke` is for a built-in claim");
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        for bad in ["two\nlines", " "] {
+            v["revoke"] = json!(bad);
+            assert!(err(v.clone()).contains("`revoke`: one line"), "{bad:?}");
+        }
+        let wiring = json!({ "phantom": { "env": ["T"] }, "revoke": "x" });
+        assert!(format!("{:#}", parse("anthropic", &wiring).unwrap_err()).contains("`revoke` isn't a feature's to set"));
     }
 
     fn brokered_value() -> Value {

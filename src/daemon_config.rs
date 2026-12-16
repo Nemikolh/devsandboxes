@@ -206,6 +206,7 @@ pub const CREDENTIALS: &str = "credentials.toml";
 pub const CREDENTIAL_STORE: &str = "credentials-store.toml";
 pub const ACCESS: &str = "access.json";
 pub const ASKS: &str = "asks.json";
+pub const REPLACED: &str = "replaced.json";
 pub const WEB_DEVICES: &str = "web-devices.json";
 pub const MEMBER_CA_KEY: &str = "member-ca.key";
 pub const MEMBER_CA_CERT: &str = "member-ca.toml";
@@ -217,7 +218,7 @@ pub fn tailnet_node_dir(data: &Path) -> PathBuf {
 
 pub fn credential_files(data: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for name in [CREDENTIALS, CREDENTIAL_STORE, ACCESS, ASKS, MEMBER_CA_KEY, MEMBER_CA_CERT, WEB_DEVICES] {
+    for name in [CREDENTIALS, CREDENTIAL_STORE, ACCESS, ASKS, REPLACED, MEMBER_CA_KEY, MEMBER_CA_CERT, WEB_DEVICES] {
         let file = data.join(name);
         let lock = file.with_extension("lock");
         files.push(file);
@@ -381,6 +382,8 @@ mod tests {
                 "access.lock",
                 "asks.json",
                 "asks.lock",
+                "replaced.json",
+                "replaced.lock",
                 "member-ca.key",
                 "member-ca.lock",
                 "member-ca.toml",

@@ -275,6 +275,25 @@ included:
 - `start` opens one around each instance's start (`start::start_one`) and
   writes the list after it, whatever the outcome.
 
+One of them warns about a login the broker replaced
+([broker](../credentials/broker.md#replaced-tokens)): for each kind
+`replaced.json` records for the instance's incarnation that is wired on
+it and whose credential still resolves for it (`home::resolve`, as the
+credential check does), one line per kind: the sandbox's token stays
+valid until revoked, where to revoke it (the built-in claim's `revoke`,
+which names the provider, [claims](../credentials/claims.md#fields)),
+and that deleting the agent's token file doesn't revoke it. `run` and
+`rebuild` emit it from `claims::wire`, for the kinds the credential
+check granted (`claims::granted_of`; a fresh instance has no record
+yet); `start` from `claims::warn_replaced_on_start`, after the CA
+refresh, when the config resolves, for the kinds wired in the
+instance's record (`Instance::claims`, what the broker decides with:
+one turned off by `access.<kind>.enabled = false` isn't there), never
+for a placed instance. With no credential granted there is no line: the
+agent's own login is then the one in use. A `replaced.json` that doesn't
+parse is one warning, only when a wired kind with `bare` routes is
+granted.
+
 The dashboard's Detail panel shows them
 ([tabs and actions](../dashboard/tabs-and-actions.md)).
 
@@ -286,7 +305,8 @@ The dashboard's Detail panel shows them
   ([rebuild and drift](rebuild-and-drift.md)), `start` the container, apply
   the restart policy, ensure the helper (its broker file rewritten before
   its daemon starts), the exec cgroup check, reinstall the member CA when
-  the one installed isn't current (`run::refresh_trust`),
+  the one installed isn't current (`run::refresh_trust`), the
+  replaced-login warning ([Build notes](#build-notes)),
   `ensure_services` +
   `wire_service_dns`, sync the boot file, then exec the `postStartCommand`
   steps itself (each feature's then the sandbox's, as in `run`; the
@@ -365,7 +385,8 @@ runs afresh for every exec, so upgrading it fixes existing containers.
    instance's Inbox threads (read-only: it can never send again, and ids are
    never reused, so they stay as history until retention drops them), drop
    the permission answers `access.json`
-   keeps for it (`answers::forget_instance`). A failure in either only warns:
+   keeps for it (`answers::forget_instance`) and the kinds `replaced.json`
+   records for it (`replaced::forget_instance`). A failure in any only warns:
    the instance is already removed.
 
 Kept: the shell-history dir (a later instance with the same id inherits it;
