@@ -35,18 +35,18 @@ limitation means editing this file in the same commit.
   of replaced tokens with `run`'s, `rebuild`'s and `start`'s warning
   naming where to revoke them (not yet for a placed instance, whose
   calls are injected on the member that placed it), shown end to end
-  by a docker test. Next: Linear and Notion checked live with zidane,
-  Claude Code and `mcp-remote`, then Codex (rollout step 4). In
-  progress, a login started in the sandbox captured by the host
-  (step 5): the broker answers an agent's registration with a phantom
-  client, the authorize URL the agent opens gets devsandbox's own
-  client, registered from the host, and the agent's code exchange goes
-  out with that client, is confirmed on the home and stored as
-  `devsandbox login` would, the agent getting phantoms and its
+  by a docker test, and a login started in the sandbox captured by the
+  host (step 5), on for both claims: the broker answers an agent's
+  registration with a phantom client, the authorize URL the agent opens
+  gets devsandbox's own client, registered from the host, and the
+  agent's code exchange goes out with that client, is confirmed on the
+  home and stored as `devsandbox login` would (a new credential granted
+  to the instance's profile), the agent getting phantoms and its
   refreshes answered by the broker, and an agent's logout (a revocation
-  on the token endpoint or a separate `brokered.revoke`) refused
-  whatever the grant, naming where to revoke the host's login. Next:
-  the shipped claims turning it on (step 5.6).
+  on `/token`) refused whatever the grant, naming where to revoke the
+  host's login. Next: Linear and Notion checked live with zidane,
+  Claude Code and `mcp-remote`, a captured login included, then Codex
+  (rollout steps 4 and 5).
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned

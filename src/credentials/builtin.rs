@@ -213,7 +213,7 @@ pub(crate) mod tests {
         assert_eq!(p.scopes.keys().collect::<Vec<_>>(), ["mcp"]);
         assert_eq!(sorted(&p.scopes["mcp"].routes), resource);
         assert_eq!(p.other, claim::Other::Deny);
-        assert!(p.never.is_empty() && p.websocket.is_empty() && p.brokered.is_none() && p.check.is_none());
+        assert!(p.never.is_empty() && p.websocket.is_empty() && p.check.is_none());
         assert_eq!(p.refusal, Some(claim::Refusal::Mcp {}));
         assert_eq!(p.prefix.as_deref(), Some(format!("dsbx_{}_", kind.replace(':', "_")).as_str()));
         let base = format!("https://{host}");
@@ -228,6 +228,15 @@ pub(crate) mod tests {
             broad: false,
         };
         assert!(p.login.contains(&browser), "{:?}", p.login);
+        let b = p.brokered.as_ref().expect("an agent's own login is captured");
+        assert_eq!((b.client_id.as_deref(), b.register.as_deref()), (None, Some(format!("{base}/register").as_str())), "a client registered per login");
+        assert_eq!((&b.authorize[..], b.redirect_uri.as_deref()), (&[format!("{base}/authorize")][..], Some(claim::LOOPBACK)), "the agent's loopback callback");
+        assert_eq!((b.token.as_str(), b.revoke.as_deref()), (format!("{base}/token").as_str(), Some(format!("{base}/token").as_str())), "RFC 7009 on `/token`");
+        assert_eq!(b.resource.as_deref(), Some(format!("{base}/mcp").as_str()), "the host login's resource, whichever path the agent calls");
+        assert_eq!((b.body, b.refresh_encoding()), (claim::Body::Form, claim::Body::Form));
+        assert!(b.account.is_empty() && b.account_claims.is_empty() && b.account_id.is_none() && b.device.is_none(), "an MCP server names no account");
+        assert_eq!(b.hold, 300, "as `anthropic`'s: the agent's exchange waits on the home's confirmation");
+        assert_eq!(b.endpoint(&format!("{base}/token")), Some(claim::Endpoint::Token));
         assert!(p.note.as_deref().is_some_and(|n| n.contains("every agent in every sandbox") && n.contains(host)), "{:?}", p.note);
         assert!(p.revoke.as_deref().is_some_and(|r| r.contains(": Settings → ")), "the provider, then where `run`'s warning sends the user: {:?}", p.revoke);
         assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -263,8 +272,8 @@ pub(crate) mod tests {
     #[test]
     fn the_mcp_claims_versions_are_pinned() {
         for (kind, version) in [
-            ("mcp:linear", "6271c112f18d462194d6aaefb141612b47bdc5bff7ac9d5543ae31c2bd17e90c"),
-            ("mcp:notion", "193d7ccac195c9f7538b505e42b00ae09f8d7d1fda84073eb2c4cdd4de9f0090"),
+            ("mcp:linear", "bdaac9d4458fab4df2c26e72f835355827966eca8987f756ebaa80f0533a6d64"),
+            ("mcp:notion", "1564796807b00eb40ebe1fe972801fce861be0410b56f325d50e526e606ad484"),
         ] {
             assert_eq!(
                 by_kind(kind).unwrap().version(),

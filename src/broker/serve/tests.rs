@@ -1638,6 +1638,112 @@ fn an_agents_mcp_login_is_exchanged_with_devsandboxs_client_confirmed_stored_and
 }
 
 #[test]
+fn an_agents_login_on_the_shipped_mcp_linear_claim_creates_a_credential_granted_to_the_instances_profile() {
+    const LINEAR: &str = "mcp.linear.app";
+    const RESOURCE: &str = "https://mcp.linear.app/mcp";
+    const PHANTOM: &str = "dsbx_mcp_linear_own";
+    let (port, seen) = upstream_server(mcp_auth_server);
+    let claim = crate::credentials::builtin::by_kind("mcp:linear").unwrap().clone();
+    let mut claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[PHANTOM]);
+    claims.iter_mut().for_each(|c| c.listeners.clear());
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), crate::broker::policy::tests::instance("web-1", claims));
+    let shown = Shown::default();
+    let sink = shown.clone();
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service("mcp-linear-new", port, state, Home::new(), "unused", &claim, |s| {
+        s.with_private_host(LINEAR, &authority).with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+    });
+    MemberCa::load_or_create(&rig.dir.join("data")).unwrap().ensure_hosts(&BTreeSet::from([LINEAR.to_string()])).unwrap();
+    let call = |path: &str, extra: &str, body: &[u8]| rig.intercept_to(LINEAR, 443, Some(LINEAR), &[b"http/1.1"]).unwrap().call("POST", path, extra, body);
+
+    let a = call("/register", JSON_BODY, REGISTRATION);
+    assert_eq!(a.status, 201, "{a:?}");
+    let phantom_client = a.json()["client_id"].as_str().unwrap().to_string();
+    assert!(phantom_client.starts_with("dsbx_mcp_linear_"), "{phantom_client}");
+
+    let url = format!(
+        "https://{LINEAR}/authorize?response_type=code&client_id={phantom_client}&code_challenge={}&code_challenge_method=S256\
+         &redirect_uri={}&state=st&scope=read",
+        oauth::pkce_challenge(SANDBOX_VERIFIER),
+        crate::broker::policy::percent_encode(AGENT_REDIRECT)
+    );
+    let http = crate::credentials::oauth::tests::http();
+    let at = format!("https://127.0.0.1:{port}/register");
+    let mut register = |r: &crate::broker::logins::Registration<'_>| {
+        oauth::browser::register(&http, &at, r.redirect_uri, r.scope).map_err(|e| format!("{e:#}"))
+    };
+    let brokered = [("mcp:linear".to_string(), claim.pinned.brokered.clone().unwrap())];
+    let clients = [("mcp:linear".to_string(), phantom_client.clone())];
+    let rewritten = crate::broker::logins::rewrite(&url, "web-1-id", &brokered, &clients, HOST_VERIFIER, std::time::Instant::now(), &mut register);
+    let crate::broker::logins::Rewrite::Brokered { url, flow } = rewritten else { panic!("{rewritten:?}") };
+    assert!(url.contains(&format!("client_id={REAL_CLIENT}")) && url.ends_with("&resource=https%3A%2F%2Fmcp.linear.app%2Fmcp"), "{url}");
+    rig.service.logins.record(*flow);
+
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        let login = r.login.clone().expect("a login request");
+        assert_eq!((login.new, login.account.as_deref(), login.replaces.as_deref()), (true, None, None), "a new credential, no account");
+        assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("mcp:linear", "login", "/token"));
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+        r.id
+    });
+    let exchange = oauth::form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("code", "the-code"),
+        ("redirect_uri", AGENT_REDIRECT),
+        ("client_id", &phantom_client),
+        ("code_verifier", SANDBOX_VERIFIER),
+        ("resource", RESOURCE),
+    ]);
+    let a = call("/token", FORM_BODY, exchange.as_bytes());
+    let id = approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    assert_eq!(v["access_token"], PHANTOM, "the instance's phantom");
+    let refresh = v["refresh_token"].as_str().expect("a refresh phantom").to_string();
+    assert!(refresh.starts_with("dsbx_mcp_linear_") && refresh != phantom_client, "{refresh}");
+    {
+        let posts = token_posts(&seen);
+        let [sent] = &posts[..] else { panic!("{posts:?}") };
+        assert_eq!(
+            ["client_id", "client_secret", "code_verifier", "resource"].map(|k| field(sent, k)),
+            [Some(REAL_CLIENT), Some(REAL_CLIENT_SECRET), Some(HOST_VERIFIER), Some(RESOURCE)],
+            "devsandbox's client, the host's verifier and the claim's resource: {sent:?}"
+        );
+    }
+    let data = rig.dir.join("data");
+    let home = home::load(&home::path(&data)).unwrap();
+    assert_eq!(home.keys().collect::<Vec<_>>(), ["mcp:linear"], "named after the kind");
+    assert_eq!(home["mcp:linear"].profiles, Some(vec!["work".to_string()]), "granted to the instance's profile");
+    assert_eq!(home["mcp:linear"].approved.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(), [claim.version().as_str()]);
+    let Some(Record::OAuth(t)) = Store::in_data(&data).get("mcp:linear").unwrap() else { panic!("an OAuth record") };
+    assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (MCP_ACCESS, Some(MCP_REFRESH)));
+    assert_eq!((t.client_id.as_str(), t.client_secret.as_ref().map(Secret::expose)), (REAL_CLIENT, Some(REAL_CLIENT_SECRET)));
+    assert_eq!((t.token_url.as_str(), t.resource.as_deref(), t.body), ("https://mcp.linear.app/token", Some(RESOURCE), claim::Body::Form));
+    assert_eq!(*shown.lock().unwrap(), [("login request".to_string(), format!("a mcp:linear login from web-1 into mcp:linear (new): devsandbox access approve {id}"))]);
+
+    for path in ["/mcp", "/mcp/readonly"] {
+        assert_eq!(call(path, JSON_BODY, INITIALIZE).status, 200, "{path}");
+        let seen = seen.lock().unwrap();
+        let head = seen.last().unwrap().0.to_ascii_lowercase();
+        assert!(head.contains(&format!("\r\nauthorization: bearer {}\r\n", MCP_ACCESS.to_ascii_lowercase())), "{path}: the stored token injected: {head}");
+    }
+
+    let a = call("/token", FORM_BODY, oauth::form_encode(&[("token", &refresh), ("token_type_hint", "refresh_token")]).as_bytes());
+    assert_eq!(a.status, 400, "{a:?}");
+    let v = a.json();
+    assert_eq!((v["error"].as_str(), v["devsandbox"]["do"].as_str()), (Some("unsupported_token_type"), Some("devsandbox access revoke mcp:linear")), "{v}");
+    assert!(v["error_description"].as_str().unwrap().contains("revoke it at the provider (Linear: Settings → "), "{v}");
+    assert_eq!(token_posts(&seen).len(), 1, "the agent's logout never reached the server");
+    let text = serde_json::to_string(&rig.log(5)).unwrap();
+    for s in [MCP_ACCESS, MCP_REFRESH, REAL_CLIENT_SECRET, HOST_VERIFIER, SANDBOX_VERIFIER, phantom_client.as_str(), refresh.as_str()] {
+        assert!(!text.contains(s), "{s} in {text}");
+    }
+}
+
+#[test]
 fn an_agents_mcp_exchange_with_no_flow_another_client_or_redirect_and_a_revocation_are_refused_never_forwarded() {
     let (port, seen) = upstream_server(mcp_auth_server);
     let rig = registered_rig("mcp-login-refused", port, mcp_home(&mcp_registered()));

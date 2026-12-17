@@ -2692,7 +2692,8 @@ fn off_its_auth_routes_a_resource_host_is_decided_as_before() {
 }
 
 #[test]
-fn the_shipped_mcp_claims_inject_bare_calls_refuse_auth_routes_while_granted_and_pass_their_metadata() {
+fn the_shipped_mcp_claims_inject_bare_calls_capture_an_agents_login_and_pass_their_metadata() {
+    use crate::credentials::instance::CLIENT_ID;
     let linear: &[(&str, &str)] = &[
         ("POST", "/mcp"),
         ("GET", "/mcp"),
@@ -2710,7 +2711,7 @@ fn the_shipped_mcp_claims_inject_bare_calls_refuse_auth_routes_while_granted_and
         e.approve(Version::of(&claim));
         let granted = Src { home: Home::from([(name.clone(), e)]), access: None };
         let none = Src { home: Home::default(), access: None };
-        let state = state_with(claim);
+        let state = state_with(claim.clone());
         let uninjected = |o: &Outcome, what: &str| assert!(matches!(o.action, Action::Uninjected { private: false }), "{kind}: {what}: {:?}", o.action);
 
         for &(method, path) in resource {
@@ -2721,11 +2722,35 @@ fn the_shipped_mcp_claims_inject_bare_calls_refuse_auth_routes_while_granted_and
             let o = exchange_at(&state, &granted, method, host, path, &bearer("sandbox-own-token"));
             assert_eq!((injected(&o).credential.as_str(), o.context.phantom), (name.as_str(), Some(Phantom::Replaced)), "{kind}: {method} {path}");
         }
-        for (method, path) in [("POST", "/token"), ("GET", "/authorize?client_id=c"), ("POST", "/register")] {
-            let o = exchange_at(&state, &granted, method, host, path, "Content-Length: 2\r\n");
-            let r = auth_route_refused(&o, &format!("on `{host}` is an auth route of the `{kind}` claim"));
-            assert_eq!(r.todo, Some(format!("devsandbox login {kind}")), "{kind}: {method} {path}");
-            uninjected(&exchange_at(&state, &none, method, host, path, "Content-Length: 2\r\n"), path);
+        let o = exchange_at(&state, &granted, "GET", host, "/authorize?client_id=c", "");
+        let r = auth_route_refused(&o, &format!("`GET /authorize` on `{host}` is an auth route of the `{kind}` claim"));
+        assert_eq!(r.todo, Some(format!("devsandbox login {kind}")), "{kind}: the authorize URL is the opener's, never a call");
+        uninjected(&exchange_at(&state, &none, "GET", host, "/authorize?client_id=c", ""), "authorize");
+
+        let mut minted = state_with(claim.clone());
+        let client = format!("dsbx_{}_ownclient", kind.replace(':', "_"));
+        minted.instances.get_mut("web-1").unwrap().claims[0].minted.insert(CLIENT_ID.into(), client.clone());
+        for (src, what) in [(&granted, "granted"), (&none, "none granted")] {
+            let o = exchange_at(&state, src, "POST", host, "/register", REGISTRATION);
+            assert_eq!(registered(&o).phantom, OWN, "{kind}: {what}: the agent's registration gets a phantom client");
+            let o = exchange_at(&state, src, "POST", host, "/token", REGISTRATION);
+            let r = refused(&o, "the broker registered no client for this instance's claim");
+            assert_eq!(r.todo, Some(format!("devsandbox login {kind}")), "{kind}: {what}");
+        }
+        let o = exchange_at(&minted, &granted, "POST", host, "/token", REGISTRATION);
+        let x = exchanged(&o);
+        assert_eq!((x.credential.as_str(), x.new, x.client_id.as_str(), x.endpoint), (name.as_str(), false, client.as_str(), claim::Endpoint::Token), "{kind}");
+        assert_eq!((x.brokered.resource.as_deref(), x.builtin.is_some()), (Some(format!("https://{host}/mcp").as_str()), true), "{kind}");
+        let o = exchange_at(&minted, &none, "POST", host, "/token", REGISTRATION);
+        let x = exchanged(&o);
+        assert_eq!((x.credential.as_str(), x.new, x.profiles.clone()), (kind, true, Some(vec!["work".to_string()])), "{kind}: a new credential, granted to the profile");
+
+        let hint = claim.pinned.revoke.clone().unwrap();
+        let logout = format!("an agent's logout doesn't revoke the host's `{kind}` login: revoke it at the provider ({hint}), or remove the credential on the host");
+        for (state, src, todo) in [(&minted, &granted, name.as_str()), (&state, &granted, name.as_str()), (&minted, &none, "<credential>")] {
+            let o = revoking_at(state, src, host, "/token", true);
+            let r = auth_route_refused(&o, &logout);
+            assert_eq!((r.oauth_error, r.todo), (Some("unsupported_token_type"), Some(format!("devsandbox access revoke {todo}"))), "{kind}");
         }
         for path in ["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"] {
             uninjected(&exchange_at(&state, &granted, "GET", host, path, ""), path);
@@ -2954,15 +2979,3 @@ fn any_post_to_a_registered_client_claims_own_revocation_endpoint_is_refused_wha
     assert!(matches!(o.action, Action::Uninjected { private: false }), "a claim without a registered client: as before: {:?}", o.action);
 }
 
-#[test]
-fn a_revocation_refusal_names_where_the_built_in_revokes_its_login() {
-    let v = mcp_revoking_value("/token").to_string().replace(MCP_HOST, "mcp.linear.app");
-    let claim = claim::parse_test_builtin("mcp:linear", &serde_json::from_str(&v).unwrap()).unwrap();
-    let mut e = Entry::new("mcp:linear", Some(vec!["work".into()]));
-    e.approve(Version::of(&claim));
-    let src = Src { home: Home::from([("mcp-linear-work".to_string(), e)]), access: None };
-    let o = revoking_at(&state_with(claim), &src, "mcp.linear.app", "/token", true);
-    let hint = crate::credentials::builtin::by_kind("mcp:linear").unwrap().pinned.revoke.clone().unwrap();
-    let r = auth_route_refused(&o, &format!("an agent's logout doesn't revoke the host's `mcp:linear` login: revoke it at the provider ({hint}), or remove"));
-    assert_eq!(r.todo.as_deref(), Some("devsandbox access revoke mcp-linear-work"));
-}

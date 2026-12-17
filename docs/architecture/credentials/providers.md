@@ -119,11 +119,13 @@ routes.
   a `POST`, of one of the claim's `authRoutes` on that URL's host
   (`claim::check_auth_route_url`), so the claim needs an upstream with
   `authRoutes`; `register` is neither `token` nor `revoke`, which may be
-  one endpoint. The broker brokers only a pinned client's login: a
-  registered client's authorize URLs pass unchanged
-  (`broker::logins::rewrite`) and its endpoints are auth routes
-  ([broker](broker.md#policy) step 2), never an exchange
-  (`policy::exchange`, `broker::exchange::check`).
+  one endpoint. The broker answers the tool's registration with a
+  phantom client, rewrites an authorize URL naming it to devsandbox's
+  own client, registered from the host (`broker::logins::rewrite`),
+  makes the code exchange with that client (`policy::exchange`,
+  `broker::exchange::check`) and refuses a revocation
+  ([broker](broker.md#policy) step 2,
+  [brokered login](broker.md#brokered-login)).
 - `browserRefused` (`Pinned::browser_refused`, built-ins only, refused
   on a feature's claim): the client's browser login that can't be
   brokered from a sandbox, its `authorize` URLs (each as `brokered`'s,
@@ -251,13 +253,13 @@ one host, `mcp.linear.app` or `mcp.notion.com`:
 
   `other: deny` refuses any other route called with the phantom. A path
   off the list goes uninjected as it came, so the server's `401` reaches
-  the agent, and while a host login exists the agent can't log in
-  itself there, its auth routes refused (below).
+  the agent, whose own login there is captured by the host (below).
 - **`bare`**: the same routes. An MCP client starts its own OAuth
   only on the server's `401`, so the broker puts the host's token on a
   call carrying none and the agent takes the server as one needing no
   login; with no credential granted the call goes as it came, the
-  `401` included, and the agent's own login runs as before. A call
+  `401` included, and the agent's own login runs, captured by the
+  host (below). A call
   carrying another bearer (an agent's earlier login in the sandbox) gets
   the host's in its place while a credential is granted
   ([decisions](decisions.md#bare-calls-on-a-claims-resource-routes)).
@@ -271,9 +273,32 @@ one host, `mcp.linear.app` or `mcp.notion.com`:
   menu → Disconnect`.
 - **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
   on the resource host itself, where both servers serve their OAuth
-  endpoints. Refused while a credential is granted, so no agent logs in
-  past the host's login, and passed with none; the `/.well-known/`
+  endpoints. `POST /register` and `POST /token` are the captured
+  login's (below) whatever the grant; `GET /authorize` is refused while
+  a credential is granted and passed with none; the `/.well-known/`
   metadata `GET`s always pass ([broker](broker.md#policy)).
+- **Brokered**: an agent's own login from the sandbox (zidane's, Claude
+  Code's) is captured by the host, a second way to log in beside
+  `devsandbox login`: `register` `https://<host>/register`, `authorize`
+  `https://<host>/authorize`, `redirectUri` `loopback`, `token`
+  `https://<host>/token`, a `form` body, `revoke` the same `/token`
+  (RFC 7009, as both servers serve it), `resource`
+  `https://<host>/mcp`, no account field, `hold` 300, as `anthropic`'s:
+  the agent's code exchange waits on the home's confirmation. The
+  broker answers the agent's registration with a phantom client, the
+  authorize URL the agent opens gets devsandbox's own client,
+  registered from the host for the agent's loopback callback, and the
+  agent's code exchange goes out with that client, its secret, the
+  host's verifier and the `resource`. Once confirmed on the home, the
+  login is stored as `devsandbox login` stores it, into the credential
+  granted to the instance (a new one named after the kind, granted to
+  the instance's profile, when none is); the agent gets phantoms and
+  its refreshes are answered by the broker. Like `devsandbox login`,
+  the captured login asks for the `/mcp` resource, whichever path the
+  agent calls (Linear's `/mcp/readonly`, Notion's `/sse`). An agent's
+  logout, a revocation on `/token`, is refused, never forwarded,
+  naming the claim's `revoke` text ([brokered
+  login](broker.md#brokered-login)).
 - **Slot**: `Authorization: Bearer {token}`; the phantom's prefix is
   `dsbx_mcp_linear_` or `dsbx_mcp_notion_`, the default start with the
   `:` as `_`. No feature needs the phantom: a bare call stands for it.

@@ -2882,7 +2882,7 @@ mod tests {
             assert_eq!(status, "400", "{out}");
             let body: serde_json::Value = serde_json::from_str(body).unwrap();
             assert_eq!(body["error"], "unauthorized_client", "{body}");
-            assert!(body["error_description"].as_str().unwrap().contains("`POST /token` on `mcp.linear.app` is an auth route"), "{body}");
+            assert!(body["error_description"].as_str().unwrap().contains("the broker registered no client for this instance's claim"), "{body}");
 
             let auth = |head: &str| -> Vec<String> {
                 head.lines()
