@@ -80,6 +80,7 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web_server::http::Via;
 
     const TABLE: &[Asset] = &[
         ("/index.html", b"<html>page</html>", "text/html; charset=utf-8"),
@@ -93,7 +94,7 @@ mod tests {
             path: path.into(),
             query: String::new(),
             headers: Vec::new(),
-            peer: "127.0.0.1:1".parse().unwrap(),
+            via: Via::Tcp("127.0.0.1:1".parse().unwrap()),
             websocket: false,
         }
     }

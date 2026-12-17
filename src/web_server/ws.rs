@@ -14,13 +14,13 @@
 //! limit is in [`Timeouts`], and none needs a thread of its own.
 
 use std::io::{self, BufRead, BufReader, Read};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
 
-use super::http::{Conn, Request, Response, Timed, write_within};
+use super::http::{Conn, Request, Response, Stream, Timed, write_within};
 use crate::broker::redact::{base64, base64_decode};
 
 pub const MAX_MESSAGE: usize = 1024 * 1024;
@@ -340,7 +340,7 @@ pub struct Writer {
 }
 
 struct WriteHalf {
-    stream: TcpStream,
+    stream: Stream,
     closed_at: Option<Instant>,
     write_timeout: Duration,
 }
@@ -412,8 +412,10 @@ fn encode(opcode: u8, payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web_server::http::tests::start_tailnet;
     use crate::web_server::http::{Limits, serve_with};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::unix::net::UnixStream;
     use std::io::Write;
     use std::sync::mpsc;
     use std::thread;
@@ -748,6 +750,31 @@ mod tests {
         send(&conn, true, CLOSE, &NORMAL.to_be_bytes());
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(None));
         assert!(closed_by_server(conn));
+    }
+
+    #[test]
+    fn a_tailnet_connection_upgrades_and_echoes() {
+        let socket = start_tailnet(Limits::default(), |_| true, echo);
+        let stream = UnixStream::connect(&socket.0).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let handshake = format!(
+            "devsbts1 100.64.0.1 n l\nGET /api/terminal HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {RFC_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        (&stream).write_all(handshake.as_bytes()).unwrap();
+        let mut conn = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(conn.read_line(&mut head).unwrap() > 0, "closed inside the head: {head}");
+        }
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"), "{head}");
+        let mask = [1, 2, 3, 4];
+        let mut frame = vec![0x80 | TEXT, 0x80 | 2];
+        frame.extend_from_slice(&mask);
+        frame.extend(b"hi".iter().zip(mask).map(|(b, m)| b ^ m));
+        conn.get_ref().write_all(&frame).unwrap();
+        let mut echoed = [0u8; 4];
+        conn.read_exact(&mut echoed).unwrap();
+        assert_eq!(echoed, [0x80 | TEXT, 2, b'h', b'i']);
     }
 
     #[test]

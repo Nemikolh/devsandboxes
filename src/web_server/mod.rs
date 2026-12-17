@@ -34,7 +34,6 @@ pub mod serve;
 pub mod sessions;
 pub mod state;
 pub mod status;
-#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
 pub mod tailnet;
 pub mod terminal;
 pub mod watcher;

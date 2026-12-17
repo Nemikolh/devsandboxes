@@ -1,12 +1,16 @@
 //! A blocking HTTP/1.1 server (docs/architecture/web/server.md, *HTTP*):
-//! [`serve`] runs a [`Handler`] on a thread of its own per connection, at
-//! most [`Limits::max_connections`] at once, one past it a 503. The head,
-//! the body and every write have a total deadline rather than a per-read
+//! [`serve`] (TCP) and [`serve_unix_with`] (the Tailscale sidecar's unix
+//! socket) run a [`Handler`] on a thread of its own per connection, at most
+//! [`Limits::max_connections`] at once, one past it a 503. The head, the
+//! body and every write have a total deadline rather than a per-read
 //! timeout ([`Limits`], [`Timed`], [`write_within`]), so neither a client
 //! dripping bytes nor one that stops reading can pin a thread.
 //!
-//! One request per connection: every answer says `Connection: close`. A
-//! head `broker::head::read_upgradable_head` refuses is answered with the
+//! A unix connection `admit` refuses, or whose `tailnet::read_preamble`
+//! fails or is late, is closed unanswered: its peer is not a browser. The
+//! request then says where it came from ([`Via`]). One request per
+//! connection: every answer says `Connection: close`. A head
+//! `broker::head::read_upgradable_head` refuses is answered with the
 //! refusal's status before the handler sees anything. A handler answers
 //! with one [`Response`], an [`EventStream`] or `ws::accept`; a dropped
 //! [`Conn`] closes unanswered. After an answer the server reads what the
@@ -15,6 +19,8 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -25,6 +31,8 @@ use serde::Serialize;
 use crate::broker::body::BodyReader;
 use crate::broker::head::{self, Framing, Header};
 use crate::broker::refusal;
+
+use super::tailnet::{self, Preamble};
 
 pub type Handler = Arc<dyn Fn(Request, Conn) + Send + Sync>;
 
@@ -65,21 +73,53 @@ pub fn serve_with(listener: TcpListener, handler: Handler, limits: Limits) {
                 continue;
             }
         };
-        if open.load(Ordering::SeqCst) >= limits.max_connections {
-            busy(&stream);
-            continue;
-        }
-        open.fetch_add(1, Ordering::SeqCst);
-        let slot = Slot(open.clone());
+        let _ = stream.set_nodelay(true);
         let handler = handler.clone();
-        let _ = thread::Builder::new().name("web-conn".into()).spawn(move || {
-            let _slot = slot;
-            connection(stream, peer, &handler, limits);
+        spawn_capped(&open, limits, Stream::Tcp(stream), move |stream| {
+            let reader = BufReader::new(Timed::new(stream, limits.head_timeout));
+            connection(reader, Via::Tcp(peer), &handler, limits);
         });
     }
 }
 
-fn busy(mut stream: &TcpStream) {
+#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
+pub fn serve_unix_with(listener: UnixListener, admit: impl Fn(&UnixStream) -> bool, handler: Handler, limits: Limits) {
+    let open = Arc::new(AtomicUsize::new(0));
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                thread::sleep(ACCEPT_RETRY);
+                continue;
+            }
+        };
+        if !admit(&stream) || stream.set_nonblocking(false).is_err() {
+            continue;
+        }
+        let handler = handler.clone();
+        spawn_capped(&open, limits, Stream::Unix(stream), move |stream| {
+            let mut reader = BufReader::new(Timed::new(stream, limits.head_timeout));
+            let Ok(preamble) = tailnet::read_preamble(&mut reader) else { return };
+            reader.get_mut().deadline = Instant::now() + limits.head_timeout;
+            connection(reader, Via::Tailnet(preamble), &handler, limits);
+        });
+    }
+}
+
+fn spawn_capped(open: &Arc<AtomicUsize>, limits: Limits, stream: Stream, run: impl FnOnce(Stream) + Send + 'static) {
+    if open.load(Ordering::SeqCst) >= limits.max_connections {
+        busy(&stream);
+        return;
+    }
+    open.fetch_add(1, Ordering::SeqCst);
+    let slot = Slot(open.clone());
+    let _ = thread::Builder::new().name("web-conn".into()).spawn(move || {
+        let _slot = slot;
+        run(stream);
+    });
+}
+
+fn busy(mut stream: &Stream) {
     if stream.set_nonblocking(true).is_err() {
         return;
     }
@@ -98,13 +138,93 @@ impl Drop for Slot {
     }
 }
 
+pub(super) enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Stream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_read_timeout(timeout),
+            Stream::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_write_timeout(timeout),
+            Stream::Unix(s) => s.set_write_timeout(timeout),
+        }
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_nonblocking(nonblocking),
+            Stream::Unix(s) => s.set_nonblocking(nonblocking),
+        }
+    }
+
+    pub(super) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.shutdown(how),
+            Stream::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    pub(super) fn try_clone(&self) -> io::Result<Stream> {
+        Ok(match self {
+            Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
+            Stream::Unix(s) => Stream::Unix(s.try_clone()?),
+        })
+    }
+
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => s.peek(buf),
+            Stream::Unix(s) => {
+                let n = unsafe { libc::recv(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_PEEK) };
+                if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+            }
+        }
+    }
+}
+
+impl Read for &Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => (&*s).read(buf),
+            Stream::Unix(s) => (&*s).read(buf),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(buf)
+    }
+}
+
+impl Write for &Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => (&*s).write(buf),
+            Stream::Unix(s) => (&*s).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) struct Timed {
-    pub(super) stream: TcpStream,
+    pub(super) stream: Stream,
     pub(super) deadline: Instant,
 }
 
 impl Timed {
-    fn new(stream: TcpStream, within: Duration) -> Timed {
+    fn new(stream: Stream, within: Duration) -> Timed {
         Timed {
             stream,
             deadline: Instant::now() + within,
@@ -126,7 +246,7 @@ impl Read for Timed {
     }
 }
 
-pub(super) fn write_within(mut stream: &TcpStream, mut bytes: &[u8], within: Duration) -> io::Result<()> {
+pub(super) fn write_within(mut stream: &Stream, mut bytes: &[u8], within: Duration) -> io::Result<()> {
     let deadline = Instant::now() + within;
     while !bytes.is_empty() {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -145,9 +265,7 @@ pub(super) fn write_within(mut stream: &TcpStream, mut bytes: &[u8], within: Dur
     Ok(())
 }
 
-fn connection(stream: TcpStream, peer: SocketAddr, handler: &Handler, limits: Limits) {
-    let _ = stream.set_nodelay(true);
-    let mut reader = BufReader::new(Timed::new(stream, limits.head_timeout));
+fn connection(mut reader: BufReader<Timed>, via: Via, handler: &Handler, limits: Limits) {
     let head = match head::read_upgradable_head(&mut reader) {
         Ok(Some(head)) => head,
         Ok(None) => return,
@@ -177,7 +295,7 @@ fn connection(stream: TcpStream, peer: SocketAddr, handler: &Handler, limits: Li
         path,
         query,
         headers: head.headers,
-        peer,
+        via,
         websocket: head.websocket,
     };
     let conn = Conn {
@@ -196,8 +314,14 @@ pub struct Request {
     pub path: String,
     pub query: String,
     pub headers: Vec<Header>,
-    pub peer: SocketAddr,
+    pub via: Via,
     pub websocket: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Via {
+    Tcp(SocketAddr),
+    Tailnet(Preamble),
 }
 
 impl Request {
@@ -280,7 +404,7 @@ impl Conn {
     }
 }
 
-fn peer_gone(stream: &TcpStream) -> bool {
+fn peer_gone(stream: &Stream) -> bool {
     if stream.set_nonblocking(true).is_err() {
         return true;
     }
@@ -395,7 +519,7 @@ fn field_value(value: &str) -> bool {
     !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
-fn linger(stream: TcpStream) {
+fn linger(stream: Stream) {
     if stream.shutdown(Shutdown::Write).is_err() {
         return;
     }
@@ -435,7 +559,7 @@ pub fn reason(status: u16) -> &'static str {
 }
 
 pub struct EventStream {
-    stream: TcpStream,
+    stream: Stream,
     write_timeout: Duration,
 }
 
@@ -471,7 +595,7 @@ impl EventStream {
     }
 }
 
-pub struct Shutter(TcpStream);
+pub struct Shutter(Stream);
 
 impl Shutter {
     pub fn shut(&self) {
@@ -487,9 +611,60 @@ fn one_line(s: &str) -> io::Result<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::serve::endpoint;
+    use std::path::PathBuf;
     use std::sync::mpsc;
+
+    pub(in crate::web_server) struct Socket(pub(in crate::web_server) PathBuf);
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    pub(in crate::web_server) fn start_tailnet(
+        limits: Limits,
+        admit: impl Fn(&UnixStream) -> bool + Send + 'static,
+        handler: impl Fn(Request, Conn) + Send + Sync + 'static,
+    ) -> Socket {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("dsv-web-{}-{}.sock", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || serve_unix_with(listener, admit, Arc::new(handler), limits));
+        Socket(path)
+    }
+
+    fn ours(stream: &UnixStream) -> bool {
+        endpoint::peer_pid(stream) == Some(std::process::id())
+    }
+
+    const PREAMBLE: &[u8] = b"devsbts1 100.64.0.1 Sam%20Phone sam@example.com\n";
+
+    fn unix_exchange_partial(socket: &Socket, raw: &[u8]) -> (Vec<u8>, io::Result<()>) {
+        let mut out = Vec::new();
+        let mut stream = match UnixStream::connect(&socket.0) {
+            Ok(stream) => stream,
+            Err(e) => return (out, Err(e)),
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.write_all(raw);
+        let read = stream.read_to_end(&mut out).map(drop);
+        (out, read)
+    }
+
+    fn unix_exchange(socket: &Socket, raw: &[u8]) -> io::Result<Vec<u8>> {
+        let (out, read) = unix_exchange_partial(socket, raw);
+        read.map(|()| out)
+    }
+
+    fn unanswered(socket: &Socket, raw: &[u8]) -> bool {
+        let (out, read) = unix_exchange_partial(socket, raw);
+        out.is_empty() && read.map_or_else(|e| e.kind() == io::ErrorKind::ConnectionReset, |()| true)
+    }
 
     fn start(limits: Limits, handler: impl Fn(Request, Conn) + Send + Sync + 'static) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -530,7 +705,7 @@ mod tests {
                 "instance": request.param("instance"),
                 "missing": request.param("nope"),
                 "agent": request.header("USER-AGENT"),
-                "loopback": request.peer.ip().is_loopback(),
+                "loopback": matches!(request.via, Via::Tcp(peer) if peer.ip().is_loopback()),
                 "websocket": request.websocket,
             });
             let _ = Response::json(200, &seen).cookie("a=1; HttpOnly").cookie("b=2").header("X-Extra", "x").send(conn);
@@ -635,7 +810,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         thread::spawn(move || client(stream));
         let started = Instant::now();
-        linger(server);
+        linger(Stream::Tcp(server));
         started.elapsed()
     }
 
@@ -778,5 +953,137 @@ mod tests {
         assert_eq!(sent, Err(io::ErrorKind::TimedOut));
         assert!(after < Duration::from_millis(1500), "{after:?}");
         drop(stream);
+    }
+
+    #[test]
+    fn a_tailnet_request_follows_its_preamble_whole_and_names_it() {
+        let socket = start_tailnet(Limits::default(), ours, |request, mut conn| {
+            let Via::Tailnet(preamble) = &request.via else { panic!("{:?}", request.via) };
+            let seen = serde_json::json!({
+                "address": preamble.address.to_string(),
+                "node": preamble.node,
+                "login": preamble.login,
+                "path": request.path,
+                "host": request.header("host"),
+                "body": String::from_utf8(conn.read_body(16).unwrap()).unwrap(),
+            });
+            let _ = Response::json(200, &seen).send(conn);
+        });
+        let mut raw = PREAMBLE.to_vec();
+        raw.extend_from_slice(b"POST /api/x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+        let out = String::from_utf8(unix_exchange(&socket, &raw).unwrap()).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({
+                "address": "100.64.0.1", "node": "Sam Phone", "login": "sam@example.com",
+                "path": "/api/x", "host": "h", "body": "hello",
+            })
+        );
+    }
+
+    #[test]
+    fn a_connection_admit_refuses_is_closed_unread_and_unanswered() {
+        let (tx, rx) = mpsc::channel();
+        let handled = Arc::new(AtomicUsize::new(0));
+        let counted = handled.clone();
+        let socket = start_tailnet(
+            Limits::default(),
+            move |stream| {
+                let _ = tx.send(endpoint::peer_pid(stream));
+                false
+            },
+            move |_, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let stream = UnixStream::connect(&socket.0).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(std::process::id()));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        assert_eq!((&stream).read(&mut [0; 16]).unwrap(), 0, "closed before anything was sent");
+        assert!(unanswered(&socket, &[PREAMBLE, b"GET / HTTP/1.1\r\n\r\n"].concat()));
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_bad_long_or_late_preamble_is_closed_unanswered() {
+        let limits = Limits {
+            head_timeout: Duration::from_millis(500),
+            ..Limits::default()
+        };
+        let handled = Arc::new(AtomicUsize::new(0));
+        let counted = handled.clone();
+        let socket = start_tailnet(limits, ours, move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let long = format!("devsbts1 100.64.0.1 {} me\n", "x".repeat(500));
+        for preamble in [&b"devsbts1 - n l\n"[..], b"GET / HTTP/1.1\r\n", long.as_bytes(), b"devsbts1 100.64.0.1 n l"] {
+            let started = Instant::now();
+            assert!(unanswered(&socket, &[preamble, request].concat()), "{}", String::from_utf8_lossy(preamble));
+            assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        }
+        for sent in [&b""[..], b"devsbts1 100.64"] {
+            let started = Instant::now();
+            assert!(unanswered(&socket, sent));
+            let after = started.elapsed();
+            assert!(after >= Duration::from_millis(400) && after < Duration::from_secs(3), "{after:?}");
+        }
+        assert_eq!(handled.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_cap_counts_tailnet_connections() {
+        let limits = Limits {
+            max_connections: 1,
+            ..Limits::default()
+        };
+        let socket = start_tailnet(limits, ours, |_, conn| {
+            let _ = Response::text(200, "ok").send(conn);
+        });
+        let holder = UnixStream::connect(&socket.0).unwrap();
+        (&holder).write_all(PREAMBLE).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let out = unix_exchange(&socket, b"");
+            if out.as_ref().is_ok_and(|out| out.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never refused past the cap: {out:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(holder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let out = unix_exchange(&socket, &[PREAMBLE, b"GET / HTTP/1.1\r\n\r\n"].concat());
+            if out.as_ref().is_ok_and(|out| out.starts_with(b"HTTP/1.1 200 ")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the slot never freed: {out:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_tailnet_client_hanging_up_is_seen() {
+        let (tx, rx) = mpsc::channel();
+        let socket = start_tailnet(Limits::default(), ours, move |_, conn| {
+            let events = EventStream::open(conn).unwrap();
+            tx.send(events.hung_up()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !events.hung_up() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            tx.send(events.hung_up()).unwrap();
+        });
+        let mut stream = UnixStream::connect(&socket.0).unwrap();
+        stream.write_all(&[PREAMBLE, b"GET /api/events HTTP/1.1\r\n\r\n"].concat()).unwrap();
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap(), "hung up while connected");
+        drop(stream);
+        assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
 }

@@ -198,7 +198,7 @@ pub fn peer_is_own_user(stream: &Stream) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_uid(stream: &Stream) -> Option<u32> {
+fn peer_cred(stream: &Stream) -> Option<libc::ucred> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let r = unsafe {
@@ -210,7 +210,12 @@ fn peer_uid(stream: &Stream) -> Option<u32> {
             &mut len,
         )
     };
-    (r == 0).then_some(cred.uid)
+    (r == 0).then_some(cred)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &Stream) -> Option<u32> {
+    peer_cred(stream).map(|cred| cred.uid)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -218,6 +223,35 @@ fn peer_uid(stream: &Stream) -> Option<u32> {
     let (mut uid, mut gid) = (0, 0);
     let r = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
     (r == 0).then_some(uid)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    peer_cred(stream).and_then(|cred| u32::try_from(cred.pid).ok()).filter(|&pid| pid > 0)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
+pub fn peer_pid(stream: &Stream) -> Option<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    u32::try_from(pid).ok().filter(|&pid| r == 0 && pid > 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
+pub fn peer_pid(_: &Stream) -> Option<u32> {
+    None
 }
 
 #[cfg(test)]
@@ -232,6 +266,63 @@ mod tests {
     fn a_pair_in_this_process_is_its_own_user() {
         let (a, b) = Stream::pair().unwrap();
         assert!(peer_is_own_user(&a) && peer_is_own_user(&b));
+    }
+
+    #[test]
+    fn a_pair_in_this_process_names_this_process() {
+        let (a, b) = Stream::pair().unwrap();
+        assert_eq!(peer_pid(&a), Some(std::process::id()));
+        assert_eq!(peer_pid(&b), Some(std::process::id()));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe fn close_inherited(_: libc::c_int) {
+        unsafe { libc::close_range(3, u32::MAX, 0) };
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    unsafe fn close_inherited(max_fd: libc::c_int) {
+        for fd in 3..max_fd {
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
+    fn a_connection_from_a_child_names_the_child() {
+        let path = std::env::temp_dir().join(format!("dsv-peerpid-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_encoded_bytes();
+        assert!(bytes.len() < addr.sun_path.len());
+        for (slot, b) in addr.sun_path.iter_mut().zip(bytes) {
+            *slot = *b as libc::c_char;
+        }
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(3, 65536) as libc::c_int;
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                close_inherited(max_fd);
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                if fd < 0 || libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), len) != 0 {
+                    libc::_exit(1);
+                }
+                let mut byte = 0u8;
+                libc::read(fd, (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        assert!(child > 0, "fork: {}", io::Error::last_os_error());
+        let accepted = accept_timeout(&listener, Duration::from_secs(5));
+        let _ = std::fs::remove_file(&path);
+        let stream = accepted.unwrap().expect("the child connects");
+        assert_eq!(peer_pid(&stream), Some(child as u32));
+        drop(stream);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status}");
     }
 
     #[test]

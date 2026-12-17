@@ -29,7 +29,7 @@ use super::assets::{self, Asset};
 use super::daemon::{Daemon, DaemonError};
 use super::devices::{DeviceError, Devices, device_name, node_device_name};
 use super::events;
-use super::http::{Conn, EventStream, Handler, Request, Response};
+use super::http::{Conn, EventStream, Handler, Request, Response, Via};
 use super::jobs::VERBS;
 use super::sessions::is_session_id;
 use super::state::Dashboard;
@@ -143,7 +143,10 @@ impl App {
     }
 
     fn client(&self, request: &Request) -> String {
-        client_address(request.peer, request.header("x-forwarded-for"), self.through_serve(request))
+        match &request.via {
+            Via::Tcp(peer) => client_address(*peer, request.header("x-forwarded-for"), self.through_serve(request)),
+            Via::Tailnet(preamble) => preamble.address.to_string(),
+        }
     }
 
     fn answer(&self, mut request: Request, conn: Conn) -> io::Result<()> {

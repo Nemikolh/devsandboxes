@@ -8,11 +8,11 @@ answers them, streams events, runs a WebSocket, serves the page, lets a
 browser in, or follows the daemon.
 
 Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
-`serve_with`, `Limits`, `Handler`, `Request`, `Conn`, `Response`,
-`EventStream`, `reason`), `src/web_server/ws.rs` (`accept`, `accept_key`,
-`accept_with`, `Timeouts`, `WebSocket`, `Reader`, `Writer`, `Message`,
-`MAX_MESSAGE`), `src/web_server/serve.rs` (`run`, `tailnet_name`, `urls`,
-`DEFAULT_PORT`),
+`serve_with`, `serve_unix_with`, `Limits`, `Handler`, `Request`, `Via`,
+`Conn`, `Response`, `EventStream`, `reason`), `src/web_server/ws.rs`
+(`accept`, `accept_key`, `accept_with`, `Timeouts`, `WebSocket`,
+`Reader`, `Writer`, `Message`, `MAX_MESSAGE`), `src/web_server/serve.rs`
+(`run`, `tailnet_name`, `urls`, `DEFAULT_PORT`),
 `src/web_server/app.rs` (`App`, `Whois`, `retry_after`, `parse_action`,
 `parse_end_session`, `MAX_WAITS_PER_ADDRESS`),
 `src/web_server/security.rs` (`through_serve`, `host_allowed`,
@@ -39,7 +39,8 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `embed_devsbts`, `go_target`), `scripts/build-web.sh`,
 `scripts/build-devsbts.sh`, `src/devsbts.rs` (`available`, `binary`),
 `devsbts/` (`main.go`, `status.go` `StatusLine`, `preamble.go`
-`Preamble`, `EscapeField`, `PreambleMax`, `exposure_test.go`); supervised by
+`Preamble`, `EscapeField`, `PreambleMax`, `exposure_test.go`),
+`src/serve/endpoint.rs` (`peer_pid`); supervised by
 `src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`),
 `src/serve/daemon.rs` (`start_web`, `Shared`'s `api::WebServing`),
 `src/daemon_config.rs` (`WebConfig`, `set_web`).
@@ -232,7 +233,12 @@ it stays in the stream; it refuses a line past `PREAMBLE_MAX` (512, as
 `PreambleMax`), another prefix, a field count other than 3, a byte the
 sidecar would have escaped, a bad `%XX`, a field that isn't UTF-8 once
 decoded, and a peer address that isn't an IP (`-` included), and gives
-a `Preamble` (`address`, `node`, `login`, `None` for `-`).
+a `Preamble` (`address`, `node`, `login`, `None` for `-`). The unix
+listener `http::serve_unix_with` serves runs its `admit` check on each
+connection before anything is read; `endpoint::peer_pid` (`SO_PEERCRED`
+on Linux, `LOCAL_PEERPID` on macOS, none elsewhere) gives it the peer's
+pid to admit the sidecar's alone, so no other process, same user
+included, can pose as it (*HTTP*).
 `parse_status` gives a `Status` (`NeedsLogin`, `Connecting`,
 `CertsOff`, `Ready` with `dns_name` and an IPv4 `address`) for exactly
 those lines, a login URL only when it is `https://` without whitespace
@@ -482,12 +488,22 @@ or `zidane`, `cols` and `rows` 1 to 1000; 400), and a watched instance
 
 ## HTTP
 
-- **Threads.** `serve` accepts on a `TcpListener` and runs the `Handler`
-  on a thread of its own per connection, blocking I/O like the rest of
-  the daemon. `Limits` caps the connections open at once
-  (`max_connections`, 256): one past the cap gets a 503 from the accept
-  loop and is closed, with no thread. An accept error waits 50 ms and
-  accepts again.
+- **Listeners.** `serve` (`serve_with`) accepts on a `TcpListener`;
+  `serve_unix_with` on a `UnixListener`, the Tailscale sidecar's (*The
+  tailnet node*). Both run the `Handler` on a thread of its own per
+  connection, blocking I/O like the rest of the daemon, over one
+  `Stream` (`Tcp` or `Unix`). `Limits` caps the connections open at
+  once (`max_connections`, 256, per listener): one past the cap gets a
+  503 from the accept loop and is closed, with no thread. An accept
+  error waits 50 ms and accepts again.
+- **The sidecar's connections.** On the unix listener, a connection
+  its `admit` check refuses is closed before anything is read or
+  written, ahead of the cap. An admitted one's thread reads the
+  preamble (`tailnet::read_preamble`) within `head_timeout`, then the
+  head within a fresh `head_timeout`; a malformed preamble, one past
+  512 bytes, or one that doesn't arrive in time closes the connection
+  with no HTTP answer (its peer is the sidecar, not a browser). The
+  bytes after the preamble's newline are the request, read as on TCP.
 - **Deadlines.** The head and the body each have a total deadline,
   `head_timeout` (10 s) and `body_timeout` (30 s from `read_body`), not
   a per-read timeout: each read waits only what is left of it (`Timed`),
@@ -503,13 +519,17 @@ or `zidane`, `cols` and `rows` 1 to 1000; 400), and a watched instance
   reaches the handler.
 - **`Request`.** Method, path and raw query split from the target,
   headers (`header` looks up case-insensitively, UTF-8 values only),
-  `param` (a query parameter, `+` and `%XX` decoded as a form), the
-  peer's `SocketAddr`, and `websocket` when the head is a handshake.
+  `param` (a query parameter, `+` and `%XX` decoded as a form), `via`
+  (`Via::Tcp` with the peer's `SocketAddr`, `Via::Tailnet` with the
+  connection's `Preamble`), and `websocket` when the head is a
+  handshake. The door's client address is the preamble's `address`
+  for `Via::Tailnet`.
 - **One request per connection.** Every answer says `Connection: close`;
   there is no keep-alive. The handler owns the connection (`Conn`) and
   answers with one `Response`, an `EventStream` or `ws::accept`; a
   dropped `Conn` closes unanswered. `Conn::hung_up` peeks the socket
-  without blocking: an end of stream or an error is a client gone.
+  without blocking (`MSG_PEEK` on a unix one): an end of stream or an
+  error is a client gone.
 - **Bodies.** `Conn::read_body(limit)` reads the body as its head frames
   it (`broker::body::BodyReader`), sending `100 Continue` first when the
   client expects it. A declared length over the limit, or a chunked body
