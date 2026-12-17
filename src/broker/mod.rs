@@ -54,6 +54,8 @@ pub mod presence;
 pub mod receive_pack;
 pub mod redact;
 pub mod refusal;
+#[cfg(unix)]
+pub mod register;
 pub mod rewrite;
 pub mod route;
 #[cfg(unix)]

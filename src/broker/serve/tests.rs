@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::*;
 use crate::broker::policy::tests::{
     FOREIGN, GH, LFS_PORT, MCP_HOST, OWN, caller, git_basic, github, home_with, intercept_home, intercept_state, mcp, mcp_home,
-    sentry, state_with, with_auth_host, with_lfs,
+    mcp_registered, sentry, state_with, with_auth_host, with_lfs,
 };
 use crate::broker::upstream::Timeouts;
 use crate::credentials::oauth::tests::{GITHUB_TOKEN, field, form, json, path};
@@ -1068,13 +1068,24 @@ fn mcp_server(head: &str, _: &[u8]) -> Vec<u8> {
 }
 
 fn mcp_rig(tag: &str, port: u16, home: Home) -> Rig {
-    let claim = mcp();
+    mcp_rig_of(tag, port, home, mcp(), |_| {}, |s| s)
+}
+
+fn mcp_rig_of(
+    tag: &str,
+    port: u16,
+    home: Home,
+    claim: claim::Claim,
+    edit: impl FnOnce(&mut State),
+    extra: impl FnOnce(Service) -> Service,
+) -> Rig {
     let mut state = state_with(claim.clone());
     for c in state.instances.values_mut().flat_map(|i| &mut i.claims).filter(|c| c.kind == "mcp:example") {
         c.listeners.clear();
     }
+    edit(&mut state);
     let authority = format!("localhost:{port}");
-    let rig = Rig::with_service(tag, port, state, home, "mcp-example-work", &claim, |s| s.with_private_host(MCP_HOST, &authority));
+    let rig = Rig::with_service(tag, port, state, home, "mcp-example-work", &claim, |s| extra(s.with_private_host(MCP_HOST, &authority)));
     let mut ca = MemberCa::load_or_create(&rig.dir.join("data")).unwrap();
     ca.ensure_hosts(&BTreeSet::from([MCP_HOST.to_string()])).unwrap();
     rig
@@ -1254,6 +1265,166 @@ fn an_auth_route_of_a_resource_host_is_the_brokers_refusal_while_granted_and_the
     }
     let log = rig.log(1);
     assert_eq!((log[0]["verdict"].as_str(), log[0]["credential"].as_str()), (Some("uninjected"), None));
+}
+
+const REGISTRATION: &[u8] = br#"{"client_name":"agent","redirect_uris":["http://localhost:33418/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}"#;
+
+const JSON_BODY: &str = "Content-Type: application/json\r\n";
+
+fn registered_rig(tag: &str, port: u16, home: Home) -> Rig {
+    mcp_rig_of(tag, port, home, mcp_registered(), |_| {}, |s| s)
+}
+
+fn client_minted(rig: &Rig) -> Option<String> {
+    State::load_at(&rig.dir.join("data/state.toml")).unwrap().instances["web-1"].claims[0].minted.get(instance::CLIENT_ID).cloned()
+}
+
+#[test]
+fn a_registration_is_answered_by_the_broker_with_a_phantom_client_kept_in_state_and_never_sent_upstream() {
+    for (tag, home) in [("register", mcp_home(&mcp_registered())), ("register-none", Home::default())] {
+        let (port, seen) = upstream_server(mcp_server);
+        let rig = registered_rig(tag, port, home);
+        let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+        let a = c.call("POST", "/register", JSON_BODY, REGISTRATION);
+        assert_eq!((a.status, a.header("cache-control"), a.header("content-type")), (201, Some("no-store"), Some("application/json")), "{a:?}");
+        let v = a.json();
+        let first = v["client_id"].as_str().unwrap().to_string();
+        assert!(first.starts_with("dsbx_mcp_example_") && first.len() == "dsbx_mcp_example_".len() + 24, "{first}");
+        assert!(v["client_id_issued_at"].as_u64().is_some_and(|t| t > 1_700_000_000), "{v}");
+        let echoed = serde_json::json!({
+            "redirect_uris": ["http://localhost:33418/callback"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "client_name": "agent",
+        });
+        for (k, want) in echoed.as_object().unwrap() {
+            assert_eq!(&v[k], want, "{tag}: {k}");
+        }
+        assert_eq!(client_minted(&rig).as_deref(), Some(first.as_str()), "{tag}: kept in state.toml");
+
+        let a = c.call("POST", "/register", JSON_BODY, REGISTRATION);
+        assert_eq!(a.status, 201, "{a:?}");
+        let second = a.json()["client_id"].as_str().unwrap().to_string();
+        assert_ne!(second, first);
+        assert_eq!(client_minted(&rig).as_deref(), Some(second.as_str()), "{tag}: a second registration replaces the first");
+
+        let a = c.call("POST", "/mcp", &format!("Authorization: Bearer {second}\r\n{JSON_BODY}"), INITIALIZE);
+        assert_eq!(a.status, 403, "{tag}: the phantom client in a slot: {a:?}");
+        assert!(seen.lock().unwrap().is_empty(), "{tag}: nothing reached the server");
+        let log = rig.log(3);
+        for l in &log[..2] {
+            assert_eq!((l["verdict"].as_str(), l["status"].as_u64(), l["scope"].as_str()), (Some("allow"), Some(201), Some("login")), "{l}");
+            assert_eq!((l["kind"].as_str(), l["route"].as_str(), l["credential"].as_str()), (Some("mcp:example"), Some("/register"), None), "{l}");
+        }
+        assert_eq!((log[2]["verdict"].as_str(), log[2]["phantom"].as_str()), (Some("leak"), Some("own")));
+        let text = std::fs::read_to_string(rig.dir.join("data/access.log")).unwrap();
+        assert!(!text.contains(&first) && !text.contains(&second), "{text}");
+    }
+}
+
+#[test]
+fn a_registration_for_anything_but_a_public_loopback_client_is_refused_and_mints_nothing() {
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = registered_rig("register-refused", port, mcp_home(&mcp_registered()));
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    for (body, error, why) in [
+        (r#"{"redirect_uris":["https://evil.example/cb"]}"#, "invalid_redirect_uri", "redirect `https://evil.example/cb`"),
+        (
+            r#"{"redirect_uris":["http://127.0.0.1/cb"],"token_endpoint_auth_method":"client_secret_basic"}"#,
+            "invalid_client_metadata",
+            "`client_secret_basic`: only `none`",
+        ),
+        (
+            r#"{"redirect_uris":["http://127.0.0.1/cb"],"grant_types":["authorization_code","client_credentials"]}"#,
+            "invalid_client_metadata",
+            "grant type `client_credentials`",
+        ),
+    ] {
+        let a = c.call("POST", "/register", JSON_BODY, body.as_bytes());
+        assert_eq!(a.status, 400, "{a:?}");
+        let v = a.json();
+        assert_eq!(v["error"], error, "{v}");
+        assert!(v["error_description"].as_str().unwrap().contains(why), "{v}");
+    }
+    let a = c.call("POST", "/register", "Content-Type: application/x-www-form-urlencoded\r\n", b"redirect_uris=http://127.0.0.1/cb");
+    assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("invalid_client_metadata")), "{a:?}");
+    assert_eq!(client_minted(&rig), None);
+    assert!(seen.lock().unwrap().is_empty(), "nothing reached the server");
+    assert!(rig.log(4).iter().all(|l| l["verdict"] == "refused" && l["status"] == 400));
+}
+
+#[test]
+fn a_registration_body_the_broker_wont_read_is_refused_closing_and_mints_nothing() {
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = registered_rig("register-unread", port, mcp_home(&mcp_registered()));
+    let client = || rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let big = vec![b' '; exchange::MAX_BODY as usize + 1];
+    let mut chunked = format!("POST /register HTTP/1.1\r\nHost: {MCP_HOST}\r\n{JSON_BODY}Transfer-Encoding: chunked\r\n\r\n").into_bytes();
+    for part in [&REGISTRATION[..1], &big[..], &REGISTRATION[1..]] {
+        chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        chunked.extend_from_slice(part);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    let gzip = format!("{JSON_BODY}Content-Encoding: gzip\r\n");
+    let mut c = client();
+    let a = c.call("POST", "/register", &gzip, REGISTRATION);
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("a client registration with a `Content-Encoding`"), "{a:?}");
+    assert!(c.closed());
+    let mut c = client();
+    let a = c.call("POST", "/register", JSON_BODY, &[&REGISTRATION[..1], &big[..], &REGISTRATION[1..]].concat());
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("a client registration body over 65536 bytes"), "{a:?}");
+    assert!(c.closed());
+    let mut c = client();
+    c.write(&chunked);
+    let a = c.read();
+    assert_eq!(a.status, 400, "{a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("a client registration body over 65536 bytes"), "chunked: {a:?}");
+    assert!(c.closed());
+    for a in rig.log(3) {
+        assert_eq!((a["verdict"].as_str(), a["status"].as_u64()), (Some("refused"), Some(400)), "{a}");
+    }
+    assert_eq!(client_minted(&rig), None);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_placed_instances_registration_goes_to_its_placer_which_mints_its_phantom_client_on_the_placement() {
+    let (port, seen) = upstream_server(mcp_server);
+    let sent: Relayed = Arc::default();
+    let relay = recording(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", sent.clone());
+    let placed = |s: &mut State| {
+        let inst = s.instances.get_mut("web-1").unwrap();
+        inst.placement = Some(PLACEMENT.into());
+        inst.claims.iter_mut().for_each(|c| c.state = Some(instance::ClaimState::None));
+    };
+    let worker = mcp_rig_of("register-worker", port, Home::new(), mcp_registered(), placed, |s| s.with_relay(relay));
+    let mut c = worker.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("POST", "/register", JSON_BODY, REGISTRATION).status, 201);
+    {
+        let sent = sent.lock().unwrap();
+        let (placement, upstream, bytes) = &sent[0];
+        assert_eq!((placement.as_str(), upstream.as_str()), (PLACEMENT, MCP_HOST));
+        let text = String::from_utf8_lossy(bytes);
+        assert!(text.starts_with("POST /register HTTP/1.1\r\n") && text.ends_with(std::str::from_utf8(REGISTRATION).unwrap()), "{text}");
+    }
+    assert!(seen.lock().unwrap().is_empty() && client_minted(&worker).is_none(), "nothing minted nor sent from the worker");
+    assert_eq!(worker.log(1)[0]["verdict"], "relayed");
+
+    let placer = registered_rig("register-placer", port, mcp_home(&mcp_registered()));
+    let placing = Placing::of(&placer.dir.join("cfg"), &mcp_registered(), "dsbx_mcp_example_placed");
+    let head = format!(
+        "POST /register HTTP/1.1\r\nHost: {MCP_HOST}\r\n{JSON_BODY}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        REGISTRATION.len()
+    );
+    let a = served_placed(&placer, &placing, MCP_HOST, &[head.as_bytes(), REGISTRATION].concat());
+    assert_eq!(a.status, 201, "{a:?}");
+    assert_eq!(placing.minted().get(instance::CLIENT_ID).map(String::as_str), a.json()["client_id"].as_str());
+    assert!(client_minted(&placer).is_none(), "on the placement, never in the placer's state.toml");
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 const SCOPE_CHALLENGE: &str = "Bearer error=\"insufficient_scope\", \

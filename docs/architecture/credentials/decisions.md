@@ -235,7 +235,11 @@ forwarded uninjected,
 as it came, with none granted. The claim's own phantom there is a
 `leak` whatever the grant, as are other claims' and instances'. The
 protected-resource and authorization-server metadata `GET`s are no
-auth routes and pass as any phantom-less call.
+auth routes and pass as any phantom-less call. One auth route the
+broker answers itself, granted or not, after those leaks: a `POST` to
+the claim's pinned `brokered.register`, on a claim whose client is
+registered per login, never forwarded ([Brokered
+login](#brokered-login)).
 
 - Why: a token exchange carries no phantom in an inject slot, so before
   this it went upstream uninjected, and a code redeemed there put a real
@@ -268,6 +272,10 @@ auth routes and pass as any phantom-less call.
   built-in claims carry `authRoutes`, the routes pinned in devsandbox's
   own claim for hosts whose login devsandbox brokers, and only while a
   credential is granted.
+- Why the registration: answering it hands out no credential, only a
+  phantom client id the broker alone can redeem, so it needs no grant;
+  forwarded, it would register the agent's own client at the server,
+  whose login then goes around the host.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
   (the sandbox would hold redeemable tokens); refusing in the claim's own
   shape (an Anthropic or JSON error from a token endpoint is one no OAuth
@@ -291,7 +299,8 @@ auth routes and pass as any phantom-less call.
 - Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`,
   `credentials::claim::Upstream::auth_routes`, `broker::policy::steps`,
   `broker::policy::is_auth_host`, `broker::policy::auth_host_refusal`,
-  `broker::policy::auth_route`, `broker::policy::on_auth_route`, `broker::policy::Action::Exchange`,
+  `broker::policy::auth_route`, `broker::policy::on_auth_route`, `broker::policy::registers`,
+  `broker::policy::Action::Exchange`, `broker::policy::Action::Register`,
   `broker::serve::Service::request`, `broker::exchange::check`, `credentials::claim::Brokered::endpoint`,
   `broker::refusal::Refusal::body`
 
@@ -726,7 +735,13 @@ refresh the same way, before its body is read. A provider's error is
 rebuilt, its `invalid_grant` on a recorded flow explained (a link copied
 by hand, or an expired code) in the answer, the log and a desktop
 notice; a renewal's error reaches the sandbox with the record's real
-tokens masked.
+tokens masked. A claim whose client is registered per login
+(`brokered.register`) may have a phantom client the broker issues: an
+agent's registration there is answered by the broker, never sent, with
+a client id minted for the instance's claim, no secret, only loopback
+`http` redirects and the code and refresh grants taken; it is kept on
+the claim as a minted phantom (a second registration replacing it),
+never injected, and in a slot it is a `leak`.
 
 - Why: opened as is, its localhost callback was forwarded into the
   container, which then held a code and the verifier to redeem it
@@ -780,7 +795,14 @@ tokens masked.
   keeps a sandbox looping on user codes from having the home ask the
   provider at its pace. The id token's claims are what an id phantom is minted
   from again; the token itself is a bearer (the browser login's API-key
-  exchange takes it as `subject_token`) the home never needs.
+  exchange takes it as `subject_token`) the home never needs. A phantom
+  client, because the vendor must only ever see devsandbox's client: the
+  agent's is one the broker can swap for the one devsandbox registers
+  from the host when it opens the login. No secret, since a secret in
+  the sandbox would be a credential there; loopback redirects only,
+  since the agent's callback is its own, which the opener forwards. One
+  per claim and instance, since a new registration means the agent
+  started its login over.
 - Rejected: storing before confirmation (a sandbox could plant its own
   account for the profile); forwarding with the sandbox's verifier when
   no flow matches (that is an attacker's own PKCE pair, redeemable);
@@ -819,7 +841,10 @@ tokens masked.
   (a bearer the home never needs); dropping the oldest device flow for
   a new one (no bound on the provider calls); a second successful poll
   replacing the first pair (the answer already given would stop
-  exchanging).
+  exchanging); forwarding an agent's registration (the server would
+  hold a client the sandbox registered, its codes redeemable without
+  the host); keeping every phantom client an instance registered (the
+  login looks up one, the agent's latest).
 - Code: `broker::logins::rewrite`, `broker::logins::Logins`,
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
@@ -832,7 +857,8 @@ tokens masked.
   `broker::exchange::refreshed`, `broker::exchange::token_encoding`,
   `credentials::claim::Brokered::refresh_encoding`,
   `credentials::oauth::refresh::renewed`,
-  `credentials::store::OAuthToken::id_claims`
+  `credentials::store::OAuthToken::id_claims`, `broker::register`,
+  `broker::serve::Service::register`, `credentials::instance::CLIENT_ID`
 
 ## The placer is a placed instance's home
 
@@ -877,7 +903,8 @@ host's own, and so are its credentials.
 
 A placed instance's brokered login runs on the member that placed it:
 its worker's broker sends every request to a claim's auth upstream but
-a `pass` probe over `CRED`'s `call`, whatever the claim's state, and
+a `pass` probe, and every registration on a claim's
+`brokered.register`, over `CRED`'s `call`, whatever the claim's state, and
 every URL its claims' authorize endpoints take (brokered or
 `browserRefused`) over `CRED`'s `open`. The placer serves them as its
 own instance's, against a record built from the placement, and the
@@ -886,7 +913,8 @@ still on an authorize endpoint unrewritten; the placer answers no URL
 off its claims' authorize endpoints. A worker that can't reach its
 placer, or whose placer's broker isn't up yet, answers a login `503`
 with `Retry-After`, and refuses such an open. The login's minted
-phantoms go back to the worker in `CRED`'s `state`.
+phantoms, and a registration's phantom client, go back to the worker in
+`CRED`'s `state`.
 
 - Why: the exchange needs the flow the opener recorded and the store the
   tokens go to, and the user who confirms the login: all three are the

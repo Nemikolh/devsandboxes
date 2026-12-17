@@ -38,8 +38,8 @@ pub(crate) fn github() -> claim::Claim {
 
 pub(crate) const MCP_HOST: &str = "mcp.example.com";
 
-pub(crate) fn mcp() -> claim::Claim {
-    let v = serde_json::json!({
+fn mcp_value() -> serde_json::Value {
+    serde_json::json!({
         "upstreams": [{ "host": MCP_HOST, "authRoutes": ["GET /authorize", "POST /token", "POST /register", "POST /register/{client}"] }],
         "mode": "intercept",
         "inject": [{ "header": "Authorization", "format": "Bearer {token}" }],
@@ -48,6 +48,23 @@ pub(crate) fn mcp() -> claim::Claim {
         "other": "deny",
         "bare": ["POST /mcp", "GET /mcp", "DELETE /mcp"],
         "refusal": { "shape": "mcp" },
+    })
+}
+
+pub(crate) fn mcp() -> claim::Claim {
+    claim::parse_test_builtin("mcp:example", &mcp_value()).unwrap()
+}
+
+pub(crate) fn mcp_registered() -> claim::Claim {
+    let mut v = mcp_value();
+    v["brokered"] = serde_json::json!({
+        "register": format!("https://{MCP_HOST}/register"),
+        "authorize": [format!("https://{MCP_HOST}/authorize")],
+        "redirectUri": claim::LOOPBACK,
+        "token": format!("https://{MCP_HOST}/token"),
+        "resource": format!("https://{MCP_HOST}/mcp"),
+        "body": "form",
+        "hold": 120,
     });
     claim::parse_test_builtin("mcp:example", &v).unwrap()
 }
@@ -2700,5 +2717,76 @@ fn the_shipped_mcp_claims_inject_bare_calls_refuse_auth_routes_while_granted_and
         }
         uninjected(&exchange_at(&state, &granted, "GET", host, "/elsewhere", ""), "a path off the list");
         refused(&exchange_at(&state, &granted, "GET", host, "/elsewhere", &bearer(OWN)), "and the claim denies");
+    }
+}
+
+#[track_caller]
+fn registered(o: &Outcome) -> &Register {
+    match &o.action {
+        Action::Register(r) => r,
+        other => panic!("want the registration, got {other:?}"),
+    }
+}
+
+const REGISTRATION: &str = "Content-Type: application/json\r\nContent-Length: 2\r\n";
+
+#[test]
+fn a_registration_on_a_registered_client_claim_is_the_brokers_whether_or_not_a_credential_is_granted() {
+    let claim = mcp_registered();
+    let state = state_with(claim.clone());
+    let granted = Src { home: mcp_home(&claim), access: None };
+    for src in [&granted as &dyn Sources, &Src { home: Home::default(), access: None }, &UnreadableHome] {
+        let o = to_mcp(&state, src, "POST", "/register", REGISTRATION);
+        let r = registered(&o);
+        assert_eq!((r.phantom.as_str(), r.prefix.as_deref()), (OWN, None));
+        assert_eq!((&o.context.shape, o.context.scope.as_deref()), (&Some(Shape::Oauth {}), Some("login")));
+        assert_eq!((o.context.phantom, o.context.credential.as_deref()), (None, None), "the home is never read");
+    }
+    for (method, path) in [("POST", "/register?x=1"), ("POST", "/register/abc"), ("POST", "/token"), ("GET", "/authorize?client_id=c")] {
+        let o = to_mcp(&state, &granted, method, path, REGISTRATION);
+        auth_route_refused(&o, "while a credential is granted");
+    }
+    let o = to_mcp(&state, &granted, "GET", "/register", "");
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "no auth route: {:?}", o.action);
+
+    let unregistered = state_with(mcp());
+    let o = to_mcp(&unregistered, &granted, "POST", "/register", REGISTRATION);
+    auth_route_refused(&o, "`POST /register` on `mcp.example.com` is an auth route of the `mcp:example` claim");
+    let o = to_mcp(&unregistered, &Src { home: Home::default(), access: None }, "POST", "/register", REGISTRATION);
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "a claim without a registered client: {:?}", o.action);
+}
+
+#[test]
+fn a_phantom_on_a_registration_is_a_leak_and_a_phantom_client_counts_as_a_phantom() {
+    use crate::credentials::instance::CLIENT_ID;
+    let claim = mcp_registered();
+    let mut state = state_with(claim.clone());
+    let (client, theirs) = ("dsbx_mcp_example_ownclient", "dsbx_mcp_example_theirclient");
+    state.instances.get_mut("web-1").unwrap().claims[0].minted.insert(CLIENT_ID.into(), client.into());
+    state.instances.get_mut("other").unwrap().claims[0].minted.insert(CLIENT_ID.into(), theirs.into());
+    for src in [Src { home: mcp_home(&claim), access: None }, Src { home: Home::default(), access: None }] {
+        let o = to_mcp(&state, &src, "POST", "/register", &format!("{REGISTRATION}{}", bearer(OWN)));
+        let r = auth_route_refused(&o, "the `mcp:example` claim's phantom was sent to `POST /register` on `mcp.example.com`, an auth route");
+        assert_eq!((r.verdict, o.context.phantom), ("leak", Some(Phantom::Own)));
+        let o = to_mcp(&state, &src, "POST", "/register", &bearer(OTHER_CLAIM));
+        assert_eq!((auth_route_refused(&o, "the `anth` claim's phantom was sent").verdict, o.context.phantom), ("leak", Some(Phantom::OtherClaim)));
+        for path in ["/register", "/mcp"] {
+            let o = to_mcp(&state, &src, "POST", path, &bearer(client));
+            assert_eq!((refused(&o, "claim's `client_id` phantom was sent").verdict, o.context.phantom), ("leak", Some(Phantom::Own)), "{path}");
+            let o = to_mcp(&state, &src, "POST", path, &bearer(theirs));
+            assert_eq!((refused(&o, "another instance's phantom").verdict, o.context.phantom), ("leak", Some(Phantom::Foreign)), "{path}");
+        }
+    }
+}
+
+#[test]
+fn a_placed_claims_registration_reaching_this_hosts_policy_is_refused_never_answered_here() {
+    use crate::credentials::instance::ClaimState;
+    for s in [ClaimState::Granted, ClaimState::None] {
+        let mut state = state_with(mcp_registered());
+        state.instances.get_mut("web-1").unwrap().claims.iter_mut().for_each(|c| c.state = Some(s));
+        let o = to_mcp(&state, &NoHome, "POST", "/register", REGISTRATION);
+        let r = refused(&o, "a `mcp:example` client registration of a placed instance reached this host");
+        assert_eq!((r.status, &o.context.shape), (500, &Some(Shape::Oauth {})), "{s:?}");
     }
 }

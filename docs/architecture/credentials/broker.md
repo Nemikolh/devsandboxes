@@ -206,8 +206,15 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    path as any route, an encoded `/` in a variable's segment a `400`)
    is decided here too, in OAuth's shape (`policy::on_auth_route`).
    Another claim's or instance's phantom in a slot is a `leak`, and so
-   is the claim's own phantom in any of its slots, credential or not,
-   each a `400`. Then it is refused, a `400` naming the route and
+   is the claim's own phantom in any of its slots (a minted one
+   included), credential or not, each a `400`. One exception follows:
+   a `POST` whose URL is the instance's copy's `brokered.register`, on a
+   claim whose client is registered per login (`policy::registers`),
+   is `Action::Register` whatever the grant, scope `login`, no home
+   read: the broker answers the registration itself
+   ([Brokered login](#brokered-login)). A placed instance's never
+   reaches policy on its worker (the serve loop relays it first), and
+   one that would is a `500`. Otherwise it is refused, a `400` naming the route and
    `devsandbox login <kind>`, while a credential is granted: step 5's
    `home::resolve` finds one, or for a placed instance its claim is
    `granted` (naming the login on that member; this host's home is
@@ -217,7 +224,8 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    `none` or with no state yet) it goes upstream **uninjected**, as it
    came, after the strict path (step 3), so a client's own login runs
    as it would without devsandbox. The serve loop treats it as any
-   call, never relaying it to a placer as an auth host's login; its own
+   call, never relaying it to a placer as an auth host's login but for
+   a registration ([Placed instances](#placed-instances)); its own
    refusals there (a malformed head, the browser and `Host` guards, a
    WebSocket) take the claim's shape, not OAuth's.
 3. **Strict path** (`route::check_path`): a dot-segment (`.`, `..`), an
@@ -1179,12 +1187,47 @@ isn't the opener (`tool_env::unbrokered_login`,
 [identity](../instances/identity.md#tool-environment)). One naming a
 `device` login (`chatgpt`) has the client's device flow brokered
 instead, which opens nothing ([Device login](#device-login)); a claim
-may name both. One whose client is registered per login
-(`brokered.register`) is neither: its authorize URLs pass unchanged
+may name both. Without `BROWSER` and a display it opens nothing and
+only prints the URL, whose exchange then has no recorded flow and is
+refused.
+
+A claim whose client is registered per login (`brokered.register`)
+is neither: its authorize URLs pass unchanged
 (`logins::rewrite` matches only a pinned `clientId`'s) and its
-endpoints are auth routes ([Policy](#policy) step 2).
-Without `BROWSER` and a display it opens nothing and only prints the
-URL, whose exchange then has no recorded flow and is refused.
+endpoints are auth routes ([Policy](#policy) step 2), but for its
+registration, which the broker answers itself with a **phantom
+client** (`Action::Register`, `Service::register` over
+`broker::register`), nothing sent to the server:
+
+1. **The body**, read whole after the `100 Continue` it asked for, at
+   most `exchange::MAX_BODY`; over it, a `Content-Encoding` or a
+   `Content-Type` other than `application/json` is a `400` and closes
+   the connection.
+2. **Checked** (`register::check`) as an RFC 7591 registration of a
+   public client with a loopback redirect: a strict JSON object whose
+   `redirect_uris` is a non-empty array of `http` URLs on `127.0.0.1`,
+   `[::1]` or `localhost` (`register::loopback`: any port and path, no
+   userinfo, fragment, backslash, space or non-ASCII byte), else
+   `invalid_redirect_uri`; `grant_types`, when given and not empty,
+   holding `authorization_code` and nothing but it and
+   `refresh_token` (else `authorization_code`, the RFC's default); `response_types`, when given, `["code"]`;
+   `token_endpoint_auth_method`, when given, `none`; `client_name`, when
+   given, a string. Any other of those is `invalid_client_metadata`,
+   each a `400` in OAuth's shape. Metadata it doesn't know is ignored,
+   as RFC 7591 has a server do.
+3. **The phantom client**: a `client_id` minted with the claim's phantom
+   head (`instance::mint_brokered`) and recorded under the claim's
+   `minted` as `client_id` (`instance::CLIENT_ID`; `Service::mint_client`:
+   one `state.toml` write, or for a placement `Placement::mint`),
+   replacing the one an earlier registration minted. As every minted
+   phantom it is in the phantom table: in an inject slot it is a
+   `leak`, never injected. One that can't be recorded is a `500`.
+4. **The answer**: `201` `application/json`, `Cache-Control: no-store`:
+   `client_id`, `client_id_issued_at` (now), the accepted
+   `redirect_uris` and `grant_types`, `response_types` `["code"]`,
+   `token_endpoint_auth_method` `none` and the `client_name` sent
+   (`register::answer`). The agent gets no secret. Its `access.log`
+   line is `allow`, status `201`, scope `login`.
 
 The instance's host prepares every URL the container
 opens (`open::prepare`, [bridges](../helper/bridges.md#opening-urls-kind-open)):
@@ -1574,9 +1617,10 @@ handles and their `access.log`. Its worker's broker keeps none of it
   every request of a placed instance's claim (`policy::placed`: its
   record carries a placement id, `Instance::placement`, or the claim a
   state) to one of its claims' auth upstreams but a
-  `pass` probe (`policy::pass_route`), whatever the claim's state (a
-  body over `exchange::MAX_BODY`, 64 KiB, under `Content-Length` is a
-  `413` there and never sent), after the head is read, the WebSocket,
+  `pass` probe (`policy::pass_route`), or a registration on its
+  claim's `brokered.register` (`policy::registers`), whatever the
+  claim's state (a body over `exchange::MAX_BODY`, 64 KiB, under
+  `Content-Length` is a `413` there and never sent), after the head is read, the WebSocket,
   browser and `Host` guards passed and `state.toml` read; every call
   policy decides `Action::Relay`, a call carrying a `granted` claim's
   phantom in one of its inject slots, or a bare or replaced one ([Policy](#policy), step 4), an LFS
@@ -1670,8 +1714,9 @@ handles and their `access.log`. Its worker's broker keeps none of it
   `<machine>/<instance>` in its popups and pending list, the call held on
   the worker's stream), the injection, the masked answer, never cached;
   the exchange with the placer's flow, its login request, its store, the
-  refresh grants and device polls, and a login's minted phantoms are
-  recorded on the placement (`Placement::mint`,
+  refresh grants and device polls, the registrations, and a login's
+  minted phantoms and a registration's phantom client are recorded on
+  the placement (`Placement::mint`,
   `placements::PlacedClaim::minted`), never in `state.toml`; `CRED`'s
   `state` pushes them to the worker, which adopts them into its record
   (`cred_state::apply`), so its own leak check knows them and a

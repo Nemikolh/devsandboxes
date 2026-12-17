@@ -399,6 +399,22 @@ mod tests {
     }
 
     #[test]
+    fn the_placers_phantom_client_is_pushed_and_adopted_with_the_logins_minted_phantoms() {
+        use crate::credentials::instance::{CLIENT_ID, REFRESH_TOKEN};
+        let w = Worker::new("client");
+        let mut placed = kept("v1");
+        placed[0].minted = BTreeMap::from([(REFRESH_TOKEN.to_string(), "sntrys_r".to_string()), (CLIENT_ID.to_string(), "sntrys_client".to_string())]);
+        let minted = placed.iter().map(|c| (c.kind.clone(), c.minted.clone())).collect();
+        let state = StateRequest { minted, ..StateRequest::default() };
+        let (request, bytes) = state.encode(&w.id).unwrap();
+        let back = Request::parse(request.line().trim_end().as_bytes()).unwrap();
+        let pushed = StateRequest::read(&back, &mut &bytes[..]).unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("\"client_id\":\"sntrys_client\""));
+        w.take(&key(2), &w.id, &pushed).unwrap();
+        assert_eq!(w.inst().claims[0].minted, placed[0].minted, "a minted kind: adopted, so the worker's leak check knows it");
+    }
+
+    #[test]
     fn an_instance_outside_a_fleet_root_has_no_placer_to_take_a_state_from() {
         let w = Worker::new("own");
         let text = std::fs::read_to_string(&w.state).unwrap().replace("fleet/lap/roots/0123456789abcdef/cfg", "own");

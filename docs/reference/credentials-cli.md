@@ -100,7 +100,7 @@ is brokered, and either is renewed by the home; not part of the claim's version)
 a phantom (`instance::looks_like_phantom`, a JWT by its signature
 segment: a built-in's phantom prefix;
 exactly a phantom some instance holds in `state.toml`, a minted refresh
-or id phantom included; or exactly a
+or id phantom or phantom client included; or exactly a
 minted shape, the `--feature` claim's `phantom.prefix` or `dsbx_<kind>_`
 (an `mcp:` kind's `:` written `_`) then 24 base62 characters; a real token sharing a feature's prefix, as
 Sentry's `sntrys_` org tokens do, passes) is refused as a sandbox's placeholder,

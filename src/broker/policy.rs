@@ -120,7 +120,14 @@ pub enum Action {
     Outside { slot: Slot, private: bool },
     Ask(Box<Ask>),
     Exchange(Box<Exchange>),
+    Register(Box<Register>),
     Relay,
+}
+
+#[derive(Debug)]
+pub struct Register {
+    pub phantom: String,
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug)]
@@ -710,6 +717,12 @@ fn auth_host_refusal(upstream: &str, kind: &str, browser_refused: Option<&Browse
     }
 }
 
+pub fn registers(claim: &Pinned, host: &str, head: &RequestHead) -> bool {
+    let url = format!("https://{host}{}", head.target.path());
+    head.method == "POST"
+        && claim.brokered.as_ref().is_some_and(|b| b.client_id.is_none() && b.register.as_deref() == Some(url.as_str()))
+}
+
 fn auth_route(claim: &Pinned, header: &ProxyHeader, head: &RequestHead) -> Option<route::Match> {
     let ProxyHeader::Intercept { host, .. } = header else { return None };
     let up = claim.upstreams.iter().find(|u| u.host == *host && !u.auth)?;
@@ -746,6 +759,15 @@ fn on_auth_route(
     }
     if let route::Match::Refused(why) = matched {
         return Err(Refusal::new(400, "refused", why));
+    }
+    if registers(own_claim, upstream, head) {
+        cx.scope = Some(exchange::LOGIN_SCOPE.to_string());
+        if placed(inst, own).is_some() {
+            return Err(internal(format!(
+                "a `{kind}` client registration of a placed instance reached this host: only the member that placed it answers it"
+            )));
+        }
+        return Ok(Action::Register(Box::new(Register { phantom: own.phantom.clone(), prefix: own_claim.prefix.clone() })));
     }
     let refused = |why: String| Refusal::new(400, "refused", format!("`{call_route}` on `{upstream}` is an auth route of the `{kind}` claim: {why}"));
     let granted = |todo: String| {

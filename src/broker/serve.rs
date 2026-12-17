@@ -31,6 +31,7 @@ use rustls::{ServerConnection, StreamOwned};
 use super::asks::{self, Ask, AskKey, Grants, LoginAnswer, LoginAsk, Registry};
 use super::device;
 use super::exchange;
+use super::register;
 use super::logins::{DeviceFlow, Issued, Logins, Missing};
 use super::audit::{Audit, Line};
 use super::body::{BodyReader, ChunkedWriter, Rest};
@@ -564,13 +565,19 @@ impl Service {
             ProxyHeader::Intercept { host, .. } => policy::pass_route(c, host, &head).is_some(),
             _ => false,
         };
+        let registers = |c: &claim::Pinned| match header {
+            ProxyHeader::Intercept { host, .. } => policy::registers(c, host, &head),
+            _ => false,
+        };
+        let registration = own.as_ref().is_some_and(registers);
         let relayed = auth && !own.as_ref().is_some_and(probe);
         match at {
             At::Local => {
                 let placed = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id);
-                if let Some(inst) = placed.filter(|_| relayed && placed_claim) {
+                if let Some(inst) = placed.filter(|_| (relayed || registration) && placed_claim) {
                     if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
-                        let r = Refusal::new(413, "refused", format!("a body over {} bytes to an auth host", exchange::MAX_BODY));
+                        let to = if relayed { "an auth host" } else { "a client registration endpoint" };
+                        let r = Refusal::new(413, "refused", format!("a body over {} bytes to {to}", exchange::MAX_BODY));
                         self.refuse(conn.get_mut(), &r, shape.as_ref(), true, &mut line)?;
                         return Ok(false);
                     }
@@ -736,6 +743,7 @@ impl Service {
             }
             Action::Ask(_) => unreachable!("a held call is decided again until it isn't an ask"),
             Action::Exchange(x) => self.exchange(at, caller, &head, &x, &state, &cx, conn, &mut line),
+            Action::Register(x) => self.register(at, caller, &head, &x, &cx, conn, &mut line),
             Action::Relay => {
                 let Some(inst) = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id) else {
                     unreachable!("policy relays only a call of a recorded instance")
@@ -1286,6 +1294,102 @@ impl Service {
             Ok(())
         })?;
         Ok((refresh, id))
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "the request, its decision and the connection it answers on")]
+    fn register(
+        &self,
+        at: At<'_>,
+        caller: &Caller,
+        head: &RequestHead,
+        x: &policy::Register,
+        cx: &Context,
+        conn: &mut Conn,
+        line: &mut Line,
+    ) -> io::Result<bool> {
+        let shape = cx.shape.as_ref();
+        let kind = cx.kind.as_deref().unwrap_or_default();
+        let json = claim::Body::Json;
+        let what = "a client registration";
+        let unread = if head::header(&head.headers, "content-encoding").is_some() {
+            Some(format!("{what} with a `Content-Encoding`"))
+        } else if !exchange::typed(head::header(&head.headers, "content-type"), json) {
+            Some(format!("{what} that isn't `{}`", json.media_type()))
+        } else if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
+            Some(format!("{what} body over {} bytes", exchange::MAX_BODY))
+        } else {
+            None
+        };
+        if let Some(why) = unread {
+            self.refuse(conn.get_mut(), &register::refused(register::INVALID_CLIENT_METADATA, why), shape, true, line)?;
+            return Ok(false);
+        }
+        if head.expect_continue {
+            conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            conn.get_mut().flush()?;
+        }
+        let mut body = Vec::new();
+        let mut reader = BodyReader::new(&mut *conn, head.framing);
+        if let Err(e) = (&mut reader).take(exchange::MAX_BODY + 1).read_to_end(&mut body) {
+            let Some(why) = super::refusal(&e) else { return Err(e) };
+            self.refuse(conn.get_mut(), &Refusal::new(why.status(), "refused", why.to_string()), shape, true, line)?;
+            return Ok(false);
+        }
+        if body.len() as u64 > exchange::MAX_BODY {
+            let r = register::refused(register::INVALID_CLIENT_METADATA, format!("{what} body over {} bytes", exchange::MAX_BODY));
+            self.refuse(conn.get_mut(), &r, shape, true, line)?;
+            return Ok(false);
+        }
+        let keep = head.keep_alive() && !self.draining();
+        let answered = register::check(&body).and_then(|reg| {
+            let id = self.mint_client(at, caller, kind, x).map_err(|e| {
+                Refusal::new(500, "error", format!("cannot record the `{kind}` claim's phantom client: {e:#}"))
+            })?;
+            Ok(register::answer(&reg, &id, Instance::now()))
+        });
+        let w = conn.get_mut();
+        let out = match answered {
+            Ok(out) => out,
+            Err(r) => {
+                self.refuse(w, &r, shape, !keep, line)?;
+                return Ok(keep);
+            }
+        };
+        line.verdict = "allow".into();
+        line.reason = Some("a client registration, answered by the broker with a phantom client".into());
+        line.status = 201;
+        self.audit.write(line);
+        let headers = [
+            Header { name: "Content-Type".into(), value: b"application/json".to_vec() },
+            Header { name: "Cache-Control".into(), value: b"no-store".to_vec() },
+            Header { name: "Content-Length".into(), value: out.len().to_string().into_bytes() },
+        ];
+        w.write_all(&status_head(201, b"", &headers, keep, head.version == Version::Http10))?;
+        w.write_all(&out)?;
+        Ok(keep)
+    }
+
+    fn mint_client(&self, at: At<'_>, caller: &Caller, kind: &str, x: &policy::Register) -> anyhow::Result<String> {
+        let id = instance::mint_brokered(kind, x.prefix.as_ref())?;
+        if let At::Placed(p) = at {
+            p.mint(kind, &x.phantom, &[(instance::CLIENT_ID, &id)])?;
+            return Ok(id);
+        }
+        State::update_at(&self.state, |s| {
+            let inst = s
+                .instances
+                .get_mut(&caller.instance)
+                .filter(|i| i.instance_id == caller.instance_id)
+                .with_context(|| format!("instance `{}` has no record on this host", caller.instance))?;
+            let claim = inst
+                .claims
+                .iter_mut()
+                .find(|c| c.kind == kind && c.phantom == x.phantom)
+                .with_context(|| format!("instance `{}` no longer holds this `{kind}` claim", caller.instance))?;
+            claim.minted.insert(instance::CLIENT_ID.to_string(), id.clone());
+            Ok(())
+        })?;
+        Ok(id)
     }
 
     fn notice_login(&self, caller: &Caller, key: &str, why: &str) {

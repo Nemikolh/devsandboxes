@@ -96,6 +96,8 @@ pub const REFRESH_TOKEN: &str = "refresh_token";
 
 pub const ID_TOKEN: &str = "id_token";
 
+pub const CLIENT_ID: &str = "client_id";
+
 impl InstanceClaim {
     pub fn phantoms(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.phantom.as_str()).chain(self.minted.values().map(String::as_str))

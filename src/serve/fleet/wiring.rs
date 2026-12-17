@@ -40,7 +40,7 @@ use crate::serve::endpoint::Stream;
 
 pub const ANSWER_WAIT: Duration = Duration::from_secs(120);
 
-pub const MINTED_KINDS: [&str; 2] = [instance::REFRESH_TOKEN, instance::ID_TOKEN];
+pub const MINTED_KINDS: [&str; 3] = [instance::REFRESH_TOKEN, instance::ID_TOKEN, instance::CLIENT_ID];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireRequest {
@@ -637,6 +637,12 @@ mod tests {
         let again = p.answer(&WireRequest { claims: vec![WireClaim { minted: c.minted.clone(), ..wire.claims[0].clone() }], ..wire.clone() }).unwrap();
         assert_eq!(again.claims[0].minted, c.minted, "a rebuild's prior phantoms are kept");
 
+        let mut registered = c.minted.clone();
+        registered.insert(instance::CLIENT_ID.into(), instance::mint_phantom(&instance::tests::codex()).unwrap());
+        let resent = p.answer(&WireRequest { claims: vec![WireClaim { minted: registered.clone(), ..wire.claims[0].clone() }], ..wire.clone() }).unwrap();
+        assert_eq!((resent.claims[0].state, &resent.claims[0].why), (ClaimState::Granted, &None), "{resent:?}");
+        assert_eq!((&resent.claims[0].minted, &p.kept()[0].minted), (&registered, &registered), "a phantom client resent at a rebuild is kept");
+
         let unwritten = instance::Rendered {
             unwritten: vec![instance::Unwritten { feature: "./codex".into(), kind: "chatgpt".into(), path: "/p".into(), why: "w".into() }],
             ..Default::default()
@@ -721,7 +727,7 @@ mod tests {
         assert_eq!(why(&with(&|c| c.phantom = "dsbx_chatgpt_short".into())), "the `chatgpt` claim's phantom isn't a phantom minted for it");
         assert_eq!(why(&with(&|c| c.phantom = instance::mint_phantom(&crate::credentials::home::tests::sentry()).unwrap())), "the `chatgpt` claim's phantom isn't a phantom minted for it", "another claim's head");
         let other = instance::mint_phantom(&instance::tests::codex()).unwrap();
-        assert_eq!(why(&with(&|c| { c.minted.insert("access_token".into(), other.clone()); })), "the `chatgpt` claim's minted phantoms name `access_token`, not one of refresh_token, id_token");
+        assert_eq!(why(&with(&|c| { c.minted.insert("access_token".into(), other.clone()); })), "the `chatgpt` claim's minted phantoms name `access_token`, not one of refresh_token, id_token, client_id");
         assert_eq!(why(&with(&|c| { c.minted.insert("refresh_token".into(), c.phantom.clone()); })), "the `chatgpt` claim's refresh_token is another claim's");
 
         let elsewhere = placements::fresh_id().unwrap();

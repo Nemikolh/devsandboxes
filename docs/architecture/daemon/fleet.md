@@ -3783,7 +3783,7 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
     listener. Its phantom and minted phantoms must be minted for that
     claim (`instance::minted_by` over `instance::phantom_head`, its
     declared prefix passing `claim::check_prefix`), minted only for
-    `wiring::MINTED_KINDS` (`refresh_token`, `id_token`), and in use by no
+    `wiring::MINTED_KINDS` (`refresh_token`, `id_token`, `client_id`), and in use by no
     other claim: another placement's (`Entry::claims`), a local
     instance's (`state.toml`) or another of the request's. A kind sent
     twice is `none` the second time. So the claims checked, recorded

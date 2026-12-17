@@ -36,7 +36,11 @@ limitation means editing this file in the same commit.
   naming where to revoke them (not yet for a placed instance, whose
   calls are injected on the member that placed it), shown end to end
   by a docker test. Next: Linear and Notion checked live with zidane,
-  Claude Code and `mcp-remote`, then Codex (rollout step 4).
+  Claude Code and `mcp-remote`, then Codex (rollout step 4). In
+  progress, a login started in the sandbox captured by the host
+  (step 5): the broker answers an agent's registration with a phantom
+  client; the authorize rewrite, the code exchange and the refused
+  revocation next, then the shipped claims turning it on.
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned

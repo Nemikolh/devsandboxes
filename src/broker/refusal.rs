@@ -120,6 +120,7 @@ fn nested(field: &str, message: String, devsandbox: Value) -> Value {
 
 pub fn reason_phrase(status: u16) -> &'static str {
     match status {
+        201 => "Created",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

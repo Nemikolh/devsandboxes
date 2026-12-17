@@ -498,7 +498,8 @@ The records (`credentials::instance::InstanceClaim`: kind, features,
 `builtin`, `version`, the canonical pinned `claim`, `phantom`, `minted`
 (the phantoms minted for the claim's other tokens, per token field: a
 brokered login's `refresh_token` and `id_token`, or `run`'s for a
-phantom file naming them; kept with `phantom` at a rebuild of the same
+phantom file naming them, and a registration's phantom client,
+`client_id`; kept with `phantom` at a rebuild of the same
 claim and head), `listeners`, `files`) go on `Instance::claims`; `instance::broker_spec` turns them
 into the helper's broker file, written after the helper's install and
 before its daemon starts (`devsbd::prepare`, then `devsbd::start_daemon`
