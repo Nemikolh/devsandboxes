@@ -3,13 +3,13 @@
 //! a brokered claim it holds is [`rewrite`]n to carry the host's PKCE
 //! challenge and the claim's paste `redirectUri`, or refused, never opened
 //! as is: the container holds the verifier for the code. For a client
-//! registered per login, the instance's phantom client is replaced by
+//! registered per login, the agent's client (the instance's phantom client
+//! or a client metadata document's URL, [`metadata_client`]) is replaced by
 //! devsandbox's own, which the caller's [`Register`] registers from the
 //! host, and the claim's `resource` is added; the agent's callback stays.
-//! Anything off such an endpoint is
-//! left alone; on one, every doubt refuses. A URL on (or near) a claim's
-//! `browserRefused` endpoint is [`refused_browser`], naming the claim's
-//! hint.
+//! Anything off such an endpoint is left alone; on one, every doubt
+//! refuses. A URL on (or near) a claim's `browserRefused` endpoint is
+//! [`refused_browser`], naming the claim's hint.
 //!
 //! The daemon's one [`Logins`] keeps each rewritten flow for [`FLOW_TTL`]
 //! and each brokered device login ([`DeviceFlow`], *Device login*) for
@@ -39,6 +39,8 @@ pub const DEVICE_TTL: Duration = Duration::from_secs(CODEX_POLL_LIMIT.as_secs() 
 
 const CHALLENGE_LEN: usize = 43;
 
+pub const MAX_METADATA_CLIENT: usize = 512;
+
 const REQUIRED: [&str; 4] = ["client_id", "code_challenge", "code_challenge_method", "redirect_uri"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +55,7 @@ pub struct Flow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Client {
+    pub agent_client_id: String,
     pub client_id: String,
     pub client_secret: Option<Secret>,
     pub redirect_uri: String,
@@ -346,6 +349,17 @@ pub fn on_registered(url: &str, brokered: &[(String, Brokered)]) -> bool {
     matches!(on_endpoint(&t, endpoints), Endpoint::At(..))
 }
 
+pub fn metadata_client(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("https://") else { return false };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    id.len() <= MAX_METADATA_CLIENT
+        && id.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'))
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && path.len() > 1
+        && !path.split('/').any(|s| matches!(s.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | ".."))
+}
+
 pub fn param(url: &str, key: &str) -> Option<String> {
     let t = target(url)?;
     t.query.split('&').find_map(|s| {
@@ -371,10 +385,10 @@ pub fn rewrite(
         Endpoint::Doubt(_, _, why) => return Rewrite::Refused(why),
     };
     let phantom = clients.iter().find(|(k, _)| k == kind).map(|(_, c)| c.as_str());
-    let (client_id, why_not) = match (b.client_id.as_deref(), phantom) {
-        (Some(pinned), _) => (Some(pinned), "for another `client_id`"),
-        (None, Some(phantom)) => (Some(phantom), "for another `client_id` than the one the broker registered for this sandbox"),
-        (None, None) => (None, "for a `client_id` the broker never registered for this sandbox"),
+    let why_not = match (b.client_id.as_deref(), phantom) {
+        (Some(_), _) => "for another `client_id`",
+        (None, Some(_)) => "for another `client_id` than the one the broker registered for this sandbox, nor a client metadata document's URL",
+        (None, None) => "for a `client_id` the broker never registered for this sandbox, nor a client metadata document's URL",
     };
     let refused = |why: String| Rewrite::Refused(format!("an authorize URL for `{kind}` {why}"));
     if !t.https || !t.default_port {
@@ -407,7 +421,12 @@ pub fn rewrite(
     if let Some(key) = CALLBACK_KEYS.iter().find(|k| **k != "redirect_uri" && value(k).is_some()) {
         return refused(format!("with a `{key}`"));
     }
-    if client_id.is_none() || value("client_id").as_deref() != client_id {
+    let agent_client = value("client_id").unwrap_or_default();
+    let known = match b.client_id.as_deref() {
+        Some(pinned) => agent_client == pinned,
+        None => Some(agent_client.as_str()) == phantom || metadata_client(&agent_client),
+    };
+    if !known {
         return refused(why_not.into());
     }
     if value("code_challenge_method").as_deref() != Some("S256") {
@@ -459,7 +478,13 @@ pub fn rewrite(
         if let Some(r) = resource_enc.filter(|_| value("resource").is_none()) {
             segments.push(format!("resource={r}"));
         }
-        let client = Client { client_id: registered.client_id, client_secret: registered.client_secret, redirect_uri: redirect, resource };
+        let client = Client {
+            agent_client_id: agent_client,
+            client_id: registered.client_id,
+            client_secret: registered.client_secret,
+            redirect_uri: redirect,
+            resource,
+        };
         return Rewrite::Brokered { url: format!("{}{}", &url[..t.query_at], segments.join("&")), flow: Box::new(flow(Some(client))) };
     }
     let Some(redirect) = b.redirect_uri.as_deref() else {
@@ -663,6 +688,7 @@ mod tests {
             claim: c.canonical(),
             phantom: "sk-ant-phantom".into(),
             minted: Default::default(),
+            agent_clients: Vec::new(),
             listeners: vec![],
             files: vec![],
             git_hosts: vec![],
@@ -921,6 +947,7 @@ mod tests {
             "registered for that exact redirect and the URL's scope"
         );
         let client = Client {
+            agent_client_id: PHANTOM_CLIENT.into(),
             client_id: "real client".into(),
             client_secret: Some(Secret::new("real-secret".into())),
             redirect_uri: "http://localhost:33418/callback".into(),
@@ -971,11 +998,11 @@ mod tests {
         let at = "an authorize URL for `mcp:example`";
         assert_eq!(
             refused(&with("client_id", "someone-else"), &phantom()),
-            format!("{at} for another `client_id` than the one the broker registered for this sandbox")
+            format!("{at} for another `client_id` than the one the broker registered for this sandbox, nor a client metadata document's URL")
         );
         assert_eq!(
             refused(&mcp_url(&mcp_params()), &[]),
-            format!("{at} for a `client_id` the broker never registered for this sandbox"),
+            format!("{at} for a `client_id` the broker never registered for this sandbox, nor a client metadata document's URL"),
             "no registration answered first"
         );
         let theirs = [("anthropic".to_string(), PHANTOM_CLIENT.to_string())];
@@ -991,6 +1018,49 @@ mod tests {
         assert!(refused(&format!("{}#x", mcp_url(&mcp_params())), &phantom()).contains("fragment"));
         assert!(refused(&mcp_url(&format!("{}&callback=x", mcp_params())), &phantom()).contains("with a `callback`"));
         assert_eq!(refused("https://mcp.example.com/authorize/", &phantom()), "a near-match of an authorize path on a `mcp:example` login host");
+    }
+
+    const CIMD_CLIENT: &str = "https://chatgpt.com/oauth/codex/client.json";
+
+    fn naming(client_id: &str) -> String {
+        mcp_url(&mcp_params().replace(&format!("client_id={PHANTOM_CLIENT}"), &format!("client_id={}", percent_encode(client_id))))
+    }
+
+    #[test]
+    fn a_registered_clients_authorize_url_may_name_a_client_metadata_documents_url_kept_as_the_agents_client() {
+        for clients in [phantom(), vec![]] {
+            let (got, asked) = run_registered(&naming(CIMD_CLIENT), &clients, Ok("real"));
+            let Rewrite::Brokered { url, flow } = got else { panic!("not brokered: {got:?}") };
+            assert!(url.contains("&client_id=real&") && !url.contains("chatgpt.com"), "devsandbox's client in its place: {url}");
+            assert_eq!(asked.len(), 1, "devsandbox's client registered as for a phantom client");
+            let client = flow.client.unwrap();
+            assert_eq!((client.agent_client_id.as_str(), client.client_id.as_str()), (CIMD_CLIENT, "real"), "{clients:?}");
+        }
+        let longest = format!("https://chatgpt.com/{}", "a".repeat(MAX_METADATA_CLIENT - "https://chatgpt.com/".len()));
+        assert!(metadata_client(&longest) && metadata_client("https://a.example:8443/c"));
+        for bad in [
+            "http://chatgpt.com/oauth/codex/client.json",
+            "https://chatgpt.com/oauth/codex/client.json?v=1",
+            "https://chatgpt.com/oauth/codex/client.json#x",
+            "https://user@chatgpt.com/oauth/codex/client.json",
+            &format!("{longest}a"),
+            "codex-cli",
+            "https://chatgpt.com",
+            "https://chatgpt.com/",
+            "https:///client.json",
+            "https://chatgpt.com/a b",
+            "https://chatgpt.com/a\u{e9}",
+            "https://chatgpt.com/oauth/../client.json",
+            "https://chatgpt.com\\oauth/client.json",
+        ] {
+            assert!(!metadata_client(bad), "{bad}");
+            match run_registered(&naming(bad), &phantom(), Ok("real")) {
+                (Rewrite::Refused(why), asked) if asked.is_empty() => assert!(why.ends_with("nor a client metadata document's URL"), "{bad}: {why}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        let pinned = rewrite_pinned(&format!("https://claude.ai/oauth/authorize?{}", params().replace(CLIENT, &percent_encode(CIMD_CLIENT))), &brokered(&anthropic()));
+        assert_eq!(pinned, Rewrite::Refused("an authorize URL for `anthropic` for another `client_id`".into()), "a pinned client takes no other");
     }
 
     #[test]

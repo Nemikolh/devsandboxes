@@ -500,7 +500,9 @@ The records (`credentials::instance::InstanceClaim`: kind, features,
 brokered login's `refresh_token` and `id_token`, or `run`'s for a
 phantom file naming them, and a registration's phantom client,
 `client_id`; kept with `phantom` at a rebuild of the same
-claim and head), `listeners`, `files`) go on `Instance::claims`; `instance::broker_spec` turns them
+claim and head), `agent_clients` (the client metadata document URLs
+its brokered logins named, never phantoms; kept with `minted`),
+`listeners`, `files`) go on `Instance::claims`; `instance::broker_spec` turns them
 into the helper's broker file, written after the helper's install and
 before its daemon starts (`devsbd::prepare`, then `devsbd::start_daemon`
 after `devsbd identity apply`, so the files get the account's final ids;

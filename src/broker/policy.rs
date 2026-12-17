@@ -137,7 +137,7 @@ pub struct Exchange {
     pub new: bool,
     pub profiles: Option<Vec<String>>,
     pub brokered: Brokered,
-    pub client_id: String,
+    pub clients: Vec<String>,
     pub endpoint: claim::Endpoint,
     pub builtin: Option<String>,
     pub note: Option<String>,
@@ -146,6 +146,12 @@ pub struct Exchange {
     pub replaces: Option<String>,
     pub read_at: u64,
     pub sandbox: String,
+}
+
+impl Exchange {
+    pub fn pinned_client(&self) -> &str {
+        self.brokered.client_id.as_deref().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -954,17 +960,9 @@ fn exchange(
     let Some((endpoint, brokered)) = approved.brokered.clone().and_then(|b| Some((b.endpoint(url)?, b))) else {
         return Err(Refusal::new(400, "refused", format!("`{url}` is no login endpoint the approved `{kind}` claim brokers")));
     };
-    let client_id = match (&brokered.client_id, own.minted.get(instance::CLIENT_ID)) {
-        (Some(pinned), _) => pinned.clone(),
-        (None, Some(phantom)) => phantom.clone(),
-        (None, None) => {
-            return Err(Refusal::new(
-                400,
-                "refused",
-                format!("a `{kind}` login or refresh from the sandbox, and the broker registered no client for this instance's claim: log in again from the agent"),
-            )
-            .todo(format!("devsandbox login {kind}")));
-        }
+    let clients = match &brokered.client_id {
+        Some(pinned) => vec![pinned.clone()],
+        None => own.minted.get(instance::CLIENT_ID).into_iter().chain(&own.agent_clients).cloned().collect(),
     };
     let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
     let read_at = Instance::now();
@@ -977,7 +975,7 @@ fn exchange(
         new: entry.is_none(),
         profiles: entry.is_none().then(|| profile.map(|p| vec![p.to_string()])).flatten(),
         brokered,
-        client_id,
+        clients,
         endpoint,
         builtin: shipped(own).map(claim::Claim::canonical),
         note,

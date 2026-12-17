@@ -722,15 +722,20 @@ second callback key, a fragment, userinfo, plain `http`; on its host, a
 path a browser would rewrite or a near-match of the authorize path) is
 refused, never opened as is. It doesn't stop a sandbox that wants to
 phish: `devsandbox login <kind>` stays the strict path. For a claim
-whose client is registered per login, the URL must name the phantom
-client the broker issued to that instance's claim (none issued yet, or
-another, is refused) with a loopback `http` `redirect_uri`; devsandbox's
+whose client is registered per login, the URL must name the agent's
+client, either the phantom client the broker issued to that instance's
+claim or a client metadata document's URL (an `https` URL with a host
+and a path, no query, fragment or userinfo, at most 512 printable ASCII
+bytes, which needs no phantom client; any other `client_id` is
+refused, the phantom client's included when none was issued yet),
+with a loopback `http` `redirect_uri`; devsandbox's
 own client is then registered from the host for that exact redirect
 (a failed registration refuses the open, naming the server's error)
 and put in the URL with the host's challenge and the claim's
 `resource`, the agent's callback kept. The flow (instance, kind, the
 sandbox's challenge, the host's verifier, and for a registered client
-its id, secret, redirect and resource) is kept in memory for 10
+the agent's client, devsandbox's client id and secret, the redirect and
+the resource) is kept in memory for 10
 minutes, at most 4 per instance, and used once.
 
 The exchange goes through the broker: a code exchange whose
@@ -785,11 +790,13 @@ a client id minted for the instance's claim, no secret, only loopback
 `http` redirects and the code and refresh grants taken; it is kept on
 the claim as a minted phantom (a second registration replacing it),
 never injected, and in a slot it is a `leak`. Its code exchange must
-name that phantom client and the loopback callback the flow recorded:
+name the agent's client and the loopback callback the flow recorded:
 the broker sends it with devsandbox's client, its secret and the
 flow's `resource` in, and stores the login with devsandbox's client,
-secret and `resource`, as `devsandbox login` does; its refresh must
-name the phantom client too, and is answered from any login whose
+secret and `resource`, as `devsandbox login` does; a client metadata
+document's URL a stored login named is then remembered on the claim
+(the latest 4), never as a phantom. Its refresh must name the phantom
+client or a remembered URL, and is answered from any login whose
 token URL is the claim's. A claim naming no account field (an MCP
 server's) has its login request name the kind and instance instead.
 
@@ -852,9 +859,19 @@ server's) has its login request name the kind and instance instead.
   the sandbox would be a credential there; loopback redirects only,
   since the agent's callback is its own, which the opener forwards. One
   per claim and instance, since a new registration means the agent
-  started its login over. The authorize URL must name it, so a URL
-  naming another client (one the sandbox registered at the server some
-  other way) is never opened with the host's challenge. devsandbox's
+  started its login over. The authorize URL must name the agent's
+  client, as the check proves the login is this instance's own: the
+  phantom client, or a client metadata document's URL, the agent's
+  public identity (Codex names `https://chatgpt.com/oauth/codex/client.json`
+  and never registers when the server advertises
+  `client_id_metadata_document_supported`, as Linear and Notion do),
+  which like the phantom never reaches the vendor, since devsandbox's
+  client replaces it. A URL naming another client (one the sandbox
+  registered at the server some other way) is never opened with the
+  host's challenge. The exchange must name the flow's agent client, so
+  only the client that opened a login redeems its code; a refresh has
+  no flow, so the URL a confirmed login named is remembered for it, a
+  few only, as each agent logs in as one. devsandbox's
   client is registered when the URL is opened, not at the agent's
   registration, since only the authorize URL carries the redirect the
   server will match; the callback stays the agent's, since an agent's
@@ -916,7 +933,10 @@ server's) has its login request name the kind and instance instead.
   doesn't know, with the sandbox's challenge); storing the phantom
   client id with the login (the home couldn't renew it); keeping the
   `resource` the agent sent (the flow's is the claim's, the one the
-  code was asked for).
+  code was asked for); forcing agents to dynamic registration (Codex
+  then needs `--oauth-client-registration dcr` on every login); keeping
+  a client metadata document's URL as a minted phantom (it is public:
+  in a slot it is no `leak`).
 - Code: `broker::logins::rewrite`, `broker::logins::Logins`,
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
@@ -932,7 +952,10 @@ server's) has its login request name the kind and instance instead.
   `credentials::store::OAuthToken::id_claims`, `broker::register`,
   `broker::serve::Service::register`, `credentials::instance::CLIENT_ID`,
   `broker::logins::Client`, `broker::logins::Register`,
-  `credentials::instance::phantom_clients`
+  `credentials::instance::phantom_clients`,
+  `broker::logins::metadata_client`,
+  `credentials::instance::InstanceClaim::agent_clients`,
+  `credentials::instance::remember_client`
 
 ## The placer is a placed instance's home
 

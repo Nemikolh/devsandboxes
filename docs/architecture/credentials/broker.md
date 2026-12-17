@@ -242,9 +242,11 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    ([Brokered login](#brokered-login)); and a `POST` whose URL is its
    `brokered.token` (`policy::exchanges`) is `Action::Exchange` whatever
    the grant, resolved by `policy::exchange` as on an auth host (above),
-   its client the phantom client the instance's claim holds under
-   `minted` (`instance::CLIENT_ID`; none held is a `400` naming
-   `devsandbox login <kind>`), so a refresh carrying the instance's
+   its clients (`policy::Exchange::clients`) the phantom client the
+   instance's claim holds under `minted` (`instance::CLIENT_ID`) and the
+   agent clients its logins named (`InstanceClaim::agent_clients`), none
+   held decided all the same (a code exchange's client is the flow's), so
+   a refresh carrying the instance's
    refresh phantom reaches the broker's answer and a new login may
    replace the credential once confirmed. Any other body there
    (another grant, or no `grant_type` without being a revocation) is
@@ -1291,9 +1293,15 @@ can't be brokered from a sandbox: <hint> ``. Then:
   given twice (keys compared percent-decoded), a missing `client_id`,
   `code_challenge`, `code_challenge_method` or `redirect_uri`, another
   of `open::CALLBACK_KEYS` (`redirect_url`, `callback`), a `client_id`
-  other than the claim's (for a client registered per login: other
-  than the phantom client the instance's claim holds under `minted`,
-  `credentials::instance::phantom_clients`, or none held yet), a method
+  other than the claim's (for a client registered per login, the
+  agent's client: other than the phantom client the instance's claim
+  holds under `minted`, `credentials::instance::phantom_clients`, and
+  not a client metadata document's URL, `logins::metadata_client`: an
+  `https` URL with a host and a path of more than `/`, no query,
+  fragment, userinfo, backslash, `.` or `..` segment, at most
+  `logins::MAX_METADATA_CLIENT` (512) printable ASCII bytes, as Codex
+  names its client when the server advertises
+  `client_id_metadata_document_supported` and never registers), a method
   other than `S256`, a challenge that isn't 43 base64url characters;
   for a client registered per login, a `redirect_uri` that isn't a
   loopback `http` URL (`register::loopback`).
@@ -1337,7 +1345,8 @@ sandbox.
 
 Each rewrite records a `logins::Flow` (the instance id, the claim kind,
 the sandbox's challenge, the host's verifier and, for a client
-registered per login, `logins::Client`: the registered client id and
+registered per login, `logins::Client`: the agent's client id the URL
+named, the registered client id and
 secret, the `redirect_uri` and the `resource` the URL carries) in the daemon's one
 `logins::Logins`, made in `serve::daemon` and shared with the `Service`
 (`Service::from_host`). A flow lives `FLOW_TTL` (10 minutes), at most
@@ -1375,8 +1384,9 @@ The token exchange is the claim's `brokered.token`, intercepted
    `device.redirectUri` (the device callback: the exchange is then a
    device login's, [below](#device-login)), `client_id` the claim's, `state` a string,
    `expires_in` a number of seconds. For a client registered per login,
-   `client_id` is the phantom client the instance's claim holds
-   (`policy::Exchange::client_id`), `redirect_uri` a loopback `http` URL
+   `client_id` is one of `policy::Exchange::clients` or a client
+   metadata document's URL (`logins::metadata_client`; the flow decides,
+   step 3), `redirect_uri` a loopback `http` URL
    (`register::loopback`), and `resource`, a string, is taken too. Each
    failure is a `400` naming the field.
 3. **The flow**: `Logins::take` with the instance's id, the claim's kind
@@ -1390,8 +1400,9 @@ The token exchange is the claim's `brokered.token`, intercepted
    per instance under its own key. A device login's exchange takes its
    flow by its phantom `code` instead ([Device login](#device-login)).
    A client registered per login needs the flow's `logins::Client`
-   (none is a `400`), and its `redirect_uri` must be the one the flow
-   recorded (else a `400`, the flow used up).
+   (none is a `400`), and its `client_id` and `redirect_uri` must be the
+   agent's client and the redirect the flow recorded (else a `400`, the
+   flow used up).
 4. **The swap**: the body is sent to `brokered.token` in the claim's
    encoding with the flow's verifier for `code_verifier` (a device
    login's: the real code and verifier for the phantoms,
@@ -1489,7 +1500,15 @@ The token exchange is the claim's `brokered.token`, intercepted
      phantom at a rebuild (`instance::plan`, and `instance::keep_minted`
      at its final write, so one recorded mid-rebuild stays) and `rm`
      drops them with the record. An id phantom is never injected: in an
-     inject slot it is a `leak`, as a refresh phantom is. Then the tool gets `200` `application/json`: the
+     inject slot it is a `leak`, as a refresh phantom is. A login whose
+     flow's agent client is a client metadata document's URL has that
+     URL remembered on the claim for its refreshes, in one more
+     `state.toml` write (`InstanceClaim::agent_clients` through
+     `instance::remember_client`: once, newest last, at most
+     `instance::MAX_AGENT_CLIENTS` (4); `Service::remember_client`),
+     kept at a rebuild as `minted` is; it is no phantom (in a slot it is
+     a foreign token, never a `leak`), and one that can't be recorded
+     is only logged, its refreshes then refused. Then the tool gets `200` `application/json`: the
      provider's JSON object with `access_token` the instance's phantom
      for the claim (a JWT phantom when the real token is a JWT,
      `jwt::phantom`: the real header and claims, `iat` now and
@@ -1620,8 +1639,9 @@ the client to log in again. Then:
    `grant_type`, `refresh_token`, `client_id`, `scope` and
    `refresh_reason` (a client registered per login: and `resource`, a
    string, read for nothing), each once; `refresh_token` a non-empty
-   string, `client_id` the claim's (registered per login: the instance's
-   phantom client), `scope` a string (Claude Code sends its
+   string, `client_id` the claim's (registered per login: one of
+   `policy::Exchange::clients`, the instance's phantom client or an agent
+   client a confirmed login named), `scope` a string (Claude Code sends its
    scopes; the answer's are the record's), `refresh_reason` a string
    (Codex's: `proactive_expiry`, `scheduled`, `unauthorized_recovery`
    or `forced`), read for nothing. Each failure is a `400` naming the
@@ -1801,9 +1821,13 @@ handles and their `access.log`. Its worker's broker keeps none of it
   minted phantoms and a registration's phantom client are recorded on
   the placement (`Placement::mint`,
   `placements::PlacedClaim::minted`), never in `state.toml`; `CRED`'s
-  `state` pushes them to the worker, which adopts them into its record
-  (`cred_state::apply`), so its own leak check knows them and a
-  `rebuild` sends them again. A call the worker sent wrongly is decided
+  `state` pushes `minted` to the worker, which adopts it into its record
+  (`cred_state::apply`), so its own leak check knows those phantoms and
+  a `rebuild` sends them again. A login's agent clients are recorded on
+  the placement too (`Placement::remember_client`,
+  `placements::PlacedClaim::agent_clients`) but stay on the placer:
+  `state` never pushes them, only the placer's policy reads them, and a
+  re-wiring of the same phantom keeps them (`wiring::answer`). A call the worker sent wrongly is decided
   there again: one without the phantom goes uninjected. A `pass` probe is
   a `400` there. An injected LFS batch is rewritten into its own
   `lfs::Store`, owned by the placement, the actions pointed at the

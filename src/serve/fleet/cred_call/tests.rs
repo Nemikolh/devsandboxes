@@ -32,6 +32,7 @@ fn builtin(kind: &str, phantom: &str, minted: &[(&str, &str)]) -> PlacedClaim {
         claim: c.canonical(),
         phantom: phantom.into(),
         minted: minted.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        agent_clients: Vec::new(),
     }
 }
 
@@ -294,6 +295,24 @@ fn placed_records_every_settled_placement_and_mints_on_its_own_claim_only() {
     assert_eq!(lap.entries()[0].claims[0].minted, BTreeMap::from([("refresh_token".to_string(), REFRESH.to_string())]));
     assert!(lap.entries()[1].claims[0].minted.is_empty());
     let e = format!("{:#}", placed.mint("anthropic", "sk-ant-oat01-dsbx_other", &[("refresh_token", "x")]).unwrap_err());
+    assert_eq!(e, format!("placement `{}` no longer holds this `anthropic` claim", lap.id));
+}
+
+#[test]
+fn placed_remembers_an_agent_client_on_its_own_claim_only_and_the_record_carries_it() {
+    const CIMD: &str = "https://chatgpt.com/oauth/codex/client.json";
+    let lap = Lap::new("remember");
+    let e = lap.entries()[0].clone();
+    let placed = Placed::new(&lap.placements, &e);
+    placed.remember_client("anthropic", PHANTOM, CIMD).unwrap();
+    placed.remember_client("anthropic", PHANTOM, CIMD).unwrap();
+    let entries = lap.entries();
+    assert_eq!(entries[0].claims[0].agent_clients, [CIMD], "once, in placements.json");
+    assert!(entries[0].claims[0].minted.is_empty(), "never a minted phantom");
+    assert!(entries[1].claims[0].agent_clients.is_empty(), "another placement's claim untouched");
+    let records = placed.records().unwrap();
+    assert_eq!(records[0].1.claims[0].agent_clients, [CIMD], "the placer's policy reads it from the record");
+    let e = format!("{:#}", placed.remember_client("anthropic", "sk-ant-oat01-dsbx_other", CIMD).unwrap_err());
     assert_eq!(e, format!("placement `{}` no longer holds this `anthropic` claim", lap.id));
 }
 

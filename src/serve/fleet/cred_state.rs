@@ -226,6 +226,7 @@ mod tests {
             claim: String::new(),
             phantom: "sntrys_x".into(),
             minted: BTreeMap::new(),
+            agent_clients: Vec::new(),
         }]
     }
 

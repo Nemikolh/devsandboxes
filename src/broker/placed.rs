@@ -72,6 +72,7 @@ pub trait Placement: Send + Sync {
     fn caller(&self) -> &Caller;
     fn records(&self) -> Result<Vec<(String, Instance)>>;
     fn mint(&self, kind: &str, phantom: &str, minted: &[(&str, &str)]) -> Result<()>;
+    fn remember_client(&self, kind: &str, phantom: &str, client: &str) -> Result<()>;
 }
 
 pub fn head(head: &RequestHead) -> Vec<u8> {

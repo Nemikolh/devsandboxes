@@ -63,6 +63,8 @@ pub struct PlacedClaim {
     pub phantom: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub minted: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_clients: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -239,6 +241,7 @@ mod tests {
                 claim: "{}".into(),
                 phantom: "sntrys_x".into(),
                 minted: BTreeMap::from([("refresh_token".to_string(), "sntrys_y".to_string())]),
+                agent_clients: Vec::new(),
             }],
             lfs: Some(29002),
             sent: Some("ab".into()),

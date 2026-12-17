@@ -1333,6 +1333,7 @@ forwardPorts = ["redis:6379"]
             claim: "{}".into(),
             phantom: "p".into(),
             minted: Default::default(),
+            agent_clients: Vec::new(),
             listeners: vec![crate::credentials::instance::Listener { port: 29000, upstream: "sentry.io".into() }],
             files: Vec::new(),
             git_hosts: Vec::new(),

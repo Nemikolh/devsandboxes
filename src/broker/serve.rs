@@ -32,7 +32,7 @@ use super::asks::{self, Ask, AskKey, Grants, LoginAnswer, LoginAsk, Registry};
 use super::device;
 use super::exchange;
 use super::register;
-use super::logins::{DeviceFlow, Issued, Logins, Missing};
+use super::logins::{self, DeviceFlow, Issued, Logins, Missing};
 use super::audit::{Audit, Line};
 use super::body::{BodyReader, ChunkedWriter, Rest};
 use super::head::{self, Framing, Header, RequestHead, Version};
@@ -964,7 +964,7 @@ impl Service {
             Endpoint::DevicePoll => return self.device_poll(caller, x, kind, body, line),
             Endpoint::Token => {}
         }
-        let grant = match exchange::check(body, encoding, b, &x.client_id, kind)? {
+        let grant = match exchange::check(body, encoding, b, &x.clients, kind)? {
             exchange::Checked::Code(grant) => grant,
             exchange::Checked::Refresh(token) => return self.refresh(caller, x, state, kind, &token, line),
         };
@@ -1004,6 +1004,16 @@ impl Service {
                         ));
                     }
                     (true, Some(c)) => {
+                        if grant.client_id() != c.agent_client_id {
+                            return Err(Refusal::new(
+                                400,
+                                "refused",
+                                format!(
+                                    "a token exchange whose `client_id` isn't the one its `{kind}` login was opened with (`{}`): log in again",
+                                    crate::open::printable(&c.agent_client_id)
+                                ),
+                            ));
+                        }
                         if grant.redirect_uri() != c.redirect_uri {
                             return Err(Refusal::new(
                                 400,
@@ -1105,6 +1115,7 @@ impl Service {
         let ids = exchange::issues_id_token(&fields);
         let tokens: Vec<String> =
             [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
+        let agent_client = client.as_ref().map(|c| c.agent_client_id.clone()).filter(|c| logins::metadata_client(c));
         let record = Record::OAuth(match client {
             Some(c) => OAuthToken {
                 body: b.refresh_encoding(),
@@ -1112,7 +1123,7 @@ impl Service {
                 resource: c.resource,
                 ..set.into_record(&b.token, &c.client_id, Instance::now())
             },
-            None => OAuthToken { body: b.refresh_encoding(), ..set.into_record(&b.token, &x.client_id, Instance::now()) },
+            None => OAuthToken { body: b.refresh_encoding(), ..set.into_record(&b.token, x.pinned_client(), Instance::now()) },
         });
         let login = home::Login {
             kind,
@@ -1131,6 +1142,11 @@ impl Service {
         line.credential = Some(name.clone());
         line.verdict = "allow".into();
         line.reason = Some(format!("stored as credential `{name}`"));
+        if let Some(client) = &agent_client
+            && let Err(e) = self.remember_client(at, caller, kind, x, client)
+        {
+            (self.log)(&format!("broker: cannot record `{}`'s `{kind}` login's agent client, its refreshes refused: {e:#}", caller.instance));
+        }
         let (refresh, id) = match self.mint_login(at, caller, kind, x, refreshes, ids) {
             Ok(minted) => minted,
             Err(e) => {
@@ -1172,7 +1188,7 @@ impl Service {
 
     fn device_code(&self, caller: &Caller, x: &policy::Exchange, kind: &str, body: &[u8], line: &mut Line) -> Result<Redeemed, Refusal> {
         let b = &x.brokered;
-        let sent = device::check_code(body, &x.client_id, kind)?;
+        let sent = device::check_code(body, x.pinned_client(), kind)?;
         if let Some(wait) = self.logins.device_full(&caller.instance_id) {
             return Err(Refusal::new(400, "refused", device::full(kind, wait)));
         }
@@ -1279,7 +1295,7 @@ impl Service {
         })?;
         line.refreshed = refreshed;
         let this_login = |t: &OAuthToken| match x.brokered.client_id {
-            Some(_) => t.client_id == x.client_id,
+            Some(_) => t.client_id == x.pinned_client(),
             None => t.token_url == x.brokered.token,
         };
         let t = match record {
@@ -1344,6 +1360,26 @@ impl Service {
             Ok(())
         })?;
         Ok((refresh, id))
+    }
+
+    fn remember_client(&self, at: At<'_>, caller: &Caller, kind: &str, x: &policy::Exchange, client: &str) -> anyhow::Result<()> {
+        if let At::Placed(p) = at {
+            return p.remember_client(kind, &x.phantom, client);
+        }
+        State::update_at(&self.state, |s| {
+            let inst = s
+                .instances
+                .get_mut(&caller.instance)
+                .filter(|i| i.instance_id == caller.instance_id)
+                .with_context(|| format!("instance `{}` has no record on this host", caller.instance))?;
+            let claim = inst
+                .claims
+                .iter_mut()
+                .find(|c| c.kind == kind && c.phantom == x.phantom)
+                .with_context(|| format!("instance `{}` no longer holds this `{kind}` claim", caller.instance))?;
+            instance::remember_client(&mut claim.agent_clients, client);
+            Ok(())
+        })
     }
 
     #[allow(clippy::too_many_arguments, reason = "the request, its decision and the connection it answers on")]

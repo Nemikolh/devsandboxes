@@ -1744,6 +1744,116 @@ fn an_agents_login_on_the_shipped_mcp_linear_claim_creates_a_credential_granted_
 }
 
 #[test]
+fn codexs_mcp_login_with_a_client_metadata_document_on_the_shipped_mcp_linear_claim_is_captured_with_devsandboxs_client() {
+    const LINEAR: &str = "mcp.linear.app";
+    const RESOURCE: &str = "https://mcp.linear.app/mcp";
+    const PHANTOM: &str = "dsbx_mcp_linear_own";
+    const CODEX_CLIENT: &str = "https://chatgpt.com/oauth/codex/client.json";
+    let (port, seen) = upstream_server(mcp_auth_server);
+    let claim = crate::credentials::builtin::by_kind("mcp:linear").unwrap().clone();
+    let mut claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[PHANTOM]);
+    claims.iter_mut().for_each(|c| c.listeners.clear());
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), crate::broker::policy::tests::instance("web-1", claims));
+    let authority = format!("localhost:{port}");
+    let rig = Rig::with_service("mcp-linear-cimd", port, state, Home::new(), "unused", &claim, |s| s.with_private_host(LINEAR, &authority));
+    MemberCa::load_or_create(&rig.dir.join("data")).unwrap().ensure_hosts(&BTreeSet::from([LINEAR.to_string()])).unwrap();
+    let call = |path: &str, extra: &str, body: &[u8]| rig.intercept_to(LINEAR, 443, Some(LINEAR), &[b"http/1.1"]).unwrap().call("POST", path, extra, body);
+    let record = || State::load_at(&rig.dir.join("data/state.toml")).unwrap().instances["web-1"].claims[0].clone();
+    let open = || {
+        let url = format!(
+            "https://{LINEAR}/authorize?response_type=code&client_id={}&redirect_uri={}&scope=read&state=st&code_challenge={}\
+             &code_challenge_method=S256&resource={}",
+            crate::broker::policy::percent_encode(CODEX_CLIENT),
+            crate::broker::policy::percent_encode(AGENT_REDIRECT),
+            oauth::pkce_challenge(SANDBOX_VERIFIER),
+            crate::broker::policy::percent_encode(RESOURCE)
+        );
+        let http = crate::credentials::oauth::tests::http();
+        let at = format!("https://127.0.0.1:{port}/register");
+        let mut register = |r: &crate::broker::logins::Registration<'_>| {
+            oauth::browser::register(&http, &at, r.redirect_uri, r.scope).map_err(|e| format!("{e:#}"))
+        };
+        let brokered = [("mcp:linear".to_string(), claim.pinned.brokered.clone().unwrap())];
+        let clients = instance::phantom_clients(std::slice::from_ref(&record()));
+        assert!(clients.is_empty(), "Codex never registered: no phantom client");
+        let rewritten = crate::broker::logins::rewrite(&url, "web-1-id", &brokered, &clients, HOST_VERIFIER, std::time::Instant::now(), &mut register);
+        let crate::broker::logins::Rewrite::Brokered { url, flow } = rewritten else { panic!("{rewritten:?}") };
+        assert!(url.contains(&format!("client_id={REAL_CLIENT}&")) && !url.contains("chatgpt.com"), "{url}");
+        rig.service.logins.record(*flow);
+    };
+    let exchange = |client: &str| {
+        oauth::form_encode(&[
+            ("grant_type", "authorization_code"),
+            ("code", "the-code"),
+            ("redirect_uri", AGENT_REDIRECT),
+            ("client_id", client),
+            ("code_verifier", SANDBOX_VERIFIER),
+            ("resource", RESOURCE),
+        ])
+    };
+
+    let a = call("/token", FORM_BODY, exchange(CODEX_CLIENT).as_bytes());
+    assert_eq!(a.status, 400, "no phantom client, no flow: {a:?}");
+    let d = a.json()["error_description"].as_str().unwrap().to_string();
+    assert!(d.contains("wasn't opened through devsandbox's opener"), "refused by the flow lookup: {d}");
+    assert!(seen.lock().unwrap().is_empty(), "nothing reached the server");
+
+    open();
+    let a = call("/token", FORM_BODY, exchange("https://evil.example/client.json").as_bytes());
+    assert_eq!(a.status, 400, "{a:?}");
+    let d = a.json()["error_description"].as_str().unwrap().to_string();
+    assert!(d.contains("`client_id` isn't the one its `mcp:linear` login was opened with (`https://chatgpt.com/oauth/codex/client.json`)"), "{d}");
+    assert!(token_posts(&seen).is_empty(), "an exchange for another client than the flow's is never sent");
+
+    open();
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = call("/token", FORM_BODY, exchange(CODEX_CLIENT).as_bytes());
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    assert_eq!(v["access_token"], PHANTOM, "the instance's phantom");
+    let refresh = v["refresh_token"].as_str().expect("a refresh phantom").to_string();
+    {
+        let posts = token_posts(&seen);
+        let [sent] = &posts[..] else { panic!("{posts:?}") };
+        assert_eq!(
+            ["client_id", "client_secret", "code_verifier", "resource"].map(|k| field(sent, k)),
+            [Some(REAL_CLIENT), Some(REAL_CLIENT_SECRET), Some(HOST_VERIFIER), Some(RESOURCE)],
+            "devsandbox's client, never Codex's URL: {sent:?}"
+        );
+        let registered = seen.lock().unwrap().iter().filter(|(head, _)| path(head) == "/register").count();
+        assert_eq!(registered, 2, "devsandbox's client, registered from the host at each open; Codex registered nothing");
+    }
+    let Some(Record::OAuth(t)) = Store::in_data(&rig.dir.join("data")).get("mcp:linear").unwrap() else { panic!("an OAuth record") };
+    assert_eq!((t.client_id.as_str(), t.token_url.as_str(), t.resource.as_deref()), (REAL_CLIENT, "https://mcp.linear.app/token", Some(RESOURCE)));
+    let held = record();
+    assert_eq!(held.agent_clients, [CODEX_CLIENT], "remembered for its refreshes");
+    assert!(!held.minted.contains_key(instance::CLIENT_ID) && !held.phantoms().any(|p| p == CODEX_CLIENT), "never a phantom");
+
+    let calls = seen.lock().unwrap().len();
+    let body = oauth::form_encode(&[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("client_id", CODEX_CLIENT)]);
+    let a = call("/token", FORM_BODY, body.as_bytes());
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!((a.json()["access_token"].as_str(), a.json()["refresh_token"].as_str()), (Some(PHANTOM), Some(refresh.as_str())));
+    let body = oauth::form_encode(&[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("client_id", "https://evil.example/client.json")]);
+    let a = call("/token", FORM_BODY, body.as_bytes());
+    assert_eq!(a.status, 400, "a URL no login named: {a:?}");
+    assert_eq!(seen.lock().unwrap().len(), calls, "refreshes answered by the broker");
+
+    let a = call("/mcp", &format!("{}{JSON_BODY}", bearer(CODEX_CLIENT)), INITIALIZE);
+    assert_eq!(a.status, 200, "Codex's client id in a slot is no leak: {a:?}");
+    let text = serde_json::to_string(&rig.log(4)).unwrap();
+    for s in [MCP_ACCESS, MCP_REFRESH, REAL_CLIENT_SECRET, HOST_VERIFIER, SANDBOX_VERIFIER, refresh.as_str()] {
+        assert!(!text.contains(s), "{s} in {text}");
+    }
+}
+
+#[test]
 fn an_agents_mcp_exchange_with_no_flow_another_client_or_redirect_and_a_revocation_are_refused_never_forwarded() {
     let (port, seen) = upstream_server(mcp_auth_server);
     let rig = registered_rig("mcp-login-refused", port, mcp_home(&mcp_registered()));
@@ -1757,6 +1867,9 @@ fn an_agents_mcp_exchange_with_no_flow_another_client_or_redirect_and_a_revocati
     refused(&mcp_token_call(&rig, &mcp_exchange(&phantom_client, AGENT_REDIRECT)), "wasn't opened through devsandbox's opener");
     opened_mcp_flow(&rig, port, &phantom_client);
     refused(&mcp_token_call(&rig, &mcp_exchange(REAL_CLIENT, AGENT_REDIRECT)), "isn't the client the broker registered");
+    let cimd = mcp_exchange("https://chatgpt.com/oauth/codex/client.json", AGENT_REDIRECT);
+    refused(&mcp_token_call(&rig, &cimd), "`client_id` isn't the one its `mcp:example` login was opened with");
+    opened_mcp_flow(&rig, port, &phantom_client);
     refused(&mcp_token_call(&rig, &mcp_exchange(&phantom_client, "http://127.0.0.1:9999/other")), "isn't the one its `mcp:example` login was opened with");
     refused(&mcp_token_call(&rig, &mcp_exchange(&phantom_client, AGENT_REDIRECT)), "wasn't opened through devsandbox's opener");
     assert!(token_posts(&seen).is_empty(), "nothing reached the token endpoint");
@@ -1958,6 +2071,21 @@ fn a_placed_instances_token_exchange_on_a_registered_client_claim_goes_to_its_pl
     assert_eq!((posts.len(), field(&posts[0], "client_id")), (1, Some(REAL_CLIENT)), "exchanged by the placer with devsandbox's client");
     let Some(Record::OAuth(t)) = Store::in_data(&placer.dir.join("data")).get("mcp-example-work").unwrap() else { panic!("stored on the placer") };
     assert_eq!((t.client_id.as_str(), t.resource.as_deref()), (REAL_CLIENT, Some(MCP_RESOURCE)));
+
+    let cimd = "https://chatgpt.com/oauth/codex/client.json";
+    opened_mcp_flow_for(&placer, port, cimd, PLACEMENT);
+    let body = mcp_exchange(cimd, AGENT_REDIRECT);
+    let head = format!("POST /token HTTP/1.1\r\nHost: {MCP_HOST}\r\n{FORM_BODY}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let service = placer.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = served_placed(&placer, &placing, MCP_HOST, &[head.as_bytes(), &body].concat());
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(placing.records.lock().unwrap()[0].1.claims[0].agent_clients, [cimd], "a client metadata document's URL remembered on the placement");
+    assert!(!minted(&placer).contains_key("refresh_token") && client_minted(&placer).is_none(), "never in the placer's state.toml");
 }
 
 const SCOPE_CHALLENGE: &str = "Bearer error=\"insufficient_scope\", \
@@ -2504,6 +2632,13 @@ impl placed::Placement for Placing {
         for (token, value) in minted {
             held.minted.insert(token.to_string(), value.to_string());
         }
+        Ok(())
+    }
+
+    fn remember_client(&self, kind: &str, phantom: &str, client: &str) -> Result<()> {
+        let mut records = self.records.lock().unwrap();
+        let held = records.iter_mut().flat_map(|(_, i)| &mut i.claims).find(|c| c.kind == kind && c.phantom == phantom);
+        instance::remember_client(&mut held.context("no such claim")?.agent_clients, client);
         Ok(())
     }
 }
@@ -3123,6 +3258,7 @@ fn real_placement(placer: &Rig, lfs: Option<u16>) -> Arc<crate::serve::fleet::cr
         claim: claim.canonical(),
         phantom: GH.into(),
         minted: BTreeMap::new(),
+        agent_clients: Vec::new(),
     };
     let entry = Entry {
         id: PLACEMENT.into(),

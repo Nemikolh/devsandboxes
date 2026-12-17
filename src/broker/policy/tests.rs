@@ -2734,12 +2734,11 @@ fn the_shipped_mcp_claims_inject_bare_calls_capture_an_agents_login_and_pass_the
             let o = exchange_at(&state, src, "POST", host, "/register", REGISTRATION);
             assert_eq!(registered(&o).phantom, OWN, "{kind}: {what}: the agent's registration gets a phantom client");
             let o = exchange_at(&state, src, "POST", host, "/token", REGISTRATION);
-            let r = refused(&o, "the broker registered no client for this instance's claim");
-            assert_eq!(r.todo, Some(format!("devsandbox login {kind}")), "{kind}: {what}");
+            assert!(exchanged(&o).clients.is_empty(), "{kind}: {what}: no phantom client, as Codex's client metadata document login has");
         }
         let o = exchange_at(&minted, &granted, "POST", host, "/token", REGISTRATION);
         let x = exchanged(&o);
-        assert_eq!((x.credential.as_str(), x.new, x.client_id.as_str(), x.endpoint), (name.as_str(), false, client.as_str(), claim::Endpoint::Token), "{kind}");
+        assert_eq!((x.credential.as_str(), x.new, x.clients.clone(), x.endpoint), (name.as_str(), false, vec![client.clone()], claim::Endpoint::Token), "{kind}");
         assert_eq!((x.brokered.resource.as_deref(), x.builtin.is_some()), (Some(format!("https://{host}/mcp").as_str()), true), "{kind}");
         let o = exchange_at(&minted, &none, "POST", host, "/token", REGISTRATION);
         let x = exchanged(&o);
@@ -2820,6 +2819,19 @@ fn a_phantom_on_a_registration_is_a_leak_and_a_phantom_client_counts_as_a_phanto
     }
 }
 
+const CIMD_CLIENT: &str = "https://chatgpt.com/oauth/codex/client.json";
+
+#[test]
+fn an_agent_client_a_login_named_is_no_phantom_and_no_leak_in_a_slot() {
+    let claim = mcp_registered();
+    let mut state = state_with(claim.clone());
+    state.instances.get_mut("web-1").unwrap().claims[0].agent_clients = vec![CIMD_CLIENT.into()];
+    state.instances.get_mut("other").unwrap().claims[0].agent_clients = vec![CIMD_CLIENT.into()];
+    assert!(!state.instances["web-1"].claims[0].phantoms().any(|p| p == CIMD_CLIENT));
+    let o = to_mcp(&state, &Src { home: mcp_home(&claim), access: None }, "POST", "/mcp", &bearer(CIMD_CLIENT));
+    assert_eq!((injected(&o).credential.as_str(), o.context.phantom), ("mcp-example-work", Some(Phantom::Replaced)), "a foreign token, replaced");
+}
+
 #[test]
 fn a_placed_claims_registration_reaching_this_hosts_policy_is_refused_never_answered_here() {
     use crate::credentials::instance::ClaimState;
@@ -2843,17 +2855,19 @@ fn a_registered_client_claims_token_endpoint_is_the_exchange_for_the_phantom_cli
 
     let o = token(&state, &Src { home: mcp_home(&claim), access: None }, "POST", "/token", REGISTRATION);
     let x = exchanged(&o);
-    assert_eq!((x.credential.as_str(), x.new, x.client_id.as_str(), x.endpoint), ("mcp-example-work", false, client, claim::Endpoint::Token));
+    assert_eq!((x.credential.as_str(), x.new, x.clients.clone(), x.endpoint), ("mcp-example-work", false, vec![client.to_string()], claim::Endpoint::Token));
     assert_eq!((x.phantom.as_str(), x.brokered.token.as_str()), (OWN, "https://mcp.example.com/token"));
     assert_eq!((&o.context.shape, o.context.scope.as_deref(), o.context.credential.as_deref()), (&Some(Shape::Oauth {}), Some("login"), Some("mcp-example-work")));
     let o = token(&state, &Src { home: Home::default(), access: None }, "POST", "/token", REGISTRATION);
     refused(&o, "isn't approved for credential `mcp:example`");
     assert_eq!((o.context.scope.as_deref(), o.context.credential.as_deref()), (Some("login"), Some("mcp:example")), "decided as a new login, none granted");
 
+    state.instances.get_mut("web-1").unwrap().claims[0].agent_clients = vec![CIMD_CLIENT.into()];
+    let o = token(&state, &Src { home: mcp_home(&claim), access: None }, "POST", "/token", REGISTRATION);
+    assert_eq!(exchanged(&o).clients, [client, CIMD_CLIENT], "the phantom client and the agent clients its logins named");
     let unregistered = state_with(claim.clone());
     let o = token(&unregistered, &Src { home: mcp_home(&claim), access: None }, "POST", "/token", REGISTRATION);
-    let r = refused(&o, "the broker registered no client for this instance's claim");
-    assert_eq!((r.status, r.todo.as_deref()), (400, Some("devsandbox login mcp:example")));
+    assert!(exchanged(&o).clients.is_empty(), "no phantom client: the exchange checks the flow's agent client");
 
     let granted = Src { home: mcp_home(&claim), access: None };
     auth_route_refused(&token(&state, &granted, "GET", "/authorize?client_id=c", REGISTRATION), "while a credential is granted");
@@ -2943,7 +2957,7 @@ fn a_revocation_on_a_registered_client_claims_token_endpoint_is_refused_whatever
         state.instances.get_mut("web-1").unwrap().claims[0].minted.insert(CLIENT_ID.into(), "dsbx_mcp_example_ownclient".into());
         let o = revoking_at(&state, &granted, MCP_HOST, "/token", false);
         let x = exchanged(&o);
-        assert_eq!((x.credential.as_str(), x.client_id.as_str()), ("mcp-example-work", "dsbx_mcp_example_ownclient"), "a code exchange or refresh: as before");
+        assert_eq!((x.credential.as_str(), x.clients.clone()), ("mcp-example-work", vec!["dsbx_mcp_example_ownclient".to_string()]), "a code exchange or refresh: as before");
         assert_eq!(registered(&revoking_at(&state, &Src { home: Home::default(), access: None }, MCP_HOST, "/register", false)).phantom, OWN);
         let o = revoking_at(&state, &granted, MCP_HOST, "/token?x=1", true);
         auth_route_refused(&o, "with a query");

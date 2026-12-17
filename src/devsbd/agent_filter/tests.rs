@@ -392,6 +392,7 @@ fn a_gate_applies_only_under_a_git_host_claim_and_reads_ssh_keys_per_connection(
         claim: "{}".into(),
         phantom: "p".into(),
         minted: Default::default(),
+        agent_clients: Vec::new(),
         listeners: Vec::new(),
         files: Vec::new(),
         git_hosts: vec!["github.com".into()],

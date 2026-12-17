@@ -3907,7 +3907,8 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   placement (`cred_call::Placed`: the caller `<machine>/<instance>` with
   the id as `instance_id`, records of every settled placement with
   claims, `cred_call::record`, and a login's minted phantoms written to
-  the entry's claim, `Placed::mint`). The worker reads no more than one
+  the entry's claim, `Placed::mint`, its agent client
+  `Placed::remember_client`). The worker reads no more than one
   answer per stream.
 - **`lfs`** (`fleet::cred_call`): one request on a placed instance's LFS
   listener, whose handles the placer keeps

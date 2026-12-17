@@ -208,15 +208,18 @@ only ever sees devsandbox's:
    broker: a **phantom client** (`client_id` minted for the instance,
    no secret), its `redirect_uris` loopback only. Nothing reaches the
    server.
-2. The authorize URL the agent opens names that phantom client. The
+2. The authorize URL the agent opens names the agent's client. The
    opener's rewrite (`broker::logins::rewrite`) registers devsandbox's
    own client at the server, from the host, for the agent's loopback
    redirect, then puts that `client_id`, the host's `code_challenge`
    and the claim's `resource` in the URL. The redirect stays the
    agent's loopback: the opener forwards it into the container
    (`open::forward_loopbacks`), and the code it delivers is useless
-   without the host's verifier. Any other `client_id` is refused, as
-   today.
+   without the host's verifier. The URL must name the instance's
+   phantom client or a client metadata document (CIMD) client id, the
+   agent's public identity (Codex's, which never registers); either is
+   replaced by devsandbox's client, and any other `client_id` is
+   refused.
 3. The agent's code exchange goes through the broker, which puts in the
    real client (and secret), the host's verifier and `resource`, and
    stores the tokens at home as `devsandbox login` would: devsandbox's

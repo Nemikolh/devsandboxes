@@ -1433,6 +1433,7 @@ mod tests {
             claim: "{}".into(),
             phantom: "dsbx_chatgpt_x".into(),
             minted: Default::default(),
+            agent_clients: Vec::new(),
             listeners: Vec::new(),
             files: Vec::new(),
             git_hosts: Vec::new(),
@@ -2882,7 +2883,7 @@ mod tests {
             assert_eq!(status, "400", "{out}");
             let body: serde_json::Value = serde_json::from_str(body).unwrap();
             assert_eq!(body["error"], "unauthorized_client", "{body}");
-            assert!(body["error_description"].as_str().unwrap().contains("the broker registered no client for this instance's claim"), "{body}");
+            assert!(body["error_description"].as_str().unwrap().contains("a token exchange without a `code_verifier`"), "the broker's, never sent: {body}");
 
             let auth = |head: &str| -> Vec<String> {
                 head.lines()

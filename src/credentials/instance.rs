@@ -2,8 +2,9 @@
 //! (docs/architecture/instances/images-and-features.md, *Credential
 //! claims*): per claim its phantom and those minted
 //! for its other tokens (`minted`: a brokered login's, or `run`'s for a
-//! phantom file naming them; kept with the phantom), its loopback
-//! listeners (base-URL claims) and its phantom files, plus, with intercept
+//! phantom file naming them; kept with the phantom), the agent clients its
+//! brokered logins named (`agent_clients`: public, never phantoms), its
+//! loopback listeners (base-URL claims) and its phantom files, plus, with intercept
 //! claims or package cache hosts, the shared proxy port and git's own
 //! ([`Intercept`]), made at `run`, kept by
 //! `rebuild`, saved on the `Instance` in `state.toml` and gone with it at
@@ -59,6 +60,8 @@ pub struct InstanceClaim {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub minted: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_clients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<File>,
@@ -97,6 +100,15 @@ pub const REFRESH_TOKEN: &str = "refresh_token";
 pub const ID_TOKEN: &str = "id_token";
 
 pub const CLIENT_ID: &str = "client_id";
+
+pub const MAX_AGENT_CLIENTS: usize = 4;
+
+pub fn remember_client(clients: &mut Vec<String>, client: &str) {
+    clients.retain(|c| c != client);
+    clients.push(client.to_string());
+    let over = clients.len().saturating_sub(MAX_AGENT_CLIENTS);
+    clients.drain(..over);
+}
 
 impl InstanceClaim {
     pub fn phantoms(&self) -> impl Iterator<Item = &str> {
@@ -435,12 +447,12 @@ pub fn plan(
         let claim = &s.claim;
         let before = prior.iter().find(|p| p.kind == claim.kind);
         let head = phantom_head(claim);
-        let (phantom, minted) = match before.filter(|p| p.phantom.starts_with(&head)) {
+        let (phantom, minted, agent_clients) = match before.filter(|p| p.phantom.starts_with(&head)) {
             Some(p) => {
                 let minted = p.minted.iter().filter(|(_, v)| v.starts_with(&head)).map(|(k, v)| (k.clone(), v.clone()));
-                (p.phantom.clone(), minted.collect())
+                (p.phantom.clone(), minted.collect(), p.agent_clients.clone())
             }
-            None => (mint(claim)?, BTreeMap::new()),
+            None => (mint(claim)?, BTreeMap::new(), Vec::new()),
         };
         let listened = if claim.pinned.mode == Mode::BaseUrl { claim.pinned.upstreams.as_slice() } else { &[] };
         let listeners = listened
@@ -460,6 +472,7 @@ pub fn plan(
             claim: claim.canonical(),
             phantom,
             minted,
+            agent_clients,
             listeners,
             files: Vec::new(),
             git_hosts: s.git_hosts(),
@@ -515,6 +528,9 @@ pub fn keep_minted(claims: &mut [InstanceClaim], recorded: &[InstanceClaim]) {
             let mut relogged = false;
             for (k, v) in &r.minted {
                 relogged |= c.minted.insert(k.clone(), v.clone()).as_ref() != Some(v);
+            }
+            for client in &r.agent_clients {
+                remember_client(&mut c.agent_clients, client);
             }
             if relogged {
                 c.drop_login_files();
@@ -1204,6 +1220,27 @@ pub(crate) mod tests {
         stale[0].minted.insert(REFRESH_TOKEN.into(), "sntrys_old".into());
         keep_minted(&mut stale, &on_disk);
         assert_eq!(stale[0].minted[REFRESH_TOKEN], "sntrys_refresh", "a re-login's phantom replaces the one plan carried");
+    }
+
+    #[test]
+    fn an_agent_client_is_remembered_once_newest_last_bounded_and_kept_by_a_rebuild() {
+        let mut clients = Vec::new();
+        for c in ["a", "b", "a", "c", "d", "e"] {
+            remember_client(&mut clients, c);
+        }
+        assert_eq!(clients, ["a", "c", "d", "e"], "`a` again made newest, the oldest dropped past {MAX_AGENT_CLIENTS}");
+
+        let selected = sel(&[("./s".to_string(), sentry_cli())]);
+        let mut first = plan(&selected, &[], None, None, None, &[], counter()).unwrap().claims;
+        first[0].agent_clients = vec!["https://a.example/c.json".into()];
+        let planned = plan(&selected, &first, None, None, None, &[], counter()).unwrap().claims;
+        assert_eq!(planned[0].agent_clients, first[0].agent_clients, "the phantom kept, its agent clients too");
+        let mut on_disk = planned.clone();
+        remember_client(&mut on_disk[0].agent_clients, "https://b.example/c.json");
+        let mut written = planned;
+        keep_minted(&mut written, &on_disk);
+        assert_eq!(written[0].agent_clients, on_disk[0].agent_clients, "one remembered during the rebuild");
+        assert!(!written[0].phantoms().any(|p| p.starts_with("https://")), "never a phantom");
     }
 
     #[test]

@@ -126,6 +126,7 @@ pub fn claims(entry: &Entry) -> Vec<InstanceClaim> {
             claim: c.claim.clone(),
             phantom: c.phantom.clone(),
             minted: c.minted.clone(),
+            agent_clients: c.agent_clients.clone(),
             listeners: Vec::new(),
             files: Vec::new(),
             git_hosts: Vec::new(),
@@ -240,6 +241,16 @@ impl Placement for Placed {
             for (token, value) in minted {
                 held.minted.insert(token.to_string(), value.to_string());
             }
+            Ok(())
+        })?
+    }
+
+    fn remember_client(&self, kind: &str, phantom: &str, client: &str) -> Result<()> {
+        let id = &self.caller.instance_id;
+        placements::update(&self.path, |all| {
+            let held = all.iter_mut().find(|e| e.id == *id).and_then(|e| e.claims.iter_mut().find(|c| c.kind == kind && c.phantom == phantom));
+            let Some(held) = held else { bail!("placement `{id}` no longer holds this `{kind}` claim") };
+            instance::remember_client(&mut held.agent_clients, client);
             Ok(())
         })?
     }

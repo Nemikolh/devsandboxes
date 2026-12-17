@@ -291,6 +291,7 @@ pub fn answer(
             claim: s.claim.canonical(),
             phantom: sent.phantom.clone(),
             minted: sent.minted.clone(),
+            agent_clients: Vec::new(),
             listeners: Vec::new(),
             files: Vec::new(),
             git_hosts: Vec::new(),
@@ -322,10 +323,16 @@ pub fn answer(
             claim: record.claim,
             phantom: record.phantom,
             minted: record.minted,
+            agent_clients: record.agent_clients,
         });
     }
     placements::update(at.placements, |all| {
         if let Some(e) = all.iter_mut().find(|e| e.id == placement) {
+            for c in &mut kept {
+                if let Some(before) = e.claims.iter().find(|b| b.kind == c.kind && b.phantom == c.phantom) {
+                    c.agent_clients.clone_from(&before.agent_clients);
+                }
+            }
             e.claims = kept;
             e.lfs = wire.lfs;
             e.sent = None;
@@ -651,6 +658,26 @@ mod tests {
     }
 
     #[test]
+    fn a_rewiring_keeps_the_agent_clients_the_placement_remembered_for_the_same_phantom_only() {
+        const CIMD: &str = "https://chatgpt.com/oauth/codex/client.json";
+        let p = Placed::new("agent-clients");
+        let wire = wire_of(codex());
+        p.answer(&wire).unwrap();
+        placements::update(&p.placements, |all| {
+            let e = all.iter_mut().find(|e| e.id == p.id).unwrap();
+            instance::remember_client(&mut e.claims[0].agent_clients, CIMD);
+        })
+        .unwrap();
+        p.answer(&wire).unwrap();
+        assert_eq!(p.kept()[0].agent_clients, [CIMD], "a rebuild's wiring, the same phantom: kept, though the worker never sends them");
+
+        let fresh = wire_of(codex());
+        assert_ne!(fresh.claims[0].phantom, wire.claims[0].phantom);
+        p.answer(&fresh).unwrap();
+        assert!(p.kept()[0].agent_clients.is_empty(), "a new phantom starts with none");
+    }
+
+    #[test]
     fn the_placers_own_config_decides_each_claim_and_a_mismatch_is_none_with_why() {
         let p = Placed::new("mismatch");
         let mut forged = instance::tests::codex();
@@ -741,6 +768,7 @@ mod tests {
             claim: String::new(),
             phantom: base.claims[0].phantom.clone(),
             minted: BTreeMap::new(),
+            agent_clients: Vec::new(),
         }];
         placements::update(&p.placements, |all| placements::record(all, theirs)).unwrap();
         assert_eq!(why(&base), "the `chatgpt` claim's phantom is another claim's", "another placement's");
