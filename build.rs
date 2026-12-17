@@ -1,21 +1,22 @@
 //! Embeds the prebuilt devsbd helpers (docs/architecture/helper/overview.md,
-//! *Embedding*) and the web dashboard's built page (`embed_web`,
-//! docs/architecture/web/server.md, *The page*), and stamps this build for
-//! the fleet link's `Hello` (`stamp_build`,
-//! docs/architecture/daemon/fleet.md). Never builds either: they come from
-//! `DEVSANDBOX_DEVSBD_DIR` and `DEVSANDBOX_WEB_DIR`
-//! (`scripts/build-devsbd.sh`, `scripts/build-web.sh`, or CI). A missing
-//! one embeds as an empty blob or table so plain `cargo build`/`cargo
-//! install` still work; `DEVSANDBOX_DEVSBD_REQUIRED=1` and
-//! `DEVSANDBOX_WEB_REQUIRED=1` make it a build error (CI, releases). A
-//! failed git lookup stamps `unknown`, never a build failure.
+//! *Embedding*), the web dashboard's built page (`embed_web`) and the
+//! target's Tailscale sidecar (`embed_devsbts`; both
+//! docs/architecture/web/server.md), and stamps this build for the fleet
+//! link's `Hello` (`stamp_build`, docs/architecture/daemon/fleet.md). Never
+//! builds any: they come from `DEVSANDBOX_DEVSBD_DIR`, `DEVSANDBOX_WEB_DIR`
+//! and `DEVSANDBOX_DEVSBTS_DIR` (`scripts/build-*.sh`, or CI). A missing one
+//! embeds as an empty blob or table so plain `cargo build`/`cargo install`
+//! still work; `DEVSANDBOX_*_REQUIRED=1` makes it a build error (CI,
+//! releases). A failed git lookup stamps `unknown`, never a build failure.
 //!
 //! The helper can't know its own hash, so the sha256 of the unpatched
 //! binary is written into its `BUILD_HASH` slot before compression:
 //! `MARKER` + `PLACEHOLDER` must match devsbd/src/main.rs's bytes, and
 //! exactly one slot must exist: zero is a stale or foreign binary, several
-//! leave it unclear which copy the helper reads. A no-change build reruns
-//! nothing (docs/development.md, *Building*).
+//! leave it unclear which copy the helper reads. The sidecar goes in byte
+//! for byte: a darwin/arm64 Go binary carries an ad-hoc code signature
+//! that any patch breaks. A no-change build reruns nothing
+//! (docs/development.md, *Building*).
 
 use sha2::{Digest, Sha256};
 use std::process::Command;
@@ -24,6 +25,7 @@ use std::{env, fs, path::Path, path::PathBuf};
 fn main() {
     stamp_build();
     embed_web();
+    embed_devsbts();
     println!("cargo:rerun-if-env-changed=DEVSANDBOX_DEVSBD_DIR");
     println!("cargo:rerun-if-env-changed=DEVSANDBOX_DEVSBD_REQUIRED");
     let required = env::var_os("DEVSANDBOX_DEVSBD_REQUIRED").is_some_and(|v| v == "1");
@@ -99,6 +101,71 @@ fn stamp_build() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
+}
+
+fn embed_devsbts() {
+    println!("cargo:rerun-if-env-changed=DEVSANDBOX_DEVSBTS_DIR");
+    println!("cargo:rerun-if-env-changed=DEVSANDBOX_DEVSBTS_REQUIRED");
+    let required = env::var_os("DEVSANDBOX_DEVSBTS_REQUIRED").is_some_and(|v| v == "1");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let target = go_target(&env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(), &env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default());
+    let dir = env::var_os("DEVSANDBOX_DEVSBTS_DIR").map(PathBuf::from);
+    let bin = target.as_ref().and_then(|t| dir.as_ref().map(|d| d.join(t).join("devsbts")));
+    let raw = match &bin {
+        Some(p) => {
+            let target_dir = p.parent().expect("<dir>/<goos>-<goarch>/devsbts has a parent");
+            if p.exists() {
+                println!("cargo:rerun-if-changed={}", p.display());
+            } else if fs::create_dir_all(target_dir).is_ok() {
+                println!("cargo:rerun-if-changed={}", target_dir.display());
+            } else {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+            fs::read(p).unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    if let Some(target) = &target
+        && raw.is_empty()
+        && required
+    {
+        panic!(
+            "DEVSANDBOX_DEVSBTS_REQUIRED=1 but no devsbts sidecar for {target}: {} is missing or \
+             empty; run scripts/build-devsbts.sh",
+            bin.as_ref().map_or_else(
+                || "DEVSANDBOX_DEVSBTS_DIR (unset)".to_string(),
+                |p| p.display().to_string()
+            )
+        );
+    }
+    let (zst_path, hash_path) = (out.join("devsbts.zst"), out.join("devsbts.sha256"));
+    if raw.is_empty() {
+        write_if_changed(&zst_path, &[]);
+        write_if_changed(&hash_path, &[]);
+        return;
+    }
+    let hash: String = Sha256::digest(&raw).iter().map(|b| format!("{b:02x}")).collect();
+    let embedded = fs::read(&hash_path).is_ok_and(|h| h == hash.as_bytes())
+        && fs::metadata(&zst_path).is_ok_and(|m| m.len() > 0);
+    if embedded {
+        return;
+    }
+    write_if_changed(&zst_path, &zstd::encode_all(&raw[..], 19).expect("zstd compress devsbts"));
+    write_if_changed(&hash_path, hash.as_bytes());
+}
+
+fn go_target(os: &str, arch: &str) -> Option<String> {
+    let goos = match os {
+        "macos" => "darwin",
+        "linux" => "linux",
+        _ => return None,
+    };
+    let goarch = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    Some(format!("{goos}-{goarch}"))
 }
 
 fn embed_web() {

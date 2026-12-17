@@ -39,9 +39,9 @@ changes (docs, comments, commits) are in `AGENTS.md`.
 
 ## Building
 
-`build.rs` embeds the in-container helper (`devsbd/`) and the web page
-(`web/`) but builds neither: each has its script, run before
-`cargo build`:
+`build.rs` embeds the in-container helper (`devsbd/`), the web page
+(`web/`) and the Tailscale sidecar (`devsbts/`) but builds none: each
+has its script, run before `cargo build`:
 
 ```sh
 scripts/build-devsbd.sh   # the helper, both arches, into target/devsbd/
@@ -50,32 +50,43 @@ scripts/build-devsbts.sh  # the sidecar, this host's target (or GOOS/GOARCH), in
 cargo build               # target/debug/devsandbox
 ```
 
-`.cargo/config.toml` points `build.rs` at both outputs
-(`DEVSANDBOX_DEVSBD_DIR`, `DEVSANDBOX_WEB_DIR`; CI points the helper's at
-its downloaded artifacts) and links the musl targets with `rust-lld`:
+`.cargo/config.toml` points `build.rs` at the three outputs
+(`DEVSANDBOX_DEVSBD_DIR`, `DEVSANDBOX_WEB_DIR`, `DEVSANDBOX_DEVSBTS_DIR`;
+CI points the helper's at its downloaded artifacts) and links the musl
+targets with `rust-lld`:
 they ship their own CRT objects, so both arches cross-build from any host
 without a C toolchain.
 
 Skip a script and the binary embeds what an earlier run left in
-`target/devsbd` or `target/web/dist` (stale), or nothing: without the
-helper everything helper-based is off (the runtime treats an empty blob
-as "helper unavailable", [helper](architecture/helper/overview.md)),
-and without the page `serve-web` answers it with a 404 saying how to
-build it. Rerun `scripts/build-devsbd.sh` after touching `devsbd/` or a
-file it shares through `#[path]`, and `scripts/build-web.sh` after
-touching `web/`; `cargo build` then picks the new output up.
-`DEVSANDBOX_DEVSBD_REQUIRED=1` and `DEVSANDBOX_WEB_REQUIRED=1` make a
-missing helper or page a build error, as CI and releases set them.
+`target/devsbd`, `target/web/dist` or `target/devsbts` (stale), or
+nothing: without the helper everything helper-based is off (the runtime
+treats an empty blob as "helper unavailable",
+[helper](architecture/helper/overview.md)), without the page
+`serve-web` answers it with a 404 saying how to build it, and without
+the sidecar the binary has none
+([tailnet node](architecture/web/server.md#the-tailnet-node)). The
+sidecar embedded is the one for the target being built
+(`target/devsbts/<goos>-<goarch>/`): cross-building needs the script run
+with that target's `GOOS`/`GOARCH` first. Rerun
+`scripts/build-devsbd.sh` after touching `devsbd/` or a file it shares
+through `#[path]`, `scripts/build-web.sh` after touching `web/`, and
+`scripts/build-devsbts.sh` after touching `devsbts/`; `cargo build` then
+picks the new output up. `DEVSANDBOX_DEVSBD_REQUIRED=1`,
+`DEVSANDBOX_WEB_REQUIRED=1` and `DEVSANDBOX_DEVSBTS_REQUIRED=1` make a
+missing helper, page or sidecar a build error (the sidecar's only for a
+target that has one); CI and releases set the first two.
 
 A no-change build recompiles nothing. `build.rs` never watches a missing
 path (`rerun-if-changed` on one is always stale): a missing helper arch
-dir or page dir is created empty and watched instead, rather than an
-ancestor like `target/` that every build modifies. It rewrites an output
+dir, page dir or sidecar target dir is created empty and watched
+instead, rather than an ancestor like `target/` that every build
+modifies. It rewrites an output
 only when its bytes differ (`write_if_changed`), as a write bumps the
-mtime `include_bytes!` fingerprints.
+mtime `include_bytes!` fingerprints, and doesn't recompress a sidecar
+whose hash is the one it embedded last.
 
 A release build is `cargo build --release` (`target/release/devsandbox`),
-after the same two scripts.
+after the same three scripts.
 
 ## Running a dev build
 

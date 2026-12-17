@@ -33,8 +33,13 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 (`Hub`, `stream`, `COALESCE`, `HEARTBEAT`, `MAX_QUEUED`),
 `src/web_server/terminal.rs` (`parse_terminal`, `exec_args`,
 `parse_message`, `attach`, `Spawn`, `Exec`, `open_pty`, `ChildSlot`,
-`whole_text`, `TERMINAL_ENV`, `LOGIN_SHELL`, `GRACE`), `build.rs`
-(`embed_web`), `scripts/build-web.sh`; supervised by
+`whole_text`, `TERMINAL_ENV`, `LOGIN_SHELL`, `GRACE`),
+`src/web_server/tailnet.rs` (`read_preamble`, `Preamble`,
+`PREAMBLE_MAX`, `parse_status`, `Status`), `build.rs` (`embed_web`,
+`embed_devsbts`, `go_target`), `scripts/build-web.sh`,
+`scripts/build-devsbts.sh`, `src/devsbts.rs` (`available`, `binary`),
+`devsbts/` (`main.go`, `status.go` `StatusLine`, `preamble.go`
+`Preamble`, `EscapeField`, `PreambleMax`, `exposure_test.go`); supervised by
 `src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`),
 `src/serve/daemon.rs` (`start_web`, `Shared`'s `api::WebServing`),
 `src/daemon_config.rs` (`WebConfig`, `set_web`).
@@ -185,6 +190,79 @@ a file with an extension is that file, a missing one under `/assets/`
 404, any other path the page (`/index.html`); `Cache-Control: no-cache`.
 A binary built with an empty table answers 404 with how to build the
 page.
+
+## The tailnet node
+
+`devsbts/` is a Go program, the Tailscale sidecar: a
+[tsnet](https://pkg.go.dev/tailscale.com/tsnet) node that puts the
+dashboard on the tailnet as a device of its own, so Tailscale's code
+runs in a process apart from `serve-web` and the daemon.
+
+- **Running it.** `devsbts --dir <state dir> --hostname <name> --socket
+  <unix socket>`, all three required (usage on stderr, exit 2,
+  otherwise). The state dir (created 0700) keeps the node's key and
+  login; an auth key, if any, comes from `TS_AUTHKEY`. It exits on
+  stdin EOF (its parent holds stdin) and on `SIGTERM`; a fatal error
+  goes to stderr with exit 1. tsnet's logs stay in the state dir, never
+  uploaded (`TS_NO_LOGS_NO_SUPPORT`).
+- **Status.** Stdout carries one line per change of state (`StatusLine`
+  in `devsbts/status.go`): `needs-login <url>` while the node waits for
+  a login at that URL (the sidecar asks for a fresh one when a node
+  logged in before needs login again and no auth key is set),
+  `certs-off` when it runs but the tailnet has HTTPS certificates (or
+  MagicDNS) off, `ready <dns-name> <ipv4>` once it serves, its DNS name
+  without the root dot, and `connecting` otherwise.
+- **Exposure.** Beyond tsnet's built-in PeerAPI it enables one TLS
+  listener on `:443`, opened once ready, and nothing else: no serve,
+  funnel, SSH, routes, exit node, Taildrop, web client or local loopback
+  proxy (`devsbts/exposure_test.go` fails on any API that would).
+- **Hand-off.** Each accepted connection, once its TLS handshake is
+  done, is dialed to the unix socket, which first gets one preamble
+  line, then the decrypted stream unchanged: `devsbts1 <peer-ip> <node>
+  <login>\n` (`Preamble` in `devsbts/preamble.go`), node and login from
+  `WhoIs`. Each field is `EscapeField`'s: `-` for none, otherwise its
+  bytes with all but `A-Z a-z 0-9 - . _ ~ @ :` as `%XX`, a value of
+  exactly `-` as `%2D`. The whole line, newline included, is at most
+  512 bytes (`PreambleMax`): node and login are cut at a character
+  boundary to fit. A peer address the sidecar can't read is `-`.
+
+`src/web_server/tailnet.rs` reads both. `read_preamble` reads a byte at
+a time up to the newline and never past it, so the HTTP request after
+it stays in the stream; it refuses a line past `PREAMBLE_MAX` (512, as
+`PreambleMax`), another prefix, a field count other than 3, a byte the
+sidecar would have escaped, a bad `%XX`, a field that isn't UTF-8 once
+decoded, and a peer address that isn't an IP (`-` included), and gives
+a `Preamble` (`address`, `node`, `login`, `None` for `-`).
+`parse_status` gives a `Status` (`NeedsLogin`, `Connecting`,
+`CertsOff`, `Ready` with `dns_name` and an IPv4 `address`) for exactly
+those lines, a login URL only when it is `https://` without whitespace
+or control characters, and `None` for anything else.
+
+**Building and embedding.** `scripts/build-devsbts.sh` builds it with
+`CGO_ENABLED=0` for the host, or `GOOS`/`GOARCH`, into
+`target/devsbts/<goos>-<goarch>/devsbts`, which `.cargo/config.toml`
+names as `DEVSANDBOX_DEVSBTS_DIR`. `build.rs` (`embed_devsbts`) embeds
+the one for the target being built (`go_target`: `macos` is `darwin`,
+`x86_64` `amd64`, `aarch64` `arm64`; any other OS has none) as
+`devsbts.zst` and `devsbts.sha256`, byte for byte: a darwin/arm64 Go
+binary carries an ad-hoc code signature that any patch breaks. A
+missing one embeds empty; `DEVSANDBOX_DEVSBTS_REQUIRED=1` makes it a
+build error for a target that has one. `src/devsbts.rs` holds it:
+`available` says whether it was embedded, and `binary` extracts it on
+demand to `devsandbox/devsbts/<sha256>/devsbts` under the user's cache
+dir (`$XDG_CACHE_HOME`, else `$HOME/.cache`). The dirs it creates are
+0700, and the `<sha256>` dir, new or not, must be a real dir (not a
+symlink) owned by this uid with mode exactly 0700, else extraction
+fails, so no other user can swap the file. A file already there is
+reused only when it is a regular file (not a symlink), mode exactly
+0700, with that hash; any other is written again, through a 0700 temp
+file in the same dir renamed in place, so concurrent extractions each
+leave a whole file. On Linux a path just extracted can briefly fail to
+exec with `ETXTBSY` (another thread's fork still holding the write
+descriptor), so whoever spawns it retries. `build.rs` skips
+recompressing a sidecar whose hash is the one it embedded last, so a
+rerun of the build script (every commit reruns it) costs only the
+hash.
 
 ## The door
 

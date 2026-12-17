@@ -1,6 +1,7 @@
 [env]
 DEVSANDBOX_DEVSBD_DIR = { value = "target/devsbd", relative = true }
 DEVSANDBOX_WEB_DIR = { value = "target/web/dist", relative = true }
+DEVSANDBOX_DEVSBTS_DIR = { value = "target/devsbts", relative = true }
 
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"

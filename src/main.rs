@@ -23,6 +23,9 @@ mod config_identity;
 mod credentials;
 mod daemon_config;
 mod devsbd;
+#[cfg(unix)]
+#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
+mod devsbts;
 mod endpoints;
 mod exe;
 mod features;
