@@ -19,7 +19,7 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 `App::identity_answered`), `src/tui/app/devices.rs` (`DeviceRow`,
 `App::device_rows`, `App::attention_note`, `PairingModal`,
 `PairingAnswer`, `PairingOutcome`, `App::pairing_answered`,
-`App::set_web_server`, `App::web_server_lines`, `WebPower`),
+`App::set_web_server`, `App::web_server_lines`, `App::web_login_url`, `WebPower`),
 `src/tui/qr.rs` (`cells`, `lines`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
 `spawn_verb`, `verb_call`, `verb_status`), `src/tui/daemon.rs` (`Cmd`,
 `DaemonUpdate`), `src/tui/ui.rs`.
@@ -136,6 +136,11 @@ always listed. Each keeps its own selected row.
   now` when it has none) and the last run's error; on, `running`,
   `starting…` or `restarting (<n>), <error>`, `S stops it`, each address
   with its reach (`this machine` for loopback, else from `reach`),
+  with `tailscale` its node's state from its `choices` entry
+  (`App::web_login_url`): `<url>  log in to add this machine's dashboard
+  node to your tailnet` (`LOG_IN_NOTE`) while it needs a login, the URL a
+  link as the addresses are, `connecting to the tailnet` dimmed, HTTPS
+  certificates off in yellow,
   running with an error (why the run before this one ended) `last error: <error>` in yellow under the
   addresses (`LAST_ERROR`, the CLI's `web status` wording), and, when there is no unit file where `devsandbox serve
   install` writes it (`serve::install::unit_installed`, checked by the
@@ -170,7 +175,9 @@ always listed. Each keeps its own selected row.
   a row per `web.status` choice, `<reach>  <address or no address
   now>`, the cursor on `reach`, the running one marked `(current)`; an
   unavailable one is dimmed (`ConfirmModal::dimmed`) with its `why`, and
-  `enter` on it puts the why in the status line. `↑↓`/`j`/`k` move,
+  `enter` on it puts the why in the status line; an available one's
+  `why` (the node needing a login, or connecting) follows its address
+  as a dimmed hint (`ConfirmModal::hint`) and the row picks as any other. `↑↓`/`j`/`k` move,
   `enter` picks, `esc`/`q` cancel; `s` while on says `e` changes where.
   A pick (`App::web_reach_picked`): the running reach closes with a
   status line; `network` asks first (plain HTTP: anyone watching the

@@ -31,6 +31,7 @@ use crate::web_server::tailnet::{Status, parse_status};
 
 pub const CERTS_OFF: &str = "HTTPS certificates are off in your tailnet: enable them at login.tailscale.com/admin/dns";
 pub const CONNECTING: &str = "connecting to the tailnet";
+pub const LOG_IN_AT: &str = "log in at ";
 pub const NO_SIDECAR: &str = "the Tailscale sidecar isn't in this build";
 
 pub type Spawn = Arc<dyn Fn(u16, WebReach, Option<&AuthKey>) -> std::io::Result<Command> + Send + Sync>;
@@ -103,7 +104,7 @@ impl Node {
         match self {
             Node::Absent => Some(NO_SIDECAR.into()),
             Node::Idle | Node::Reported(Status::Ready { .. }) => None,
-            Node::Reported(Status::NeedsLogin { url }) => Some(format!("log in at {url}")),
+            Node::Reported(Status::NeedsLogin { url }) => Some(format!("{LOG_IN_AT}{url}")),
             Node::Reported(Status::Connecting) => Some(CONNECTING.into()),
             Node::Reported(Status::CertsOff) => Some(CERTS_OFF.into()),
         }
@@ -114,6 +115,10 @@ impl Node {
 pub struct Sidecar {
     pub built: bool,
     pub logged_in: LoggedIn,
+}
+
+pub fn login_url(why: &str) -> Option<&str> {
+    why.strip_prefix(LOG_IN_AT)
 }
 
 pub fn sidecar() -> Sidecar {

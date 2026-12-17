@@ -700,8 +700,9 @@ fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
         let qr_hint = app.web_qr_url().is_some();
         let height = web_panel_height(top, &server, qr_hint);
         let [server_area, list] = Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(top);
-        let urls = app.web_server.as_ref().filter(|s| s.enabled).map_or(&[][..], |s| &s.urls[..]);
-        draw_web_server(frame, app, &server, urls, qr_hint, server_area);
+        let mut urls = app.web_server.as_ref().filter(|s| s.enabled).map_or_else(Vec::new, |s| s.urls.clone());
+        urls.extend(app.web_login_url().map(String::from));
+        draw_web_server(frame, app, &server, &urls, qr_hint, server_area);
         selectable(app, RegionId::WebServer, server_area);
         list
     };
@@ -749,8 +750,8 @@ fn draw_web_server(frame: &mut Frame, app: &App, lines: &[String], urls: &[Strin
         .map(|(i, l)| match (i, link_of(l)) {
             (0, _) => Line::from(Span::styled(l.clone(), Style::default().add_modifier(Modifier::BOLD))),
             (_, Some(url)) => Line::from(vec![link_span(&url), Span::raw(l[url.len()..].to_string())]),
-            _ if l == crate::tui::app::BOOT_NOTE => Line::from(Span::styled(l.clone(), dim)),
-            _ if l.starts_with(crate::tui::app::LAST_ERROR) => Line::from(Span::styled(l.clone(), Style::default().fg(Color::Yellow))),
+            _ if l == crate::tui::app::BOOT_NOTE || l == crate::serve::web::CONNECTING => Line::from(Span::styled(l.clone(), dim)),
+            _ if l.starts_with(crate::tui::app::LAST_ERROR) || l == crate::serve::web::CERTS_OFF => Line::from(Span::styled(l.clone(), Style::default().fg(Color::Yellow))),
             _ => Line::from(l.clone()),
         })
         .collect();
@@ -2632,8 +2633,16 @@ fn draw_confirm_modal(frame: &mut Frame, view: &ConfirmModal) {
     }
     let mut lines = vec![Line::from(view.question.clone())];
     lines.extend(view.body.iter().enumerate().map(|(i, l)| {
-        let style = if view.dimmed(i) { Style::default().add_modifier(Modifier::DIM) } else { Style::default().fg(Color::Yellow) };
-        Line::from(l.clone()).style(style)
+        let dim = Style::default().add_modifier(Modifier::DIM);
+        match view.hint(i) {
+            _ if view.dimmed(i) => Line::from(l.clone()).style(dim),
+            Some(hint) => Line::from(vec![
+                Span::styled(l[..hint.start].to_string(), Style::default().fg(Color::Yellow)),
+                Span::styled(l[hint.clone()].to_string(), dim),
+                Span::styled(l[hint.end..].to_string(), Style::default().fg(Color::Yellow)),
+            ]),
+            None => Line::from(l.clone()).style(Style::default().fg(Color::Yellow)),
+        }
     }));
     lines.push(choices);
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -3611,6 +3620,60 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         }
         assert_eq!(click(5, 3), None, "past its last character");
         assert_eq!(click(0, 0), None);
+    }
+
+    #[test]
+    fn the_tailnet_nodes_login_link_is_clickable_and_its_states_are_styled() {
+        use crate::serve::api::{WebReachChoice, WebStatus};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let login = "https://login.tailscale.com/a/1f2e3d";
+        let status = |enabled: bool, reach: &str, why: &str| WebStatus {
+            enabled,
+            running: enabled,
+            pid: None,
+            port: 7690,
+            reach: reach.into(),
+            choices: vec![
+                WebReachChoice { reach: "machine".into(), available: true, why: None, address: Some("http://127.0.0.1:7690/".into()) },
+                WebReachChoice { reach: "network".into(), available: true, why: None, address: Some("http://192.168.1.23:7690/".into()) },
+                WebReachChoice { reach: "tailscale".into(), available: why != crate::serve::web::CERTS_OFF, why: Some(why.into()), address: None },
+            ],
+            urls: vec!["http://127.0.0.1:7690/".into()],
+            error: None,
+            restarts: 0,
+        };
+        let mut app = phase_app(vec![("web", running(), None)]);
+        app.tab = Tab::Devices;
+        app.set_web_server(Some(status(true, "tailscale", &format!("log in at {login}"))), true);
+        let buf = draw_buffer(&app, 160, 40);
+        let (x, y) = find_cell(&rows_of(&buf), &format!("{login}  log in to add this machine's dashboard node to your tailnet"));
+        let underlined = |x: u16| buf[(x, y)].modifier.contains(Modifier::UNDERLINED);
+        assert!((x..x + login.len() as u16).all(underlined), "the login url is a link");
+        assert!(!(x + login.len() as u16..x + login.len() as u16 + 10).any(underlined), "its note isn't");
+        let area = Rect::new(0, 0, 160, 40);
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            app.on_mouse(&MouseEvent { kind, column: x + 4, row: y, modifiers: KeyModifiers::NONE }, area);
+        }
+        assert_eq!(app.take_pending_link().as_deref(), Some(login));
+
+        app.set_web_server(Some(status(true, "tailscale", crate::serve::web::CONNECTING)), true);
+        let buf = draw_buffer(&app, 160, 40);
+        let (x, y) = find_cell(&rows_of(&buf), crate::serve::web::CONNECTING);
+        assert!(buf[(x, y)].modifier.contains(Modifier::DIM), "connecting is a note");
+        app.set_web_server(Some(status(true, "tailscale", crate::serve::web::CERTS_OFF)), true);
+        let buf = draw_buffer(&app, 160, 40);
+        let (x, y) = find_cell(&rows_of(&buf), "HTTPS certificates are off");
+        assert_eq!(buf[(x, y)].fg, Color::Yellow, "certificates off is a warning");
+
+        app.set_web_server(Some(status(false, "network", &format!("log in at {login}"))), true);
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('s')));
+        let buf = draw_buffer(&app, 160, 40);
+        let rows = rows_of(&buf);
+        let (x, y) = find_cell(&rows, "tailscale  no address now");
+        assert_eq!(buf[(x, y)].fg, Color::Yellow, "an available choice reads as one");
+        assert!(!buf[(x, y)].modifier.contains(Modifier::DIM));
+        let (x, y) = find_cell(&rows, &format!("log in at {login}"));
+        assert!(buf[(x, y)].modifier.contains(Modifier::DIM), "its why is a dimmed hint");
     }
 
     #[test]

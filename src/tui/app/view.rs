@@ -347,6 +347,18 @@ impl ConfirmModal {
         }
     }
 
+    pub fn hint(&self, row: usize) -> Option<std::ops::Range<usize>> {
+        match &self.action {
+            Confirmed::WebReach { choices, .. } => {
+                let why = choices.get(row).filter(|c| c.available)?.why.as_deref()?;
+                let hint = format!(" · {why}");
+                let at = self.body.get(row)?.find(&hint)?;
+                Some(at..at + hint.len())
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_identity(&self) -> bool {
         matches!(self.action, Confirmed::Identity { .. } | Confirmed::IdentityOffer(_))
     }

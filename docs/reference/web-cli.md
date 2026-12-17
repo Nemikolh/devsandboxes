@@ -12,7 +12,7 @@ on a machine (`--machine` refuses them). How the daemon runs the server:
 
 Code: `src/main.rs` (`Command::Web`, `WebCommand`),
 `src/commands/web.rs` (`start_with`, `stop_with`, `status_with`,
-`status_text`, `START_WAIT`, `devices_with`, `devices_text`, `pending_with`,
+`status_text`, `node`, `node_settled`, `START_WAIT`, `devices_with`, `devices_text`, `pending_with`,
 `pending_text`, `pairing_code`, `approve_with`, `deny_with`, `resolve`,
 `rename_with`, `revoke_with`).
 
@@ -52,27 +52,99 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   `https://devsandbox-<machine>.<tailnet>.ts.net/` (and `127.0.0.1` for
   this machine). No Tailscale app or root is needed; the tailnet must
   have MagicDNS and HTTPS certificates on. Its first start needs a
-  one-time login: the `tailscale` choice's `why` in `web status --json`
-  reads `log in at <url>` until the URL is opened and the device added
-  to the tailnet, then the login is kept. On a headless machine, an
-  auth key from the admin console joins it with no login:
+  one-time login: `start` and `status` print `log in to add this
+  machine's dashboard node to your tailnet: <url>` (in `--json`, the
+  `tailscale` choice's `why`, `log in at <url>`; the dashboard's
+  Devices tab shows the link too), until the URL is opened and the device added
+  to the tailnet, then the login is kept. Who in the tailnet reaches the
+  node is the tailnet policy's say ([Tailnet access
+  policy](#tailnet-access-policy)). On a headless machine, an auth key
+  from the admin console joins it with no login:
   `tailscale-auth-key = "tskey-auth-…"` under `[web]` in
   `daemon.config.toml`, or `TS_AUTHKEY` in the environment the daemon
   starts with (the config's wins; the daemon passes it to its node
   alone); a tagged key makes a tagged node. A build without the Tailscale
   sidecar refuses `tailscale` and changes nothing. It waits up
   to 5 s (`START_WAIT`, polling `web.status`) for the server to listen
-  or fail, then prints the status, and once it runs, how to pair: open
-  the address on the device, then type the code it shows in the
-  dashboard's Devices tab or `devsandbox web approve <code>`.
+  or fail and, with `tailscale`, for its node to ask for a login, be
+  ready or find HTTPS certificates off (`node_settled`), then prints the
+  status; a node still connecting by then adds `` `devsandbox web
+  status` shows the node's login link if it needs one ``. Once it runs,
+  it says how to pair: open the address on the device, then type the
+  code it shows in the dashboard's Devices tab or `devsandbox web
+  approve <code>`.
 - **`stop`** (`web.stop`): stops it and writes `enabled = false`, so a
   daemon starting later leaves it stopped. Prints `stopped the web server
   (kept stopped when the daemon starts again)`.
 - **`status`** (`web.status`, `status_text`): `stopped`; `starting`;
   `running, pid N` with its addresses, one per line, and `restarts: N`
   once it was restarted; or `not running, starting it again (restarts:
-  N)` between runs. Then `last error: …` when a run ended or couldn't
+  N)` between runs. With `tailscale`, its node's state under the
+  addresses (`node`): the login line above, `connecting to the
+  tailnet`, or that HTTPS certificates are off; ready, its
+  `https://devsandbox-<machine>.<tailnet>.ts.net/` is among the
+  addresses. Then `last error: …` when a run ended or couldn't
   start (the port in use).
+
+## Tailnet access policy
+
+The `tailscale` reach's node is a device of the tailnet, the user's who
+opened its login URL (or tagged, below), and a new tailnet's default policy
+lets every device reach every other on every port: on a tailnet shared
+with family or a team, everyone reaches the dashboard's pairing page.
+The tailnet policy (admin console, *Access controls*) can narrow that
+before a request reaches the server. It is a second layer: the 6-digit
+pairing code stays the only way in, whatever the policy.
+
+A policy only allows; nothing in it denies. A grant added next to the
+default allow-all one narrows nothing:
+
+```json
+{"grants": [{"src": ["*"], "dst": ["*"], "ip": ["*"]}]}
+```
+
+So each recommendation below **replaces** that grant, which changes what
+every device in the tailnet reaches, not just the dashboard: keep (or
+add) grants for the rest of the tailnet, none of them covering the node.
+The recommendations:
+
+- **Your own devices only.** The node is one of the user's devices, so
+  `autogroup:self` keeps everyone else out. As the whole policy, each
+  member reaches their own devices and nothing else:
+
+  ```json
+  {"grants": [{"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}]}
+  ```
+
+- **One phone, HTTPS only.** Name both in `hosts` and grant just that.
+  The phone's grant must be the node's only one: a broader grant
+  covering the node (`autogroup:self` above, or `*`) lets more in.
+  The names in `hosts` are any aliases; the addresses are the admin
+  console's, a node's stable while it stays in the tailnet. A `hosts`
+  entry is one address: a phone reaching the node over IPv6 needs the
+  node's IPv6 address in a grant too.
+
+  ```json
+  {
+    "hosts": {"sam-phone": "100.110.27.115", "devsandbox-mac": "100.101.0.7"},
+    "grants": [{"src": ["sam-phone"], "dst": ["devsandbox-mac"], "ip": ["tcp:443"]}]
+  }
+  ```
+
+- **By tag.** A node joined with an auth key carrying `tag:devsandbox`
+  (`tailscale-auth-key` above) is a tagged device, owned by no user, so
+  `autogroup:self` never covers it. `tagOwners` lists who may apply the
+  tag, and grants to `tag:devsandbox` on `tcp:443` name who reaches it:
+
+  ```json
+  {
+    "tagOwners": {"tag:devsandbox": ["autogroup:admin"]},
+    "grants": [{"src": ["autogroup:member"], "dst": ["tag:devsandbox"], "ip": ["tcp:443"]}]
+  }
+  ```
+
+Never Funnel: the node doesn't enable it, and a policy allowing it
+changes nothing.
 
 ## Devices
 

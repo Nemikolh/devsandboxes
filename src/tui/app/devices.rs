@@ -56,6 +56,8 @@ pub enum WebPower {
 
 pub const LAST_ERROR: &str = "last error: ";
 
+pub const LOG_IN_NOTE: &str = "log in to add this machine's dashboard node to your tailnet";
+
 pub const BOOT_NOTE: &str =
     "the web dashboard runs while the devsandbox daemon does; `devsandbox serve install` keeps it running after a reboot";
 
@@ -96,8 +98,10 @@ pub(super) fn reach_lines(choices: &[WebReachChoice], running: Option<&str>, cur
             let mark = if i == cursor { '›' } else { ' ' };
             let address = c.address.as_deref().unwrap_or("no address now");
             let mut line = format!("{mark} {:<width$}  {address}", c.reach);
-            if !c.available {
-                line.push_str(&format!(" · {}", c.why.as_deref().unwrap_or("not available now")));
+            match (c.available, c.why.as_deref()) {
+                (true, None) => {}
+                (true, Some(why)) => line.push_str(&format!(" · {why}")),
+                (false, why) => line.push_str(&format!(" · {}", why.unwrap_or("not available now"))),
             }
             if Some(c.reach.as_str()) == running {
                 line.push_str(" (current)");
@@ -287,6 +291,15 @@ impl App {
         self.web_server.as_ref().filter(|s| s.enabled).and_then(|s| network_url(&s.urls))
     }
 
+    fn web_node(&self) -> Option<&WebReachChoice> {
+        let s = self.web_server.as_ref().filter(|s| s.enabled && s.reach == WebReach::Tailscale.as_str())?;
+        s.choices.iter().find(|c| c.reach == s.reach)
+    }
+
+    pub fn web_login_url(&self) -> Option<&str> {
+        self.web_node()?.why.as_deref().and_then(crate::serve::web::login_url)
+    }
+
     pub fn web_server_lines(&self) -> Vec<String> {
         let Some(s) = &self.web_server else { return Vec::new() };
         let network = network_url(&s.urls);
@@ -315,6 +328,12 @@ impl App {
                 s.reach.as_str()
             };
             lines.push(format!("{url}  {reach}"));
+        }
+        if let Some(why) = self.web_node().and_then(|c| c.why.as_deref()) {
+            lines.push(match crate::serve::web::login_url(why) {
+                Some(url) => format!("{url}  {LOG_IN_NOTE}"),
+                None => why.to_string(),
+            });
         }
         if let (true, Some(e)) = (s.running, &s.error) {
             lines.push(format!("{LAST_ERROR}{e}"));
@@ -1021,6 +1040,7 @@ mod tests {
         let view = picker(&app);
         assert_eq!(view.body[2], format!("› tailscale  no address now · {CERTS_OFF}"));
         assert_eq!((view.dimmed(1), view.dimmed(2)), (false, true));
+        assert_eq!(view.hint(2), None, "dimmed whole");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_web(), None);
         assert_eq!(app.status.as_deref(), Some(format!("tailscale: {CERTS_OFF}").as_str()));
@@ -1039,8 +1059,10 @@ mod tests {
             app.on_key(key(KeyCode::Char('s')));
             app.on_key(key(KeyCode::Down));
             let view = picker(&app);
-            assert_eq!(view.body[2], "› tailscale  no address now", "{why}");
+            assert_eq!(view.body[2], format!("› tailscale  no address now · {why}"));
             assert!(!view.dimmed(2), "{why}");
+            assert_eq!(view.hint(2).map(|hint| &view.body[2][hint]), Some(format!(" · {why}").as_str()), "its why a hint");
+            assert_eq!(view.hint(1), None);
             app.on_key(key(KeyCode::Enter));
             assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Tailscale)), "{why}");
         }
@@ -1298,6 +1320,48 @@ mod tests {
             ["running · S stops it", "http://127.0.0.1:7690/  this machine", "last error: the Tailscale sidecar exited: exit 1"],
             "running with an error: said under its addresses"
         );
+    }
+
+    const LOGIN: &str = "https://login.tailscale.com/a/1f2e3d";
+
+    fn on_tailnet(enabled: bool, why: Option<&str>) -> WebStatus {
+        let mut s = web(enabled, enabled, None);
+        s.reach = "tailscale".into();
+        s.urls.truncate(1);
+        let available = why != Some(crate::serve::web::CERTS_OFF);
+        s.choices.push(WebReachChoice { available, ..choice("tailscale", None, why) });
+        s
+    }
+
+    #[test]
+    fn the_server_lines_show_the_tailnet_nodes_state_and_login_link() {
+        let login = format!("log in at {LOGIN}");
+        let mut app = on_devices(on_tailnet(true, Some(&login)));
+        assert_eq!(
+            app.web_server_lines(),
+            [
+                "running · S stops it".to_string(),
+                "http://127.0.0.1:7690/  this machine".into(),
+                format!("{LOGIN}  log in to add this machine's dashboard node to your tailnet"),
+            ]
+        );
+        assert_eq!(app.web_login_url(), Some(LOGIN));
+        assert_eq!(app.web_qr_url(), None, "a login link is no address to pair from");
+
+        for why in [crate::serve::web::CONNECTING, crate::serve::web::CERTS_OFF] {
+            app.set_web_server(Some(on_tailnet(true, Some(why))), true);
+            assert_eq!(app.web_server_lines().last().map(String::as_str), Some(why));
+            assert_eq!(app.web_login_url(), None);
+        }
+
+        app.set_web_server(Some(on_tailnet(true, None)), true);
+        assert_eq!(app.web_server_lines().len(), 2, "no report: no node line");
+        app.set_web_server(Some(on_tailnet(false, Some(&login))), true);
+        assert_eq!(app.web_login_url(), None, "off: nothing to log in");
+        let mut elsewhere = on_tailnet(true, Some(&login));
+        elsewhere.reach = "network".into();
+        app.set_web_server(Some(elsewhere), true);
+        assert_eq!(app.web_login_url(), None, "another reach runs");
     }
 
     #[test]

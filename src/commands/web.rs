@@ -2,8 +2,10 @@
 //! (docs/reference/web-cli.md): the web dashboard's server, run by the
 //! daemon, its paired devices and the pairing requests waiting for their
 //! code, through the daemon's `web.*`, `webDevices.*` and `webPairing.*`
-//! methods. `start` waits up to [`START_WAIT`] for the server to listen. Approving takes the 6 digits
-//! the device shows, never a yes/no (docs/architecture/web/devices.md).
+//! methods. `start` waits up to [`START_WAIT`] for the server to listen
+//! and, on `tailscale`, for its node to ask for a login or be ready.
+//! Approving takes the 6 digits the device shows, never a yes/no
+//! (docs/architecture/web/devices.md).
 //! `rename` and `revoke` take a device id or a unique device name.
 
 use anyhow::{Context, Result, bail};
@@ -14,7 +16,7 @@ use serde_json::{Value, json};
 use super::Envelope;
 use crate::daemon_config::WebReach;
 use crate::render::Cell;
-use crate::serve::api::{PairingDecided, PairingRequest, WebDevice, WebStatus};
+use crate::serve::api::{PairingDecided, PairingRequest, WebDevice, WebReachChoice, WebStatus};
 use crate::serve::client::{self, Conn};
 use crate::serve::endpoint;
 use crate::serve::proto::Response;
@@ -120,7 +122,7 @@ fn start_with(call: &mut Call, port: Option<u16>, reach: Option<WebReach>, json:
     }
     let mut status: WebStatus = result(call("web.start", Value::Object(params))?, "web.start")?;
     for _ in 0..START_WAIT.as_millis() / START_POLL.as_millis() {
-        if status.running || status.error.is_some() || !status.enabled {
+        if (status.running && node_settled(&status)) || status.error.is_some() || !status.enabled {
             break;
         }
         pause();
@@ -128,6 +130,9 @@ fn start_with(call: &mut Call, port: Option<u16>, reach: Option<WebReach>, json:
     }
     shown(json, &status, "start", || {
         let mut out = status_text(view.style, &status);
+        if status.running && !node_settled(&status) {
+            out.push_str("`devsandbox web status` shows the node's login link if it needs one\n");
+        }
         if status.running {
             let open = if status.reach == WebReach::Machine.as_str() { "open the address in a browser here" } else { "open the address on it" };
             out.push_str(&format!(
@@ -160,6 +165,12 @@ fn status_text(style: Style, s: &WebStatus) -> String {
         for url in &s.urls {
             out.push_str(&format!("  {url}\n"));
         }
+        if let Some(why) = node(s).and_then(|c| c.why.as_deref()) {
+            match crate::serve::web::login_url(why) {
+                Some(url) => out.push_str(&format!("log in to add this machine's dashboard node to your tailnet: {url}\n")),
+                None => out.push_str(&format!("{why}\n")),
+            }
+        }
         if s.running && s.restarts > 0 {
             out.push_str(&format!("restarts: {}\n", s.restarts));
         }
@@ -168,6 +179,14 @@ fn status_text(style: Style, s: &WebStatus) -> String {
         out.push_str(&format!("last error: {error}\n"));
     }
     out
+}
+
+fn node(s: &WebStatus) -> Option<&WebReachChoice> {
+    s.choices.iter().find(|c| c.reach == s.reach && s.reach == WebReach::Tailscale.as_str())
+}
+
+fn node_settled(s: &WebStatus) -> bool {
+    node(s).is_none_or(|c| c.address.is_some() || !c.available || c.why.as_deref().and_then(crate::serve::web::login_url).is_some())
 }
 
 fn listed(call: &mut Call) -> Result<Vec<WebDevice>> {
@@ -401,6 +420,80 @@ mod tests {
         let mut s = Server { answers: vec![web(false, false, None)], sent: vec![] };
         assert_eq!(stop_with(&mut s.call(), false, view()).unwrap(), "stopped the web server (kept stopped when the daemon starts again)\n");
         assert_eq!(s.sent, [("web.stop".to_string(), Value::Null)]);
+    }
+
+    const LOGIN: &str = "https://login.tailscale.com/a/1f2e3d";
+    const NODE: &str = "https://devsandbox-mac.tail1234.ts.net/";
+
+    fn on_tailnet(running: bool, why: Option<&str>, address: Option<&str>) -> WebStatus {
+        let mut s = web(true, running, None);
+        s.reach = "tailscale".into();
+        s.urls.truncate(1);
+        s.urls.extend(address.map(String::from));
+        let available = why != Some(crate::serve::web::CERTS_OFF);
+        s.choices.push(WebReachChoice { reach: "tailscale".into(), available, why: why.map(Into::into), address: address.map(Into::into) });
+        s
+    }
+
+    fn needs_login(running: bool) -> WebStatus {
+        on_tailnet(running, Some(&format!("log in at {LOGIN}")), None)
+    }
+
+    #[test]
+    fn start_on_the_tailnet_waits_for_the_node_and_prints_its_login_link() {
+        let connecting = Some(crate::serve::web::CONNECTING);
+        let answers = vec![needs_login(false), on_tailnet(true, None, None), on_tailnet(true, connecting, None), needs_login(true)];
+        let mut s = Server { answers, sent: vec![] };
+        let mut pauses = 0;
+        let out = start_with(&mut s.call(), None, Some(WebReach::Tailscale), false, view(), &mut || pauses += 1).unwrap();
+        assert_eq!(pauses, 3, "a stale login while not running, no report, then connecting: all waited past");
+        assert_eq!(
+            out,
+            format!(
+                "running, pid 4242\n  http://127.0.0.1:7690/\n\
+                 log in to add this machine's dashboard node to your tailnet: {LOGIN}\n\
+                 pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
+            )
+        );
+
+        let mut s = Server { answers: vec![on_tailnet(true, connecting, None)], sent: vec![] };
+        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        assert_eq!(s.sent.len(), 1 + (START_WAIT.as_millis() / START_POLL.as_millis()) as usize, "gives up waiting");
+        assert!(
+            out.contains("connecting to the tailnet\n`devsandbox web status` shows the node's login link if it needs one\npair a device"),
+            "{out}"
+        );
+
+        let mut s = Server { answers: vec![on_tailnet(true, None, Some(NODE))], sent: vec![] };
+        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        assert_eq!(s.sent.len(), 1, "ready answers at once");
+        assert!(out.starts_with(&format!("running, pid 4242\n  http://127.0.0.1:7690/\n  {NODE}\npair a device")), "{out}");
+
+        let mut s = Server { answers: vec![on_tailnet(true, Some(crate::serve::web::CERTS_OFF), None)], sent: vec![] };
+        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        assert_eq!(s.sent.len(), 1, "certificates off answers at once");
+        assert!(out.contains(&format!("\n{}\n", crate::serve::web::CERTS_OFF)) && !out.contains("login link"), "{out}");
+    }
+
+    #[test]
+    fn status_says_the_nodes_state_and_json_keeps_it_in_the_choice() {
+        let mut s = Server { answers: vec![needs_login(true)], sent: vec![] };
+        assert_eq!(
+            status_with(&mut s.call(), false, view()).unwrap(),
+            format!("running, pid 4242\n  http://127.0.0.1:7690/\nlog in to add this machine's dashboard node to your tailnet: {LOGIN}\n")
+        );
+        let out = status_with(&mut s.call(), true, view()).unwrap();
+        assert_eq!(data(&out)["choices"][2], json!({"reach": "tailscale", "available": true, "why": format!("log in at {LOGIN}"), "address": null}));
+
+        let mut s = Server { answers: vec![on_tailnet(true, Some(crate::serve::web::CONNECTING), None)], sent: vec![] };
+        assert_eq!(status_with(&mut s.call(), false, view()).unwrap(), "running, pid 4242\n  http://127.0.0.1:7690/\nconnecting to the tailnet\n");
+        let mut s = Server { answers: vec![on_tailnet(true, None, Some(NODE))], sent: vec![] };
+        assert_eq!(status_with(&mut s.call(), false, view()).unwrap(), format!("running, pid 4242\n  http://127.0.0.1:7690/\n  {NODE}\n"));
+
+        let mut elsewhere = needs_login(true);
+        elsewhere.reach = "network".into();
+        let mut s = Server { answers: vec![elsewhere], sent: vec![] };
+        assert!(!status_with(&mut s.call(), false, view()).unwrap().contains("log in"), "another reach runs: no node line");
     }
 
     fn data(out: &str) -> Value {

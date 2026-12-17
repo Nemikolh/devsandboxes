@@ -294,11 +294,28 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      `https://devsandbox-<machine>.<tailnet>.ts.net/`, needing MagicDNS
      and HTTPS certificates on in the tailnet but no Tailscale app; the
      default once that device has logged in, else `network`; its first
-     start needs a one-time login, at the URL `web status --json` shows
-     as the `tailscale` choice's `why`, `log in at <url>`) and prints
-     where to reach it; `stop` stops it and keeps it stopped; `status` says whether
-     it runs, where, and its last error (the port in use). A browser opening
-     the address pairs by a code the user approves.
+     start needs a one-time login (the user's): `web start`, `web status`
+     and the dashboard's Devices tab show `log in to add this machine's
+     dashboard node to your tailnet: <url>`, `--json` the `tailscale`
+     choice's `why`, `log in at <url>`; a headless machine sets `[web]
+     tailscale-auth-key` instead) and prints where to reach it; `stop`
+     stops it and keeps it stopped; `status` says whether it runs, where,
+     the node's state, and its last error (the port in use). A browser
+     opening the address pairs by a code the user approves.
+     On `tailscale`, every tailnet device reaches the node under the
+     default policy. A policy only allows, so narrowing it means
+     **replacing** the default allow-all grant (`{"src": ["*"], "dst":
+     ["*"], "ip": ["*"]}`), which changes what every device reaches: keep
+     grants for the rest of the tailnet, none covering the node. The
+     recommendations: own devices only, `{"grants": [{"src":
+     ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]}]}`;
+     one phone on HTTPS, both named in `hosts` (addresses from the admin
+     console; IPv6 needs its own entry) with
+     `{"src": ["<phone>"], "dst": ["<node>"], "ip": ["tcp:443"]}` as the
+     node's only grant; or a node joined with an auth key tagged
+     `tag:devsandbox`, with `tagOwners` for the tag and grants to
+     `tag:devsandbox` on `tcp:443`. Never Funnel. The 6-digit pairing
+     code stays the only way in whatever the policy.
    - **`web pending [--json]`**, **`web approve <code>`**, **`web deny
      <code>|<request>`** — list and answer the requests of browsers asking
      to pair with the web dashboard (the user's to answer, never an

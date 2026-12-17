@@ -131,7 +131,7 @@ pub fn parse_status(line: &str) -> Option<Status> {
         ("needs-login", url) => {
             let clean = url.len() > "https://".len()
                 && url.starts_with("https://")
-                && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+                && url.bytes().all(|b| b.is_ascii_graphic());
             clean.then(|| Status::NeedsLogin { url: url.to_string() })
         }
         ("ready", rest) => {
@@ -294,6 +294,7 @@ mod tests {
             "needs-login https://login.tailscale.com/a/1 x",
             "needs-login https://login.tailscale.com/a/\t1",
             "needs-login https://login.tailscale.com/a/\u{7}1",
+            "needs-login https://login.tailscale.com/a/\u{202e}1",
             "ready",
             "ready devsandbox-mac.tail1234.ts.net",
             "ready devsandbox-mac.tail1234.ts.net fd7a:115c:a1e0::1",
