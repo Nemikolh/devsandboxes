@@ -1,14 +1,13 @@
-//! This machine's addresses: the `Host` values the door accepts besides
-//! loopback names ([`own_addresses`], read again at most every [`HOSTS_TTL`] by
-//! [`Hosts`]), and the one the pairing QR points a phone at
-//! ([`lan_address`]). Read with `getifaddrs`.
+//! This machine's LAN address ([`lan_address`]): the one the `network`
+//! reach listens on and the pairing QR points a phone at, read again every
+//! [`LAN_TTL`]. Never in the tailnet range ([`in_tailnet_range`]): that
+//! address is `tailscale`'s, whose node is the only way in from there.
+//! Read with `getifaddrs`.
 
-use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-pub const HOSTS_TTL: Duration = Duration::from_secs(5);
+pub const LAN_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Interface {
@@ -49,14 +48,9 @@ pub fn interfaces() -> Vec<Interface> {
     out
 }
 
-pub fn own_addresses(interfaces: &[Interface]) -> HashSet<String> {
-    interfaces
-        .iter()
-        .map(|i| match i.address {
-            IpAddr::V4(v4) => v4.to_string(),
-            IpAddr::V6(v6) => format!("[{v6}]"),
-        })
-        .collect()
+pub fn in_tailnet_range(address: Ipv4Addr) -> bool {
+    let [a, b, ..] = address.octets();
+    a == 100 && b & 0xc0 == 64
 }
 
 pub fn lan_address(interfaces: &[Interface]) -> Option<Ipv4Addr> {
@@ -64,56 +58,26 @@ pub fn lan_address(interfaces: &[Interface]) -> Option<Ipv4Addr> {
         .iter()
         .filter(|i| !i.internal)
         .filter_map(|i| match i.address {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
+            IpAddr::V4(v4) if !in_tailnet_range(v4) => Some(v4),
+            _ => None,
         })
         .collect();
     v4.iter().find(|a| a.is_private()).or(v4.first()).copied()
 }
 
-pub struct Hosts {
-    seen: Mutex<Option<(Instant, Arc<HashSet<String>>)>>,
-    read: Box<dyn Fn() -> Vec<Interface> + Send + Sync>,
-}
-
-impl Hosts {
-    pub fn new(read: impl Fn() -> Vec<Interface> + Send + Sync + 'static) -> Hosts {
-        Hosts { seen: Mutex::new(None), read: Box::new(read) }
-    }
-
-    pub fn get(&self) -> Arc<HashSet<String>> {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        match &*seen {
-            Some((at, set)) if at.elapsed() <= HOSTS_TTL => set.clone(),
-            _ => {
-                let set = Arc::new(own_addresses(&(self.read)()));
-                *seen = Some((Instant::now(), set.clone()));
-                set
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn iface(address: &str, internal: bool) -> Interface {
         Interface { address: address.parse().unwrap(), internal }
     }
 
     #[test]
-    fn own_addresses_bracket_ipv6_as_a_host_header_does() {
-        let own = own_addresses(&[iface("127.0.0.1", true), iface("192.168.0.237", false), iface("fe80::1", false)]);
-        assert_eq!(own, ["127.0.0.1", "192.168.0.237", "[fe80::1]"].map(String::from).into());
-    }
-
-    #[test]
     fn the_lan_address_is_the_first_private_ipv4_of_a_non_internal_interface_else_the_first_ipv4() {
-        let ifaces = [iface("127.0.0.1", true), iface("fe80::1", false), iface("100.64.0.3", false), iface("10.0.0.2", false), iface("192.168.1.4", false)];
+        let ifaces = [iface("127.0.0.1", true), iface("fe80::1", false), iface("8.8.4.4", false), iface("10.0.0.2", false), iface("192.168.1.4", false)];
         assert_eq!(lan_address(&ifaces), Some("10.0.0.2".parse().unwrap()));
-        assert_eq!(lan_address(&ifaces[..3]), Some("100.64.0.3".parse().unwrap()));
+        assert_eq!(lan_address(&ifaces[..3]), Some("8.8.4.4".parse().unwrap()));
         assert_eq!(lan_address(&ifaces[..2]), None);
         for private in ["172.16.0.1", "172.31.255.1", "192.168.0.1"] {
             assert_eq!(lan_address(&[iface("8.8.8.8", false), iface(private, false)]), Some(private.parse().unwrap()));
@@ -122,16 +86,14 @@ mod tests {
     }
 
     #[test]
-    fn hosts_are_read_again_only_after_their_ttl() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let r = reads.clone();
-        let hosts = Hosts::new(move || {
-            r.fetch_add(1, Ordering::SeqCst);
-            vec![iface("192.168.0.237", false)]
-        });
-        assert!(hosts.get().contains("192.168.0.237"));
-        hosts.get();
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    fn the_tailnet_range_is_never_the_lan_address() {
+        for tailnet in ["100.64.0.1", "100.101.0.7", "100.127.255.254"] {
+            assert_eq!(lan_address(&[iface(tailnet, false)]), None, "{tailnet}");
+            assert_eq!(lan_address(&[iface(tailnet, false), iface("8.8.4.4", false)]), Some("8.8.4.4".parse().unwrap()), "{tailnet}");
+        }
+        for outside in ["100.63.255.255", "100.128.0.1"] {
+            assert_eq!(lan_address(&[iface(outside, false)]), Some(outside.parse().unwrap()), "{outside}");
+        }
     }
 
     #[test]

@@ -128,7 +128,11 @@ pub fn sidecar() -> Sidecar {
 pub fn serve_web() -> Spawn {
     Arc::new(|port, reach, auth_key| {
         let mut cmd = Command::new(crate::exe::devsandbox()?);
-        cmd.args(["--in-process", "serve-web", "--port", &port.to_string(), "--reach", reach.as_str(), "--exit-with-stdin"]);
+        cmd.args(["--in-process", "serve-web", "--port", &port.to_string()]);
+        for reach in reaches_for(reach) {
+            cmd.args(["--reach", reach.as_str()]);
+        }
+        cmd.arg("--exit-with-stdin");
         if reach == WebReach::Tailscale
             && let Some(key) = auth_key.and_then(AuthKey::given)
         {
@@ -143,7 +147,14 @@ pub fn lan() -> Lan {
 }
 
 pub fn free() -> Free {
-    Arc::new(crate::web_server::serve::free_port)
+    Arc::new(|reach, port| crate::web_server::serve::free_port(&reaches_for(reach), port))
+}
+
+pub fn reaches_for(reach: WebReach) -> Vec<WebReach> {
+    match reach {
+        WebReach::Machine => vec![WebReach::Machine],
+        other => vec![WebReach::Machine, other],
+    }
 }
 
 #[derive(Clone)]
@@ -178,7 +189,7 @@ pub fn idle_status(port: u16, reach: WebReach, lan: Option<Ipv4Addr>, node: &Nod
         port,
         reach: reach.to_string(),
         choices: choices(port, lan, node),
-        urls: crate::web_server::serve::urls(reach, port, node.ready_name().as_deref(), || lan),
+        urls: crate::web_server::serve::urls(&reaches_for(reach), port, node.ready_name().as_deref(), || lan),
         error: None,
         restarts: 0,
     }

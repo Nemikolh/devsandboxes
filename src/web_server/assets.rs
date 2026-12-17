@@ -94,7 +94,7 @@ mod tests {
             path: path.into(),
             query: String::new(),
             headers: Vec::new(),
-            via: Via::Tcp("127.0.0.1:1".parse().unwrap()),
+            via: Via::Tcp { peer: "127.0.0.1:1".parse().unwrap(), local: "127.0.0.1:7690".parse().unwrap() },
             websocket: false,
         }
     }

@@ -104,8 +104,9 @@ fn serve_web_gets_the_port_and_reach_only() {
         let cmd = serve_web()(7690, reach, Some(&key("tskey-auth-k1-s3cr3t"))).unwrap();
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     };
-    assert_eq!(args(WebReach::Tailscale), "--in-process serve-web --port 7690 --reach tailscale --exit-with-stdin");
-    assert_eq!(args(WebReach::Network), "--in-process serve-web --port 7690 --reach network --exit-with-stdin");
+    assert_eq!(args(WebReach::Tailscale), "--in-process serve-web --port 7690 --reach machine --reach tailscale --exit-with-stdin");
+    assert_eq!(args(WebReach::Network), "--in-process serve-web --port 7690 --reach machine --reach network --exit-with-stdin");
+    assert_eq!(args(WebReach::Machine), "--in-process serve-web --port 7690 --reach machine --exit-with-stdin");
 }
 
 fn key(k: &str) -> AuthKey {

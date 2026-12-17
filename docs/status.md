@@ -43,7 +43,8 @@ is frozen: no new work on it.
   `machine add`'s install and first contact); routed streams on inner
   TLS. → [plan](plans/active/mtls-links.md)
 - **web**: each reach (`local`, `network`, `tailscale`) its own toggle,
-  any combination; `network` on the LAN address only.
+  any combination: `serve-web` takes a set, the daemon, config, API, CLI
+  and TUI still one reach.
   → [plan](plans/active/web-reaches.md)
 - **web**: hand checks of the embedded Tailscale node on a real tailnet
   (macOS beside the App Store app; WSL2 with NAT, then mirrored
@@ -1492,6 +1493,11 @@ is frozen: no new work on it.
   another address (its IP changed, or the reach switched) is unpaired
   there, its old entry listed until revoked.
   → [web](architecture/web/overview.md#the-door); `device_cookie`
+- `network` listens on the one address `lan_address` picks, the first
+  private IPv4 of a non-internal interface in `getifaddrs` order, so on
+  a machine where a VM or container bridge (`bridge100`, `docker0`)
+  comes first, phones on the real LAN can't reach it.
+  → [server](architecture/web/server.md#the-subcommand); `lan_address`
 - CI builds the page but doesn't run `web/`'s `pnpm check`/`pnpm test`.
   → [web](architecture/web/overview.md)
 - It doesn't list or act on fleet machines' instances (no `machines` on

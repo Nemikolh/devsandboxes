@@ -8,11 +8,12 @@ answers them, streams events, runs a WebSocket, serves the page, lets a
 browser in, or follows the daemon.
 
 Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
-`serve_with`, `serve_unix_with`, `Limits`, `Handler`, `Request`, `Via`,
+`serve_with`, `serve_until`, `Stop`, `serve_unix_with`, `Limits`, `Handler`, `Request`, `Via`,
 `Conn`, `Response`, `EventStream`, `reason`), `src/web_server/ws.rs`
 (`accept`, `accept_key`, `accept_with`, `Timeouts`, `WebSocket`,
 `Reader`, `Writer`, `Message`, `MAX_MESSAGE`), `src/web_server/serve.rs`
-(`run`, `urls`, `on_tailnet`, `DEFAULT_PORT`, `start_sidecar`,
+(`run`, `ReachSet`, `LanListener`, `free_port`, `banner`, `address`,
+`urls`, `on_tailnet`, `DEFAULT_PORT`, `start_sidecar`,
 `sidecar_listener`, `node_hostname`, `forward_status`, `supervise`,
 `retry_busy`, `lock_sidecar`, `admits`, `SIDECAR_SOCKET`, `SIDECAR_LOCK`),
 `src/web_server/app.rs` (`App`, `Node`, `pairing_name`, `retry_after`, `parse_action`,
@@ -23,7 +24,7 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 (`Devices`, `Tracked`, `device_name`, `node_device_name`, `clean_node_name`,
 `is_device_token`, `MAX_CACHED`, `NODE_NAME_CHARS`,
 `MAX_VERIFIES_PER_ADDRESS`, `RECHECK`), `src/web_server/network.rs`
-(`interfaces`, `own_addresses`, `lan_address`, `Hosts`),
+(`interfaces`, `lan_address`, `in_tailnet_range`, `LAN_TTL`),
 `src/web_server/daemon.rs` (`Daemon`, `Waiter`, `Link`, `VerbFailed`,
 `Socket`), `src/web_server/assets.rs` (`ASSETS`, `answer`, `is_asset`),
 `src/web_server/state.rs` (`Dashboard`), `src/web_server/watcher.rs`
@@ -45,47 +46,60 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `Preamble`, `EscapeField`, `PreambleMax`, `exposure_test.go`),
 `src/serve/endpoint.rs` (`peer_pid`, `peer_is_own_user`); supervised by
 `src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`,
-`Node`, `Sidecar`, `default_reach`, `choices`),
+`Node`, `Sidecar`, `default_reach`, `choices`, `reaches_for`),
 `src/serve/daemon.rs` (`start_web`, `Shared`'s `api::WebServing`),
 `src/daemon_config.rs` (`WebConfig`, `set_web`).
 
 ## The subcommand
 
-`devsandbox serve-web [--port N] [--reach machine|network|tailscale]
-[--exit-with-stdin]` (hidden; `run`):
-port 7690 and reach `network` by default. It binds where the reach
-says (`listen_on`: `machine` and `tailscale` on `127.0.0.1`, `network`
-on `0.0.0.0`), prints one line on stdout and serves until killed. Where
-it says it can be reached, and what `GET /api/address` answers, follow
-the reach (`daemon_config::WebReach`): `network` says `devsandbox web:
-http://127.0.0.1:<port>/ on this machine, http://<lan_address>:<port>/
-on your network` (`on this machine (no network address a phone could
-reach)` when there is no such address) and answers the network address; `machine` says
-`http://127.0.0.1:<port>/ on this machine only` and answers no network
-address; `tailscale` says `devsandbox web: http://127.0.0.1:<port>/ on
-this machine, on your tailnet once its node is ready` (no name is known
-yet) and answers `https://<the node's DNS name>/` once the node reports
-`ready` (`on_tailnet`; port 443, the node being the dashboard's alone),
-none before. With `tailscale` its TCP listener is this machine's
-browser's: its `Host` must be a loopback name, never one of the
-machine's own addresses nor a tailnet name. It is a client of the daemon's socket, as
-`client:"web"`: every call goes through `serve::client::connect`, so it
-lazily starts a daemon like any command, except under `--in-process`,
-where a missing daemon is only unreachable. `--exit-with-stdin` makes it
-exit when its stdin ends (`exit_at_eof`). `urls` lists the same
-addresses as the line, for `web.status`. With `tailscale` it also runs
-the Tailscale sidecar once the line is out, when the build embeds one
-(`devsbts::available`; without it, one stderr line and nothing more),
-and serves its node's connections (*The tailnet node*): after the
-address line its stdout carries the sidecar's status lines, and the
-sidecar's exit, or a failure to start it, is `serve-web`'s, non-zero,
-so the daemon's restart starts the node again.
+`devsandbox serve-web --reach R [--reach R…] [--port N]
+[--exit-with-stdin]` (hidden; `run`): `--reach` is repeatable or a comma
+list (`machine`, `network`, `tailscale`, `daemon_config::WebReach`), at
+least one, a repeat collapsing (`ReachSet`); port 7690 by default. Each
+reach is a listener of its own, every TCP one on the same port:
+
+- `machine`: `127.0.0.1`.
+- `network`: the LAN address alone (`lan_address`), never `0.0.0.0` and
+  never in the tailnet range `100.64.0.0/10` (`in_tailnet_range`): with
+  `network` alone `127.0.0.1` doesn't answer. `LanListener` follows the
+  address, read again every `LAN_TTL` (5 s): a new one is bound and the
+  old listener's accept loop stopped (`http::Stop`; connections it
+  accepted run on); none means no network listener; a bind that fails is
+  said once on stderr and tried again at the next read.
+- `tailscale`: no TCP listener; the Tailscale sidecar's node (*The
+  tailnet node*), when the build embeds one (`devsbts::available`;
+  without it, one stderr line and nothing more). With `tailscale` alone
+  `serve-web` opens no TCP port at all.
+
+A listener that can't be bound at start (`127.0.0.1`, or the LAN address
+read then) fails the run. It prints one line on stdout, each reach's
+address in order (`banner`): `devsandbox web: http://127.0.0.1:<port>/
+on this machine, http://<lan_address>:<port>/ on your network, on your
+tailnet once its node is ready`, `no network address a phone could
+reach` in place of the network's when there is none; and serves until
+killed. `urls` lists the same addresses for `web.status`, the node's
+`https://<its DNS name>/` (`on_tailnet`; port 443, the node being the
+dashboard's alone) once it reports `ready`. `GET /api/address`
+(`address`) answers the node's URL when `tailscale` is on and the node
+ready, else the network one, else none. It is a client of the daemon's
+socket, as `client:"web"`: every call goes through
+`serve::client::connect`, so it lazily starts a daemon like any command,
+except under `--in-process`, where a missing daemon is only unreachable.
+`--exit-with-stdin` makes it exit when its stdin ends (`exit_at_eof`).
+With `tailscale` it runs the sidecar once the line is out and serves its
+node's connections: after the address line its stdout carries the
+sidecar's status lines, and the sidecar's exit, or a failure to start
+it, is `serve-web`'s, non-zero, so the daemon's restart starts the node
+again. The daemon passes the reaches `reaches_for` maps its one reach to:
+`machine` alone, else `machine` and that reach.
 
 ## Supervision
 
 The daemon runs it (`serve::web::Web`), as `<this binary> --in-process
-serve-web --port P --reach R --exit-with-stdin`
-(`serve_web`, the binary resolved per spawn, `exe::devsandbox`):
+serve-web --port P --reach machine [--reach R] --exit-with-stdin`
+(`serve_web`, the binary resolved per spawn, `exe::devsandbox`; the
+reaches from the one wanted by `reaches_for`: `machine` alone, else
+`machine` and `R`):
 
 - **On and off.** `daemon.config.toml` `[web]` (`WebConfig`: `enabled`,
   `port` 7690, `reach`, `tailscale-auth-key`) is read at the daemon's
@@ -344,16 +358,18 @@ Only a browser that is one of the daemon's paired devices gets past it
   `ready` yet, or another name, 421); writes and terminals want `Origin`
   exactly `https://<that name>` (`node_origin`; 403); cookies are
   `Secure`; the client address is the preamble's; the pairing name is
-  the preamble's node. The rest of this list is the TCP listener's
-  (`Via::Tcp`). No forwarded header (`X-Forwarded-*`,
+  the preamble's node. The rest of this list is the TCP listeners'
+  (`Via::Tcp`, which carries the peer and the local address the
+  connection arrived on). No forwarded header (`X-Forwarded-*`,
   `Tailscale-User-*`) is read on either
   ([why](decisions.md#the-listener-decides-never-a-header)), and a
   tailnet identity never lets a device in
   ([why](decisions.md#no-sign-in-by-tailscale-identity)).
-- **Host and Origin.** `host_allowed` admits loopback names and, but
-  with `tailscale`, this machine's own addresses (`own_addresses` over
-  `getifaddrs`, IPv6 in brackets, read again at most every 5 s by
-  `Hosts`), on any port, else 421. Writes (`/api/actions`,
+- **Host and Origin.** `host_allowed` decides by the local address the
+  connection arrived on, never by enumerating interfaces: on `127.0.0.1`
+  loopback names only (`127.0.0.1`, `localhost`, `[::1]`), on the LAN
+  address that address only (IPv6 in brackets), on any port, else 421.
+  Writes (`/api/actions`,
   `/api/sessions/end`, `/api/pair`, `/api/pair/wait`) are POST only
   (405) with `Origin` exactly `http://<Host>` (`same_origin`; 403):
   `SameSite` doesn't stop another local site, every localhost port
@@ -402,9 +418,9 @@ Only a browser that is one of the daemon's paired devices gets past it
   token never in a body; an ended request clears it too; the daemon
   answers each outcome once, so a browser that hangs up just as
   `approved` comes back loses that token and pairs again), `GET
-  /api/address` (on every
-  interface `lan_address`: the first private IPv4 of a non-internal
-  interface, else the first IPv4; see *The subcommand*); the daemon's `busy` is 429 with the seconds it
+  /api/address` (`lan_address`: the first private IPv4 of a
+  non-internal interface outside the tailnet range, else the first such
+  IPv4; see *The subcommand*); the daemon's `busy` is 429 with the seconds it
   names (`retry_after`; `retryAfter` in the body, `null` when it names
   none), `invalid` 400, anything else 503. Past the
   device check: the event stream, actions and session end (*State*).
@@ -538,8 +554,10 @@ or `zidane`, `cols` and `rows` 1 to 1000; 400), and a watched instance
 
 ## HTTP
 
-- **Listeners.** `serve` (`serve_with`) accepts on a `TcpListener`;
-  `serve_unix_with` on a `UnixListener`, the Tailscale sidecar's (*The
+- **Listeners.** `serve` (`serve_with`, `serve_until`) accepts on a
+  `TcpListener`, waiting at most 100 ms at a time for a connection so a
+  `Stop` ends the loop and closes the port, the connections it accepted
+  left to finish; `serve_unix_with` on a `UnixListener`, the Tailscale sidecar's (*The
   tailnet node*). Both run the `Handler` on a thread of its own per
   connection, blocking I/O like the rest of the daemon, over one
   `Stream` (`Tcp` or `Unix`). `Limits` caps the connections open at

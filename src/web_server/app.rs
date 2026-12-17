@@ -4,7 +4,7 @@
 //! (`GET /api/me`, `POST /api/pair`, `POST /api/pair/wait`) need no cookie;
 //! every other route needs a device cookie the daemon verifies
 //! ([`Devices`]), writes also the page's own `Origin`, and every request a
-//! `Host` naming this machine ([`super::security`]). The device token only
+//! `Host` naming the listener it arrived on ([`super::security`]). The device token only
 //! ever goes out in a cookie, never in a body.
 //!
 //! An unreachable daemon answers 503, never 401: a browser isn't unpaired
@@ -15,7 +15,7 @@
 //! HTTP statuses before any upgrade, then [`super::terminal`] runs it,
 //! tracked under the device's token so a revocation closes it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,7 +54,6 @@ enum Write {
 const WRITES: [(&str, Write); 4] =
     [("/api/actions", Write::Action), ("/api/sessions/end", Write::End), ("/api/pair", Write::Pair), ("/api/pair/wait", Write::Wait)];
 
-pub type Hosts = Arc<dyn Fn() -> Arc<HashSet<String>> + Send + Sync>;
 pub type Address = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub type Node = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -62,7 +61,6 @@ pub struct App {
     daemon: Arc<dyn Daemon>,
     devices: Devices,
     dashboard: Arc<Dashboard>,
-    hosts: Hosts,
     address: Address,
     node: Node,
     assets: &'static [Asset],
@@ -95,7 +93,6 @@ impl App {
         daemon: Arc<dyn Daemon>,
         devices: Devices,
         dashboard: Arc<Dashboard>,
-        hosts: Hosts,
         address: Address,
         assets: &'static [Asset],
     ) -> App {
@@ -103,7 +100,6 @@ impl App {
             daemon,
             devices,
             dashboard,
-            hosts,
             address,
             node: Arc::new(|| None),
             assets,
@@ -132,21 +128,21 @@ impl App {
 
     fn host_allowed(&self, request: &Request) -> bool {
         match &request.via {
-            Via::Tcp(_) => host_allowed(request.header("host"), &(self.hosts)()),
+            Via::Tcp { local, .. } => host_allowed(request.header("host"), local.ip()),
             Via::Tailnet(_) => node_host(request.header("host"), (self.node)().as_deref()),
         }
     }
 
     fn same_origin(&self, request: &Request) -> bool {
         match &request.via {
-            Via::Tcp(_) => same_origin(request.header("origin"), request.header("host")),
+            Via::Tcp { .. } => same_origin(request.header("origin"), request.header("host")),
             Via::Tailnet(_) => node_origin(request.header("origin"), (self.node)().as_deref()),
         }
     }
 
     fn client(&self, request: &Request) -> String {
         match &request.via {
-            Via::Tcp(peer) => client_address(*peer),
+            Via::Tcp { peer, .. } => client_address(*peer),
             Via::Tailnet(preamble) => preamble.address.to_string(),
         }
     }
@@ -362,7 +358,7 @@ fn pairing_name(request: &Request) -> String {
     let ua = request.header("user-agent");
     let node = match &request.via {
         Via::Tailnet(preamble) => preamble.node.as_deref().and_then(clean_node_name),
-        Via::Tcp(_) => None,
+        Via::Tcp { .. } => None,
     };
     match node {
         Some(node) => node_device_name(&node, ua),

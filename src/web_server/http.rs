@@ -1,5 +1,6 @@
 //! A blocking HTTP/1.1 server (docs/architecture/web/server.md, *HTTP*):
-//! [`serve`] (TCP) and [`serve_unix_with`] (the Tailscale sidecar's unix
+//! [`serve`] (TCP; [`serve_until`] until its [`Stop`], the connections it
+//! accepted left running) and [`serve_unix_with`] (the Tailscale sidecar's unix
 //! socket) run a [`Handler`] on a thread of its own per connection, at most
 //! [`Limits::max_connections`] at once, one past it a 503. The head, the
 //! body and every write have a total deadline rather than a per-read
@@ -22,7 +23,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,28 +59,66 @@ impl Default for Limits {
 const LINGER: Duration = Duration::from_secs(1);
 const LINGER_BYTES: u64 = 8 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+const STOP_POLL: Duration = Duration::from_millis(100);
 
-pub fn serve(listener: TcpListener, handler: Handler) {
+#[derive(Debug, Clone, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+pub fn serve(listener: TcpListener, handler: Handler) -> io::Result<()> {
     serve_with(listener, handler, Limits::default())
 }
 
-pub fn serve_with(listener: TcpListener, handler: Handler, limits: Limits) {
+pub fn serve_with(listener: TcpListener, handler: Handler, limits: Limits) -> io::Result<()> {
+    serve_until(listener, handler, limits, Stop::default())
+}
+
+pub fn ready(listener: &TcpListener) -> io::Result<()> {
+    listener.set_nonblocking(true)
+}
+
+pub fn serve_until(listener: TcpListener, handler: Handler, limits: Limits, stop: Stop) -> io::Result<()> {
     let open = Arc::new(AtomicUsize::new(0));
-    loop {
+    ready(&listener)?;
+    while !stop.stopped() {
+        if !readable(&listener, STOP_POLL) {
+            continue;
+        }
         let (stream, peer) = match listener.accept() {
             Ok(accepted) => accepted,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
             Err(_) => {
                 thread::sleep(ACCEPT_RETRY);
                 continue;
             }
         };
+        let Ok(local) = stream.local_addr() else { continue };
+        if stream.set_nonblocking(false).is_err() {
+            continue;
+        }
         let _ = stream.set_nodelay(true);
         let handler = handler.clone();
         spawn_capped(&open, limits, Stream::Tcp(stream), move |stream| {
             let reader = BufReader::new(Timed::new(stream, limits.head_timeout));
-            connection(reader, Via::Tcp(peer), &handler, limits);
+            connection(reader, Via::Tcp { peer, local }, &handler, limits);
         });
     }
+    Ok(())
+}
+
+fn readable(listener: &TcpListener, within: Duration) -> bool {
+    let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let millis = libc::c_int::try_from(within.as_millis()).unwrap_or(libc::c_int::MAX);
+    unsafe { libc::poll(&mut fd, 1, millis) > 0 }
 }
 
 pub fn serve_unix_with(listener: UnixListener, admit: impl Fn(&UnixStream) -> bool, handler: Handler, limits: Limits) {
@@ -319,7 +358,7 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Via {
-    Tcp(SocketAddr),
+    Tcp { peer: SocketAddr, local: SocketAddr },
     Tailnet(Preamble),
 }
 
@@ -696,7 +735,7 @@ pub(super) mod tests {
     fn a_get_round_trips_its_request_and_a_json_answer() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let handler: Handler = Arc::new(|request, conn| {
+        let handler: Handler = Arc::new(move |request, conn| {
             let seen = serde_json::json!({
                 "method": request.method,
                 "path": request.path,
@@ -704,7 +743,7 @@ pub(super) mod tests {
                 "instance": request.param("instance"),
                 "missing": request.param("nope"),
                 "agent": request.header("USER-AGENT"),
-                "loopback": matches!(request.via, Via::Tcp(peer) if peer.ip().is_loopback()),
+                "loopback": matches!(request.via, Via::Tcp { peer, local } if peer.ip().is_loopback() && local == addr),
                 "websocket": request.websocket,
             });
             let _ = Response::json(200, &seen).cookie("a=1; HttpOnly").cookie("b=2").header("X-Extra", "x").send(conn);
@@ -732,6 +771,46 @@ pub(super) mod tests {
                 "instance": "my app/x", "missing": null, "agent": "tester", "loopback": true, "websocket": false,
             })
         );
+    }
+
+    #[test]
+    fn a_stopped_listener_closes_its_port_and_leaves_its_connections_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Stop::default();
+        let stopping = stop.clone();
+        let handler: Handler = Arc::new(|_, conn| {
+            let _ = Response::text(200, "ok").send(conn);
+        });
+        let accepting = thread::spawn(move || serve_until(listener, handler, Limits::default(), stopping));
+        assert!(exchange(addr, b"GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200 "));
+        let mut held = TcpStream::connect(addr).unwrap();
+        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        held.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let asked = Instant::now();
+        stop.stop();
+        accepting.join().unwrap().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+        assert_eq!(TcpStream::connect(addr).map_err(|e| e.kind()).err(), Some(io::ErrorKind::ConnectionRefused));
+        held.write_all(b"\r\n").unwrap();
+        let mut out = String::new();
+        held.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 "), "the connection accepted before the stop: {out}");
+    }
+
+    #[test]
+    fn a_request_says_the_address_it_arrived_on() {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let addr = start(Limits::default(), move |request, conn| {
+            tx.lock().unwrap().send(request.via.clone()).unwrap();
+            let _ = Response::new(204).send(conn);
+        });
+        exchange(addr, b"GET / HTTP/1.1\r\n\r\n");
+        let Via::Tcp { peer, local } = rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("not TCP") };
+        assert_eq!(local, addr);
+        assert!(peer.ip().is_loopback() && peer.port() != addr.port(), "{peer}");
     }
 
     #[test]

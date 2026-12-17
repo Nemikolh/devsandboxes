@@ -1,28 +1,25 @@
 //! `devsandbox serve-web` (hidden): the web dashboard's server, a client of
-//! the running daemon. Listens on `--port` (7690 by default) where `--reach`
-//! says, prints its plain addresses once, and serves the
+//! the running daemon. Listens on `--port` (7690 by default) once per
+//! `--reach`, prints its plain addresses once, and serves the
 //! embedded page, the door and the dashboard's routes ([`super::app`])
 //! while the [`Dashboard`] follows the daemon (roots, instances, jobs,
 //! sessions, and the device cache in step with `webDevices.changed`).
 //!
-//! Where it can be reached follows `--reach` ([`WebReach`]): `machine`
-//! listens on `127.0.0.1`, that address here only; `network` on every IPv4
-//! interface, `127.0.0.1` here and the LAN address (read again on each
-//! ask) on the network; `tailscale` on `127.0.0.1` for this machine's
-//! browser (loopback names only) and runs the Tailscale sidecar, its
-//! node's connections admitted on a unix socket from its pid alone and its
-//! status lines passed on after the banner, `https://<its DNS name>/` on
-//! the tailnet once it reports `ready`; the sidecar's exit is serve-web's.
-//! [`urls`] lists the addresses for `web.status`.
+//! A listener per reach ([`ReachSet`]), each its own door: `machine` on
+//! `127.0.0.1`; `network` on the LAN address alone ([`LanListener`],
+//! following it as it changes); `tailscale` no TCP listener but the
+//! Tailscale sidecar, its node's connections admitted on a unix socket
+//! from its pid alone and its status lines passed on after the banner,
+//! `https://<its DNS name>/` once it reports `ready`; the sidecar's exit is
+//! serve-web's. [`urls`] lists the addresses for `web.status`.
 //!
 //! Under `--exit-with-stdin` (the daemon's child) it exits when its stdin
 //! ends: the daemon holds the other end, so its death, `SIGKILL` included,
 //! takes the server, and the sidecar holding its stdin, with it.
 
-use std::collections::HashSet;
 use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -54,31 +51,98 @@ const SPAWN_TRIES: u32 = 10;
 const SPAWN_PAUSE: Duration = Duration::from_millis(20);
 
 type Latest = Arc<Mutex<Option<Status>>>;
+type Bind = Box<dyn Fn(Ipv4Addr, u16) -> io::Result<TcpListener> + Send>;
+type Serve = Box<dyn Fn(TcpListener, http::Stop) -> io::Result<()> + Send>;
 
-fn listen_on(reach: WebReach) -> IpAddr {
-    match reach {
-        WebReach::Machine | WebReach::Tailscale => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        WebReach::Network => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReachSet {
+    pub local: bool,
+    pub network: bool,
+    pub tailscale: bool,
+}
+
+impl ReachSet {
+    pub fn of(reaches: &[WebReach]) -> ReachSet {
+        let on = |reach| reaches.contains(&reach);
+        ReachSet { local: on(WebReach::Machine), network: on(WebReach::Network), tailscale: on(WebReach::Tailscale) }
+    }
+
+    fn tcp_addresses(self, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+        let local = self.local.then_some(Ipv4Addr::LOCALHOST);
+        let network = if self.network { lan() } else { None };
+        local.into_iter().chain(network).collect()
     }
 }
 
-pub fn free_port(reach: WebReach, port: u16) -> u16 {
-    let listen = listen_on(reach);
+fn lan_now() -> Option<Ipv4Addr> {
+    network::lan_address(&network::interfaces())
+}
+
+pub fn free_port(reaches: &[WebReach], port: u16) -> u16 {
+    free_on(&ReachSet::of(reaches).tcp_addresses(lan_now), port)
+}
+
+fn free_on(addresses: &[Ipv4Addr], port: u16) -> u16 {
     let taken = |p: u16| {
-        matches!(TcpListener::bind(SocketAddr::new(listen, p)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+        addresses.iter().any(|&a| matches!(TcpListener::bind((a, p)), Err(e) if e.kind() == io::ErrorKind::AddrInUse))
     };
     (port..=port.saturating_add(PORT_TRIES)).find(|&p| !taken(p)).unwrap_or(port)
 }
 
-fn own_hosts(reach: WebReach, read: impl Fn() -> Vec<network::Interface> + Send + Sync + 'static) -> super::app::Hosts {
-    match reach {
-        WebReach::Tailscale => {
-            let loopback_only = Arc::new(HashSet::new());
-            Arc::new(move || loopback_only.clone())
+struct LanListener {
+    port: u16,
+    on: Option<(Ipv4Addr, http::Stop)>,
+    failed: Option<String>,
+    bind: Bind,
+}
+
+impl LanListener {
+    fn new(port: u16, bind: Bind) -> LanListener {
+        LanListener { port, on: None, failed: None, bind }
+    }
+
+    fn address(&self) -> Option<Ipv4Addr> {
+        self.on.as_ref().map(|(address, _)| *address)
+    }
+
+    fn follow(&mut self, lan: Option<Ipv4Addr>, serve: &Serve) -> Result<(), Option<String>> {
+        if self.address() == lan {
+            return Ok(());
         }
-        WebReach::Machine | WebReach::Network => {
-            let hosts = Arc::new(network::Hosts::new(read));
-            Arc::new(move || hosts.get())
+        if let Some((_, stop)) = self.on.take() {
+            stop.stop();
+        }
+        let Some(lan) = lan else {
+            self.failed = None;
+            return Ok(());
+        };
+        let stop = http::Stop::default();
+        match (self.bind)(lan, self.port).and_then(|listener| serve(listener, stop.clone())) {
+            Ok(()) => {
+                self.on = Some((lan, stop));
+                self.failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                let why = format!("cannot listen on {lan} port {}: {e}", self.port);
+                let new = self.failed.as_deref() != Some(why.as_str());
+                self.failed = Some(why.clone());
+                Err(new.then_some(why))
+            }
+        }
+    }
+}
+
+fn locked(lan: &Mutex<LanListener>) -> std::sync::MutexGuard<'_, LanListener> {
+    lan.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn follow_lan(lan: &Mutex<LanListener>, read: impl Fn() -> Option<Ipv4Addr>, serve: &Serve, every: Duration) -> ! {
+    loop {
+        std::thread::sleep(every);
+        let read = read();
+        if let Err(Some(why)) = locked(lan).follow(read, serve) {
+            eprintln!("{why}");
         }
     }
 }
@@ -95,26 +159,37 @@ pub fn on_tailnet(node: Option<&str>) -> Option<String> {
     node.map(|name| format!("https://{name}/"))
 }
 
-fn network(reach: WebReach, node: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>, port: u16) -> Option<String> {
-    match reach {
-        WebReach::Machine => None,
-        WebReach::Network => on_network(lan(), port),
-        WebReach::Tailscale => on_tailnet(node),
+fn address(reaches: ReachSet, node: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>, port: u16) -> Option<String> {
+    match node.filter(|_| reaches.tailscale) {
+        Some(node) => on_tailnet(Some(node)),
+        None if reaches.network => on_network(lan(), port),
+        None => None,
     }
 }
 
-fn banner(reach: WebReach, network: Option<&str>, port: u16) -> String {
-    let here = here(port);
-    match (reach, network) {
-        (WebReach::Machine, _) => format!("devsandbox web: {here} on this machine only"),
-        (WebReach::Network, Some(network)) => format!("devsandbox web: {here} on this machine, {network} on your network"),
-        (WebReach::Network, None) => format!("devsandbox web: {here} on this machine (no network address a phone could reach)"),
-        (WebReach::Tailscale, _) => format!("devsandbox web: {here} on this machine, on your tailnet once its node is ready"),
+fn banner(reaches: ReachSet, lan: Option<Ipv4Addr>, port: u16) -> String {
+    let mut said = Vec::new();
+    if reaches.local {
+        said.push(format!("{} on this machine", here(port)));
     }
+    if reaches.network {
+        said.push(match on_network(lan, port) {
+            Some(network) => format!("{network} on your network"),
+            None => "no network address a phone could reach".into(),
+        });
+    }
+    if reaches.tailscale {
+        said.push("on your tailnet once its node is ready".into());
+    }
+    format!("devsandbox web: {}", said.join(", "))
 }
 
-pub fn urls(reach: WebReach, port: u16, node: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<String> {
-    std::iter::once(here(port)).chain(network(reach, node, lan, port)).collect()
+pub fn urls(reaches: &[WebReach], port: u16, node: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<String> {
+    let reaches = ReachSet::of(reaches);
+    let local = reaches.local.then(|| here(port));
+    let network = if reaches.network { on_network(lan(), port) } else { None };
+    let tailnet = if reaches.tailscale { on_tailnet(node) } else { None };
+    local.into_iter().chain(network).chain(tailnet).collect()
 }
 
 fn exit_at_eof(mut input: impl Read, exit: impl FnOnce()) {
@@ -283,106 +358,294 @@ fn start_sidecar(handler: http::Handler, latest: Latest) -> Result<Sidecar> {
     Ok(Sidecar { _lock: lock, _stdin: stdin })
 }
 
-pub fn run(reach: WebReach, port: u16, exit_with_stdin: bool) -> Result<()> {
+fn serve_on_thread(name: &str, handler: http::Handler) -> Serve {
+    let name = name.to_string();
+    Box::new(move |listener, stop| {
+        http::ready(&listener)?;
+        let (handler, thread) = (handler.clone(), name.clone());
+        std::thread::Builder::new().name(name.clone()).spawn(move || {
+            if let Err(e) = http::serve_until(listener, handler, http::Limits::default(), stop) {
+                eprintln!("{thread}: {e}");
+            }
+        })?;
+        Ok(())
+    })
+}
+
+fn bind(address: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((address, port))
+}
+
+pub fn run(reaches: &[WebReach], port: u16, exit_with_stdin: bool) -> Result<()> {
+    let reaches = ReachSet::of(reaches);
+    if reaches == ReachSet::default() {
+        bail!("serve-web: no --reach: nowhere to listen");
+    }
     if exit_with_stdin {
         std::thread::Builder::new()
             .name("serve-web-stdin".into())
             .spawn(|| exit_at_eof(std::io::stdin(), || std::process::exit(0)))
             .context("cannot watch stdin")?;
     }
-    let listen = listen_on(reach);
-    let listener = TcpListener::bind(SocketAddr::new(listen, port)).with_context(|| format!("cannot listen on {listen} port {port}"))?;
-    let bound = listener.local_addr().context("cannot read the listening address")?.port();
-    let latest: Latest = Arc::default();
-    let node = latest.clone();
-    let address = move || network(reach, ready_name(&node).as_deref(), || network::lan_address(&network::interfaces()), bound);
-    println!("{}", banner(reach, address().as_deref(), bound));
+    let local =
+        if reaches.local { Some(bind(Ipv4Addr::LOCALHOST, port).with_context(|| format!("cannot listen on 127.0.0.1 port {port}"))?) } else { None };
+    let port = match &local {
+        Some(listener) => {
+            http::ready(listener).with_context(|| format!("cannot listen on 127.0.0.1 port {port}"))?;
+            listener.local_addr().context("cannot read the listening address")?.port()
+        }
+        None => port,
+    };
+    let lan = reaches.network.then(|| Arc::new(Mutex::new(LanListener::new(port, Box::new(bind)))));
 
+    let latest: Latest = Arc::default();
     let socket: Arc<dyn Daemon> = Arc::new(Socket);
     let verifier = socket.clone();
     let devices = Devices::new(Arc::new(move |token: &str| verifier.verify(token).map_err(|e| e.to_string())));
     let env = verb_env(std::env::vars());
     let dashboard = Arc::new(Dashboard::new(socket.clone(), devices.clone(), env));
-    dashboard.start();
-
-    let hosts = own_hosts(reach, network::interfaces);
-    let mut app = App::new(socket, devices, dashboard, hosts, Arc::new(address), assets::ASSETS);
-    if reach == WebReach::Tailscale {
+    let (node, bound) = (latest.clone(), lan.clone());
+    let address = move || address(reaches, ready_name(&node).as_deref(), || bound.as_deref().and_then(|l| locked(l).address()), port);
+    let mut app = App::new(socket, devices, dashboard.clone(), Arc::new(address), assets::ASSETS);
+    if reaches.tailscale {
         let node = latest.clone();
         app = app.with_node(Arc::new(move || ready_name(&node)));
     }
     let handler = Arc::new(app).handler();
-    let _sidecar = match reach {
-        WebReach::Tailscale if crate::devsbts::available() => Some(start_sidecar(handler.clone(), latest)?),
-        WebReach::Tailscale => {
-            eprintln!("the Tailscale sidecar isn't in this build: no tailnet node of its own");
-            None
+
+    if let Some(lan) = lan {
+        let serve = serve_on_thread("serve-web-network", handler.clone());
+        if let Err(Some(why)) = locked(&lan).follow(lan_now(), &serve) {
+            bail!("{why}");
         }
-        _ => None,
+        let shown = locked(&lan).address();
+        println!("{}", banner(reaches, shown, port));
+        std::thread::Builder::new()
+            .name("serve-web-lan".into())
+            .spawn(move || follow_lan(&lan, lan_now, &serve, network::LAN_TTL))
+            .context("cannot follow the LAN address")?;
+    } else {
+        println!("{}", banner(reaches, None, port));
+    }
+    dashboard.start();
+    if let Some(listener) = local {
+        let handler = handler.clone();
+        std::thread::Builder::new()
+            .name("serve-web-local".into())
+            .spawn(move || {
+                if let Err(e) = http::serve(listener, handler) {
+                    eprintln!("cannot serve 127.0.0.1 port {port}: {e}");
+                    std::process::exit(1);
+                }
+            })
+            .context("cannot serve 127.0.0.1")?;
+    }
+    let _sidecar = if !reaches.tailscale {
+        None
+    } else if crate::devsbts::available() {
+        Some(start_sidecar(handler, latest)?)
+    } else {
+        eprintln!("the Tailscale sidecar isn't in this build: no tailnet node of its own");
+        None
     };
-    http::serve(listener, handler);
-    Ok(())
+    loop {
+        std::thread::park();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use WebReach::{Machine, Network, Tailscale};
+    use std::net::{SocketAddr, TcpStream};
+
+    const NODE: Option<&str> = Some("devsandbox-mac.tail1.ts.net");
+
     fn lan() -> Option<Ipv4Addr> {
         Some(Ipv4Addr::new(192, 168, 0, 237))
     }
 
-    fn shown(reach: WebReach, lan: impl FnOnce() -> Option<Ipv4Addr>) -> (Option<String>, String) {
-        let network = network(reach, None, lan, 7690);
-        let banner = banner(reach, network.as_deref(), 7690);
-        (network, banner)
+    fn set(reaches: &[WebReach]) -> ReachSet {
+        ReachSet::of(reaches)
+    }
+
+    fn never() -> Option<Ipv4Addr> {
+        panic!("never reads the LAN address")
     }
 
     #[test]
-    fn urls_list_where_the_banner_says() {
-        assert_eq!(urls(WebReach::Network, 7690, None, lan), ["http://127.0.0.1:7690/", "http://192.168.0.237:7690/"]);
-        assert_eq!(urls(WebReach::Network, 7690, None, || None), ["http://127.0.0.1:7690/"]);
-        assert_eq!(urls(WebReach::Machine, 7699, None, lan), ["http://127.0.0.1:7699/"]);
-        let node = Some("devsandbox-mac.tail1.ts.net");
-        assert_eq!(urls(WebReach::Tailscale, 7690, node, lan), ["http://127.0.0.1:7690/", "https://devsandbox-mac.tail1.ts.net/"]);
-        assert_eq!(urls(WebReach::Tailscale, 7690, None, lan), ["http://127.0.0.1:7690/"]);
+    fn a_reach_given_twice_is_one() {
+        assert_eq!(set(&[Network, Network, Machine]), ReachSet { local: true, network: true, tailscale: false });
+        assert_eq!(set(&[Tailscale]), ReachSet { local: false, network: false, tailscale: true });
+        assert_eq!(set(&[]), ReachSet::default());
     }
 
     #[test]
-    fn on_the_tailnet_it_is_https_on_the_ready_nodes_name_on_443_and_127_0_0_1_here() {
-        let never = || panic!("never asks for the LAN address");
-        assert_eq!(network(WebReach::Tailscale, Some("devsandbox-mac.tail1.ts.net"), never, 7690).as_deref(), Some("https://devsandbox-mac.tail1.ts.net/"));
-        assert_eq!(network(WebReach::Tailscale, None, never, 7690), None, "not ready: no tailnet address");
+    fn urls_list_local_then_network_then_the_ready_node() {
+        let all = urls(&[Tailscale, Network, Machine], 7690, NODE, lan);
+        assert_eq!(all, ["http://127.0.0.1:7690/", "http://192.168.0.237:7690/", "https://devsandbox-mac.tail1.ts.net/"]);
+        assert_eq!(urls(&[Machine, Network], 7690, None, || None), ["http://127.0.0.1:7690/"]);
+        assert_eq!(urls(&[Machine], 7699, NODE, never), ["http://127.0.0.1:7699/"]);
+        assert_eq!(urls(&[Tailscale], 7690, NODE, never), ["https://devsandbox-mac.tail1.ts.net/"]);
+        assert!(urls(&[Tailscale], 7690, None, never).is_empty(), "not ready: no address");
+        assert_eq!(urls(&[Network], 7690, None, lan), ["http://192.168.0.237:7690/"]);
+    }
+
+    #[test]
+    fn the_address_a_phone_gets_is_the_ready_node_else_the_network_else_none() {
+        let both = set(&[Network, Tailscale]);
+        assert_eq!(address(both, NODE, never, 7690).as_deref(), Some("https://devsandbox-mac.tail1.ts.net/"));
+        assert_eq!(address(both, None, lan, 7690).as_deref(), Some("http://192.168.0.237:7690/"), "not ready: the network");
+        assert_eq!(address(both, None, || None, 7690), None);
+        assert_eq!(address(set(&[Machine, Network]), NODE, lan, 7690).as_deref(), Some("http://192.168.0.237:7690/"), "no tailscale: no node");
+        assert_eq!(address(set(&[Machine]), None, never, 7690), None);
+        assert_eq!(address(set(&[Machine, Tailscale]), None, never, 7690), None);
+    }
+
+    #[test]
+    fn the_banner_names_each_reachs_address() {
+        assert_eq!(banner(set(&[Machine]), None, 7690), "devsandbox web: http://127.0.0.1:7690/ on this machine");
         assert_eq!(
-            banner(WebReach::Tailscale, None, 7690),
-            "devsandbox web: http://127.0.0.1:7690/ on this machine, on your tailnet once its node is ready"
+            banner(set(&[Machine, Network]), lan(), 7690),
+            "devsandbox web: http://127.0.0.1:7690/ on this machine, http://192.168.0.237:7690/ on your network"
+        );
+        assert_eq!(banner(set(&[Network]), None, 7690), "devsandbox web: no network address a phone could reach");
+        assert_eq!(banner(set(&[Tailscale]), None, 7690), "devsandbox web: on your tailnet once its node is ready");
+        assert_eq!(
+            banner(set(&[Machine, Network, Tailscale]), lan(), 7690),
+            "devsandbox web: http://127.0.0.1:7690/ on this machine, http://192.168.0.237:7690/ on your network, on your tailnet once its node is ready"
         );
     }
 
     #[test]
-    fn machine_and_tailscale_listen_on_loopback_and_network_on_every_ipv4_interface() {
-        assert_eq!(listen_on(WebReach::Machine).to_string(), "127.0.0.1");
-        assert_eq!(listen_on(WebReach::Network).to_string(), "0.0.0.0");
-        assert_eq!(listen_on(WebReach::Tailscale).to_string(), "127.0.0.1", "this machine's browser; the tailnet comes through the node");
+    fn tcp_listeners_are_127_0_0_1_for_local_the_lan_address_for_network_and_none_for_tailscale() {
+        assert_eq!(set(&[Tailscale]).tcp_addresses(never), [] as [Ipv4Addr; 0]);
+        assert_eq!(set(&[Machine, Tailscale]).tcp_addresses(never), [Ipv4Addr::LOCALHOST]);
+        assert_eq!(set(&[Network]).tcp_addresses(lan), [Ipv4Addr::new(192, 168, 0, 237)], "no 127.0.0.1, never 0.0.0.0");
+        assert_eq!(set(&[Network, Machine]).tcp_addresses(lan), [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 0, 237)]);
+        assert_eq!(set(&[Network]).tcp_addresses(|| None), [] as [Ipv4Addr; 0]);
     }
 
     #[test]
-    fn with_tailscale_the_tcp_door_has_no_own_addresses_and_never_reads_the_interfaces() {
-        let lan = || vec![network::Interface { address: "192.168.1.2".parse().unwrap(), internal: false }];
-        assert!(own_hosts(WebReach::Tailscale, || panic!("never reads the interfaces"))().is_empty());
-        for reach in [WebReach::Machine, WebReach::Network] {
-            assert!(own_hosts(reach, lan)().contains("192.168.1.2"), "{reach}");
+    fn a_port_in_use_on_any_listener_gives_the_next_one_free_on_all() {
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let free = free_on(&[Ipv4Addr::LOCALHOST], port);
+        assert!(free > port && free <= port.saturating_add(PORT_TRIES), "{port} -> {free}");
+        assert_eq!(free_on(&[], port), port, "no TCP listener: any port");
+        assert_eq!(free_port(&[Tailscale], port), port, "tailscale alone opens no TCP listener");
+        if let Some(lan) = lan_now() {
+            assert_ne!(free_on(&[lan, Ipv4Addr::LOCALHOST], port), port, "taken on 127.0.0.1 only");
+            let on_lan = TcpListener::bind((lan, 0)).unwrap();
+            let lan_port = on_lan.local_addr().unwrap().port();
+            assert_ne!(free_on(&[Ipv4Addr::LOCALHOST, lan], lan_port), lan_port, "taken on the LAN address only");
+        }
+        drop(held);
+        assert_eq!(free_on(&[Ipv4Addr::LOCALHOST], port), port, "free again: the port asked for");
+    }
+
+    fn get(addr: SocketAddr) -> io::Result<String> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(b"GET / HTTP/1.1\r\n\r\n")?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out)?;
+        Ok(out)
+    }
+
+    fn refused_soon(addr: SocketAddr) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while TcpStream::connect(addr).is_ok() {
+            assert!(Instant::now() < deadline, "{addr} still answers");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
+    fn ok() -> Serve {
+        serve_on_thread("test-lan", Arc::new(|_, conn| {
+            let _ = http::Response::text(200, "ok").send(conn);
+        }))
+    }
+
     #[test]
-    fn a_port_in_use_gives_the_next_free_one() {
-        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = held.local_addr().unwrap().port();
-        let free = free_port(WebReach::Machine, port);
-        assert!(free > port && free <= port.saturating_add(PORT_TRIES), "{port} -> {free}");
-        drop(held);
-        assert_eq!(free_port(WebReach::Machine, port), port, "free again: the port asked for");
+    fn the_network_listener_follows_the_lan_address_and_leaves_open_connections_alone() {
+        let bound: Arc<Mutex<Vec<(Ipv4Addr, SocketAddr)>>> = Arc::default();
+        let refuse: Arc<Mutex<Option<Ipv4Addr>>> = Arc::default();
+        let (log, refusing) = (bound.clone(), refuse.clone());
+        let bind: Bind = Box::new(move |lan, port| {
+            assert_eq!(port, 7690);
+            if *refusing.lock().unwrap() == Some(lan) {
+                return Err(io::ErrorKind::AddrInUse.into());
+            }
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            log.lock().unwrap().push((lan, listener.local_addr()?));
+            Ok(listener)
+        });
+        let (serve, mut lan) = (ok(), LanListener::new(7690, bind));
+        let (a, b, c) = (Ipv4Addr::new(192, 168, 0, 237), Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3));
+        assert_eq!(lan.follow(Some(a), &serve), Ok(()));
+        let on_a = bound.lock().unwrap()[0].1;
+        assert!(get(on_a).unwrap().starts_with("HTTP/1.1 200 "));
+        assert_eq!(lan.follow(Some(a), &serve), Ok(()));
+        assert_eq!(bound.lock().unwrap().len(), 1, "the same address: bound once");
+
+        let mut held = TcpStream::connect(on_a).unwrap();
+        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        held.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(lan.follow(Some(b), &serve), Ok(()));
+        assert_eq!(lan.address(), Some(b));
+        let on_b = bound.lock().unwrap()[1];
+        assert_eq!(on_b.0, b);
+        refused_soon(on_a);
+        assert!(get(on_b.1).unwrap().starts_with("HTTP/1.1 200 "), "the new address answers");
+        held.write_all(b"\r\n").unwrap();
+        let mut out = String::new();
+        held.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 "), "a connection open before the move is answered: {out}");
+
+        assert_eq!(lan.follow(None, &serve), Ok(()));
+        assert_eq!(lan.address(), None, "no address: no network listener");
+        refused_soon(on_b.1);
+
+        *refuse.lock().unwrap() = Some(c);
+        let failed = lan.follow(Some(c), &serve).unwrap_err().unwrap();
+        assert!(failed.starts_with("cannot listen on 10.0.0.3 port 7690: "), "{failed}");
+        assert_eq!(lan.follow(Some(c), &serve), Err(None), "the same failure is said once");
+        assert_eq!(lan.address(), None);
+        *refuse.lock().unwrap() = None;
+        assert_eq!(lan.follow(Some(c), &serve), Ok(()), "tried again at the next read");
+        assert_eq!(lan.address(), Some(c));
+    }
+
+    #[test]
+    fn a_listener_that_cannot_be_served_is_not_advertised_and_is_tried_again() {
+        let bind: Bind = Box::new(|_, _| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)));
+        let failing: Serve = Box::new(|_, _| Err(io::Error::other("no thread")));
+        let mut lan = LanListener::new(7690, bind);
+        let address = Ipv4Addr::new(192, 168, 0, 237);
+        assert_eq!(lan.follow(Some(address), &failing), Err(Some("cannot listen on 192.168.0.237 port 7690: no thread".into())));
+        assert_eq!(lan.address(), None, "no URL nobody serves");
+        assert_eq!(address_of(&lan), None);
+        assert_eq!(lan.follow(Some(address), &failing), Err(None), "said once, tried again");
+        assert_eq!(lan.follow(Some(address), &ok()), Ok(()));
+        assert_eq!(lan.address(), Some(address));
+        assert_eq!(address_of(&lan).as_deref(), Some("http://192.168.0.237:7690/"));
+    }
+
+    fn address_of(lan: &LanListener) -> Option<String> {
+        address(set(&[Machine, Network]), None, || lan.address(), 7690)
+    }
+
+    #[test]
+    fn the_network_listener_alone_leaves_127_0_0_1_unanswered() {
+        let Some(address) = lan_now() else { return };
+        let port = TcpListener::bind((address, 0)).unwrap().local_addr().unwrap().port();
+        let (serve, mut lan) = (ok(), LanListener::new(port, Box::new(bind)));
+        assert_eq!(lan.follow(Some(address), &serve), Ok(()));
+        assert!(get(SocketAddr::from((address, port))).unwrap().starts_with("HTTP/1.1 200 "));
+        assert_eq!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(|e| e.kind()).err(), Some(io::ErrorKind::ConnectionRefused));
     }
 
     #[test]
@@ -584,22 +847,5 @@ mod tests {
         assert!(admits(std::process::id())(&ours));
         assert!(!admits(std::process::id() + 1)(&ours));
         assert!(!admits(1)(&ours));
-    }
-
-    #[test]
-    fn on_the_network_it_is_127_0_0_1_here_and_the_lan_address_there() {
-        let (network, banner) = shown(WebReach::Network, lan);
-        assert_eq!(network.as_deref(), Some("http://192.168.0.237:7690/"));
-        assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine, http://192.168.0.237:7690/ on your network");
-        let (network, banner) = shown(WebReach::Network, || None);
-        assert_eq!(network, None);
-        assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine (no network address a phone could reach)");
-    }
-
-    #[test]
-    fn on_this_machine_it_is_127_0_0_1_here_and_nothing_on_the_network() {
-        let (network, banner) = shown(WebReach::Machine, || panic!("never asks for the LAN address"));
-        assert_eq!(network, None);
-        assert_eq!(banner, "devsandbox web: http://127.0.0.1:7690/ on this machine only");
     }
 }

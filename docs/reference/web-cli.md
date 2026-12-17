@@ -46,8 +46,8 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   machine, else `network`).
   A port in use makes the restart after the failed run listen on the
   next free port above it, the saved one kept.
-  `machine` is this machine only (`127.0.0.1`), `network` every
-  interface in plain HTTP, `tailscale` HTTPS on the tailnet as a device
+  `machine` is this machine only (`127.0.0.1`), `network` the LAN
+  address in plain HTTP (and `127.0.0.1` for this machine), `tailscale` HTTPS on the tailnet as a device
   of its own, `devsandbox-<machine>`, at
   `https://devsandbox-<machine>.<tailnet>.ts.net/` (and `127.0.0.1` for
   this machine). No Tailscale app or root is needed; the tailnet must

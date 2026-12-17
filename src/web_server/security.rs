@@ -1,9 +1,9 @@
 //! The door's checks: the daemon socket acts as the user on every sandbox,
 //! so only a browser whose device cookie the daemon verifies gets past the
-//! door. A `Host` that is a loopback name or one of this machine's own
-//! addresses stops DNS rebinding (a rebound name is neither); an exact
-//! `Origin` on writes stops other sites (`SameSite` doesn't: every
-//! localhost port is one site).
+//! door. A `Host` naming the address the connection arrived on (loopback
+//! names on `127.0.0.1`, the LAN address itself on the LAN listener) stops
+//! DNS rebinding (a rebound name is neither); an exact `Origin` on writes
+//! stops other sites (`SameSite` doesn't: every localhost port is one site).
 //!
 //! The rules are by listener, never by a header. On TCP the client is the
 //! peer, the `Origin` `http://<Host>` and cookies aren't `Secure`. On the
@@ -12,8 +12,7 @@
 //! `https://<that name>` ([`node_origin`]), its cookies `Secure`. No
 //! forwarded header is read anywhere.
 
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub const COOKIE: &str = "devsandbox_web";
 pub const PAIR_COOKIE: &str = "devsandbox_pair";
@@ -33,10 +32,14 @@ fn host_name(host: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-pub fn host_allowed(host: Option<&str>, own: &HashSet<String>) -> bool {
+pub fn host_allowed(host: Option<&str>, local: IpAddr) -> bool {
     let Some(host) = host.filter(|h| !h.is_empty()) else { return false };
     let name = host_name(host);
-    LOOPBACK_HOSTS.contains(&name.as_str()) || own.contains(&name)
+    match local.to_canonical() {
+        local if local.is_loopback() => LOOPBACK_HOSTS.contains(&name.as_str()),
+        IpAddr::V4(v4) => name == v4.to_string(),
+        IpAddr::V6(v6) => name == format!("[{v6}]"),
+    }
 }
 
 pub fn node_host(host: Option<&str>, node: Option<&str>) -> bool {
@@ -88,28 +91,42 @@ pub fn parse_pair_cookie(value: Option<&str>) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn host_allowed_admits_loopback_names_and_this_machines_own_addresses_on_any_port() {
-        let own: HashSet<String> = ["192.168.0.237".to_string(), "[fe80::1]".to_string()].into();
-        for host in ["127.0.0.1:7690", "localhost:5173", "LOCALHOST", "[::1]:7690", "192.168.0.237:7690", "[FE80::1]:7690"] {
-            assert!(host_allowed(Some(host), &own), "{host}");
-        }
+    const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    fn lan() -> IpAddr {
+        "192.168.0.237".parse().unwrap()
     }
 
     #[test]
-    fn with_no_own_addresses_only_loopback_names_pass_never_a_tailnet_name() {
-        let none = HashSet::new();
-        assert!(host_allowed(Some("127.0.0.1:7690"), &none));
-        for host in ["192.168.1.2:7690", "mac.tail1.ts.net", "devsandbox-mac.tail1.ts.net:443", "100.64.0.1:7690"] {
-            assert!(!host_allowed(Some(host), &none), "{host}");
+    fn on_127_0_0_1_loopback_names_pass_on_any_port_and_nothing_else() {
+        for host in ["127.0.0.1:7690", "127.0.0.1", "localhost:5173", "LOCALHOST", "[::1]:7690"] {
+            assert!(host_allowed(Some(host), LOOPBACK), "{host}");
         }
+        for host in ["192.168.0.237:7690", "192.168.1.2", "mac.tail1.ts.net", "devsandbox-mac.tail1.ts.net:443", "100.64.0.1:7690"] {
+            assert!(!host_allowed(Some(host), LOOPBACK), "{host}");
+        }
+        assert!(host_allowed(Some("localhost"), "::ffff:127.0.0.1".parse().unwrap()), "a mapped loopback is loopback");
+    }
+
+    #[test]
+    fn on_the_lan_address_only_that_address_passes_on_any_port() {
+        for host in ["192.168.0.237:7690", "192.168.0.237", "192.168.0.237:1"] {
+            assert!(host_allowed(Some(host), lan()), "{host}");
+        }
+        for host in ["127.0.0.1:7690", "localhost", "[::1]:7690", "192.168.0.238:7690", "mac.tail1.ts.net", "100.64.0.1:7690"] {
+            assert!(!host_allowed(Some(host), lan()), "{host}");
+        }
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        assert!(host_allowed(Some("[FE80::1]:7690"), v6));
+        assert!(!host_allowed(Some("fe80::1"), v6));
     }
 
     #[test]
     fn host_allowed_refuses_every_other_name_so_a_rebound_dns_name_gets_nothing() {
-        let own: HashSet<String> = ["192.168.0.237".to_string(), "[fe80::1]".to_string()].into();
-        for host in [None, Some(""), Some("evil.example:7690"), Some("127.0.0.1.evil.example"), Some("0.0.0.0:7690"), Some("[::2]:1"), Some("192.168.0.238"), Some("[::1")] {
-            assert!(!host_allowed(host, &own), "{host:?}");
+        for local in [LOOPBACK, lan()] {
+            for host in [None, Some(""), Some("evil.example:7690"), Some("127.0.0.1.evil.example"), Some("192.168.0.237.evil.example"), Some("0.0.0.0:7690"), Some("[::2]:1"), Some("[::1")] {
+                assert!(!host_allowed(host, local), "{local} {host:?}");
+            }
         }
     }
 

@@ -193,24 +193,28 @@ routes: [server](server.md#the-door).
 
 - **Where it is reached.** A start picks one reach (`[web] reach`):
   `tailscale`, the default once its node has logged in, HTTPS on the
-  tailnet; else `network`, every interface in plain HTTP; or `machine`,
-  `127.0.0.1` only ([why](decisions.md#where-it-is-reached)). No address
+  tailnet; else `network`, the LAN address in plain HTTP; or `machine`,
+  `127.0.0.1` only ([why](decisions.md#where-it-is-reached)). Each reach
+  is a listener of its own on one port (`network` never `0.0.0.0`,
+  `tailscale` no TCP port at all), and this machine's browser gets
+  `127.0.0.1` alongside `network` or `tailscale`
+  ([server](server.md#the-subcommand)). No address
   carries a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a
   QR code of the network or tailnet address, as an SVG, from `GET
   /api/address` (`Address`); the TUI's Devices tab shows the same one.
-- **Its own tailnet node.** With `tailscale`, `serve-web` listens on
-  `127.0.0.1` for this machine's browser only and runs the Tailscale
-  sidecar, a tailnet node of its own named `devsandbox-<machine>`,
+- **Its own tailnet node.** With `tailscale`, `serve-web` runs the
+  Tailscale sidecar, a tailnet node of its own named `devsandbox-<machine>`,
   reached at `https://devsandbox-<machine>.<tailnet>.ts.net/`, whose
   connections reach it on a unix socket only the sidecar's process may
   connect to ([server](server.md#the-tailnet-node)). The node logs in
   once per machine, at a URL `web.status` shows in the `tailscale`
   choice's `why`, and reports its state to the daemon through
   `serve-web`'s stdout ([server](server.md#supervision)). The door's
-  rules are by listener, never by a header: on the node's, its DNS name
-  only, its `https://` origin, `Secure` cookies, and the client address
-  and device name from the node; never signing anyone in by their
-  Tailscale identity
+  rules are by listener, never by a header: on `127.0.0.1` loopback
+  names only; on the LAN address that address only; on the node's, its
+  DNS name only, its `https://` origin, `Secure` cookies, and the client
+  address and device name from the node; never signing anyone in by
+  their Tailscale identity
   ([why](decisions.md#the-listener-decides-never-a-header)).
 - **Cookies follow the host name, not the port.** A browser sends the
   device cookie to every port of the host name it was set on: another

@@ -30,6 +30,7 @@ struct Rig {
     dashboard: Arc<Dashboard>,
     tailnet: http::tests::Socket,
     node: Arc<Mutex<Option<String>>>,
+    handler: http::Handler,
 }
 
 impl Drop for Rig {
@@ -58,11 +59,10 @@ fn rig_with(spawner: Arc<Script>) -> Rig {
     let env = json!({ "PATH": "/bin" }).as_object().cloned().unwrap();
     let dashboard = Arc::new(Dashboard::new(Arc::new(fake.clone()), devices.clone(), env));
     dashboard.watcher.start();
-    let hosts: Hosts = Arc::new(|| Arc::new(["192.168.0.237".to_string()].into()));
     let address: Address = Arc::new(|| Some("http://192.168.0.237:7690/".into()));
     let node = Arc::new(Mutex::new(Some(NODE.to_string())));
     let named = node.clone();
-    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), hosts, address, PAGE)
+    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), address, PAGE)
         .with_node(Arc::new(move || named.lock().unwrap().clone()));
     app.wait_tick = Duration::from_millis(50);
     app.spawner = spawner;
@@ -72,12 +72,13 @@ fn rig_with(spawner: Arc<Script>) -> Rig {
     let handler = Arc::new(app).handler();
     let on_tailnet = handler.clone();
     let tailnet = http::tests::start_tailnet(http::Limits::default(), |_| true, move |request, conn| on_tailnet(request, conn));
-    thread::spawn(move || http::serve(listener, handler));
+    let serving = handler.clone();
+    thread::spawn(move || http::serve(listener, serving));
     eventually("the watcher's first change", || devices.device(None, "-").unwrap().generation == 1);
     eventually("the watch", || fake.link_calls().iter().any(|(m, _)| m == "instances.watch"));
     fake.emit("instances.snapshot", snapshot());
     eventually("the instances", || dashboard.watcher.view().instances.len() == 2);
-    Rig { addr, fake, devices, dashboard, tailnet, node }
+    Rig { addr, fake, devices, dashboard, tailnet, node, handler }
 }
 
 #[derive(Debug)]
@@ -131,6 +132,14 @@ impl Rig {
 
     fn get(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
         send(self.addr, "GET", path, headers)
+    }
+
+    fn listen_on(&self, ip: std::net::IpAddr) -> SocketAddr {
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = self.handler.clone();
+        thread::spawn(move || http::serve(listener, handler));
+        addr
     }
 
     fn door(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
@@ -363,7 +372,7 @@ fn a_wait_ends_pending_after_its_time() {
     fake.set_waited(Waited::Hold);
     let devices = Devices::new(Arc::new(|_: &str| Ok(None)));
     let dashboard = Arc::new(Dashboard::new(Arc::new(fake.clone()), devices.clone(), Default::default()));
-    let mut app = App::new(Arc::new(fake.clone()), devices, dashboard, Arc::new(|| Arc::new(HashSet::new())), Arc::new(|| None), PAGE);
+    let mut app = App::new(Arc::new(fake.clone()), devices, dashboard, Arc::new(|| None), PAGE);
     app.wait_tick = Duration::from_millis(50);
     app.pair_wait = Duration::from_millis(300);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -412,14 +421,32 @@ fn a_wait_whose_browser_hangs_up_closes_its_daemon_connection() {
 }
 
 #[test]
-fn a_request_naming_another_host_is_refused_and_this_machines_addresses_admitted() {
+fn a_request_naming_another_host_is_refused_and_loopback_names_admitted_on_127_0_0_1() {
     let rig = rig();
     let cookie = authed();
     let r = rig.get("/", &[("Host", "evil.example"), ("Cookie", &cookie)]);
     assert_eq!(r.status, 421);
     assert_eq!(rig.get("/api/me", &[("Host", "evil.example:7690"), ("Cookie", &cookie)]).status, 421);
-    assert_eq!(rig.get("/", &[("Host", "192.168.0.237:7690")]).status, 200);
+    for host in ["127.0.0.1:7690", "localhost:5173", "[::1]:7690"] {
+        assert_eq!(rig.get("/", &[("Host", host)]).status, 200, "{host}");
+    }
+    assert_eq!(rig.get("/", &[("Host", "192.168.0.237:7690")]).status, 421, "a LAN address is no host on 127.0.0.1");
     assert!(rig.fake.calls().is_empty());
+}
+
+#[test]
+fn on_the_lan_address_only_that_address_is_a_host() {
+    let Some(lan) = crate::web_server::network::lan_address(&crate::web_server::network::interfaces()) else { return };
+    let rig = rig();
+    let on_lan = rig.listen_on(lan.into());
+    assert_eq!(send(on_lan, "GET", "/", &[]).status, 200, "Host: {on_lan}");
+    assert_eq!(send(on_lan, "GET", "/", &[("Host", &lan.to_string())]).status, 200);
+    for host in ["127.0.0.1:7690", "localhost", "[::1]", NODE, "evil.example"] {
+        assert_eq!(send(on_lan, "GET", "/", &[("Host", host)]).status, 421, "{host}");
+    }
+    let r = send(on_lan, "POST", "/api/pair", &[("Origin", &format!("http://{on_lan}")), ("User-Agent", IPHONE)]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(rig.fake.calls().last().unwrap().1["address"], json!(lan.to_string()), "the client is the peer");
 }
 
 #[test]
@@ -433,10 +460,10 @@ fn on_tcp_a_tailnet_name_is_no_host() {
 #[test]
 fn on_tcp_a_write_wants_the_http_origin() {
     let rig = rig();
-    let lan = ("Host", "192.168.0.237:7690");
-    assert_eq!(rig.door("/api/pair", &[lan, ("Origin", "https://192.168.0.237:7690")]).status, 403);
+    let host = ("Host", "localhost:7690");
+    assert_eq!(rig.door("/api/pair", &[host, ("Origin", "https://localhost:7690")]).status, 403);
     assert!(rig.fake.calls().is_empty());
-    let r = rig.door("/api/pair", &[lan, ("Origin", "http://192.168.0.237:7690")]);
+    let r = rig.door("/api/pair", &[host, ("Origin", "http://localhost:7690")]);
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.cookies.iter().all(|c| !c.contains("Secure")), "{:?}", r.cookies);
 }

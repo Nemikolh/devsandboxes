@@ -94,51 +94,69 @@ dashboard runs (`serve-web` strips both names from their environment).
 
 ## A port in use moves the run, not the config
 
-A run after a failed one listens on the first free port from the saved
-one (up to 20 above); the first run of a start always tries the saved
-port, and the config is never rewritten.
+A run after a failed one listens on the first port from the saved one
+(up to 20 above) free on every TCP listener its reaches open, `127.0.0.1`
+and the LAN address (none with `tailscale` alone: the saved port); the
+first run of a start always tries the saved port, and the config is
+never rewritten.
 
 - Why: another process on the web port (another daemon's server, a dev
   build's) left the server restarting forever with no address and no
   QR code. Trying the saved port first gives a handoff's old child the
   first backoff to let it go, and keeping the config brings the server
-  back to its usual address at the next start.
+  back to its usual address at the next start. One port for every
+  listener keeps one address shape (`<host>:<port>`) across reaches.
 - Cost: a run that moved has another address until it restarts; a
   phone paired there pairs again only if the host name changes, not the
-  port (cookies are per host name).
+  port (cookies are per host name). A LAN address that changes to one
+  whose port is taken leaves the network listener off until the port
+  frees (tried again every 5 s).
 - Rejected: an OS-picked port (a new address on every move); `serve-web`
   picking and reporting its port (a parsed banner line); writing
-  the moved port to the config (a transient clash would stick).
-- Code: `src/web_server/serve.rs` `free_port`; `src/serve/web.rs`
-  `Inner::run_once`
+  the moved port to the config (a transient clash would stick); a port
+  per listener (each reach's address would drift on its own).
+- Code: `src/web_server/serve.rs` `free_port`, `LanListener`;
+  `src/serve/web.rs` `Inner::run_once`
 
 ## The listener decides, never a header
 
-On TCP (`machine`, `network`, and `tailscale`'s `127.0.0.1` for this
-machine's browser) the client is the peer, a write's `Origin` is
-`http://<Host>`, cookies aren't `Secure`, and the `Host` is a loopback
-name or (except with `tailscale`) one of this machine's own addresses. On
-the Tailscale sidecar's unix listener every request came through the
-node: the `Host` is the node's DNS name, the `Origin` `https://<that
-name>`, cookies are `Secure`, and the client address and device name
-are the sidecar's preamble's. No forwarded header is read anywhere.
+Each reach is a listener of its own, and each listener is its own door.
+On TCP the client is the peer, a write's `Origin` is `http://<Host>`,
+cookies aren't `Secure`, and the `Host` names the local address the
+connection arrived on (the accepted stream's, in `Via::Tcp`): on
+`127.0.0.1` a loopback name (`127.0.0.1`, `localhost`, `[::1]`), on the
+LAN address that address. `network` binds the LAN address alone, never
+`0.0.0.0` and never the tailnet range. On the Tailscale sidecar's unix
+listener every request came through the node: the `Host` is the node's
+DNS name, the `Origin` `https://<that name>`, cookies are `Secure`, and
+the client address and device name are the sidecar's preamble's. No
+forwarded header is read anywhere.
 
 - Why: the unix listener admits the sidecar's pid alone, so what
   arrives there is a tailnet peer whose address the connection gave and
   whose node `WhoIs` gave;
   anything else can reach a TCP port and send any header, so a header
-  decides nothing. With `tailscale`, the loopback listener is this
-  machine's alone, so a tailnet name sent there is never the node's
-  traffic.
-- Rejected: admitting the tailnet `Host` on the loopback listener with
+  decides nothing. The address a connection arrived on is the kernel's,
+  so the door needs no list of this machine's addresses: a loopback
+  name sent to the LAN listener, or the LAN address to `127.0.0.1`, is a
+  request for another listener, and a tailnet name on TCP is never the
+  node's traffic. Binding the LAN address alone keeps each reach off
+  unless asked: `network` doesn't open `127.0.0.1`, nor the tailnet
+  interface's address to tailnet peers outside the node.
+- Rejected: admitting the tailnet `Host` on a TCP listener with
   `X-Forwarded-For` as the client (the `tailscale serve` front: anything
   reaching the port, another local user or a container through Docker
   Desktop's host access, could pick its own address and sidestep the
   per-address limits); trusting `X-Forwarded-Proto` or
-  `X-Forwarded-Host`.
+  `X-Forwarded-Host`; one listener on `0.0.0.0` admitting every own
+  address read from `getifaddrs` (every interface open, the tailnet's
+  and a VPN's included, and the door's list a cache of the interfaces
+  rather than the connection's own address).
 - Code: `src/web_server/app.rs` `App::host_allowed`, `App::same_origin`,
   `App::client`, `App::secure`; `src/web_server/security.rs`
-  `node_host`, `node_origin`, `client_address`
+  `host_allowed`, `node_host`, `node_origin`, `client_address`;
+  `src/web_server/http.rs` `Via`; `src/web_server/network.rs`
+  `in_tailnet_range`
 
 ## No sign-in by Tailscale identity
 
