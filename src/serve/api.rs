@@ -74,7 +74,7 @@ pub trait WebPairing {
 
 pub trait WebServing {
     fn status(&self) -> WebStatus;
-    fn start(&self, port: Option<u16>, reach: Option<crate::daemon_config::WebReach>) -> anyhow::Result<WebStatus>;
+    fn start(&self, port: Option<u16>, reaches: Option<crate::daemon_config::WebReaches>) -> anyhow::Result<WebStatus>;
     fn stop(&self) -> anyhow::Result<WebStatus>;
 }
 
@@ -1252,18 +1252,18 @@ pub struct WebStatus {
     /// The server's process while there is one.
     pub pid: Option<u32>,
     pub port: u16,
-    /// Where it is reached (`machine`, `network` or `tailscale`): the
-    /// wanted run's, or, stopped, the one a start without a reach would
-    /// use (the saved one, else the default: `tailscale` when this build
-    /// has the Tailscale sidecar and its node has logged in before, else
-    /// `network`).
-    pub reach: String,
-    /// Every reach a start can pick, with its address: `tailscale` only
-    /// when this build has the Tailscale sidecar, showing the last state
-    /// its node reported (`web.changed` follows each).
+    /// The reaches that are on (`local`, `network`, `tailscale`, in that
+    /// order): the wanted run's, or, stopped, those a start without
+    /// reaches would use (the saved ones, else the default: `tailscale`
+    /// when this build has the Tailscale sidecar and its node has logged
+    /// in before, else `local`).
+    pub reaches: Vec<String>,
+    /// Every reach a start can turn on, with its address: `tailscale`
+    /// only when this build has the Tailscale sidecar, showing the last
+    /// state its node reported (`web.changed` follows each).
     pub choices: Vec<WebReachChoice>,
-    /// Where it is reached: this machine's address first, then the
-    /// network's, or the node's once it is ready, if any.
+    /// The address of each reach that is on and has one now: `local`'s,
+    /// the network's, then the node's once it is ready.
     pub urls: Vec<String>,
     /// Why the last run ended or couldn't start (the port in use, the
     /// Tailscale sidecar exiting, …).
@@ -1272,11 +1272,13 @@ pub struct WebStatus {
     pub restarts: u32,
 }
 
-/// One reach `web.start` can pick, as `web.status` lists it.
+/// One reach `web.start` can turn on, as `web.status` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebReachChoice {
-    /// `machine`, `network` or `tailscale`.
+    /// `local`, `network` or `tailscale`.
     pub reach: String,
+    /// In `reaches`.
+    pub on: bool,
     /// A start with it can succeed now: for `tailscale`, false only while
     /// its running node reports HTTPS certificates off in the tailnet.
     pub available: bool,
@@ -1299,7 +1301,7 @@ struct WebStartParams {
     #[serde(default)]
     port: Option<u16>,
     #[serde(default)]
-    reach: Option<String>,
+    reaches: Option<Vec<String>>,
 }
 
 fn web_start(p: WebStartParams, ctx: &Ctx) -> Answer {
@@ -1307,8 +1309,16 @@ fn web_start(p: WebStartParams, ctx: &Ctx) -> Answer {
     if p.port == Some(0) {
         return Err(ApiError::invalid("`port` must be 1 to 65535"));
     }
-    let reach = p.reach.map(|r| r.parse()).transpose().map_err(ApiError::invalid)?;
-    to_value(web.start(p.port, reach).map_err(ApiError::internal)?)
+    let reaches = p.reaches.map(|r| web_reaches(&r)).transpose()?;
+    to_value(web.start(p.port, reaches).map_err(ApiError::internal)?)
+}
+
+fn web_reaches(names: &[String]) -> Result<crate::daemon_config::WebReaches, ApiError> {
+    let reaches = names.iter().map(|r| r.parse()).collect::<Result<crate::daemon_config::WebReaches, String>>().map_err(ApiError::invalid)?;
+    if reaches.is_empty() {
+        return Err(ApiError::invalid("`reaches` must name at least one of `local`, `network` or `tailscale`"));
+    }
+    Ok(reaches)
 }
 
 /// A paired web device, as `webDevices.*` show it: never its token or the
@@ -3283,9 +3293,9 @@ mod tests {
     }
 
     impl FakeServer {
-        fn shown(&self, enabled: bool, port: u16, reach: crate::daemon_config::WebReach) -> WebStatus {
+        fn shown(&self, enabled: bool, port: u16, reaches: crate::daemon_config::WebReaches) -> WebStatus {
             let lan = Some(std::net::Ipv4Addr::new(192, 168, 0, 237));
-            let idle = crate::serve::web::idle_status(port, reach, lan, &crate::serve::web::Node::Absent);
+            let idle = crate::serve::web::idle_status(port, &reaches, lan, &crate::serve::web::Node::Absent);
             WebStatus { enabled, running: enabled, pid: enabled.then_some(42), ..idle }
         }
     }
@@ -3293,21 +3303,25 @@ mod tests {
     impl WebServing for FakeServer {
         fn status(&self) -> WebStatus {
             self.calls.borrow_mut().push("status".into());
-            self.shown(false, 7690, crate::daemon_config::WebReach::Network)
+            self.shown(false, 7690, local())
         }
 
-        fn start(&self, port: Option<u16>, reach: Option<crate::daemon_config::WebReach>) -> anyhow::Result<WebStatus> {
-            self.calls.borrow_mut().push(format!("start {port:?} {reach:?}"));
+        fn start(&self, port: Option<u16>, reaches: Option<crate::daemon_config::WebReaches>) -> anyhow::Result<WebStatus> {
+            self.calls.borrow_mut().push(format!("start {port:?} {reaches:?}"));
             if self.fail {
                 anyhow::bail!("cannot write daemon.config.toml");
             }
-            Ok(self.shown(true, port.unwrap_or(7690), reach.unwrap_or(crate::daemon_config::WebReach::Network)))
+            Ok(self.shown(true, port.unwrap_or(7690), reaches.unwrap_or_else(local)))
         }
 
         fn stop(&self) -> anyhow::Result<WebStatus> {
             self.calls.borrow_mut().push("stop".into());
-            Ok(self.shown(false, 7690, crate::daemon_config::WebReach::Network))
+            Ok(self.shown(false, 7690, local()))
         }
+    }
+
+    fn local() -> crate::daemon_config::WebReaches {
+        [crate::daemon_config::WebReach::Local].into()
     }
 
     #[test]
@@ -3320,27 +3334,32 @@ mod tests {
         };
         let status = api("web.status", Value::Null).unwrap();
         assert_matches("WebStatus", &status);
-        assert_eq!((&status["enabled"], &status["reach"]), (&json!(false), &json!("network")));
+        assert_eq!((&status["enabled"], &status["reaches"]), (&json!(false), &json!(["local"])));
         assert_eq!(
             status["choices"],
             json!([
-                {"reach": "machine", "available": true, "why": null, "address": "http://127.0.0.1:7690/"},
-                {"reach": "network", "available": true, "why": null, "address": "http://192.168.0.237:7690/"}
+                {"reach": "local", "on": true, "available": true, "why": null, "address": "http://127.0.0.1:7690/"},
+                {"reach": "network", "on": false, "available": true, "why": null, "address": "http://192.168.0.237:7690/"}
             ])
         );
         assert_matches("WebReachChoice", &status["choices"][0]);
         let reaches: Vec<String> = crate::daemon_config::WebReach::ALL.iter().map(|r| format!("'{r}'")).collect();
         assert_eq!(crate::serve::dts::union_members("WebReach"), reaches);
-        let started = api("web.start", json!({"port": 7699, "reach": "machine"})).unwrap();
+        let started = api("web.start", json!({"port": 7699, "reaches": ["network", "local", "network"]})).unwrap();
         assert_matches("WebStatus", &started);
-        assert_eq!((&started["running"], &started["pid"], &started["urls"]), (&json!(true), &json!(42), &json!(["http://127.0.0.1:7699/"])));
-        assert_eq!(started["reach"], "machine");
+        let urls = json!(["http://127.0.0.1:7699/", "http://192.168.0.237:7699/"]);
+        assert_eq!((&started["running"], &started["pid"], &started["urls"]), (&json!(true), &json!(42), &urls));
+        assert_eq!(started["reaches"], json!(["local", "network"]));
+        assert_eq!(started["choices"][1]["on"], true);
         api("web.start", json!({})).unwrap();
         assert_eq!(api("web.stop", json!({})).unwrap()["enabled"], false);
-        assert_eq!(*server.calls.borrow(), ["status", "start Some(7699) Some(Machine)", "start None None", "stop"]);
+        assert_eq!(*server.calls.borrow(), ["status", "start Some(7699) Some({Local, Network})", "start None None", "stop"]);
 
-        let e = api("web.start", json!({"reach": "everywhere"})).unwrap_err();
-        assert_eq!((e.code, e.message.as_str()), ("invalid", "`reach` must be `machine`, `network` or `tailscale`, got `everywhere`"));
+        let e = api("web.start", json!({"reaches": ["local", "everywhere"]})).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("invalid", "`reach` must be `local`, `network` or `tailscale`, got `everywhere`"));
+        let e = api("web.start", json!({"reaches": []})).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("invalid", "`reaches` must name at least one of `local`, `network` or `tailscale`"));
+        assert_eq!(code(api("web.start", json!({"reaches": "local"}))), "invalid");
         assert_eq!(code(api("web.start", json!({"port": 0}))), "invalid");
         assert_eq!(code(api("web.start", json!({"port": 70000}))), "invalid");
         assert_eq!(server.calls.borrow().len(), 4, "refused before the server");

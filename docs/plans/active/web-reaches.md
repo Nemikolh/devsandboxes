@@ -1,6 +1,6 @@
 # Web reaches: any combination of local, network and tailscale
 
-Status: agreed with the user; not started.
+Status: agreed with the user; steps 1–2 shipped, step 3 open.
 
 Today `[web] reach` is one of `machine`, `network` or `tailscale`
 (*Where it is reached*: "One choice, not a set"), and `tailscale` also

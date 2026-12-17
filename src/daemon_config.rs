@@ -15,6 +15,7 @@
 //! the package store would poison every other instance's installs.
 #![cfg_attr(not(unix), allow(dead_code, reason = "only `serve` (unix-only) reads it so far"))]
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +53,8 @@ impl Default for PackagesConfig {
 pub struct WebConfig {
     pub enabled: bool,
     pub port: u16,
-    pub reach: Option<WebReach>,
+    #[serde(deserialize_with = "reach_list")]
+    pub reach: Option<WebReaches>,
     pub tailscale_auth_key: Option<AuthKey>,
 }
 
@@ -82,25 +84,51 @@ impl std::fmt::Debug for AuthKey {
     }
 }
 
-/// `[web] reach`: where the web dashboard is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "kebab-case")]
+/// One of `[web] reach`'s toggles: where the web dashboard is reached, a
+/// listener each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum WebReach {
-    /// This machine only: `127.0.0.1`.
-    Machine,
-    /// The network, in plain HTTP: every interface.
+    /// This machine: `127.0.0.1`.
+    Local,
+    /// The network, in plain HTTP: the LAN address only.
     Network,
     /// Your tailnet's devices, in HTTPS on its own node
-    /// `devsandbox-<machine>`; `127.0.0.1` for this machine.
+    /// `devsandbox-<machine>`.
     Tailscale,
 }
 
+pub type WebReaches = BTreeSet<WebReach>;
+
+pub fn reach_names(reaches: &WebReaches) -> String {
+    reaches.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn reach_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WebReaches>, D::Error> {
+    struct List;
+    impl<'de> serde::de::Visitor<'de> for List {
+        type Value = WebReaches;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of reaches, like `reach = [\"local\"]`")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<WebReaches, A::Error> {
+            let mut reaches = WebReaches::new();
+            while let Some(reach) = seq.next_element::<String>()? {
+                reaches.insert(reach.parse().map_err(serde::de::Error::custom)?);
+            }
+            Ok(reaches)
+        }
+    }
+    d.deserialize_seq(List).map(Some)
+}
+
 impl WebReach {
-    pub const ALL: [WebReach; 3] = [WebReach::Machine, WebReach::Network, WebReach::Tailscale];
+    pub const ALL: [WebReach; 3] = [WebReach::Local, WebReach::Network, WebReach::Tailscale];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            WebReach::Machine => "machine",
+            WebReach::Local => "local",
             WebReach::Network => "network",
             WebReach::Tailscale => "tailscale",
         }
@@ -225,7 +253,11 @@ pub fn load_from(path: &Path) -> Result<DaemonConfig> {
 }
 
 fn parse(contents: &str) -> Result<DaemonConfig> {
-    toml::from_str(contents).map_err(|e| anyhow::anyhow!(located(contents, e.span(), e.message())))
+    let config: DaemonConfig = toml::from_str(contents).map_err(|e| anyhow::anyhow!(located(contents, e.span(), e.message())))?;
+    if config.web.enabled && config.web.reach.as_ref().is_some_and(BTreeSet::is_empty) {
+        anyhow::bail!("`[web] reach` is empty while `enabled = true`: name at least one of `local`, `network` or `tailscale`");
+    }
+    Ok(config)
 }
 
 fn located(contents: &str, span: Option<std::ops::Range<usize>>, message: &str) -> String {
@@ -235,11 +267,11 @@ fn located(contents: &str, span: Option<std::ops::Range<usize>>, message: &str) 
     format!("line {line}, column {column}: {message}")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebChange {
     pub enabled: bool,
     pub port: Option<u16>,
-    pub reach: Option<WebReach>,
+    pub reach: Option<WebReaches>,
 }
 
 pub fn set_web(path: &Path, change: WebChange) -> Result<()> {
@@ -303,8 +335,9 @@ fn edit_web(contents: &str, change: WebChange) -> Result<String> {
     if let Some(port) = change.port {
         set_keeping_decor(web, "port", i64::from(port).into());
     }
-    if let Some(reach) = change.reach {
-        set_keeping_decor(web, "reach", reach.as_str().into());
+    if let Some(reaches) = change.reach {
+        let list: toml_edit::Array = reaches.iter().map(|r| r.as_str()).collect();
+        set_keeping_decor(web, "reach", list.into());
     }
     Ok(doc.to_string())
 }
@@ -379,13 +412,38 @@ mod tests {
     #[test]
     fn web_defaults_and_parses() {
         let c = DaemonConfig::default();
-        assert_eq!((c.web.enabled, c.web.port, c.web.reach), (false, 7690, None));
+        assert_eq!((c.web.enabled, c.web.port, c.web.reach.clone()), (false, 7690, None));
         assert_eq!(parse("[web]\n").unwrap(), c);
-        let c = parse("[web]\nenabled = true\nport = 7699\nreach = \"machine\"\n").unwrap();
-        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine), tailscale_auth_key: None });
-        assert_eq!(parse("[web]\nreach = \"network\"\n").unwrap().web.reach, Some(WebReach::Network));
-        assert!(parse("[web]\nreach = \"everywhere\"\n").is_err());
+        let c = parse("[web]\nenabled = true\nport = 7699\nreach = [\"local\"]\n").unwrap();
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(set(&[WebReach::Local])), tailscale_auth_key: None });
+        assert_eq!(parse("[web]\nreach = [\"network\"]\n").unwrap().web.reach, Some(set(&[WebReach::Network])));
+        assert!(parse("[web]\nreach = [\"everywhere\"]\n").is_err());
         assert!(parse("[web]\nport = 70000\n").is_err());
+    }
+
+    fn set(reaches: &[WebReach]) -> WebReaches {
+        reaches.iter().copied().collect()
+    }
+
+    #[test]
+    fn reach_is_a_set_in_a_fixed_order_and_never_a_bare_string() {
+        let reach = |file: &str| parse(file).map(|c| c.web.reach).map_err(|e| format!("{e:#}"));
+        let both = set(&[WebReach::Local, WebReach::Tailscale]);
+        assert_eq!(reach("[web]\nreach = [\"tailscale\", \"local\", \"tailscale\"]\n"), Ok(Some(both.clone())), "duplicates collapse");
+        assert_eq!(both.into_iter().collect::<Vec<_>>(), [WebReach::Local, WebReach::Tailscale]);
+        assert_eq!(
+            reach("[web]\nreach = \"local\"\n"),
+            Err("line 2, column 9: invalid type: string \"local\", expected a list of reaches, like `reach = [\"local\"]`".into())
+        );
+        assert_eq!(
+            reach("[web]\nreach = [\"machine\"]\n"),
+            Err("line 2, column 9: `reach` must be `local`, `network` or `tailscale`, got `machine`".into())
+        );
+        assert_eq!(reach("[web]\nreach = []\n"), Ok(Some(WebReaches::new())), "stopped, an empty list is kept");
+        assert_eq!(
+            reach("[web]\nenabled = true\nreach = []\n"),
+            Err("`[web] reach` is empty while `enabled = true`: name at least one of `local`, `network` or `tailscale`".into())
+        );
     }
 
     #[test]
@@ -393,30 +451,34 @@ mod tests {
         for reach in WebReach::ALL {
             assert_eq!(reach.to_string().parse::<WebReach>(), Ok(reach));
         }
-        assert_eq!("everywhere".parse::<WebReach>(), Err("`reach` must be `machine`, `network` or `tailscale`, got `everywhere`".into()));
+        assert_eq!("everywhere".parse::<WebReach>(), Err("`reach` must be `local`, `network` or `tailscale`, got `everywhere`".into()));
     }
 
     #[test]
     fn setting_web_keeps_the_rest_of_the_file_and_its_comments() {
         let start = WebChange { enabled: true, port: None, reach: None };
-        assert_eq!(edit_web("", start).unwrap(), "[web]\nenabled = true\n");
+        assert_eq!(edit_web("", start.clone()).unwrap(), "[web]\nenabled = true\n");
 
         let file = "# mine\n[serve]\nkeep-alive = true # always\n\n# the dashboard\n[web]\n# on?\nenabled = false # for now\nport = 7691\n";
-        let edited = edit_web(file, start).unwrap();
+        let edited = edit_web(file, start.clone()).unwrap();
         assert_eq!(edited, file.replace("enabled = false", "enabled = true"));
-        let moved = WebChange { enabled: true, port: Some(7699), reach: Some(WebReach::Machine) };
+        let moved = WebChange { enabled: true, port: Some(7699), reach: Some(set(&[WebReach::Tailscale, WebReach::Local])) };
         let edited = edit_web(&edited, moved).unwrap();
         assert!(edited.starts_with("# mine\n[serve]\nkeep-alive = true # always\n\n# the dashboard\n[web]\n# on?\nenabled = true # for now\nport = 7699\n"), "{edited}");
         let c = parse(&edited).unwrap();
-        assert!(edited.ends_with("port = 7699\nreach = \"machine\"\n"), "{edited}");
-        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine), tailscale_auth_key: None });
+        assert!(edited.ends_with("port = 7699\nreach = [\"local\", \"tailscale\"]\n"), "{edited}");
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(set(&[WebReach::Local, WebReach::Tailscale])), tailscale_auth_key: None });
         assert!(c.serve.keep_alive);
         let stopped = edit_web(&edited, WebChange { enabled: false, port: None, reach: None }).unwrap();
         assert_eq!(parse(&stopped).unwrap().web.port, 7699, "stopping keeps where");
-        assert_eq!(parse(&stopped).unwrap().web.reach, Some(WebReach::Machine), "and the reach");
+        assert_eq!(parse(&stopped).unwrap().web.reach, Some(set(&[WebReach::Local, WebReach::Tailscale])), "and the reaches");
         assert!(!parse(&stopped).unwrap().web.enabled);
 
-        assert!(edit_web("web = 1\n", start).is_err());
+        let commented = "[web]\n# where\nreach = [\"network\"] # LAN\nenabled = false\n";
+        let switched = edit_web(commented, WebChange { enabled: true, port: None, reach: Some(set(&[WebReach::Local])) }).unwrap();
+        assert_eq!(switched, "[web]\n# where\nreach = [\"local\"] # LAN\nenabled = true\n", "the list replaced, its comments kept");
+
+        assert!(edit_web("web = 1\n", start.clone()).is_err());
         assert!(edit_web("[serve]\nkeep-alive = \"yes\"\n", start).is_err(), "an invalid file is left alone");
     }
 
@@ -478,7 +540,7 @@ mod tests {
     #[test]
     fn starting_and_stopping_keep_the_auth_key_and_its_comments() {
         let file = "[web]\n# headless login\ntailscale-auth-key = \"tskey-auth-k1-s3cr3t\" # tagged\nenabled = false\n";
-        let started = edit_web(file, WebChange { enabled: true, port: Some(7699), reach: Some(WebReach::Tailscale) }).unwrap();
+        let started = edit_web(file, WebChange { enabled: true, port: Some(7699), reach: Some(set(&[WebReach::Tailscale])) }).unwrap();
         let stopped = edit_web(&started, WebChange { enabled: false, port: None, reach: None }).unwrap();
         for edited in [&started, &stopped] {
             assert!(edited.starts_with("[web]\n# headless login\ntailscale-auth-key = \"tskey-auth-k1-s3cr3t\" # tagged\n"), "{edited}");

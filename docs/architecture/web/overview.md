@@ -191,13 +191,14 @@ so the API lets in only a browser that is one of the daemon's paired
 devices ([devices](devices.md)); the server's checks, cookies and
 routes: [server](server.md#the-door).
 
-- **Where it is reached.** A start picks one reach (`[web] reach`):
-  `tailscale`, the default once its node has logged in, HTTPS on the
-  tailnet; else `network`, the LAN address in plain HTTP; or `machine`,
-  `127.0.0.1` only ([why](decisions.md#where-it-is-reached)). Each reach
+- **Where it is reached.** Reaches are toggles, any combination of
+  them, at least one (`[web] reach`): `local`, `127.0.0.1`; `network`,
+  the LAN address in plain HTTP; `tailscale`, HTTPS on the tailnet. The
+  default is `tailscale` alone once its node has logged in, else `local`
+  alone ([why](decisions.md#where-it-is-reached)). Each reach that is on
   is a listener of its own on one port (`network` never `0.0.0.0`,
-  `tailscale` no TCP port at all), and this machine's browser gets
-  `127.0.0.1` alongside `network` or `tailscale`
+  `tailscale` no TCP port at all), and a reach that is off opens nothing:
+  `127.0.0.1` answers only with `local` on
   ([server](server.md#the-subcommand)). No address
   carries a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a
   QR code of the network or tailnet address, as an SVG, from `GET

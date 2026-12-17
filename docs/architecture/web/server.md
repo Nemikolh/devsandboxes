@@ -46,19 +46,19 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `Preamble`, `EscapeField`, `PreambleMax`, `exposure_test.go`),
 `src/serve/endpoint.rs` (`peer_pid`, `peer_is_own_user`); supervised by
 `src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`,
-`Node`, `Sidecar`, `default_reach`, `choices`, `reaches_for`),
+`Node`, `Sidecar`, `default_reaches`, `choices`, `idle_status`),
 `src/serve/daemon.rs` (`start_web`, `Shared`'s `api::WebServing`),
-`src/daemon_config.rs` (`WebConfig`, `set_web`).
+`src/daemon_config.rs` (`WebConfig`, `WebReaches`, `set_web`).
 
 ## The subcommand
 
 `devsandbox serve-web --reach R [--reach R…] [--port N]
 [--exit-with-stdin]` (hidden; `run`): `--reach` is repeatable or a comma
-list (`machine`, `network`, `tailscale`, `daemon_config::WebReach`), at
+list (`local`, `network`, `tailscale`, `daemon_config::WebReach`), at
 least one, a repeat collapsing (`ReachSet`); port 7690 by default. Each
 reach is a listener of its own, every TCP one on the same port:
 
-- `machine`: `127.0.0.1`.
+- `local`: `127.0.0.1`.
 - `network`: the LAN address alone (`lan_address`), never `0.0.0.0` and
   never in the tailnet range `100.64.0.0/10` (`in_tailnet_range`): with
   `network` alone `127.0.0.1` doesn't answer. `LanListener` follows the
@@ -90,38 +90,41 @@ With `tailscale` it runs the sidecar once the line is out and serves its
 node's connections: after the address line its stdout carries the
 sidecar's status lines, and the sidecar's exit, or a failure to start
 it, is `serve-web`'s, non-zero, so the daemon's restart starts the node
-again. The daemon passes the reaches `reaches_for` maps its one reach to:
-`machine` alone, else `machine` and that reach.
+again. The daemon passes the set it wants, a `--reach` each.
 
 ## Supervision
 
 The daemon runs it (`serve::web::Web`), as `<this binary> --in-process
-serve-web --port P --reach machine [--reach R] --exit-with-stdin`
-(`serve_web`, the binary resolved per spawn, `exe::devsandbox`; the
-reaches from the one wanted by `reaches_for`: `machine` alone, else
-`machine` and `R`):
+serve-web --port P --reach R [--reach R…] --exit-with-stdin`
+(`serve_web`, the binary resolved per spawn, `exe::devsandbox`; a
+`--reach` per reach of the wanted set, in the order `local`, `network`,
+`tailscale`):
 
 - **On and off.** `daemon.config.toml` `[web]` (`WebConfig`: `enabled`,
   `port` 7690, `reach`, `tailscale-auth-key`) is read at the daemon's
-  start; with `enabled` it starts the server (`start_web`). A start without a reach uses the
-  saved one, else the default (`serve::web::default_reach`: `tailscale`
-  when the build has the sidecar and its node has logged in before, else
-  `network`), and every start writes the reach it used, the start at the daemon's
-  start included, so later starts and restarts keep it. `web.start
-  {port?, reach?}` writes `enabled = true`, the port it was given and
-  that reach (`daemon_config::set_web`, with `toml_edit`: the rest of the
+  start; with `enabled` it starts the server (`start_web`). `reach` is
+  a set of reaches (`WebReaches`, any combination, at least one while
+  enabled). A start without reaches uses the saved set (an empty one
+  counting as none), else the default (`serve::web::default_reaches`:
+  `tailscale` alone when the build has the sidecar and its node has
+  logged in before, else `local` alone), and every start writes the set
+  it used, the start at the daemon's start included, so later starts and
+  restarts keep it. `web.start {port?, reaches?}` writes
+  `enabled = true`, the port it was given and that set as a list
+  (`daemon_config::set_web`, with `toml_edit`: the rest of the
   file and its comments kept, written to a temp file created 0600 then
   renamed), reads
-  the saved `port`, and starts it there; already wanted there
-  (running, starting, or waiting out its backoff), that run is kept with
-  its backoff and restart count, else it is stopped and started again.
-  `web.stop` writes `enabled = false` and stops it. `web.start` with
-  `tailscale` refuses, before writing the file, only in a build without
-  the sidecar (`the Tailscale sidecar isn't in this build`); otherwise
-  it starts whatever the node's state, which then shows in the status
-  (below); likewise a saved `tailscale` at the daemon's start in such a
-  build starts nothing, the status not enabled with that `error`
-  (`Web::not_started`). Never a fallback to `network`. One lock
+  the saved `port`, and starts it there; already wanted there with the
+  same set (running, starting, or waiting out its backoff), that run is
+  kept with its backoff and restart count, else it is stopped and started
+  again: a changed set restarts the run. `web.stop` writes
+  `enabled = false` and stops it. `web.start` with `tailscale` in the
+  set refuses, before writing the file, only in a build without the
+  sidecar (`the Tailscale sidecar isn't in this build`); otherwise it
+  starts whatever the node's state, which then shows in the status
+  (below); likewise a saved set with `tailscale` at the daemon's start
+  in such a build starts nothing, the status not enabled with that
+  `error` (`Web::not_started`). Never a fallback to another reach. One lock
   (`Shared::web_switch`) holds each start or stop across its config
   write and the server's start or stop, so the file and the server
   agree. A config that is a symlink is written through to its target,
@@ -140,8 +143,8 @@ reaches from the one wanted by `reaches_for`: `machine` alone, else
   start whose config has none or an empty one; with both, the config's
   wins (`daemon_config::auth_key`;
   [why](decisions.md#the-auth-key-from-the-config-wins)). The key
-  only counts with `tailscale`: on another reach a start with another
-  key keeps the run. `set_web` never touches the key, and a parse error
+  only counts with `tailscale` in the set: without it a start with
+  another key keeps the run. `set_web` never touches the key, and a parse error
   names the line, column and message only, never the file's text
   (`daemon_config::located`).
 - **Restarts.** One thread per wanted period owns the child: it spawns
@@ -154,15 +157,15 @@ reaches from the one wanted by `reaches_for`: `machine` alone, else
   `error`: a port in use is `cannot listen on … port …` and a retry.
   A start's first run takes the saved port; each later run takes the
   first free one from it, up to 20 above (`serve::free_port`, probed
-  where the reach listens, else the saved one), logged as `web: port P
+  on every TCP listener of the set, else the saved one), logged as `web: port P
   is in use: using Q`. `port` and `urls` follow the port in use; the
   config keeps the saved port
   ([why](decisions.md#a-port-in-use-moves-the-run-not-the-config)).
 - **The node's state.** `Web` keeps a `Node`: `Absent` in a build
   without the sidecar (`Sidecar::built`, `devsbts::available`), and
-  `choices` doesn't list `tailscale`; `Idle` while no `tailscale` run
-  is up; else the last `Status` a `tailscale` run reported. After a
-  `tailscale` child's first stdout line, each line `parse_status`
+  `choices` doesn't list `tailscale`; `Idle` while no run with
+  `tailscale` on is up; else the last `Status` such a run reported. After
+  such a child's first stdout line, each line `parse_status`
   accepts (*The tailnet node*) replaces it and, when it changed,
   publishes `web.changed`; any line is logged as `web: <line>`. The end
   of a run (a stop, a death) sets it back to `Idle`. The `tailscale`
@@ -172,7 +175,7 @@ reaches from the one wanted by `reaches_for`: `machine` alone, else
   `connecting to the tailnet`; `certs-off`, unavailable, `why` HTTPS
   certificates off (enable them in the admin console's DNS page);
   `ready`, available, address `https://<dns name>/`, lowercased, also
-  in `urls` after this machine's. "Logged in before", for the default,
+  in `urls` after the TCP listeners'. "Logged in before", for the default,
   is `devsbts::logged_in_before`: `<data dir>/tsnet/tailscaled.state`
   (tsnet's file store, `devsbts::state_dir`) a JSON object whose
   `_current-profile` is a non-empty string (base64 of the profile id;
@@ -194,9 +197,10 @@ reaches from the one wanted by `reaches_for`: `machine` alone, else
   `Holders::web` ([daemon](../daemon/role.md#holders-and-idle-exit)).
 - **Status.** `web.status` and every change (wanted, spawned, listening,
   died, stopped) as `web.changed` on topic `web`: `enabled`, `running`,
-  `pid`, `port`, `reach` (unset in the config: the default of the
-  moment), `choices` (`serve::web::choices`: each reach a start can
-  pick, with its address, `tailscale` with its node's state), `urls`
+  `pid`, `port`, `reaches` (the wanted set; unset in the config: the
+  default of the moment), `choices` (`serve::web::choices`: each reach
+  a start can turn on, `on` when in `reaches`, with its address,
+  `tailscale` with its node's state), `urls`
   (`serve::urls`), `error`,
   `restarts` (since the last start)
   ([API](../../reference/api.md#web-server)).

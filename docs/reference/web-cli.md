@@ -17,7 +17,7 @@ Code: `src/main.rs` (`Command::Web`, `WebCommand`),
 `rename_with`, `revoke_with`).
 
 ```
-devsandbox web start [--port N] [--reach machine|network|tailscale] [--json]
+devsandbox web start [--port N] [--reach local|network|tailscale …] [--json]
 devsandbox web stop [--json]
 devsandbox web status [--json]
 devsandbox web devices [--json]
@@ -38,19 +38,22 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
 
 ## The server
 
-- **`start [--port N] [--reach machine|network|tailscale]`**
+- **`start [--port N] [--reach local|network|tailscale …]`**
   (`web.start`): the daemon runs the server now and whenever it starts
   (`[web] enabled = true` in `daemon.config.toml`); `--port` and the
-  reach are saved there too (7690 until set; without `--reach`, the
-  saved reach, else `tailscale` once its node has logged in on this
-  machine, else `network`).
+  reaches are saved there too (7690 until set). `--reach` is
+  repeatable, or a comma list (`--reach local,tailscale`): the set of
+  reaches that are on, any combination, a repeat collapsing, replacing
+  the saved set; without it, the saved set, else `tailscale` alone once
+  its node has logged in on this machine, else `local` alone.
   A port in use makes the restart after the failed run listen on the
   next free port above it, the saved one kept.
-  `machine` is this machine only (`127.0.0.1`), `network` the LAN
-  address in plain HTTP (and `127.0.0.1` for this machine), `tailscale` HTTPS on the tailnet as a device
+  `local` is this machine (`127.0.0.1`), `network` the LAN address
+  only, in plain HTTP (`127.0.0.1` doesn't answer unless `local` is on
+  too), `tailscale` HTTPS on the tailnet as a device
   of its own, `devsandbox-<machine>`, at
-  `https://devsandbox-<machine>.<tailnet>.ts.net/` (and `127.0.0.1` for
-  this machine). No Tailscale app or root is needed; the tailnet must
+  `https://devsandbox-<machine>.<tailnet>.ts.net/` (no TCP port on this
+  machine at all). No Tailscale app or root is needed; the tailnet must
   have MagicDNS and HTTPS certificates on. Its first start needs a
   one-time login: `start` and `status` print `log in to add this
   machine's dashboard node to your tailnet: <url>` (in `--json`, the
@@ -64,27 +67,30 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   `daemon.config.toml`, or `TS_AUTHKEY` in the environment the daemon
   starts with (the config's wins; the daemon passes it to its node
   alone); a tagged key makes a tagged node. A build without the Tailscale
-  sidecar refuses `tailscale` and changes nothing. It waits up
+  sidecar refuses a set with `tailscale` and changes nothing. It waits up
   to 5 s (`START_WAIT`, polling `web.status`) for the server to listen
-  or fail and, with `tailscale`, for its node to ask for a login, be
+  or fail and, with `tailscale` on, for its node to ask for a login, be
   ready or find HTTPS certificates off (`node_settled`), then prints the
   status; a node still connecting by then adds `` `devsandbox web
   status` shows the node's login link if it needs one ``. Once it runs,
-  it says how to pair: open the address on the device, then type the
-  code it shows in the dashboard's Devices tab or `devsandbox web
-  approve <code>`.
+  it says how to pair: open the address on the device (in a browser
+  here with `local` alone), then type the code it shows in the
+  dashboard's Devices tab or `devsandbox web approve <code>`.
 - **`stop`** (`web.stop`): stops it and writes `enabled = false`, so a
   daemon starting later leaves it stopped. Prints `stopped the web server
   (kept stopped when the daemon starts again)`.
 - **`status`** (`web.status`, `status_text`): `stopped`; `starting`;
-  `running, pid N` with its addresses, one per line, and `restarts: N`
-  once it was restarted; or `not running, starting it again (restarts:
-  N)` between runs. With `tailscale`, its node's state under the
-  addresses (`node`): the login line above, `connecting to the
-  tailnet`, or that HTTPS certificates are off; ready, its
-  `https://devsandbox-<machine>.<tailnet>.ts.net/` is among the
-  addresses. Then `last error: …` when a run ended or couldn't
-  start (the port in use).
+  `running, pid N` with a line per reach that is on, `<reach>  <its
+  address>` (`no network address a phone could reach` for `network`
+  without a LAN address, `once its node is ready` for `tailscale`), and
+  `restarts: N` once it was restarted; or `not running, starting it
+  again (restarts: N)` between runs. With `tailscale` on, its node's
+  state under the reaches (`node`): the login line above, `connecting
+  to the tailnet`, or that HTTPS certificates are off; ready, its
+  `https://devsandbox-<machine>.<tailnet>.ts.net/` is `tailscale`'s
+  address. Then `last error: …` when a run ended or couldn't start (the
+  port in use). `--json` is the web status as `web.status` answers
+  it (`reaches`, each choice's `on`).
 
 ## Tailnet access policy
 

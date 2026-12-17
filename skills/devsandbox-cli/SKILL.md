@@ -283,24 +283,27 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      (`SCOPE` `login`: a sandbox's login brought back an account's tokens)
      takes only a plain `approve` (once) or `deny`; `--name` picks the
      credential it creates when it is new.
-   - **`web start [--port N] [--reach machine|network|tailscale]`**,
+   - **`web start [--port N] [--reach local|network|tailscale …]`**,
      **`web stop`**, **`web status`** — the web dashboard's server, run by
      devsandbox serve: `start` runs it now and whenever the daemon starts
      (saved with its port, 7690, the next free one above while it is
-     taken, and its reach in `daemon.config.toml`:
-     `machine`, this machine only; `network`, plain HTTP on every
-     interface; or `tailscale`, HTTPS on the user's tailnet as its own
+     taken, and its reaches in `daemon.config.toml`; `--reach` repeats or
+     takes a comma list, any combination of: `local`, this machine
+     (`127.0.0.1`); `network`, plain HTTP on the LAN address only; and
+     `tailscale`, HTTPS on the user's tailnet as its own
      device `devsandbox-<machine>`, at
      `https://devsandbox-<machine>.<tailnet>.ts.net/`, needing MagicDNS
-     and HTTPS certificates on in the tailnet but no Tailscale app; the
-     default once that device has logged in, else `network`; its first
+     and HTTPS certificates on in the tailnet but no Tailscale app; a
+     reach left out opens nothing; without `--reach` the saved set, else
+     `tailscale` alone once that device has logged in, else `local`
+     alone; its first
      start needs a one-time login (the user's): `web start`, `web status`
      and the dashboard's Devices tab show `log in to add this machine's
      dashboard node to your tailnet: <url>`, `--json` the `tailscale`
      choice's `why`, `log in at <url>`; a headless machine sets `[web]
      tailscale-auth-key` instead) and prints where to reach it; `stop`
-     stops it and keeps it stopped; `status` says whether it runs, where,
-     the node's state, and its last error (the port in use). A browser
+     stops it and keeps it stopped; `status` says whether it runs, each
+     reach that is on with its address, the node's state, and its last error (the port in use). A browser
      opening the address pairs by a code the user approves.
      On `tailscale`, every tailnet device reaches the node under the
      default policy. A policy only allows, so narrowing it means

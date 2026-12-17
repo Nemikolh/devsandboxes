@@ -598,7 +598,7 @@ fn pairing_outcome(name: &str, r: Response) -> PairingOutcome {
 
 fn web_power_call(power: WebPower) -> (&'static str, Value) {
     match power {
-        WebPower::Start(reach) => ("web.start", json!({ "reach": reach.as_str() })),
+        WebPower::Start(reach) => ("web.start", json!({ "reaches": [reach.as_str()] })),
         WebPower::Stop => ("web.stop", json!({})),
     }
 }
@@ -1372,7 +1372,7 @@ mod tests {
             running: enabled,
             pid: enabled.then_some(42),
             port: 7690,
-            reach: "network".into(),
+            reaches: vec!["network".into()],
             choices: Vec::new(),
             urls: vec!["http://127.0.0.1:7690/".into()],
             error: None,
@@ -1382,14 +1382,14 @@ mod tests {
 
     #[test]
     fn web_start_and_stop_queue_and_reach_the_api() {
-        use crate::daemon_config::WebReach;
+        use crate::daemon_config::{WebReach, WebReaches};
         use crate::serve::api::{self, Ctx, WebServing};
-        struct Fake(std::sync::Mutex<Vec<(Option<u16>, Option<WebReach>)>>);
+        struct Fake(std::sync::Mutex<Vec<(Option<u16>, Option<WebReaches>)>>);
         impl WebServing for Fake {
             fn status(&self) -> WebStatus {
                 web_status(false)
             }
-            fn start(&self, port: Option<u16>, reach: Option<WebReach>) -> anyhow::Result<WebStatus> {
+            fn start(&self, port: Option<u16>, reach: Option<WebReaches>) -> anyhow::Result<WebStatus> {
                 self.0.lock().unwrap().push((port, reach));
                 Ok(web_status(true))
             }
@@ -1413,12 +1413,12 @@ mod tests {
             Ok(v) => Answer::Ok(v),
             Err(e) => Answer::Refused(e.message),
         };
-        assert_eq!(web_power_call(start), ("web.start", json!({"reach": "network"})));
+        assert_eq!(web_power_call(start), ("web.start", json!({"reaches": ["network"]})));
         let started = web_power_outcome(start, ask(web_power_call(start)));
         assert_eq!(started, Ok((web_status(true), "started the web dashboard".into())));
-        let machine = WebPower::Start(WebReach::Machine);
-        assert_eq!(web_power_outcome(machine, ask(web_power_call(machine))), started);
-        let sent = [(None, Some(WebReach::Network)), (None, Some(WebReach::Machine))];
+        let local = WebPower::Start(WebReach::Local);
+        assert_eq!(web_power_outcome(local, ask(web_power_call(local))), started);
+        let sent = [(None, Some(WebReaches::from([WebReach::Network]))), (None, Some(WebReaches::from([WebReach::Local])))];
         assert_eq!(*fake.0.lock().unwrap(), sent, "the reach picked, no port: the daemon's config decides");
         let stopped = web_power_outcome(WebPower::Stop, ask(web_power_call(WebPower::Stop)));
         assert_eq!(stopped, Ok((web_status(false), "stopped the web dashboard".into())));

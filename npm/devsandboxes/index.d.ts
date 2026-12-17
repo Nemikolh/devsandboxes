@@ -1750,17 +1750,17 @@ export interface WebStatus {
   pid: number | null;
   port: number;
   /**
-   * Where it is reached: the wanted run's, or, stopped, the one a start without a reach would use (the
-   * saved one, else the default: `tailscale` when this build has the Tailscale sidecar and its node has
-   * logged in before, else `network`).
+   * The reaches that are on (`local`, `network`, `tailscale`, in that order): the wanted run's, or,
+   * stopped, those a start without reaches would use (the saved ones, else the default: `tailscale` when
+   * this build has the Tailscale sidecar and its node has logged in before, else `local`).
    */
-  reach: WebReach;
+  reaches: WebReach[];
   /**
-   * Every reach a start can pick, with its address: `tailscale` only when this build has the Tailscale
+   * Every reach a start can turn on, with its address: `tailscale` only when this build has the Tailscale
    * sidecar, showing the last state its node reported (`web.changed` follows each).
    */
   choices: WebReachChoice[];
-  /** Where it is reached: this machine's address first, then the network's, or the node's once it is ready, if any. */
+  /** The address of each reach that is on and has one now: `local`'s, the network's, then the node's once it is ready. */
   urls: string[];
   /** Why the last run ended or couldn't start (the port in use, the Tailscale sidecar exiting, …). */
   error: string | null;
@@ -1769,14 +1769,17 @@ export interface WebStatus {
 }
 
 /**
- * Where the web dashboard is reached: this machine only (`127.0.0.1`), the network in plain HTTP, or the
- * tailnet's devices in HTTPS on its own tailnet node `devsandbox-<machine>`.
+ * One place the web dashboard is reached from, a listener each: this machine (`127.0.0.1`), the network in
+ * plain HTTP (the LAN address only), or the tailnet's devices in HTTPS on its own tailnet node
+ * `devsandbox-<machine>`.
  */
-export type WebReach = 'machine' | 'network' | 'tailscale';
+export type WebReach = 'local' | 'network' | 'tailscale';
 
-/** One reach `web.start` can pick, as `web.status` lists it. */
+/** One reach `web.start` can turn on, as `web.status` lists it. */
 export interface WebReachChoice {
   reach: WebReach;
+  /** In {@link WebStatus.reaches}. */
+  on: boolean;
   /**
    * A start with it can succeed now: for `tailscale`, false only while its running node reports HTTPS
    * certificates off in the tailnet.
@@ -2411,14 +2414,15 @@ export interface ApiMethods {
   'web.status': { params: {}; result: WebStatus };
   /**
    * Run the web server, now and whenever the daemon starts (`[web] enabled = true` in
-   * `daemon.config.toml`, with `port` when given and the reach it uses: `reach`, else the saved one, else
-   * the default: `tailscale` when this build has the Tailscale sidecar and its node has logged in before,
-   * else `network`); restarted when its port or reach changed or it isn't running. With `tailscale`, the
-   * server runs its own tailnet node, whose state `web.status` then shows (a first start shows the URL to
-   * log it in). `invalid` for an unknown reach or port 0; `internal` when this build has no Tailscale
-   * sidecar (never a fallback to `network`). Local clients only.
+   * `daemon.config.toml`, with `port` when given and the reaches it uses: `reaches` (any combination,
+   * duplicates and order ignored), else the saved ones, else the default: `tailscale` when this build has
+   * the Tailscale sidecar and its node has logged in before, else `local`); restarted when its port or
+   * reaches changed or it isn't running. With `tailscale` on, the server runs its own tailnet node, whose
+   * state `web.status` then shows (a first start shows the URL to log it in). `invalid` for an unknown
+   * reach, an empty `reaches` or port 0; `internal` when `tailscale` is on and this build has no
+   * Tailscale sidecar (never a fallback to another reach). Local clients only.
    */
-  'web.start': { params: { port?: number; reach?: WebReach }; result: WebStatus };
+  'web.start': { params: { port?: number; reaches?: WebReach[] }; result: WebStatus };
   /** Stop the web server and keep it stopped (`[web] enabled = false`). Local clients only. */
   'web.stop': { params: {}; result: WebStatus };
   /**

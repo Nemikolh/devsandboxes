@@ -26,7 +26,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::api::{WebReachChoice, WebStatus};
-use crate::daemon_config::{AuthKey, WebReach};
+use crate::daemon_config::{AuthKey, WebReach, WebReaches};
 use crate::web_server::tailnet::{Status, parse_status};
 
 pub const CERTS_OFF: &str = "HTTPS certificates are off in your tailnet: enable them at login.tailscale.com/admin/dns";
@@ -34,9 +34,9 @@ pub const CONNECTING: &str = "connecting to the tailnet";
 pub const LOG_IN_AT: &str = "log in at ";
 pub const NO_SIDECAR: &str = "the Tailscale sidecar isn't in this build";
 
-pub type Spawn = Arc<dyn Fn(u16, WebReach, Option<&AuthKey>) -> std::io::Result<Command> + Send + Sync>;
+pub type Spawn = Arc<dyn Fn(u16, &WebReaches, Option<&AuthKey>) -> std::io::Result<Command> + Send + Sync>;
 pub type Lan = Arc<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>;
-pub type Free = Arc<dyn Fn(WebReach, u16) -> u16 + Send + Sync>;
+pub type Free = Arc<dyn Fn(&WebReaches, u16) -> u16 + Send + Sync>;
 pub type LoggedIn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type OnChange = Box<dyn Fn(WebStatus) + Send + Sync>;
 
@@ -126,14 +126,14 @@ pub fn sidecar() -> Sidecar {
 }
 
 pub fn serve_web() -> Spawn {
-    Arc::new(|port, reach, auth_key| {
+    Arc::new(|port, reaches, auth_key| {
         let mut cmd = Command::new(crate::exe::devsandbox()?);
         cmd.args(["--in-process", "serve-web", "--port", &port.to_string()]);
-        for reach in reaches_for(reach) {
+        for reach in reaches {
             cmd.args(["--reach", reach.as_str()]);
         }
         cmd.arg("--exit-with-stdin");
-        if reach == WebReach::Tailscale
+        if reaches.contains(&WebReach::Tailscale)
             && let Some(key) = auth_key.and_then(AuthKey::given)
         {
             cmd.env(crate::daemon_config::AUTH_KEY_ENV[0], key);
@@ -147,14 +147,11 @@ pub fn lan() -> Lan {
 }
 
 pub fn free() -> Free {
-    Arc::new(|reach, port| crate::web_server::serve::free_port(&reaches_for(reach), port))
+    Arc::new(|reaches, port| crate::web_server::serve::free_port(&listed(reaches), port))
 }
 
-pub fn reaches_for(reach: WebReach) -> Vec<WebReach> {
-    match reach {
-        WebReach::Machine => vec![WebReach::Machine],
-        other => vec![WebReach::Machine, other],
-    }
+fn listed(reaches: &WebReaches) -> Vec<WebReach> {
+    reaches.iter().copied().collect()
 }
 
 #[derive(Clone)]
@@ -164,14 +161,14 @@ pub struct Reaches {
     pub free: Free,
 }
 
-pub fn default_reach(built: bool, logged_in: impl FnOnce() -> bool) -> WebReach {
-    if built && logged_in() { WebReach::Tailscale } else { WebReach::Network }
+pub fn default_reaches(built: bool, logged_in: impl FnOnce() -> bool) -> WebReaches {
+    WebReaches::from([if built && logged_in() { WebReach::Tailscale } else { WebReach::Local }])
 }
 
-pub fn choices(port: u16, lan: Option<Ipv4Addr>, node: &Node) -> Vec<WebReachChoice> {
-    let choice = |reach: WebReach, address| WebReachChoice { reach: reach.to_string(), available: true, why: None, address };
+pub fn choices(port: u16, lan: Option<Ipv4Addr>, node: &Node, on: &WebReaches) -> Vec<WebReachChoice> {
+    let choice = |reach: WebReach, address| WebReachChoice { reach: reach.to_string(), on: on.contains(&reach), available: true, why: None, address };
     let mut choices = vec![
-        choice(WebReach::Machine, Some(crate::web_server::serve::here(port))),
+        choice(WebReach::Local, Some(crate::web_server::serve::here(port))),
         choice(WebReach::Network, crate::web_server::serve::on_network(lan, port)),
     ];
     if *node != Node::Absent {
@@ -181,15 +178,15 @@ pub fn choices(port: u16, lan: Option<Ipv4Addr>, node: &Node) -> Vec<WebReachCho
     choices
 }
 
-pub fn idle_status(port: u16, reach: WebReach, lan: Option<Ipv4Addr>, node: &Node) -> WebStatus {
+pub fn idle_status(port: u16, reaches: &WebReaches, lan: Option<Ipv4Addr>, node: &Node) -> WebStatus {
     WebStatus {
         enabled: false,
         running: false,
         pid: None,
         port,
-        reach: reach.to_string(),
-        choices: choices(port, lan, node),
-        urls: crate::web_server::serve::urls(&reaches_for(reach), port, node.ready_name().as_deref(), || lan),
+        reaches: reaches.iter().map(ToString::to_string).collect(),
+        choices: choices(port, lan, node, reaches),
+        urls: crate::web_server::serve::urls(&listed(reaches), port, node.ready_name().as_deref(), || lan),
         error: None,
         restarts: 0,
     }
@@ -198,7 +195,7 @@ pub fn idle_status(port: u16, reach: WebReach, lan: Option<Ipv4Addr>, node: &Nod
 struct State {
     wanted: bool,
     port: u16,
-    reach: Option<WebReach>,
+    reaches: Option<WebReaches>,
     auth_key: Option<AuthKey>,
     bound: Option<u16>,
     running: bool,
@@ -236,8 +233,8 @@ enum Line {
 }
 
 impl Web {
-    pub fn new(port: u16, reach: Option<WebReach>, spawn: Spawn, reaches: Reaches, timing: Timing, on_change: OnChange, log: fn(&str)) -> Web {
-        let state = State { wanted: false, port, reach, auth_key: None, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
+    pub fn new(port: u16, wanted: Option<WebReaches>, spawn: Spawn, reaches: Reaches, timing: Timing, on_change: OnChange, log: fn(&str)) -> Web {
+        let state = State { wanted: false, port, reaches: wanted, auth_key: None, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
         let node = Mutex::new(if reaches.sidecar.built { Node::Idle } else { Node::Absent });
         let inner = Inner { state: Mutex::new(state), wake: Condvar::new(), spawn, reaches, node, timing, on_change, log };
         Web { inner: Arc::new(inner), run: Mutex::new(None), shut: AtomicBool::new(false) }
@@ -255,12 +252,12 @@ impl Web {
         self.inner.node()
     }
 
-    pub fn default_reach(&self) -> WebReach {
-        self.inner.default_reach()
+    pub fn default_reaches(&self) -> WebReaches {
+        self.inner.default_reaches()
     }
 
-    pub fn start(&self, port: u16, reach: WebReach, auth_key: Option<AuthKey>) -> WebStatus {
-        let auth_key = auth_key.filter(|_| reach == WebReach::Tailscale);
+    pub fn start(&self, port: u16, reaches: WebReaches, auth_key: Option<AuthKey>) -> WebStatus {
+        let auth_key = auth_key.filter(|_| reaches.contains(&WebReach::Tailscale));
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         if self.shut.load(Ordering::SeqCst) {
             return self.inner.status();
@@ -268,19 +265,19 @@ impl Web {
         let alive = run.as_ref().is_some_and(|h| !h.is_finished());
         let was = {
             let s = self.inner.lock();
-            s.wanted.then(|| (s.port, s.reach, s.auth_key.clone()))
+            s.wanted.then(|| (s.port, s.reaches.clone(), s.auth_key.clone()))
         };
-        if alive && was == Some((port, Some(reach), auth_key.clone())) {
+        if alive && was == Some((port, Some(reaches.clone()), auth_key.clone())) {
             return self.inner.status();
         }
         self.halt(&mut run);
         {
             let mut s = self.inner.lock();
-            *s = State { wanted: true, port, reach: Some(reach), auth_key, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
+            *s = State { wanted: true, port, reaches: Some(reaches.clone()), auth_key, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
         }
         self.inner.changed();
         let inner = Arc::clone(&self.inner);
-        match std::thread::Builder::new().name("serve-web-run".into()).spawn(move || inner.supervise(port, reach)) {
+        match std::thread::Builder::new().name("serve-web-run".into()).spawn(move || inner.supervise(port, &reaches)) {
             Ok(handle) => *run = Some(handle),
             Err(e) => {
                 let mut s = self.inner.lock();
@@ -336,19 +333,19 @@ impl Inner {
 
     fn status(&self) -> WebStatus {
         let s = self.lock();
-        let reach = s.reach;
+        let reaches = s.reaches.clone();
         let (enabled, running, pid, error, restarts) = (s.wanted, s.running, s.pid, s.error.clone(), s.restarts);
         let port = if enabled { s.bound.unwrap_or(s.port) } else { s.port };
         drop(s);
         let node = self.node();
-        let reach = reach.unwrap_or_else(|| self.default_reach());
+        let reaches = reaches.filter(|r| !r.is_empty()).unwrap_or_else(|| self.default_reaches());
         let lan = (self.reaches.lan)();
-        WebStatus { enabled, running, pid, error, restarts, ..idle_status(port, reach, lan, &node) }
+        WebStatus { enabled, running, pid, error, restarts, ..idle_status(port, &reaches, lan, &node) }
     }
 
-    fn default_reach(&self) -> WebReach {
+    fn default_reaches(&self) -> WebReaches {
         let sidecar = &self.reaches.sidecar;
-        default_reach(sidecar.built, || (sidecar.logged_in)())
+        default_reaches(sidecar.built, || (sidecar.logged_in)())
     }
 
     fn node(&self) -> Node {
@@ -372,14 +369,14 @@ impl Inner {
         self.lock().stop
     }
 
-    fn supervise(&self, port: u16, reach: WebReach) {
+    fn supervise(&self, port: u16, reaches: &WebReaches) {
         let mut backoff = Backoff::new(&self.timing);
         loop {
             if self.stopping() {
                 return;
             }
             let started = Instant::now();
-            let why = match self.run_once(port, reach) {
+            let why = match self.run_once(port, reaches) {
                 Ended::Stopped => return,
                 Ended::Died(why) => why,
             };
@@ -407,9 +404,9 @@ impl Inner {
         }
     }
 
-    fn run_once(&self, wanted: u16, reach: WebReach) -> Ended {
+    fn run_once(&self, wanted: u16, reaches: &WebReaches) -> Ended {
         let first = self.lock().restarts == 0;
-        let port = if first { wanted } else { (self.reaches.free)(reach, wanted) };
+        let port = if first { wanted } else { (self.reaches.free)(reaches, wanted) };
         if port != wanted {
             (self.log)(&format!("web: port {wanted} is in use: using {port}"));
         }
@@ -418,7 +415,7 @@ impl Inner {
             s.bound = Some(port);
             s.auth_key.clone()
         };
-        let spawned = (self.spawn)(port, reach, auth_key.as_ref()).and_then(|mut cmd| {
+        let spawned = (self.spawn)(port, reaches, auth_key.as_ref()).and_then(|mut cmd| {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         });
         let mut child = match spawned {
@@ -446,7 +443,7 @@ impl Inner {
                 if !std::mem::replace(&mut heard, true) {
                     self.lock().running = true;
                     self.changed();
-                } else if let Some(status) = parse_status(&line).filter(|_| reach == WebReach::Tailscale)
+                } else if let Some(status) = parse_status(&line).filter(|_| reaches.contains(&WebReach::Tailscale))
                     && self.set_node(Node::Reported(status))
                 {
                     self.changed();

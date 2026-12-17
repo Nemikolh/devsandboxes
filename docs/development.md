@@ -158,7 +158,7 @@ it by hand on a port of its own, outside the daemon; it stays a client
 of the daemon's socket, starting a daemon when none answers:
 
 ```sh
-target/debug/devsandbox serve-web --port 7699 --reach machine
+target/debug/devsandbox serve-web --port 7699 --reach local
 ```
 
 ## Checks

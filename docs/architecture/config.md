@@ -271,10 +271,13 @@ for `devsandbox serve` (`[serve] keep-alive`; being a
 [package cache](daemon/package-cache.md)'s cap (20 by default), and `[web]`,
 the web dashboard's server the daemon runs: `enabled` (false; read when
 the daemon starts), `port`
-(7690), `reach` (`machine`, `network` or `tailscale`; unset until a
-start writes the one it used: `tailscale` once the build has the
-Tailscale sidecar and its node has logged in before, else `network`; a
-saved `tailscale` never falls back), which `devsandbox web start|stop` rewrite
+(7690), `reach` (a list of the reaches that are on, any combination of
+`local`, `network` and `tailscale`, like `reach = ["local", "tailscale"]`:
+a bare string is refused, duplicates collapse and order doesn't count,
+`daemon_config::WebReaches`; empty is refused with `enabled = true`;
+unset until a start writes the set it used: `tailscale` once the build
+has the Tailscale sidecar and its node has logged in before, else
+`local`; a saved `tailscale` never falls back), which `devsandbox web start|stop` rewrite
 with `toml_edit`, the rest of the file and its comments kept
 (`daemon_config::set_web`; [server](web/server.md#supervision)), and
 `tailscale-auth-key` (unset; read at each start: the auth key a

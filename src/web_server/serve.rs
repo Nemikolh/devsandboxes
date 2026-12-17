@@ -5,7 +5,7 @@
 //! while the [`Dashboard`] follows the daemon (roots, instances, jobs,
 //! sessions, and the device cache in step with `webDevices.changed`).
 //!
-//! A listener per reach ([`ReachSet`]), each its own door: `machine` on
+//! A listener per reach ([`ReachSet`]), each its own door: `local` on
 //! `127.0.0.1`; `network` on the LAN address alone ([`LanListener`],
 //! following it as it changes); `tailscale` no TCP listener but the
 //! Tailscale sidecar, its node's connections admitted on a unix socket
@@ -64,7 +64,7 @@ pub struct ReachSet {
 impl ReachSet {
     pub fn of(reaches: &[WebReach]) -> ReachSet {
         let on = |reach| reaches.contains(&reach);
-        ReachSet { local: on(WebReach::Machine), network: on(WebReach::Network), tailscale: on(WebReach::Tailscale) }
+        ReachSet { local: on(WebReach::Local), network: on(WebReach::Network), tailscale: on(WebReach::Tailscale) }
     }
 
     fn tcp_addresses(self, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
@@ -457,7 +457,7 @@ pub fn run(reaches: &[WebReach], port: u16, exit_with_stdin: bool) -> Result<()>
 mod tests {
     use super::*;
 
-    use WebReach::{Machine, Network, Tailscale};
+    use WebReach::{Local, Network, Tailscale};
     use std::net::{SocketAddr, TcpStream};
 
     const NODE: Option<&str> = Some("devsandbox-mac.tail1.ts.net");
@@ -476,17 +476,17 @@ mod tests {
 
     #[test]
     fn a_reach_given_twice_is_one() {
-        assert_eq!(set(&[Network, Network, Machine]), ReachSet { local: true, network: true, tailscale: false });
+        assert_eq!(set(&[Network, Network, Local]), ReachSet { local: true, network: true, tailscale: false });
         assert_eq!(set(&[Tailscale]), ReachSet { local: false, network: false, tailscale: true });
         assert_eq!(set(&[]), ReachSet::default());
     }
 
     #[test]
     fn urls_list_local_then_network_then_the_ready_node() {
-        let all = urls(&[Tailscale, Network, Machine], 7690, NODE, lan);
+        let all = urls(&[Tailscale, Network, Local], 7690, NODE, lan);
         assert_eq!(all, ["http://127.0.0.1:7690/", "http://192.168.0.237:7690/", "https://devsandbox-mac.tail1.ts.net/"]);
-        assert_eq!(urls(&[Machine, Network], 7690, None, || None), ["http://127.0.0.1:7690/"]);
-        assert_eq!(urls(&[Machine], 7699, NODE, never), ["http://127.0.0.1:7699/"]);
+        assert_eq!(urls(&[Local, Network], 7690, None, || None), ["http://127.0.0.1:7690/"]);
+        assert_eq!(urls(&[Local], 7699, NODE, never), ["http://127.0.0.1:7699/"]);
         assert_eq!(urls(&[Tailscale], 7690, NODE, never), ["https://devsandbox-mac.tail1.ts.net/"]);
         assert!(urls(&[Tailscale], 7690, None, never).is_empty(), "not ready: no address");
         assert_eq!(urls(&[Network], 7690, None, lan), ["http://192.168.0.237:7690/"]);
@@ -498,22 +498,22 @@ mod tests {
         assert_eq!(address(both, NODE, never, 7690).as_deref(), Some("https://devsandbox-mac.tail1.ts.net/"));
         assert_eq!(address(both, None, lan, 7690).as_deref(), Some("http://192.168.0.237:7690/"), "not ready: the network");
         assert_eq!(address(both, None, || None, 7690), None);
-        assert_eq!(address(set(&[Machine, Network]), NODE, lan, 7690).as_deref(), Some("http://192.168.0.237:7690/"), "no tailscale: no node");
-        assert_eq!(address(set(&[Machine]), None, never, 7690), None);
-        assert_eq!(address(set(&[Machine, Tailscale]), None, never, 7690), None);
+        assert_eq!(address(set(&[Local, Network]), NODE, lan, 7690).as_deref(), Some("http://192.168.0.237:7690/"), "no tailscale: no node");
+        assert_eq!(address(set(&[Local]), None, never, 7690), None);
+        assert_eq!(address(set(&[Local, Tailscale]), None, never, 7690), None);
     }
 
     #[test]
     fn the_banner_names_each_reachs_address() {
-        assert_eq!(banner(set(&[Machine]), None, 7690), "devsandbox web: http://127.0.0.1:7690/ on this machine");
+        assert_eq!(banner(set(&[Local]), None, 7690), "devsandbox web: http://127.0.0.1:7690/ on this machine");
         assert_eq!(
-            banner(set(&[Machine, Network]), lan(), 7690),
+            banner(set(&[Local, Network]), lan(), 7690),
             "devsandbox web: http://127.0.0.1:7690/ on this machine, http://192.168.0.237:7690/ on your network"
         );
         assert_eq!(banner(set(&[Network]), None, 7690), "devsandbox web: no network address a phone could reach");
         assert_eq!(banner(set(&[Tailscale]), None, 7690), "devsandbox web: on your tailnet once its node is ready");
         assert_eq!(
-            banner(set(&[Machine, Network, Tailscale]), lan(), 7690),
+            banner(set(&[Local, Network, Tailscale]), lan(), 7690),
             "devsandbox web: http://127.0.0.1:7690/ on this machine, http://192.168.0.237:7690/ on your network, on your tailnet once its node is ready"
         );
     }
@@ -521,9 +521,9 @@ mod tests {
     #[test]
     fn tcp_listeners_are_127_0_0_1_for_local_the_lan_address_for_network_and_none_for_tailscale() {
         assert_eq!(set(&[Tailscale]).tcp_addresses(never), [] as [Ipv4Addr; 0]);
-        assert_eq!(set(&[Machine, Tailscale]).tcp_addresses(never), [Ipv4Addr::LOCALHOST]);
+        assert_eq!(set(&[Local, Tailscale]).tcp_addresses(never), [Ipv4Addr::LOCALHOST]);
         assert_eq!(set(&[Network]).tcp_addresses(lan), [Ipv4Addr::new(192, 168, 0, 237)], "no 127.0.0.1, never 0.0.0.0");
-        assert_eq!(set(&[Network, Machine]).tcp_addresses(lan), [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 0, 237)]);
+        assert_eq!(set(&[Network, Local]).tcp_addresses(lan), [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 0, 237)]);
         assert_eq!(set(&[Network]).tcp_addresses(|| None), [] as [Ipv4Addr; 0]);
     }
 
@@ -635,7 +635,7 @@ mod tests {
     }
 
     fn address_of(lan: &LanListener) -> Option<String> {
-        address(set(&[Machine, Network]), None, || lan.address(), 7690)
+        address(set(&[Local, Network]), None, || lan.address(), 7690)
     }
 
     #[test]

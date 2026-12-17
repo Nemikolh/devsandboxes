@@ -107,6 +107,7 @@ mod tests {
     fn status(enabled: bool, error: Option<&str>, urls: &[&str]) -> WebStatus {
         let choice = |reach: &str, address: &str| WebReachChoice {
             reach: reach.into(),
+            on: reach == "network",
             available: true,
             why: None,
             address: Some(address.into()),
@@ -116,8 +117,8 @@ mod tests {
             running: enabled && error.is_none(),
             pid: Some(42),
             port: 7690,
-            reach: "network".into(),
-            choices: vec![choice("machine", "http://127.0.0.1:7690/"), choice("network", LAN)],
+            reaches: vec!["network".into()],
+            choices: vec![choice("local", "http://127.0.0.1:7690/"), choice("network", LAN)],
             urls: urls.iter().map(|u| u.to_string()).collect(),
             error: error.map(String::from),
             restarts: 2,

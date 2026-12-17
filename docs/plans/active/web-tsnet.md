@@ -23,7 +23,7 @@ this machine can reach it except through the tailnet.
 - **Replace, not add.** The node replaces the `tailscale serve` front:
   one Tailscale path to build and test. A tailnet where a new device
   can't join (device approval, ACLs, required tags) is left with
-  `network` or `machine`.
+  `network` or `local`.
 - **The node's name** is `devsandbox-<machine>`.
 - **The Go module is tracked** from the first commit that adds it (see
   *Security*).
@@ -99,9 +99,8 @@ nothing behind the preamble.
   on it came through the node, its `Origin` must be
   `https://<node name>`, its cookies are `Secure`, its client address and
   device name come from the preamble.
-- `machine` and `network` keep their TCP listener; with `tailscale`,
-  `serve-web` also listens on `127.0.0.1` for this machine's browser,
-  admitting only loopback names (no tailnet `Host` there any more).
+- `local` and `network` keep their TCP listener; `tailscale` opens none
+  (each reach is its own toggle: [web-reaches](web-reaches.md)).
 
 ### Logging the node in
 

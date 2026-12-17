@@ -3632,11 +3632,17 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
             running: enabled,
             pid: None,
             port: 7690,
-            reach: reach.into(),
+            reaches: vec![reach.into()],
             choices: vec![
-                WebReachChoice { reach: "machine".into(), available: true, why: None, address: Some("http://127.0.0.1:7690/".into()) },
-                WebReachChoice { reach: "network".into(), available: true, why: None, address: Some("http://192.168.1.23:7690/".into()) },
-                WebReachChoice { reach: "tailscale".into(), available: why != crate::serve::web::CERTS_OFF, why: Some(why.into()), address: None },
+                WebReachChoice { reach: "local".into(), on: false, available: true, why: None, address: Some("http://127.0.0.1:7690/".into()) },
+                WebReachChoice { reach: "network".into(), on: reach == "network", available: true, why: None, address: Some("http://192.168.1.23:7690/".into()) },
+                WebReachChoice {
+                    reach: "tailscale".into(),
+                    on: reach == "tailscale",
+                    available: why != crate::serve::web::CERTS_OFF,
+                    why: Some(why.into()),
+                    address: None,
+                },
             ],
             urls: vec!["http://127.0.0.1:7690/".into()],
             error: None,
@@ -3707,6 +3713,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         app.tab = Tab::Devices;
         let choice = |reach: &str, address: Option<&str>, why: Option<&str>| WebReachChoice {
             reach: reach.into(),
+            on: reach == "network",
             available: why.is_none(),
             why: why.map(String::from),
             address: address.map(String::from),
@@ -3716,9 +3723,9 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
             running,
             pid: None,
             port: 7690,
-            reach: "network".into(),
+            reaches: vec!["network".into()],
             choices: vec![
-                choice("machine", Some("http://127.0.0.1:7690/"), None),
+                choice("local", Some("http://127.0.0.1:7690/"), None),
                 choice("network", Some("http://192.168.1.23:7690/"), None),
                 choice("tailscale", None, Some(crate::serve::web::CERTS_OFF)),
             ],

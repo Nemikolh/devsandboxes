@@ -132,11 +132,13 @@ always listed. Each keeps its own selected row.
   `App::web_server_lines`: off, `s starts the web dashboard on <address>
   (<this machine only | plain HTTP on your network | HTTPS on your
   tailnet>)` (the address of
-  the `choices` entry for `reach`, the one a start would use; `no address
-  now` when it has none) and the last run's error; on, `running`,
+  the `choices` entry of `reaches`, the set a start would use, when it
+  is one reach; `no address now` when it has none; several, listed in
+  its place) and the last run's error; on, `running`,
   `starting…` or `restarting (<n>), <error>`, `S stops it`, each address
-  with its reach (`this machine` for loopback, else from `reach`),
-  with `tailscale` its node's state from its `choices` entry
+  with its reach (from the `choices` entry with that address: `this
+  machine`, `your network, plain HTTP` or `tailscale`), with
+  `tailscale` on its node's state from its `choices` entry
   (`App::web_login_url`): `<url>  log in to add this machine's dashboard
   node to your tailnet` (`LOG_IN_NOTE`) while it needs a login, the URL a
   link as the addresses are, `connecting to the tailnet` dimmed, HTTPS
@@ -173,14 +175,15 @@ always listed. Each keeps its own selected row.
   when there is one. `s` while off, and `e` on or off,
   open the reach picker (`App::pick_web_reach`, `Confirmed::WebReach`):
   a row per `web.status` choice, `<reach>  <address or no address
-  now>`, the cursor on `reach`, the running one marked `(current)`; an
+  now>`, the cursor on the first reach that is on, the running one
+  marked `(current)` when it alone is on; an
   unavailable one is dimmed (`ConfirmModal::dimmed`) with its `why`, and
   `enter` on it puts the why in the status line; an available one's
   `why` (the node needing a login, or connecting) follows its address
   as a dimmed hint (`ConfirmModal::hint`) and the row picks as any other. `↑↓`/`j`/`k` move,
   `enter` picks, `esc`/`q` cancel; `s` while on says `e` changes where.
-  A pick (`App::web_reach_picked`): the running reach closes with a
-  status line; `network` asks first (plain HTTP: anyone watching the
+  A pick (`App::web_reach_picked`) is a set of that one reach: the
+  running set closes with a status line; `network` asks first (plain HTTP: anyone watching the
   network can take a paired device's session, terminals included), a
   different reach while on asks first (a switch restarts the server and
   devices pair again on the new address, cookies being per host name;
@@ -191,7 +194,7 @@ always listed. Each keeps its own selected row.
   off or moved since it asked (`the web dashboard changed: pick
   again`); a lost daemon closes either (`App::follow_web_reach`). A
   start queues `pending_web` (`WebPower::Start(reach)`, `web.start
-  {reach}`); `S` asks `Stop the web
+  {reaches: [reach]}`); `S` asks `Stop the web
   dashboard?` (`Confirmed::WebStop`, it cuts off every browser) and a
   yes queues `WebPower::Stop` (`web.stop`), both sent as `Cmd::Web`. An
   answer refreshes the panel and says `started|stopped the web

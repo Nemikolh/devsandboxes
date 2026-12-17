@@ -3,7 +3,7 @@
 //! daemon, its paired devices and the pairing requests waiting for their
 //! code, through the daemon's `web.*`, `webDevices.*` and `webPairing.*`
 //! methods. `start` waits up to [`START_WAIT`] for the server to listen
-//! and, on `tailscale`, for its node to ask for a login or be ready.
+//! and, with `tailscale` on, for its node to ask for a login or be ready.
 //! Approving takes the 6 digits the device shows, never a yes/no
 //! (docs/architecture/web/devices.md).
 //! `rename` and `revoke` take a device id or a unique device name.
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Envelope;
-use crate::daemon_config::WebReach;
+use crate::daemon_config::{WebReach, WebReaches};
 use crate::render::Cell;
 use crate::serve::api::{PairingDecided, PairingRequest, WebDevice, WebReachChoice, WebStatus};
 use crate::serve::client::{self, Conn};
@@ -55,8 +55,8 @@ fn connect() -> Result<Conn> {
 const START_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const START_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-pub fn start(port: Option<u16>, reach: Option<WebReach>, json: bool) -> Result<()> {
-    run(|call, view| start_with(call, port, reach, json, view, &mut || std::thread::sleep(START_POLL)))
+pub fn start(port: Option<u16>, reaches: Vec<WebReach>, json: bool) -> Result<()> {
+    run(|call, view| start_with(call, port, &reaches, json, view, &mut || std::thread::sleep(START_POLL)))
 }
 
 pub fn stop(json: bool) -> Result<()> {
@@ -112,13 +112,14 @@ fn shown<T: Serialize>(json: bool, data: &T, verb: &str, text: impl FnOnce() -> 
     Ok(doc + "\n")
 }
 
-fn start_with(call: &mut Call, port: Option<u16>, reach: Option<WebReach>, json: bool, view: View, pause: &mut dyn FnMut()) -> Result<String> {
+fn start_with(call: &mut Call, port: Option<u16>, reaches: &[WebReach], json: bool, view: View, pause: &mut dyn FnMut()) -> Result<String> {
     let mut params = serde_json::Map::new();
     if let Some(port) = port {
         params.insert("port".into(), json!(port));
     }
-    if let Some(reach) = reach {
-        params.insert("reach".into(), json!(reach.as_str()));
+    if !reaches.is_empty() {
+        let reaches: WebReaches = reaches.iter().copied().collect();
+        params.insert("reaches".into(), json!(reaches.iter().map(|r| r.as_str()).collect::<Vec<_>>()));
     }
     let mut status: WebStatus = result(call("web.start", Value::Object(params))?, "web.start")?;
     for _ in 0..START_WAIT.as_millis() / START_POLL.as_millis() {
@@ -134,7 +135,8 @@ fn start_with(call: &mut Call, port: Option<u16>, reach: Option<WebReach>, json:
             out.push_str("`devsandbox web status` shows the node's login link if it needs one\n");
         }
         if status.running {
-            let open = if status.reach == WebReach::Machine.as_str() { "open the address in a browser here" } else { "open the address on it" };
+            let here = status.reaches == [WebReach::Local.as_str()];
+            let open = if here { "open the address in a browser here" } else { "open the address on it" };
             out.push_str(&format!(
                 "pair a device: {open}, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
             ));
@@ -162,8 +164,15 @@ fn status_text(style: Style, s: &WebStatus) -> String {
         (true, false, _) => "starting\n".to_string(),
     };
     if s.enabled {
-        for url in &s.urls {
-            out.push_str(&format!("  {url}\n"));
+        let on: Vec<&WebReachChoice> = s.choices.iter().filter(|c| c.on).collect();
+        let width = on.iter().map(|c| c.reach.chars().count()).max().unwrap_or(0);
+        for c in on {
+            let address = c.address.as_deref().unwrap_or(match c.reach.parse() {
+                Ok(WebReach::Network) => "no network address a phone could reach",
+                Ok(WebReach::Tailscale) => "once its node is ready",
+                _ => "no address now",
+            });
+            out.push_str(&format!("  {:<width$}  {address}\n", c.reach));
         }
         if let Some(why) = node(s).and_then(|c| c.why.as_deref()) {
             match crate::serve::web::login_url(why) {
@@ -182,7 +191,7 @@ fn status_text(style: Style, s: &WebStatus) -> String {
 }
 
 fn node(s: &WebStatus) -> Option<&WebReachChoice> {
-    s.choices.iter().find(|c| c.reach == s.reach && s.reach == WebReach::Tailscale.as_str())
+    s.choices.iter().find(|c| c.on && c.reach == WebReach::Tailscale.as_str())
 }
 
 fn node_settled(s: &WebStatus) -> bool {
@@ -347,12 +356,16 @@ mod tests {
             running,
             pid: running.then_some(4242),
             port: 7690,
-            reach: "network".into(),
-            choices: crate::serve::web::choices(7690, Some(std::net::Ipv4Addr::new(192, 168, 0, 237)), &crate::serve::web::Node::Absent),
+            reaches: vec!["local".into(), "network".into()],
+            choices: crate::serve::web::choices(7690, Some(std::net::Ipv4Addr::new(192, 168, 0, 237)), &crate::serve::web::Node::Absent, &on(&[WebReach::Local, WebReach::Network])),
             urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.0.237:7690/".into()],
             error: error.map(Into::into),
             restarts: u32::from(error.is_some()) * 2,
         }
+    }
+
+    fn on(reaches: &[WebReach]) -> WebReaches {
+        reaches.iter().copied().collect()
     }
 
     struct Server {
@@ -374,32 +387,35 @@ mod tests {
     fn start_sends_where_waits_until_it_listens_and_says_how_to_pair() {
         let mut s = Server { answers: vec![web(true, false, None), web(true, false, None), web(true, true, None)], sent: vec![] };
         let mut pauses = 0;
-        let out = start_with(&mut s.call(), Some(7699), Some(WebReach::Machine), false, view(), &mut || pauses += 1).unwrap();
+        let picked = [WebReach::Network, WebReach::Local, WebReach::Network];
+        let out = start_with(&mut s.call(), Some(7699), &picked, false, view(), &mut || pauses += 1).unwrap();
         assert_eq!(pauses, 2);
         let methods: Vec<&str> = s.sent.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(methods, ["web.start", "web.status", "web.status"]);
-        assert_eq!(s.sent[0].1, json!({"port": 7699, "reach": "machine"}));
+        assert_eq!(s.sent[0].1, json!({"port": 7699, "reaches": ["local", "network"]}));
         assert_eq!(
             out,
-            "running, pid 4242\n  http://127.0.0.1:7690/\n  http://192.168.0.237:7690/\n\
+            "running, pid 4242\n  local    http://127.0.0.1:7690/\n  network  http://192.168.0.237:7690/\n\
              pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
         );
 
         let mut here = web(true, true, None);
-        (here.reach, here.urls) = ("machine".into(), vec!["http://127.0.0.1:7690/".into()]);
+        here.reaches = vec!["local".into()];
+        here.choices[1].on = false;
         let mut s = Server { answers: vec![here], sent: vec![] };
-        let out = start_with(&mut s.call(), None, Some(WebReach::Machine), false, view(), &mut || {}).unwrap();
+        let out = start_with(&mut s.call(), None, &[WebReach::Local], false, view(), &mut || {}).unwrap();
+        assert!(out.starts_with("running, pid 4242\n  local  http://127.0.0.1:7690/\npair a device"), "{out}");
         assert!(out.ends_with("pair a device: open the address in a browser here, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"), "{out}");
 
         let mut s = Server { answers: vec![web(true, false, None)], sent: vec![] };
-        let out = start_with(&mut s.call(), None, None, true, view(), &mut || {}).unwrap();
-        assert_eq!(s.sent[0].1, json!({}));
+        let out = start_with(&mut s.call(), None, &[], true, view(), &mut || {}).unwrap();
+        assert_eq!(s.sent[0].1, json!({}), "no reach: the saved set");
         assert_eq!(s.sent.len(), 1 + (START_WAIT.as_millis() / START_POLL.as_millis()) as usize, "gives up waiting");
         assert_eq!(data(&out)["running"], false);
 
         let busy = "devsandbox: cannot listen on 0.0.0.0 port 7690: Address already in use (exit 1)";
         let mut s = Server { answers: vec![web(true, false, Some(busy))], sent: vec![] };
-        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        let out = start_with(&mut s.call(), None, &[], false, view(), &mut || {}).unwrap();
         assert_eq!(s.sent.len(), 1, "an error answers at once");
         assert!(out.starts_with("not running, starting it again (restarts: 2)\n"), "{out}");
         assert!(out.ends_with(&format!("last error: {busy}\n")), "{out}");
@@ -415,7 +431,14 @@ mod tests {
         let mut s = Server { answers: vec![web(true, true, Some("the web server ended (signal 9)"))], sent: vec![] };
         assert_eq!(
             status_with(&mut s.call(), false, view()).unwrap(),
-            "running, pid 4242\n  http://127.0.0.1:7690/\n  http://192.168.0.237:7690/\nrestarts: 2\nlast error: the web server ended (signal 9)\n"
+            "running, pid 4242\n  local    http://127.0.0.1:7690/\n  network  http://192.168.0.237:7690/\nrestarts: 2\nlast error: the web server ended (signal 9)\n"
+        );
+        let mut off_lan = web(true, true, None);
+        off_lan.choices[1].address = None;
+        let mut s = Server { answers: vec![off_lan], sent: vec![] };
+        assert_eq!(
+            status_with(&mut s.call(), false, view()).unwrap(),
+            "running, pid 4242\n  local    http://127.0.0.1:7690/\n  network  no network address a phone could reach\n"
         );
         let mut s = Server { answers: vec![web(false, false, None)], sent: vec![] };
         assert_eq!(stop_with(&mut s.call(), false, view()).unwrap(), "stopped the web server (kept stopped when the daemon starts again)\n");
@@ -427,11 +450,12 @@ mod tests {
 
     fn on_tailnet(running: bool, why: Option<&str>, address: Option<&str>) -> WebStatus {
         let mut s = web(true, running, None);
-        s.reach = "tailscale".into();
+        s.reaches = vec!["local".into(), "tailscale".into()];
         s.urls.truncate(1);
         s.urls.extend(address.map(String::from));
+        s.choices[1].on = false;
         let available = why != Some(crate::serve::web::CERTS_OFF);
-        s.choices.push(WebReachChoice { reach: "tailscale".into(), available, why: why.map(Into::into), address: address.map(Into::into) });
+        s.choices.push(WebReachChoice { reach: "tailscale".into(), on: true, available, why: why.map(Into::into), address: address.map(Into::into) });
         s
     }
 
@@ -445,19 +469,20 @@ mod tests {
         let answers = vec![needs_login(false), on_tailnet(true, None, None), on_tailnet(true, connecting, None), needs_login(true)];
         let mut s = Server { answers, sent: vec![] };
         let mut pauses = 0;
-        let out = start_with(&mut s.call(), None, Some(WebReach::Tailscale), false, view(), &mut || pauses += 1).unwrap();
+        let out = start_with(&mut s.call(), None, &[WebReach::Local, WebReach::Tailscale], false, view(), &mut || pauses += 1).unwrap();
         assert_eq!(pauses, 3, "a stale login while not running, no report, then connecting: all waited past");
+        assert_eq!(s.sent[0].1, json!({"reaches": ["local", "tailscale"]}));
         assert_eq!(
             out,
             format!(
-                "running, pid 4242\n  http://127.0.0.1:7690/\n\
+                "running, pid 4242\n  local      http://127.0.0.1:7690/\n  tailscale  once its node is ready\n\
                  log in to add this machine's dashboard node to your tailnet: {LOGIN}\n\
                  pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
             )
         );
 
         let mut s = Server { answers: vec![on_tailnet(true, connecting, None)], sent: vec![] };
-        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        let out = start_with(&mut s.call(), None, &[], false, view(), &mut || {}).unwrap();
         assert_eq!(s.sent.len(), 1 + (START_WAIT.as_millis() / START_POLL.as_millis()) as usize, "gives up waiting");
         assert!(
             out.contains("connecting to the tailnet\n`devsandbox web status` shows the node's login link if it needs one\npair a device"),
@@ -465,12 +490,12 @@ mod tests {
         );
 
         let mut s = Server { answers: vec![on_tailnet(true, None, Some(NODE))], sent: vec![] };
-        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        let out = start_with(&mut s.call(), None, &[], false, view(), &mut || {}).unwrap();
         assert_eq!(s.sent.len(), 1, "ready answers at once");
-        assert!(out.starts_with(&format!("running, pid 4242\n  http://127.0.0.1:7690/\n  {NODE}\npair a device")), "{out}");
+        assert!(out.starts_with(&format!("running, pid 4242\n  local      http://127.0.0.1:7690/\n  tailscale  {NODE}\npair a device")), "{out}");
 
         let mut s = Server { answers: vec![on_tailnet(true, Some(crate::serve::web::CERTS_OFF), None)], sent: vec![] };
-        let out = start_with(&mut s.call(), None, None, false, view(), &mut || {}).unwrap();
+        let out = start_with(&mut s.call(), None, &[], false, view(), &mut || {}).unwrap();
         assert_eq!(s.sent.len(), 1, "certificates off answers at once");
         assert!(out.contains(&format!("\n{}\n", crate::serve::web::CERTS_OFF)) && !out.contains("login link"), "{out}");
     }
@@ -480,18 +505,26 @@ mod tests {
         let mut s = Server { answers: vec![needs_login(true)], sent: vec![] };
         assert_eq!(
             status_with(&mut s.call(), false, view()).unwrap(),
-            format!("running, pid 4242\n  http://127.0.0.1:7690/\nlog in to add this machine's dashboard node to your tailnet: {LOGIN}\n")
+            format!(
+                "running, pid 4242\n  local      http://127.0.0.1:7690/\n  tailscale  once its node is ready\n\
+                 log in to add this machine's dashboard node to your tailnet: {LOGIN}\n"
+            )
         );
         let out = status_with(&mut s.call(), true, view()).unwrap();
-        assert_eq!(data(&out)["choices"][2], json!({"reach": "tailscale", "available": true, "why": format!("log in at {LOGIN}"), "address": null}));
+        assert_eq!(data(&out)["reaches"], json!(["local", "tailscale"]));
+        assert_eq!(data(&out)["choices"][2], json!({"reach": "tailscale", "on": true, "available": true, "why": format!("log in at {LOGIN}"), "address": null}));
 
         let mut s = Server { answers: vec![on_tailnet(true, Some(crate::serve::web::CONNECTING), None)], sent: vec![] };
-        assert_eq!(status_with(&mut s.call(), false, view()).unwrap(), "running, pid 4242\n  http://127.0.0.1:7690/\nconnecting to the tailnet\n");
+        assert_eq!(
+            status_with(&mut s.call(), false, view()).unwrap(),
+            "running, pid 4242\n  local      http://127.0.0.1:7690/\n  tailscale  once its node is ready\nconnecting to the tailnet\n"
+        );
         let mut s = Server { answers: vec![on_tailnet(true, None, Some(NODE))], sent: vec![] };
-        assert_eq!(status_with(&mut s.call(), false, view()).unwrap(), format!("running, pid 4242\n  http://127.0.0.1:7690/\n  {NODE}\n"));
+        assert_eq!(status_with(&mut s.call(), false, view()).unwrap(), format!("running, pid 4242\n  local      http://127.0.0.1:7690/\n  tailscale  {NODE}\n"));
 
         let mut elsewhere = needs_login(true);
-        elsewhere.reach = "network".into();
+        elsewhere.reaches = vec!["local".into()];
+        elsewhere.choices[2].on = false;
         let mut s = Server { answers: vec![elsewhere], sent: vec![] };
         assert!(!status_with(&mut s.call(), false, view()).unwrap().contains("log in"), "another reach runs: no node line");
     }

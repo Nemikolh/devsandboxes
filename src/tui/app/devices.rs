@@ -71,16 +71,21 @@ pub fn network_url(urls: &[String]) -> Option<&str> {
 
 fn reach_label(reach: &str) -> Option<&'static str> {
     match reach.parse::<WebReach>().ok()? {
-        WebReach::Machine => Some("this machine only"),
+        WebReach::Local => Some("this machine only"),
         WebReach::Network => Some("plain HTTP on your network"),
         WebReach::Tailscale => Some("HTTPS on your tailnet"),
     }
 }
 
+fn reaches_shown(s: &WebStatus) -> String {
+    s.reaches.join(", ")
+}
+
 fn reach_picker(s: &WebStatus, keep: Option<&str>) -> ConfirmModal {
-    let running = s.enabled.then(|| s.reach.clone());
+    let running = s.enabled.then(|| reaches_shown(s));
     let at = |reach: &str| s.choices.iter().position(|c| c.reach == reach);
-    let cursor = keep.and_then(at).or_else(|| at(&s.reach)).unwrap_or(0);
+    let first_on = s.choices.iter().position(|c| c.on);
+    let cursor = keep.and_then(at).or(first_on).unwrap_or(0);
     let question = match &running {
         Some(reach) => format!("Reach the web dashboard (on {reach} now) from:"),
         None => "Start the web dashboard, reached from:".to_string(),
@@ -161,7 +166,7 @@ impl App {
     }
 
     fn web_running(&self) -> Option<String> {
-        self.web_server.as_ref().filter(|s| s.enabled).map(|s| s.reach.clone())
+        self.web_server.as_ref().filter(|s| s.enabled).map(reaches_shown)
     }
 
     fn follow_web_reach(&mut self) {
@@ -292,8 +297,8 @@ impl App {
     }
 
     fn web_node(&self) -> Option<&WebReachChoice> {
-        let s = self.web_server.as_ref().filter(|s| s.enabled && s.reach == WebReach::Tailscale.as_str())?;
-        s.choices.iter().find(|c| c.reach == s.reach)
+        let s = self.web_server.as_ref().filter(|s| s.enabled)?;
+        s.choices.iter().find(|c| c.on && c.reach == WebReach::Tailscale.as_str())
     }
 
     pub fn web_login_url(&self) -> Option<&str> {
@@ -302,13 +307,14 @@ impl App {
 
     pub fn web_server_lines(&self) -> Vec<String> {
         let Some(s) = &self.web_server else { return Vec::new() };
-        let network = network_url(&s.urls);
         if !s.enabled {
-            let address = s.choices.iter().find(|c| c.reach == s.reach).and_then(|c| c.address.as_deref());
-            let start = match (address, reach_label(&s.reach)) {
+            let shown = reaches_shown(s);
+            let address = s.choices.iter().find(|c| c.reach == shown).and_then(|c| c.address.as_deref());
+            let start = match (address, reach_label(&shown)) {
                 (Some(address), Some(label)) => format!("off · s starts the web dashboard on {address} ({label})"),
                 (Some(address), None) => format!("off · s starts the web dashboard on {address}"),
                 (None, Some(label)) => format!("off · s starts the web dashboard ({label}, no address now)"),
+                (None, None) if s.reaches.len() > 1 => format!("off · s starts the web dashboard ({shown})"),
                 (None, None) => "off · s starts the web dashboard".to_string(),
             };
             return std::iter::once(start).chain(s.error.iter().map(|e| format!("last run failed: {e}"))).collect();
@@ -320,12 +326,11 @@ impl App {
         };
         let mut lines = vec![format!("{state} · S stops it")];
         for url in &s.urls {
-            let reach = if Some(url.as_str()) != network {
-                "this machine"
-            } else if s.reach == WebReach::Network.as_str() {
-                "your network, plain HTTP"
-            } else {
-                s.reach.as_str()
+            let of = s.choices.iter().find(|c| c.address.as_deref() == Some(url.as_str())).and_then(|c| c.reach.parse().ok());
+            let reach = match of {
+                Some(WebReach::Network) => "your network, plain HTTP",
+                Some(WebReach::Tailscale) => "tailscale",
+                _ => "this machine",
             };
             lines.push(format!("{url}  {reach}"));
         }
@@ -955,10 +960,10 @@ mod tests {
             running,
             pid: running.then_some(42),
             port: 7690,
-            reach: "network".into(),
+            reaches: vec!["network".into()],
             choices: vec![
-                choice("machine", Some("http://127.0.0.1:7690/"), None),
-                choice("network", Some("http://192.168.1.23:7690/"), None),
+                choice("local", Some("http://127.0.0.1:7690/"), None),
+                WebReachChoice { on: true, ..choice("network", Some("http://192.168.1.23:7690/"), None) },
             ],
             urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.1.23:7690/".into()],
             error: error.map(String::from),
@@ -966,8 +971,15 @@ mod tests {
         }
     }
 
+    fn reach(s: &mut WebStatus, reaches: &[&str]) {
+        s.reaches = reaches.iter().map(|r| r.to_string()).collect();
+        for c in &mut s.choices {
+            c.on = reaches.contains(&c.reach.as_str());
+        }
+    }
+
     fn choice(reach: &str, address: Option<&str>, why: Option<&str>) -> WebReachChoice {
-        WebReachChoice { reach: reach.into(), available: why.is_none(), why: why.map(String::from), address: address.map(String::from) }
+        WebReachChoice { reach: reach.into(), on: false, available: why.is_none(), why: why.map(String::from), address: address.map(String::from) }
     }
 
     fn picker(app: &App) -> &ConfirmModal {
@@ -997,17 +1009,17 @@ mod tests {
         app.on_key(key(KeyCode::Char('s')));
         let view = picker(&app);
         assert_eq!(view.question, "Start the web dashboard, reached from:");
-        assert_eq!(view.body, ["  machine  http://127.0.0.1:7690/", "› network  http://192.168.1.23:7690/"]);
+        assert_eq!(view.body, ["  local    http://127.0.0.1:7690/", "› network  http://192.168.1.23:7690/"]);
         assert_eq!(view.choices(), "[enter] choose  [esc] cancel");
         app.on_key(key(KeyCode::Esc));
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.take_pending_web(), None);
 
-        let mut machine = web(false, false, None);
-        machine.reach = "machine".into();
-        app.set_web_server(Some(machine), true);
+        let mut local = web(false, false, None);
+        reach(&mut local, &["local"]);
+        app.set_web_server(Some(local), true);
         app.on_key(key(KeyCode::Char('e')));
-        assert_eq!(picker(&app).body[0], "› machine  http://127.0.0.1:7690/");
+        assert_eq!(picker(&app).body[0], "› local    http://127.0.0.1:7690/");
         app.on_key(key(KeyCode::Char('j')));
         assert_eq!(picker(&app).body[1], "› network  http://192.168.1.23:7690/");
         app.on_key(key(KeyCode::Char('q')));
@@ -1047,7 +1059,7 @@ mod tests {
         assert!(matches!(app.modal, Modal::Confirm(_)), "the picker stays");
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.status, None);
-        assert_eq!(picker(&app).body[0], "› machine    http://127.0.0.1:7690/", "wraps around, aligned");
+        assert_eq!(picker(&app).body[0], "› local      http://127.0.0.1:7690/", "wraps around, aligned");
     }
 
     #[test]
@@ -1069,14 +1081,14 @@ mod tests {
     }
 
     #[test]
-    fn machine_while_off_starts_at_once() {
+    fn local_while_off_starts_at_once() {
         let mut app = on_devices(web(false, false, None));
         app.on_key(key(KeyCode::Char('s')));
         app.on_key(key(KeyCode::Up));
         app.on_key(key(KeyCode::Enter));
         assert!(matches!(app.modal, Modal::None), "no confirm");
-        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Machine)));
-        assert_eq!(app.status.as_deref(), Some("starting the web dashboard on machine…"));
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Local)));
+        assert_eq!(app.status.as_deref(), Some("starting the web dashboard on local…"));
         assert_eq!(app.take_pending_web(), None, "taken once");
     }
 
@@ -1138,7 +1150,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('k')));
         app.on_key(key(KeyCode::Enter));
         let view = confirm(&app);
-        assert_eq!(view.question, "Switch the web dashboard to machine?");
+        assert_eq!(view.question, "Switch the web dashboard to local?");
         assert_eq!(
             view.body,
             [
@@ -1153,12 +1165,12 @@ mod tests {
         app.on_key(key(KeyCode::Char('k')));
         app.on_key(key(KeyCode::Enter));
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Machine)));
+        assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Local)));
 
-        let mut on_machine = web(true, true, None);
-        on_machine.reach = "machine".into();
-        on_machine.urls.truncate(1);
-        app.set_web_server(Some(on_machine), true);
+        let mut on_local = web(true, true, None);
+        reach(&mut on_local, &["local"]);
+        on_local.urls.truncate(1);
+        app.set_web_server(Some(on_local), true);
         app.on_key(key(KeyCode::Char('e')));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Enter));
@@ -1174,22 +1186,22 @@ mod tests {
         app.on_key(key(KeyCode::Char('s')));
         app.on_key(key(KeyCode::Up));
         let mut status = web(false, false, None);
-        status.choices[0] = choice("machine", Some("http://127.0.0.1:7690/"), Some("port 7690 is taken"));
+        status.choices[0] = choice("local", Some("http://127.0.0.1:7690/"), Some("port 7690 is taken"));
         status.choices.insert(0, choice("tailscale", Some("https://devsandbox-mac.tail1.ts.net/"), None));
         app.set_web_server(Some(status), true);
         let view = picker(&app);
-        assert_eq!(view.body[1], "› machine    http://127.0.0.1:7690/ · port 7690 is taken", "cursor kept on machine");
+        assert_eq!(view.body[1], "› local      http://127.0.0.1:7690/ · port 7690 is taken", "cursor kept on local");
         assert!(view.dimmed(1));
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_web(), None, "now unavailable: refused");
-        assert_eq!(app.status.as_deref(), Some("machine: port 7690 is taken"));
+        assert_eq!(app.status.as_deref(), Some("local: port 7690 is taken"));
 
         let mut gone = web(true, true, None);
         gone.choices[0] = choice("tailscale", Some("https://devsandbox-mac.tail1.ts.net/"), None);
         app.set_web_server(Some(gone), true);
         let view = picker(&app);
         assert_eq!(view.question, "Reach the web dashboard (on network now) from:");
-        assert_eq!(view.body, ["  tailscale  https://devsandbox-mac.tail1.ts.net/", "› network    http://192.168.1.23:7690/ (current)"], "machine gone: on the status's reach");
+        assert_eq!(view.body, ["  tailscale  https://devsandbox-mac.tail1.ts.net/", "› network    http://192.168.1.23:7690/ (current)"], "local gone: on the status's reach");
 
         app.web_server_lost();
         assert!(matches!(app.modal, Modal::None));
@@ -1207,7 +1219,7 @@ mod tests {
         confirm(&app);
 
         let mut elsewhere = web(true, true, None);
-        elsewhere.reach = "machine".into();
+        reach(&mut elsewhere, &["local"]);
         app.set_web_server(Some(elsewhere), true);
         assert!(matches!(app.modal, Modal::None), "started elsewhere: no re-pair warning was shown");
         assert_eq!(app.status.as_deref(), Some("the web dashboard changed: pick again"));
@@ -1281,7 +1293,7 @@ mod tests {
         assert_eq!(app.web_server_lines(), ["off · s starts the web dashboard (plain HTTP on your network, no address now)"]);
 
         let mut failed = web(false, false, Some("cannot listen on 0.0.0.0 port 7690"));
-        failed.reach = "machine".into();
+        reach(&mut failed, &["local"]);
         app.set_web_server(Some(failed), true);
         assert_eq!(
             app.web_server_lines(),
@@ -1326,10 +1338,10 @@ mod tests {
 
     fn on_tailnet(enabled: bool, why: Option<&str>) -> WebStatus {
         let mut s = web(enabled, enabled, None);
-        s.reach = "tailscale".into();
         s.urls.truncate(1);
         let available = why != Some(crate::serve::web::CERTS_OFF);
         s.choices.push(WebReachChoice { available, ..choice("tailscale", None, why) });
+        reach(&mut s, &["local", "tailscale"]);
         s
     }
 
@@ -1359,7 +1371,7 @@ mod tests {
         app.set_web_server(Some(on_tailnet(false, Some(&login))), true);
         assert_eq!(app.web_login_url(), None, "off: nothing to log in");
         let mut elsewhere = on_tailnet(true, Some(&login));
-        elsewhere.reach = "network".into();
+        reach(&mut elsewhere, &["network"]);
         app.set_web_server(Some(elsewhere), true);
         assert_eq!(app.web_login_url(), None, "another reach runs");
     }

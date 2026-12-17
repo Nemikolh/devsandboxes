@@ -509,7 +509,7 @@ enum Command {
         #[arg(long, default_value_t = web_server::serve::DEFAULT_PORT)]
         port: u16,
         /// Where it is reached, a listener each (repeat, or a comma list):
-        /// `machine` (127.0.0.1), `network` (the LAN address) or
+        /// `local` (127.0.0.1), `network` (the LAN address) or
         /// `tailscale` (its own tailnet node)
         #[arg(long, value_enum, value_delimiter = ',', required = true)]
         reach: Vec<daemon_config::WebReach>,
@@ -704,12 +704,14 @@ enum WebCommand {
         /// above while it is taken)
         #[arg(long)]
         port: Option<u16>,
-        /// Where it is reached: `machine` (this machine only), `network`
-        /// (plain HTTP on every interface) or `tailscale` (HTTPS on your
-        /// tailnet, as its own device `devsandbox-<machine>`); saved, until
-        /// set `tailscale` once that device has logged in, else `network`
-        #[arg(long, value_enum)]
-        reach: Option<daemon_config::WebReach>,
+        /// Where it is reached, any combination (repeat, or a comma list):
+        /// `local` (this machine, 127.0.0.1), `network` (plain HTTP on the
+        /// LAN address only) or `tailscale` (HTTPS on your tailnet, as its
+        /// own device `devsandbox-<machine>`). Saved for the next starts;
+        /// without it, the saved set, or with none saved `tailscale` once
+        /// that device has logged in, else `local`
+        #[arg(long, value_enum, value_delimiter = ',')]
+        reach: Vec<daemon_config::WebReach>,
         #[arg(long)]
         json: bool,
     },
@@ -1598,18 +1600,18 @@ mod tests {
     #[test]
     fn serve_web_parses() {
         let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("devsandbox").chain(args.iter().copied()));
-        use crate::daemon_config::WebReach::{Machine, Network, Tailscale};
+        use crate::daemon_config::WebReach::{Local, Network, Tailscale};
         assert!(parse(&["serve-web"]).is_err(), "at least one reach");
         match parse(&["serve-web", "--reach", "network"]).unwrap().command {
             Some(Command::ServeWeb { port, reach, exit_with_stdin }) => assert_eq!((port, reach, exit_with_stdin), (7690, vec![Network], false)),
             _ => panic!("not serve-web"),
         }
-        match parse(&["--in-process", "serve-web", "--port", "7697", "--reach", "machine", "--exit-with-stdin"]).unwrap().command {
-            Some(Command::ServeWeb { port, reach, exit_with_stdin, .. }) => assert_eq!((port, reach, exit_with_stdin), (7697, vec![Machine], true)),
+        match parse(&["--in-process", "serve-web", "--port", "7697", "--reach", "local", "--exit-with-stdin"]).unwrap().command {
+            Some(Command::ServeWeb { port, reach, exit_with_stdin, .. }) => assert_eq!((port, reach, exit_with_stdin), (7697, vec![Local], true)),
             _ => panic!("not serve-web --port --reach"),
         }
-        match parse(&["serve-web", "--reach", "machine", "--reach", "network,tailscale"]).unwrap().command {
-            Some(Command::ServeWeb { reach, .. }) => assert_eq!(reach, [Machine, Network, Tailscale], "repeated, or a comma list"),
+        match parse(&["serve-web", "--reach", "local", "--reach", "network,tailscale"]).unwrap().command {
+            Some(Command::ServeWeb { reach, .. }) => assert_eq!(reach, [Local, Network, Tailscale], "repeated, or a comma list"),
             _ => panic!("not serve-web --reach --reach"),
         }
         assert!(parse(&["serve-web", "--reach", "tailscale", "--tailnet-name", "mac.tail1.ts.net"]).is_err(), "no tailnet name: the node names itself");
@@ -1620,6 +1622,7 @@ mod tests {
             }
         }
         assert!(parse(&["serve-web", "--reach", "everywhere"]).is_err());
+        assert!(parse(&["serve-web", "--reach", "machine"]).is_err(), "`local` now, no alias");
         assert!(parse(&["serve-web", "--listen", "0.0.0.0"]).is_err());
     }
 
@@ -1673,16 +1676,21 @@ mod tests {
             Ok(_) => panic!("not web"),
             Err(e) => Err(e),
         };
+        use crate::daemon_config::WebReach::{Local, Network, Tailscale};
         match parse(&["start"]).unwrap() {
-            WebCommand::Start { port: None, reach: None, json: false } => {}
+            WebCommand::Start { port: None, reach, json: false } => assert!(reach.is_empty()),
             _ => panic!("not web start"),
         }
-        match parse(&["start", "--port", "7699", "--reach", "machine", "--json"]).unwrap() {
-            WebCommand::Start { port, reach, json: true } => assert_eq!((port, reach), (Some(7699), Some(crate::daemon_config::WebReach::Machine))),
+        match parse(&["start", "--port", "7699", "--reach", "local", "--json"]).unwrap() {
+            WebCommand::Start { port, reach, json: true } => assert_eq!((port, reach), (Some(7699), vec![Local])),
             _ => panic!("not web start --port --reach"),
         }
-        assert!(matches!(parse(&["start", "--reach", "network"]).unwrap(), WebCommand::Start { reach: Some(crate::daemon_config::WebReach::Network), .. }));
+        match parse(&["start", "--reach", "tailscale", "--reach", "network,local"]).unwrap() {
+            WebCommand::Start { reach, .. } => assert_eq!(reach, [Tailscale, Network, Local], "repeated, or a comma list"),
+            _ => panic!("not web start --reach --reach"),
+        }
         assert!(parse(&["start", "--reach", "everywhere"]).is_err());
+        assert!(parse(&["start", "--reach", "machine"]).is_err(), "`local` now, no alias");
         assert!(parse(&["start", "--port", "70000"]).is_err());
         assert!(matches!(parse(&["stop"]).unwrap(), WebCommand::Stop { json: false }));
         assert!(matches!(parse(&["status", "--json"]).unwrap(), WebCommand::Status { json: true }));

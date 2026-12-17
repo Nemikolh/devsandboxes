@@ -5,33 +5,38 @@ rejected. How it works: [overview](overview.md).
 
 ## Where it is reached
 
-A start picks one reach: `tailscale` by default once the dashboard's own
-tailnet node has logged in on this machine (HTTPS on
-`https://devsandbox-<machine>.<tailnet>.ts.net/`, the tailnet's devices
-only, wherever they are), else `network` (every interface, plain HTTP),
-or `machine` (`127.0.0.1`). With `tailscale`, `serve-web` runs that node
-itself through the Tailscale sidecar (`devsbts`, a userspace tsnet node
-of its own); `web.start` never waits for it: the run starts, and the
-node reports its state (a login URL on its first start, connecting,
-HTTPS certificates off, ready). It never falls back to `network`.
-Terminals are reached on all three.
+Reaches are toggles, any combination of them, at least one: `local`
+(`127.0.0.1`), `network` (the LAN address only, plain HTTP) and
+`tailscale` (HTTPS on `https://devsandbox-<machine>.<tailnet>.ts.net/`,
+the tailnet's devices only, wherever they are). Each reach that is on is
+a listener of its own; one that is off opens nothing. With nothing saved
+the default is `tailscale` alone once the dashboard's own tailnet node
+has logged in on this machine, else `local` alone. With `tailscale`,
+`serve-web` runs that node itself through the Tailscale sidecar
+(`devsbts`, a userspace tsnet node of its own); `web.start` never waits
+for it: the run starts, and the node reports its state (a login URL on
+its first start, connecting, HTTPS certificates off, ready). It never
+falls back to another reach. Terminals are reached on all three.
 
 - Why: the point is driving sandboxes, zidane included, from a phone.
   Tailscale gives HTTPS with a trusted certificate and reaches the phone
   away from the local network; without it, the local network in plain
-  HTTP still works with nothing to install. One choice, not a set: with
-  the network open in plain HTTP, HTTPS on the tailnet adds no safety,
-  and one address keeps one QR code. A silent fallback would open plain
-  HTTP where the user chose HTTPS. A node of its own rather than the
-  machine's Tailscale: nothing on this machine reaches its listener but
-  through the tailnet, so no local process can forge a tailnet request
-  (the peer's address is the connection's and its node `WhoIs`'s, never
-  a header); it needs no root and no
-  serve rule to set, race on a handoff or leave behind; and it works on
-  every Mac whichever Tailscale app is installed, and with none. The
-  default waits for a first login because a node never logged in asks
-  the user for one: a start without a reach must just work.
-- Cost: on `network`, anyone who can watch the network (shared or
+  HTTP still works with nothing to install, and `local` serves this
+  machine's browser alone. A set, not one choice: the user wants
+  `tailscale` without `127.0.0.1` answering, and `127.0.0.1` without
+  the LAN; since each listener is its own door (*The listener decides,
+  never a header*), one more reach adds its own exposure and nothing to
+  the others'. The default opens nothing on the LAN unless asked. A
+  silent fallback would open plain HTTP where the user chose HTTPS. A
+  node of its own rather than the machine's Tailscale: nothing on this
+  machine reaches its listener but through the tailnet, so no local
+  process can forge a tailnet request (the peer's address is the
+  connection's and its node `WhoIs`'s, never a header); it needs no root
+  and no serve rule to set, race on a handoff or leave behind; and it
+  works on every Mac whichever Tailscale app is installed, and with none.
+  The default waits for a first login because a node never logged in
+  asks the user for one: a start without reaches must just work.
+- Cost: with `network` on, anyone who can watch the network (shared or
   public Wi-Fi) can take a device's cookie in transit, good until that
   device is revoked, and with it act on every sandbox, terminals
   included: a shell where the real tokens of the mounted credentials
@@ -41,28 +46,31 @@ Terminals are reached on all three.
   Transparency logs; the node is one more device in the tailnet, logged
   in once per machine, under device approval, key expiry and the
   tailnet's ACLs like any other (a tailnet where a new device can't join
-  is left with `network` or `machine`); and its Tailscale is the one
+  is left with `network` or `local`); and its Tailscale is the one
   devsandbox was built with, updated only by a devsandbox release.
-- Rejected: `127.0.0.1` only (no phone); the network opt-in only
-  (chosen against: without Tailscale it is the common case); terminals
-  off for network devices (chosen against: zidane on the phone is the
-  goal); HTTPS with a self-signed certificate (phones warn, and a
-  WebSocket to one is refused until the page's certificate is trusted by
-  hand); falling back to `network` (above); the machine's
-  `tailscale serve` proxying to a loopback port (anything reaching that
-  port could forge the tailnet `Host` and `X-Forwarded-For`, the serve
-  rule was node-wide state to set and remove, and a daemon killed
-  outright left it answering 502); serve to a unix socket instead (such
-  targets are root-only since TS-2026-005, and the macOS App Store and
-  Standalone apps refuse them); linking tsnet into the binary as
-  `libtailscale` (cgo against musl for the Linux releases, the Go
-  runtime inside `serve-web`, and no TLS listener or `WhoIs` without a
-  Go shim anyway); a pure-Rust node (`tailscale-rs`), for now: it is
-  experimental and doesn't yet fetch HTTPS certificates, answer `WhoIs`
-  or connect directly.
-- Code: `src/serve/web.rs` `default_reach`, `choices`, `Node`;
-  `src/devsbts.rs` `logged_in`; `src/web_server/serve.rs`
-  `start_sidecar`; `devsbts/`
+- Rejected: one choice among the three (`tailscale` and `network` then
+  opened `127.0.0.1` too, wanted or not, and nothing gave the LAN
+  without it); `network` on `0.0.0.0` (every interface open, the
+  tailnet's and a VPN's included); `local` implied by `network` or
+  `tailscale` (a listener the user didn't ask for); `127.0.0.1` only
+  (no phone); terminals off for network devices (chosen against: zidane
+  on the phone is the goal); HTTPS with a self-signed certificate
+  (phones warn, and a WebSocket to one is refused until the page's
+  certificate is trusted by hand); falling back to `network` (above);
+  the machine's `tailscale serve` proxying to a loopback port (anything
+  reaching that port could forge the tailnet `Host` and
+  `X-Forwarded-For`, the serve rule was node-wide state to set and
+  remove, and a daemon killed outright left it answering 502); serve to
+  a unix socket instead (such targets are root-only since TS-2026-005,
+  and the macOS App Store and Standalone apps refuse them); linking
+  tsnet into the binary as `libtailscale` (cgo against musl for the
+  Linux releases, the Go runtime inside `serve-web`, and no TLS listener
+  or `WhoIs` without a Go shim anyway); a pure-Rust node
+  (`tailscale-rs`), for now: it is experimental and doesn't yet fetch
+  HTTPS certificates, answer `WhoIs` or connect directly.
+- Code: `src/daemon_config.rs` `WebReaches`; `src/serve/web.rs`
+  `default_reaches`, `choices`, `Node`; `src/devsbts.rs` `logged_in`;
+  `src/web_server/serve.rs` `ReachSet`, `start_sidecar`; `devsbts/`
 
 ## The auth key from the config wins
 
