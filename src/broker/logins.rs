@@ -2,8 +2,11 @@
 //! *Brokered login*): an authorize URL an instance opens on the endpoint of
 //! a brokered claim it holds is [`rewrite`]n to carry the host's PKCE
 //! challenge and the claim's paste `redirectUri`, or refused, never opened
-//! as is: its localhost callback would be forwarded into the container,
-//! which holds the verifier for the code. Anything off such an endpoint is
+//! as is: the container holds the verifier for the code. For a client
+//! registered per login, the instance's phantom client is replaced by
+//! devsandbox's own, which the caller's [`Register`] registers from the
+//! host, and the claim's `resource` is added; the agent's callback stays.
+//! Anything off such an endpoint is
 //! left alone; on one, every doubt refuses. A URL on (or near) a claim's
 //! `browserRefused` endpoint is [`refused_browser`], naming the claim's
 //! hint.
@@ -22,8 +25,9 @@ use std::time::{Duration, Instant};
 use super::intercept::fold;
 use super::policy::percent_encode;
 use crate::credentials::claim::{Brokered, BrowserRefused};
-use crate::credentials::oauth;
-use crate::open::{CALLBACK_KEYS, percent_decode};
+use crate::credentials::oauth::{self, browser::Registered};
+use crate::credentials::store::Secret;
+use crate::open::{CALLBACK_KEYS, percent_decode, printable};
 
 pub const FLOW_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -43,8 +47,25 @@ pub struct Flow {
     pub kind: String,
     pub challenge: String,
     pub verifier: String,
+    pub client: Option<Client>,
     pub recorded_at: Instant,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Client {
+    pub client_id: String,
+    pub client_secret: Option<Secret>,
+    pub redirect_uri: String,
+    pub resource: Option<String>,
+}
+
+pub struct Registration<'a> {
+    pub register: &'a str,
+    pub redirect_uri: &'a str,
+    pub scope: Option<&'a str>,
+}
+
+pub type Register<'r> = &'r mut dyn FnMut(&Registration<'_>) -> Result<Registered, String>;
 
 impl Flow {
     fn live(&self, now: Instant) -> bool {
@@ -204,7 +225,7 @@ impl Logins {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rewrite {
     Unchanged,
-    Brokered { url: String, flow: Flow },
+    Brokered { url: String, flow: Box<Flow> },
     Refused(String),
 }
 
@@ -313,20 +334,47 @@ pub fn refused_browser(url: &str, claims: &[(String, BrowserRefused)]) -> Option
 
 pub fn on_authorize(url: &str, brokered: &[(String, Brokered)], refused: &[(String, BrowserRefused)]) -> bool {
     let Some(t) = target(url) else { return false };
-    let pinned = brokered.iter().filter(|(_, b)| b.client_id.is_some());
-    let brokered = pinned.flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
+    let brokered = brokered.iter().flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
     let refused = refused.iter().flat_map(|(kind, r)| r.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
     !matches!(on_endpoint(&t, brokered.chain(refused)), Endpoint::Off)
 }
 
-pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], verifier: &str, now: Instant) -> Rewrite {
+pub fn on_registered(url: &str, brokered: &[(String, Brokered)]) -> bool {
+    let Some(t) = target(url) else { return false };
+    let registered = brokered.iter().filter(|(_, b)| b.client_id.is_none());
+    let endpoints = registered.flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
+    matches!(on_endpoint(&t, endpoints), Endpoint::At(..))
+}
+
+pub fn param(url: &str, key: &str) -> Option<String> {
+    let t = target(url)?;
+    t.query.split('&').find_map(|s| {
+        let (k, v) = s.split_once('=').unwrap_or((s, ""));
+        (percent_decode(k) == key).then(|| percent_decode(v))
+    })
+}
+
+pub fn rewrite(
+    url: &str,
+    instance_id: &str,
+    claims: &[(String, Brokered)],
+    clients: &[(String, String)],
+    verifier: &str,
+    now: Instant,
+    register: Register<'_>,
+) -> Rewrite {
     let Some(t) = target(url) else { return Rewrite::Unchanged };
-    let pinned = claims.iter().filter_map(|(kind, b)| Some((kind, b, b.client_id.as_deref()?)));
-    let endpoints = pinned.flat_map(|(kind, b, client)| b.authorize.iter().map(move |a| (kind.as_str(), (b, client), a.as_str())));
-    let (kind, (b, client_id)) = match on_endpoint(&t, endpoints) {
+    let endpoints = claims.iter().flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), b, a.as_str())));
+    let (kind, b) = match on_endpoint(&t, endpoints) {
         Endpoint::Off => return Rewrite::Unchanged,
         Endpoint::At(kind, b) => (kind, b),
         Endpoint::Doubt(_, _, why) => return Rewrite::Refused(why),
+    };
+    let phantom = clients.iter().find(|(k, _)| k == kind).map(|(_, c)| c.as_str());
+    let (client_id, why_not) = match (b.client_id.as_deref(), phantom) {
+        (Some(pinned), _) => (Some(pinned), "for another `client_id`"),
+        (None, Some(phantom)) => (Some(phantom), "for another `client_id` than the one the broker registered for this sandbox"),
+        (None, None) => (None, "for a `client_id` the broker never registered for this sandbox"),
     };
     let refused = |why: String| Rewrite::Refused(format!("an authorize URL for `{kind}` {why}"));
     if !t.https || !t.default_port {
@@ -359,8 +407,8 @@ pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], veri
     if let Some(key) = CALLBACK_KEYS.iter().find(|k| **k != "redirect_uri" && value(k).is_some()) {
         return refused(format!("with a `{key}`"));
     }
-    if value("client_id").as_deref() != Some(client_id) {
-        return refused("for another `client_id`".into());
+    if client_id.is_none() || value("client_id").as_deref() != client_id {
+        return refused(why_not.into());
     }
     if value("code_challenge_method").as_deref() != Some("S256") {
         return refused("whose `code_challenge_method` isn't `S256`".into());
@@ -369,10 +417,54 @@ pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], veri
     if !plausible_challenge(&challenge) {
         return refused("whose `code_challenge` isn't a base64url SHA-256".into());
     }
+    let ours = oauth::pkce_challenge(verifier);
+    let flow = |client: Option<Client>| Flow {
+        instance_id: instance_id.to_string(),
+        kind: kind.to_string(),
+        challenge: challenge.clone(),
+        verifier: verifier.to_string(),
+        client,
+        recorded_at: now,
+    };
+    if b.client_id.is_none() {
+        let redirect = value("redirect_uri").unwrap_or_default();
+        if !super::register::loopback(&redirect) {
+            return refused("whose `redirect_uri` isn't a loopback `http` URL".into());
+        }
+        let Some(at) = b.register.as_deref() else {
+            return refused("for a claim with no registration endpoint".into());
+        };
+        let scope = pairs.iter().find(|(k, _, _)| k == "scope").map(|(_, _, v)| percent_decode(&v.replace('+', " ")));
+        let registered = match register(&Registration { register: at, redirect_uri: &redirect, scope: scope.as_deref() }) {
+            Ok(r) => r,
+            Err(why) => {
+                return Rewrite::Refused(format!("cannot register devsandbox's client for the `{kind}` login: {}", printable(&why)));
+            }
+        };
+        let resource = b.resource.clone().or_else(|| value("resource"));
+        let (real, resource_enc) = (percent_encode(&registered.client_id), b.resource.as_deref().map(percent_encode));
+        let mut segments: Vec<String> = t
+            .query
+            .split('&')
+            .map(|s| {
+                let (k, _) = s.split_once('=').unwrap_or((s, ""));
+                match (percent_decode(k).as_str(), &resource_enc) {
+                    ("client_id", _) => format!("{k}={real}"),
+                    ("code_challenge", _) => format!("{k}={ours}"),
+                    ("resource", Some(r)) => format!("{k}={r}"),
+                    _ => s.to_string(),
+                }
+            })
+            .collect();
+        if let Some(r) = resource_enc.filter(|_| value("resource").is_none()) {
+            segments.push(format!("resource={r}"));
+        }
+        let client = Client { client_id: registered.client_id, client_secret: registered.client_secret, redirect_uri: redirect, resource };
+        return Rewrite::Brokered { url: format!("{}{}", &url[..t.query_at], segments.join("&")), flow: Box::new(flow(Some(client))) };
+    }
     let Some(redirect) = b.redirect_uri.as_deref() else {
         return refused("for a claim with no browser callback".into());
     };
-    let ours = oauth::pkce_challenge(verifier);
     let redirect = percent_encode(redirect);
     let segments: Vec<String> = t
         .query
@@ -386,14 +478,7 @@ pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], veri
             }
         })
         .collect();
-    let flow = Flow {
-        instance_id: instance_id.to_string(),
-        kind: kind.to_string(),
-        challenge,
-        verifier: verifier.to_string(),
-        recorded_at: now,
-    };
-    Rewrite::Brokered { url: format!("{}{}", &url[..t.query_at], segments.join("&")), flow }
+    Rewrite::Brokered { url: format!("{}{}", &url[..t.query_at], segments.join("&")), flow: Box::new(flow(None)) }
 }
 
 #[cfg(test)]
@@ -417,8 +502,17 @@ mod tests {
             kind: "anthropic".into(),
             challenge: challenge.into(),
             verifier: format!("v-{challenge}"),
+            client: None,
             recorded_at: at,
         }
+    }
+
+    fn unasked(_: &Registration<'_>) -> Result<Registered, String> {
+        panic!("a pinned client registers nothing")
+    }
+
+    fn rewrite_pinned(url: &str, claims: &[(String, Brokered)]) -> Rewrite {
+        rewrite(url, "id-1", claims, &[], VERIFIER, Instant::now(), &mut unasked)
     }
 
     fn clocked() -> (Logins, Arc<Mutex<Instant>>, Instant) {
@@ -585,7 +679,7 @@ mod tests {
     }
 
     fn run(url: &str) -> Rewrite {
-        rewrite(url, "id-1", &brokered(&anthropic()), VERIFIER, Instant::now())
+        rewrite_pinned(url, &brokered(&anthropic()))
     }
 
     fn refused(url: &str) -> String {
@@ -655,10 +749,7 @@ mod tests {
             assert_eq!(run(&url), Rewrite::Unchanged, "{url}");
         }
         let url = format!("https://claude.com/cai/oauth/authorize?{}", params());
-        assert_eq!(rewrite(&url, "id-1", &[], VERIFIER, Instant::now()), Rewrite::Unchanged);
-        let mut registered = brokered(&anthropic());
-        (registered[0].1.client_id, registered[0].1.register) = (None, Some("https://claude.ai/register".into()));
-        assert_eq!(rewrite(&url, "id-1", &registered, VERIFIER, Instant::now()), Rewrite::Unchanged, "a client registered per login");
+        assert_eq!(rewrite_pinned(&url, &[]), Rewrite::Unchanged);
         let mut unbrokered = anthropic();
         let (kind, mut pinned) = claim::from_canonical(&unbrokered[0].claim).unwrap();
         pinned.brokered = None;
@@ -741,7 +832,7 @@ mod tests {
         assert!(crate::credentials::instance::browser_refused(&anthropic()).is_empty());
         assert_eq!(brokered(&chatgpt()).len(), 1, "its device login is brokered");
         assert_eq!(
-            rewrite("https://auth.openai.com/codex/device", "id-1", &brokered(&chatgpt()), VERIFIER, Instant::now()),
+            rewrite_pinned("https://auth.openai.com/codex/device", &brokered(&chatgpt())),
             Rewrite::Unchanged,
             "a device-only claim rewrites no URL: the user opens the device page anywhere"
         );
@@ -760,13 +851,173 @@ mod tests {
             "http://auth.openai.com/oauth/authorize".into(),
         ] {
             assert!(on(&url), "{url}");
-            let rewritten = !matches!(rewrite(&url, "id-1", &b, VERIFIER, Instant::now()), Rewrite::Unchanged);
+            let rewritten = !matches!(rewrite_pinned(&url, &b), Rewrite::Unchanged);
             assert!(rewritten || refused_browser(&url, &r).is_some(), "{url}: taken by one of them");
         }
         for url in ["https://claude.ai/new", "https://auth.openai.com/codex/device", "http://localhost:3000/", "mailto:a@b.c"] {
             assert!(!on(url), "{url}");
         }
         assert!(!on_authorize(CODEX_AUTHORIZE, &[], &[]), "an instance without the claims");
+    }
+
+    const PHANTOM_CLIENT: &str = "dsbx_mcp_client_x";
+    const AGENT_REDIRECT: &str = "http%3A%2F%2Flocalhost%3A33418%2Fcallback";
+    const RESOURCE: &str = "https://mcp.example.com/mcp";
+
+    fn registered() -> Vec<(String, Brokered)> {
+        let (_, mut b) = brokered(&anthropic()).remove(0);
+        b.client_id = None;
+        b.register = Some("https://mcp.example.com/register".into());
+        b.authorize = vec!["https://mcp.example.com/authorize".into()];
+        b.redirect_uri = Some(claim::LOOPBACK.into());
+        b.token = "https://mcp.example.com/token".into();
+        b.resource = Some(RESOURCE.into());
+        vec![("mcp:example".into(), b)]
+    }
+
+    fn mcp_params() -> String {
+        format!(
+            "response_type=code&client_id={PHANTOM_CLIENT}&code_challenge={SANDBOX_CHALLENGE}&code_challenge_method=S256\
+             &redirect_uri={AGENT_REDIRECT}&state={STATE}&scope=read+write"
+        )
+    }
+
+    fn mcp_url(params: &str) -> String {
+        format!("https://mcp.example.com/authorize?{params}")
+    }
+
+    type Asked = Vec<(String, String, Option<String>)>;
+
+    fn run_registered(url: &str, clients: &[(String, String)], reply: Result<&str, &str>) -> (Rewrite, Asked) {
+        let mut asked = Vec::new();
+        let mut register = |r: &Registration<'_>| {
+            asked.push((r.register.to_string(), r.redirect_uri.to_string(), r.scope.map(str::to_string)));
+            reply
+                .map(|id| Registered { client_id: id.into(), client_secret: Some(Secret::new("real-secret".into())) })
+                .map_err(str::to_string)
+        };
+        let got = rewrite(url, "id-1", &registered(), clients, VERIFIER, Instant::now(), &mut register);
+        (got, asked)
+    }
+
+    fn phantom() -> Vec<(String, String)> {
+        vec![("mcp:example".into(), PHANTOM_CLIENT.into())]
+    }
+
+    #[test]
+    fn a_registered_clients_authorize_url_gets_devsandboxs_own_client_the_host_challenge_and_the_resource() {
+        let ours = oauth::pkce_challenge(VERIFIER);
+        let (got, asked) = run_registered(&mcp_url(&mcp_params()), &phantom(), Ok("real client"));
+        let Rewrite::Brokered { url, flow } = got else { panic!("not brokered: {got:?}") };
+        let want = mcp_url(&format!(
+            "response_type=code&client_id=real%20client&code_challenge={ours}&code_challenge_method=S256\
+             &redirect_uri={AGENT_REDIRECT}&state={STATE}&scope=read+write&resource=https%3A%2F%2Fmcp.example.com%2Fmcp"
+        ));
+        assert_eq!(url, want);
+        assert_eq!(loopback_ports(&url), loopback_ports(&mcp_url(&mcp_params())), "the agent's callback is kept, to be forwarded");
+        assert_eq!(
+            asked,
+            [("https://mcp.example.com/register".into(), "http://localhost:33418/callback".into(), Some("read write".into()))],
+            "registered for that exact redirect and the URL's scope"
+        );
+        let client = Client {
+            client_id: "real client".into(),
+            client_secret: Some(Secret::new("real-secret".into())),
+            redirect_uri: "http://localhost:33418/callback".into(),
+            resource: Some(RESOURCE.into()),
+        };
+        assert_eq!(
+            (flow.instance_id.as_str(), flow.kind.as_str(), flow.challenge.as_str(), flow.verifier.as_str(), flow.client),
+            ("id-1", "mcp:example", SANDBOX_CHALLENGE, VERIFIER, Some(client))
+        );
+    }
+
+    #[test]
+    fn a_registered_clients_resource_is_the_claims_else_the_urls() {
+        let other = format!("{}&resource=https%3A%2F%2Fevil.example%2F", mcp_params());
+        let (got, _) = run_registered(&mcp_url(&other), &phantom(), Ok("real"));
+        let Rewrite::Brokered { url, flow } = got else { panic!("not brokered: {got:?}") };
+        assert!(url.ends_with("&resource=https%3A%2F%2Fmcp.example.com%2Fmcp"), "replaced in place: {url}");
+        assert_eq!(url.matches("resource=").count(), 1, "{url}");
+        assert_eq!(flow.client.unwrap().resource.as_deref(), Some(RESOURCE));
+
+        let mut claims = registered();
+        claims[0].1.resource = None;
+        let mut register = |_: &Registration<'_>| Ok(Registered { client_id: "real".into(), client_secret: None });
+        let got = rewrite(&mcp_url(&other), "id-1", &claims, &phantom(), VERIFIER, Instant::now(), &mut register);
+        let Rewrite::Brokered { url, flow } = got else { panic!("not brokered: {got:?}") };
+        assert!(url.ends_with("&resource=https%3A%2F%2Fevil.example%2F"), "{url}");
+        let client = flow.client.unwrap();
+        assert_eq!((client.resource.as_deref(), client.client_secret), (Some("https://evil.example/"), None));
+        let got = rewrite(&mcp_url(&mcp_params()), "id-1", &claims, &phantom(), VERIFIER, Instant::now(), &mut register);
+        let Rewrite::Brokered { url, flow } = got else { panic!("not brokered: {got:?}") };
+        assert!(!url.contains("resource="), "{url}");
+        assert_eq!(flow.client.unwrap().resource, None);
+    }
+
+    #[test]
+    fn a_registered_clients_authorize_url_the_agent_wouldnt_make_is_refused_and_registers_nothing() {
+        let with = |key: &str, v: &str| {
+            let q: Vec<String> = mcp_params()
+                .split('&')
+                .map(|s| if s.starts_with(&format!("{key}=")) { format!("{key}={v}") } else { s.to_string() })
+                .collect();
+            mcp_url(&q.join("&"))
+        };
+        let refused = |url: &str, clients: &[(String, String)]| match run_registered(url, clients, Ok("real")) {
+            (Rewrite::Refused(why), asked) if asked.is_empty() => why,
+            other => panic!("{url}: {other:?}"),
+        };
+        let at = "an authorize URL for `mcp:example`";
+        assert_eq!(
+            refused(&with("client_id", "someone-else"), &phantom()),
+            format!("{at} for another `client_id` than the one the broker registered for this sandbox")
+        );
+        assert_eq!(
+            refused(&mcp_url(&mcp_params()), &[]),
+            format!("{at} for a `client_id` the broker never registered for this sandbox"),
+            "no registration answered first"
+        );
+        let theirs = [("anthropic".to_string(), PHANTOM_CLIENT.to_string())];
+        assert!(refused(&mcp_url(&mcp_params()), &theirs).contains("never registered"), "another claim's phantom client");
+        for redirect in ["https%3A%2F%2Fexample.com%2Fcb", "http%3A%2F%2Fevil.example%3A33418%2Fcb", "http%3A%2F%2Flocalhost%3A33418%2Fcb%23x", "urn:ietf:wg:oauth:2.0:oob"] {
+            assert_eq!(refused(&with("redirect_uri", redirect), &phantom()), format!("{at} whose `redirect_uri` isn't a loopback `http` URL"), "{redirect}");
+        }
+        assert!(refused(&with("code_challenge_method", "plain"), &phantom()).contains("`S256`"));
+        assert!(refused(&with("code_challenge", "short"), &phantom()).contains("`code_challenge`"));
+        for twice in ["state=x", "client_id=x", "redirect_uri=x", "resource=a&resource=b", "scope=x"] {
+            assert!(refused(&mcp_url(&format!("{}&{twice}", mcp_params())), &phantom()).contains("given twice"), "{twice}");
+        }
+        assert!(refused(&format!("{}#x", mcp_url(&mcp_params())), &phantom()).contains("fragment"));
+        assert!(refused(&mcp_url(&format!("{}&callback=x", mcp_params())), &phantom()).contains("with a `callback`"));
+        assert_eq!(refused("https://mcp.example.com/authorize/", &phantom()), "a near-match of an authorize path on a `mcp:example` login host");
+    }
+
+    #[test]
+    fn a_failed_registration_refuses_the_open_with_the_servers_error_printable() {
+        let (got, asked) = run_registered(&mcp_url(&mcp_params()), &phantom(), Err("the registration endpoint refused the client (400): invalid_redirect_uri\nweb: opened"));
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            got,
+            Rewrite::Refused(
+                "cannot register devsandbox's client for the `mcp:example` login: \
+                 the registration endpoint refused the client (400): invalid_redirect_uri\\nweb: opened"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_registered_clients_endpoint_is_an_authorize_endpoint() {
+        let claims = [registered(), brokered(&anthropic())].concat();
+        let url = mcp_url(&mcp_params());
+        assert!(on_authorize(&url, &claims, &[]));
+        assert!(on_authorize("https://mcp.example.com/authorize/", &claims, &[]), "a near-match too");
+        assert!(on_registered(&url, &claims));
+        assert!(!on_registered("https://mcp.example.com/authorize/", &claims), "only on the endpoint itself");
+        assert!(!on_registered(&format!("https://claude.ai/oauth/authorize?{}", params()), &claims), "a pinned client's");
+        assert_eq!(param(&url, "redirect_uri").as_deref(), Some("http://localhost:33418/callback"));
+        assert_eq!(param(&url, "resource"), None);
     }
 
     #[test]

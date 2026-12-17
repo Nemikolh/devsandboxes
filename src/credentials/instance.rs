@@ -124,6 +124,10 @@ pub fn brokered(claims: &[InstanceClaim]) -> Vec<(String, claim::Brokered)> {
         .collect()
 }
 
+pub fn phantom_clients(claims: &[InstanceClaim]) -> Vec<(String, String)> {
+    claims.iter().filter_map(|c| Some((c.kind.clone(), c.minted.get(CLIENT_ID)?.clone()))).collect()
+}
+
 pub fn browser_refused(claims: &[InstanceClaim]) -> Vec<(String, claim::BrowserRefused)> {
     claims
         .iter()

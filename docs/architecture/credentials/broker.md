@@ -1192,12 +1192,11 @@ only prints the URL, whose exchange then has no recorded flow and is
 refused.
 
 A claim whose client is registered per login (`brokered.register`)
-is neither: its authorize URLs pass unchanged
-(`logins::rewrite` matches only a pinned `clientId`'s) and its
-endpoints are auth routes ([Policy](#policy) step 2), but for its
-registration, which the broker answers itself with a **phantom
-client** (`Action::Register`, `Service::register` over
-`broker::register`), nothing sent to the server:
+has its authorize URLs rewritten to devsandbox's own client (below)
+and its endpoints are auth routes ([Policy](#policy) step 2); its
+registration the broker answers itself with a **phantom client**
+(`Action::Register`, `Service::register` over `broker::register`),
+nothing sent to the server:
 
 1. **The body**, read whole after the `100 Continue` it asked for, at
    most `exchange::MAX_BODY`; over it, a `Content-Encoding` or a
@@ -1255,8 +1254,30 @@ can't be brokered from a sandbox: <hint> ``. Then:
   given twice (keys compared percent-decoded), a missing `client_id`,
   `code_challenge`, `code_challenge_method` or `redirect_uri`, another
   of `open::CALLBACK_KEYS` (`redirect_url`, `callback`), a `client_id`
-  other than the claim's, a method other than `S256`, a challenge that
-  isn't 43 base64url characters.
+  other than the claim's (for a client registered per login: other
+  than the phantom client the instance's claim holds under `minted`,
+  `credentials::instance::phantom_clients`, or none held yet), a method
+  other than `S256`, a challenge that isn't 43 base64url characters;
+  for a client registered per login, a `redirect_uri` that isn't a
+  loopback `http` URL (`register::loopback`).
+- For a client registered per login, devsandbox's own client is then
+  registered at the claim's `brokered.register`, from the host, for the
+  URL's exact `redirect_uri` and with its `scope` if any
+  (`logins::Register`, the opener's `oauth::browser::register` over
+  `oauth::Http::from_host`, bound to `open::REGISTER_TIMEOUT`, 10 s, to
+  connect and per read, so a slow server fails well within a placed
+  worker's `cred::WAIT`); a failed registration refuses the URL,
+  naming the server's error (`printable`). The URL opened is the same
+  one with `client_id` replaced by the registered client,
+  `code_challenge` by the host's, `resource` by the claim's
+  `brokered.resource` (added when absent; with no claim `resource`, the
+  URL's is kept), every other byte kept: the `redirect_uri` stays the
+  agent's loopback callback, which the opener forwards into the
+  container on that same port (`open::forward_loopbacks`; a callback
+  forward binds its own port or none, `serve::forwards`, so the redirect
+  never differs from the one registered), and the code it delivers is
+  useless without the host's verifier. `serve.log` gets `<instance>:
+  brokering the `<kind>` login: client_id and code_challenge replaced`.
 - Otherwise the URL opened is the same one with `code_challenge` replaced
   by the host's (`oauth::pkce_challenge`) and `redirect_uri` by the
   claim's `redirectUri`, percent-encoded (`policy::percent_encode`);
@@ -1278,7 +1299,9 @@ challenge. `devsandbox login <kind>` keeps the front channel off the
 sandbox.
 
 Each rewrite records a `logins::Flow` (the instance id, the claim kind,
-the sandbox's challenge, the host's verifier) in the daemon's one
+the sandbox's challenge, the host's verifier and, for a client
+registered per login, `logins::Client`: the registered client id and
+secret, the `redirect_uri` and the `resource` the URL carries) in the daemon's one
 `logins::Logins`, made in `serve::daemon` and shared with the `Service`
 (`Service::from_host`). A flow lives `FLOW_TTL` (10 minutes), at most
 `MAX_FLOWS_PER_INSTANCE` (4) per instance (the oldest dropped, the same

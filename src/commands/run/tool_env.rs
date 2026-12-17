@@ -124,7 +124,7 @@ pub(super) fn sandbox_browser<'a>(
 }
 
 pub(super) fn opened_logins(brokered: &[(String, crate::credentials::claim::Brokered)]) -> BTreeSet<&str> {
-    brokered.iter().filter(|(_, b)| b.client_id.is_some() && !b.authorize.is_empty()).map(|(kind, _)| kind.as_str()).collect()
+    brokered.iter().filter(|(_, b)| !b.authorize.is_empty()).map(|(kind, _)| kind.as_str()).collect()
 }
 
 pub(super) fn unbrokered_login(brokered: &BTreeSet<&str>, sandbox_browser: Option<&str>) -> Option<String> {
@@ -367,6 +367,10 @@ mod tests {
             .collect();
         assert_eq!(opened_logins(&brokered), BTreeSet::from(["anthropic"]), "chatgpt's device login opens nothing");
         assert_eq!(unbrokered_login(&opened_logins(&brokered[1..]), Some("/usr/bin/firefox")), None);
+        let mut registered = brokered[0].1.clone();
+        (registered.client_id, registered.register) = (None, Some("https://mcp.example.com/register".into()));
+        let with = [brokered.clone(), vec![("mcp:example".to_string(), registered)]].concat();
+        assert_eq!(opened_logins(&with), BTreeSet::from(["anthropic", "mcp:example"]), "a client registered per login opens its page too");
     }
 
     #[test]

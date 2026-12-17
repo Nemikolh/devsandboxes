@@ -3951,8 +3951,10 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
   the flow is recorded in its broker's `Logins` under the placement id
   and it answers, after `{"ok": true}`, one `cred_call::OpenAnswer` line:
   the URL to open. The worker refuses one still on an authorize
-  endpoint of its claims that is the URL it sent or keeps a loopback
-  callback (`open::login_url`), and routes any other as any open
+  endpoint of its claims that is the URL it sent, keeps its
+  `code_challenge`, or keeps a loopback callback when it isn't on the
+  endpoint of a client registered per login, whose rewrite keeps the
+  agent's callback (`open::login_url`, `logins::on_registered`), and routes any other as any open
   ([Opening URLs](#opening-urls)); an `ok: false` or a placer it can't
   reach refuses the open with why.
 - **The `serve-cred-sync` thread** (`cred_sync::CredSync`, in every

@@ -1566,6 +1566,7 @@ fn opened_flow(rig: &Rig) {
         kind: "anthropic".into(),
         challenge: oauth::pkce_challenge(SANDBOX_VERIFIER),
         verifier: HOST_VERIFIER.into(),
+        client: None,
         recorded_at: std::time::Instant::now(),
     });
 }
@@ -2135,6 +2136,7 @@ fn a_placed_login_is_exchanged_on_its_placer_with_its_flow_stored_there_and_refr
         kind: "anthropic".into(),
         challenge: oauth::pkce_challenge(SANDBOX_VERIFIER),
         verifier: HOST_VERIFIER.into(),
+        client: None,
         recorded_at: std::time::Instant::now(),
     });
     let service = placer.service.clone();

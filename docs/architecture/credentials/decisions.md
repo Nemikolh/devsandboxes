@@ -686,9 +686,17 @@ client would make (a duplicate or missing parameter, another
 second callback key, a fragment, userinfo, plain `http`; on its host, a
 path a browser would rewrite or a near-match of the authorize path) is
 refused, never opened as is. It doesn't stop a sandbox that wants to
-phish: `devsandbox login <kind>` stays the strict path. The flow (instance, kind, the sandbox's challenge, the host's
-verifier) is kept in memory for 10 minutes, at most 4 per instance,
-and used once.
+phish: `devsandbox login <kind>` stays the strict path. For a claim
+whose client is registered per login, the URL must name the phantom
+client the broker issued to that instance's claim (none issued yet, or
+another, is refused) with a loopback `http` `redirect_uri`; devsandbox's
+own client is then registered from the host for that exact redirect
+(a failed registration refuses the open, naming the server's error)
+and put in the URL with the host's challenge and the claim's
+`resource`, the agent's callback kept. The flow (instance, kind, the
+sandbox's challenge, the host's verifier, and for a registered client
+its id, secret, redirect and resource) is kept in memory for 10
+minutes, at most 4 per instance, and used once.
 
 The exchange goes through the broker: a code exchange whose
 `S256(code_verifier)` matches no flow of the instance is refused, never
@@ -802,7 +810,15 @@ never injected, and in a slot it is a `leak`.
   the sandbox would be a credential there; loopback redirects only,
   since the agent's callback is its own, which the opener forwards. One
   per claim and instance, since a new registration means the agent
-  started its login over.
+  started its login over. The authorize URL must name it, so a URL
+  naming another client (one the sandbox registered at the server some
+  other way) is never opened with the host's challenge. devsandbox's
+  client is registered when the URL is opened, not at the agent's
+  registration, since only the authorize URL carries the redirect the
+  server will match; the callback stays the agent's, since an agent's
+  MCP login, unlike Claude Code's, takes no pasted code, and its port is
+  forwarded as it is, never remapped (a callback forward binds its own
+  port or fails), so the redirect opened is the one registered.
 - Rejected: storing before confirmation (a sandbox could plant its own
   account for the profile); forwarding with the sandbox's verifier when
   no flow matches (that is an attacker's own PKCE pair, redeemable);
@@ -844,7 +860,12 @@ never injected, and in a slot it is a `leak`.
   exchanging); forwarding an agent's registration (the server would
   hold a client the sandbox registered, its codes redeemable without
   the host); keeping every phantom client an instance registered (the
-  login looks up one, the agent's latest).
+  login looks up one, the agent's latest); registering devsandbox's
+  client at the agent's registration (its redirect may not be the one
+  the authorize URL names); a registered client's paste callback (MCP
+  clients take none); opening an authorize URL whose client couldn't
+  be registered as is (it names the phantom client, which the server
+  doesn't know, with the sandbox's challenge).
 - Code: `broker::logins::rewrite`, `broker::logins::Logins`,
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
@@ -858,7 +879,9 @@ never injected, and in a slot it is a `leak`.
   `credentials::claim::Brokered::refresh_encoding`,
   `credentials::oauth::refresh::renewed`,
   `credentials::store::OAuthToken::id_claims`, `broker::register`,
-  `broker::serve::Service::register`, `credentials::instance::CLIENT_ID`
+  `broker::serve::Service::register`, `credentials::instance::CLIENT_ID`,
+  `broker::logins::Client`, `broker::logins::Register`,
+  `credentials::instance::phantom_clients`
 
 ## The placer is a placed instance's home
 
@@ -925,7 +948,8 @@ phantoms, and a registration's phantom client, go back to the worker in
   holds a flow, a verifier or a real token, and sees only what the
   sandbox gets. The worker routes the rewritten URL, since only the
   instance's host knows where the user last attached, and the URL holds
-  no secret (the host's challenge, the paste callback).
+  no secret (the host's challenge, the paste callback, a registered
+  client's id).
 - Rejected: running the login on the worker (no flow there, no store,
   and its home isn't the user's); ending the sandbox's TLS on the placer
   (the worker's `run` would install another member's CA, and the worker
@@ -1357,7 +1381,11 @@ client (RFC 7591, `token_endpoint_auth_method` `none`) for that
 login's exact loopback redirect, and keeps the issued client, and its
 secret when the server issues one, with the credential for its
 refreshes. `--client-id` skips the registration; a claim never gives
-both `registerUrl` and `clientId`.
+both `registerUrl` and `clientId`. A login an agent starts in the
+sandbox on a claim whose `brokered.register` is set registers the same
+way, from the host, when its authorize URL is opened: for the agent's
+exact loopback redirect and the URL's `scope`, the issued client and
+secret kept with the login's flow for its exchange.
 
 - Why: no client devsandbox ships could be pre-registered with every
   MCP server; servers such as Cloudflare's `workers-oauth-provider`
@@ -1370,6 +1398,7 @@ both `registerUrl` and `clientId`.
   are unclear.
 - Code: `credentials::oauth::browser::register`,
   `credentials::oauth::browser::Client`, `credentials::store::OAuthToken`,
+  `broker::logins::rewrite`,
   `credentials::oauth::refresh::refresh`, `credentials::claim::Login::Browser`
 
 ## Endpoints pinned, checked against the server

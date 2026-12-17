@@ -24,7 +24,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::broker::logins::{self, Logins, Rewrite};
+use crate::broker::upstream::Timeouts;
 use crate::credentials::instance::InstanceClaim;
+use crate::credentials::oauth::{self, browser::Registered};
 use crate::state::{Instance, State};
 
 pub const OPEN_TTL: Duration = Duration::from_secs(30);
@@ -34,6 +36,8 @@ pub const OPEN_RATE_BURST: u32 = 5;
 pub const OPEN_RATE_REFILL: Duration = Duration::from_secs(10);
 
 pub const OPEN_ATTACH_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -522,17 +526,24 @@ fn login_url(
     match found {
         Some(inst) if inst.placement.is_some() && logins::on_authorize(url, &brokered, &refused) => {
             let opened = on_placer(inst, url)?;
-            let unrewritten = opened == url || !loopback_ports(&opened).is_empty();
-            if unrewritten && logins::on_authorize(&opened, &brokered, &refused) {
+            let registered = logins::on_registered(url, &brokered) && logins::on_registered(&opened, &brokered);
+            let kept_loopback = !registered && !loopback_ports(&opened).is_empty();
+            let challenge = logins::param(url, "code_challenge");
+            let kept_challenge = challenge.is_some() && logins::param(&opened, "code_challenge") == challenge;
+            if (opened == url || kept_loopback || kept_challenge) && logins::on_authorize(&opened, &brokered, &refused) {
                 return Err("the member that placed this sandbox answered its login's authorize URL unrewritten: not opened".into());
             }
             if opened != url {
-                log(&format!("{instance}: brokering a login on the member that placed it: code_challenge and redirect_uri replaced"));
+                log(&format!("{instance}: brokering a login on the member that placed it: {} replaced", replaced(registered)));
             }
             Ok(opened)
         }
         _ => broker_login(instance, instance_id, url, claims, logins, log),
     }
+}
+
+fn replaced(registered: bool) -> &'static str {
+    if registered { "client_id and code_challenge" } else { "code_challenge and redirect_uri" }
 }
 
 pub(crate) fn broker_login(
@@ -543,6 +554,24 @@ pub(crate) fn broker_login(
     logins: &Logins,
     log: fn(&str),
 ) -> Result<String, String> {
+    broker_login_with(instance, instance_id, url, claims, logins, &mut register_from_host, log)
+}
+
+fn register_from_host(r: &logins::Registration<'_>) -> Result<Registered, String> {
+    let http = oauth::Http::from_host().map_err(|e| format!("{e:#}"))?;
+    let http = http.within(Timeouts { connect: REGISTER_TIMEOUT, idle: REGISTER_TIMEOUT });
+    oauth::browser::register(&http, r.register, r.redirect_uri, r.scope).map_err(|e| format!("{e:#}"))
+}
+
+fn broker_login_with(
+    instance: &str,
+    instance_id: &str,
+    url: &str,
+    claims: &[InstanceClaim],
+    logins: &Logins,
+    register: logins::Register<'_>,
+    log: fn(&str),
+) -> Result<String, String> {
     if let Some(why) = logins::refused_browser(url, &crate::credentials::instance::browser_refused(claims)) {
         return Err(why);
     }
@@ -550,12 +579,13 @@ pub(crate) fn broker_login(
     if brokered.is_empty() {
         return Ok(url.to_string());
     }
-    let verifier = crate::credentials::oauth::random(32).map_err(|e| format!("{e:#}"))?;
-    match logins::rewrite(url, instance_id, &brokered, &verifier, logins.now()) {
+    let clients = crate::credentials::instance::phantom_clients(claims);
+    let verifier = oauth::random(32).map_err(|e| format!("{e:#}"))?;
+    match logins::rewrite(url, instance_id, &brokered, &clients, &verifier, logins.now(), register) {
         Rewrite::Unchanged => Ok(url.to_string()),
         Rewrite::Brokered { url, flow } => {
-            log(&format!("{instance}: brokering the `{}` login: code_challenge and redirect_uri replaced", flow.kind));
-            logins.record(flow);
+            log(&format!("{instance}: brokering the `{}` login: {} replaced", flow.kind, replaced(flow.client.is_some())));
+            logins.record(*flow);
             Ok(url)
         }
         Rewrite::Refused(why) => Err(why),
@@ -1241,5 +1271,129 @@ mod tests {
         assert!(why.contains("log in with `codex login --device-auth`"), "{why}");
         assert!(broker_login("web", "id-1", &url, &both, &logins, broker_log).unwrap().contains("platform.claude.com%2Foauth%2Fcode%2Fcallback"));
         assert_eq!(broker_login("web", "id-1", codex, &claims, &logins, broker_log).as_deref(), Ok(codex), "not the instance's claim");
+    }
+
+    const MCP_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    fn registered_claim(phantom_client: Option<&str>) -> InstanceClaim {
+        let c = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        let mut pinned = c.pinned.clone();
+        let b = pinned.brokered.as_mut().unwrap();
+        b.client_id = None;
+        b.register = Some("https://mcp.example.com/register".into());
+        b.authorize = vec!["https://mcp.example.com/authorize".into()];
+        b.redirect_uri = Some(crate::credentials::claim::LOOPBACK.into());
+        b.resource = Some("https://mcp.example.com/mcp".into());
+        let minted = phantom_client.map(|c| (crate::credentials::instance::CLIENT_ID.to_string(), c.to_string()));
+        InstanceClaim {
+            kind: "mcp:example".into(),
+            features: vec![],
+            builtin: true,
+            native: true,
+            version: c.version(),
+            claim: serde_json::json!({"kind": "mcp:example", "claim": pinned}).to_string(),
+            phantom: "dsbx_mcp_x".into(),
+            minted: minted.into_iter().collect(),
+            listeners: vec![],
+            files: vec![],
+            git_hosts: vec![],
+            state: Some(crate::credentials::instance::ClaimState::None),
+        }
+    }
+
+    fn mcp_authorize(client: &str) -> String {
+        format!(
+            "https://mcp.example.com/authorize?response_type=code&client_id={client}&code_challenge={MCP_CHALLENGE}\
+             &code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A33418%2Fcallback&state=s"
+        )
+    }
+
+    fn real_client(r: &logins::Registration<'_>) -> Result<Registered, String> {
+        assert_eq!((r.register, r.redirect_uri, r.scope), ("https://mcp.example.com/register", "http://127.0.0.1:33418/callback", None));
+        Ok(Registered { client_id: "real-client".into(), client_secret: None })
+    }
+
+    #[test]
+    fn a_registered_clients_authorize_url_is_opened_with_devsandboxs_client_and_forwards_its_callback_on_its_own_port() {
+        let claims = [registered_claim(Some("dsbx_client_1"))];
+        let logins = Logins::new();
+        let opened = broker_login_with("web", "id-1", &mcp_authorize("dsbx_client_1"), &claims, &logins, &mut real_client, broker_log).unwrap();
+        assert!(opened.contains("client_id=real-client&"), "{opened}");
+        assert!(opened.ends_with("&resource=https%3A%2F%2Fmcp.example.com%2Fmcp"), "{opened}");
+        let flow = logins.take("id-1", "mcp:example", MCP_CHALLENGE).expect("recorded");
+        assert!(opened.contains(&format!("code_challenge={}&", oauth::pkce_challenge(&flow.verifier))), "{opened}");
+        let client = flow.client.expect("devsandbox's client recorded");
+        assert_eq!((client.client_id.as_str(), client.redirect_uri.as_str()), ("real-client", "http://127.0.0.1:33418/callback"));
+        assert!(BROKER_LINES.lock().unwrap().iter().any(|l| l == "web: brokering the `mcp:example` login: client_id and code_challenge replaced"));
+
+        let calls = Default::default();
+        let t = local();
+        let got = forward_loopbacks("web", &opened, Ok(&t), forwarding(&calls, |lb| Ok(lb.port)));
+        assert_eq!(got, (Ok(opened.clone()), vec![], vec![]), "the redirect devsandbox registered is opened as it is");
+        assert_eq!(calls.into_inner(), vec![(t, callback(33418))], "bound on the callback's own port");
+    }
+
+    #[test]
+    fn a_registered_clients_login_without_its_phantom_client_or_whose_registration_fails_is_refused() {
+        let logins = Logins::new();
+        let mut never = |_: &logins::Registration<'_>| -> Result<Registered, String> { panic!("refused before registering") };
+        let url = mcp_authorize("dsbx_client_1");
+        let why = broker_login_with("web", "id-1", &url, &[registered_claim(None)], &logins, &mut never, broker_log).unwrap_err();
+        assert!(why.contains("never registered"), "{why}");
+        let mut failing = |_: &logins::Registration<'_>| -> Result<Registered, String> { Err("registering devsandbox at x: refused".into()) };
+        let why = broker_login_with("web", "id-1", &url, &[registered_claim(Some("dsbx_client_1"))], &logins, &mut failing, broker_log).unwrap_err();
+        assert_eq!(why, "cannot register devsandbox's client for the `mcp:example` login: registering devsandbox at x: refused");
+        assert_eq!(logins.take("id-1", "mcp:example", MCP_CHALLENGE), None, "a refusal records nothing");
+    }
+
+    #[test]
+    fn a_placed_instances_registered_client_login_is_rewritten_by_its_placer_keeping_the_callback() {
+        let placed = Instance { placement: Some("P-0123456789AB".into()), claims: vec![registered_claim(Some("dsbx_client_1"))], ..instance(None) };
+        let authorize = mcp_authorize("dsbx_client_1");
+        let placer_claims = placed.claims.clone();
+        let placer = |_: &Instance, url: &str| {
+            broker_login_with("web", "P-0123456789AB", url, &placer_claims, &Logins::new(), &mut real_client, |_| {})
+        };
+        let logins = Logins::new();
+        let opened = login_url("web", "id-1", &authorize, Some(&placed), &logins, &placer, |_| {}).unwrap();
+        assert!(opened.contains("client_id=real-client&") && opened.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A33418%2Fcallback"), "{opened}");
+        assert_eq!(loopback_ports(&opened), [callback(33418)], "the worker forwards it as any callback");
+
+        let unrewritten = Err("the member that placed this sandbox answered its login's authorize URL unrewritten: not opened".to_string());
+        let echoed = |_: &Instance, url: &str| Ok(url.to_string());
+        assert_eq!(login_url("web", "id-1", &authorize, Some(&placed), &logins, &echoed, |_| {}), unrewritten);
+        let client_only = |_: &Instance, url: &str| Ok(url.replace("dsbx_client_1", "real-client"));
+        assert_eq!(login_url("web", "id-1", &authorize, Some(&placed), &logins, &client_only, |_| {}), unrewritten, "its challenge kept");
+    }
+
+    #[test]
+    fn a_pinned_logins_answer_keeping_a_loopback_is_refused_beside_a_registered_claim() {
+        let c = crate::credentials::builtin::by_kind("anthropic").unwrap();
+        let pinned = InstanceClaim { kind: c.kind.clone(), version: c.version(), claim: c.canonical(), ..registered_claim(None) };
+        let placed = Instance {
+            placement: Some("P-0123456789AB".into()),
+            claims: vec![pinned, registered_claim(Some("dsbx_client_1"))],
+            ..instance(None)
+        };
+        let authorize = format!(
+            "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code\
+             &redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge={MCP_CHALLENGE}&code_challenge_method=S256&state=s"
+        );
+        let unrewritten = Err("the member that placed this sandbox answered its login's authorize URL unrewritten: not opened".to_string());
+        let other = "x".repeat(43);
+        let logins = Logins::new();
+        let kept = |_: &Instance, url: &str| Ok(url.replace(MCP_CHALLENGE, &other));
+        assert_eq!(login_url("web", "id-1", &authorize, Some(&placed), &logins, &kept, |_| {}), unrewritten, "on its own endpoint");
+        let elsewhere = |_: &Instance, _: &str| Ok(mcp_authorize("real-client").replace(MCP_CHALLENGE, &other));
+        assert_eq!(
+            login_url("web", "id-1", &authorize, Some(&placed), &logins, &elsewhere, |_| {}),
+            unrewritten,
+            "answered on the registered claim's endpoint, its loopback kept"
+        );
+    }
+
+    #[test]
+    fn a_registration_fails_well_within_a_placed_workers_wait() {
+        assert!(REGISTER_TIMEOUT * 2 < crate::serve::fleet::cred::WAIT, "a connect and a silent read");
     }
 }
