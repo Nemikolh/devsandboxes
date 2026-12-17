@@ -61,8 +61,8 @@ pub enum WebReach {
     Machine,
     /// The network, in plain HTTP: every interface.
     Network,
-    /// Your tailnet's devices, in HTTPS through `tailscale serve`:
-    /// `127.0.0.1` behind it.
+    /// Your tailnet's devices, in HTTPS on its own node
+    /// `devsandbox-<machine>`; `127.0.0.1` for this machine.
     Tailscale,
 }
 

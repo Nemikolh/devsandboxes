@@ -1254,19 +1254,19 @@ pub struct WebStatus {
     pub port: u16,
     /// Where it is reached (`machine`, `network` or `tailscale`): the
     /// wanted run's, or, stopped, the one a start without a reach would
-    /// use (the saved one, else the default: `tailscale` when it is ready,
-    /// else `network`).
+    /// use (the saved one, else the default: `tailscale` when this build
+    /// has the Tailscale sidecar and its node has logged in before, else
+    /// `network`).
     pub reach: String,
     /// Every reach a start can pick, with its address: `tailscale` only
-    /// when its CLI is installed, checked afresh on each `web.status`
-    /// (`web.changed` carries the last check).
+    /// when this build has the Tailscale sidecar, showing the last state
+    /// its node reported (`web.changed` follows each).
     pub choices: Vec<WebReachChoice>,
     /// Where it is reached: this machine's address first, then the
-    /// network's or the tailnet's, if any.
+    /// network's, or the node's once it is ready, if any.
     pub urls: Vec<String>,
-    /// Why the last run ended or couldn't start (the port in use,
-    /// Tailscale not ready, …), or `tailscale serve: <why>` when the serve
-    /// rule couldn't be set.
+    /// Why the last run ended or couldn't start (the port in use, the
+    /// Tailscale sidecar exiting, …).
     pub error: Option<String>,
     /// Runs started again after one ended, since the last `web.start`.
     pub restarts: u32,
@@ -1277,13 +1277,16 @@ pub struct WebStatus {
 pub struct WebReachChoice {
     /// `machine`, `network` or `tailscale`.
     pub reach: String,
-    /// A start with it can succeed now.
+    /// A start with it can succeed now: for `tailscale`, false only while
+    /// its running node reports HTTPS certificates off in the tailnet.
     pub available: bool,
-    /// Why it isn't available: for `tailscale`, not connected, HTTPS
-    /// certificates off in the tailnet, or its CLI failing.
+    /// For `tailscale`, its node's state when not ready:
+    /// `log in at <url>` (once, to add it to the tailnet), connecting, or
+    /// HTTPS certificates off; else why it isn't available.
     pub why: Option<String>,
     /// The address a device opens with it; none when it has none now (no
-    /// LAN address, for `network`; not ready, for `tailscale`).
+    /// LAN address, for `network`; the node not ready, for `tailscale`:
+    /// `https://<its DNS name>/` once it is).
     pub address: Option<String>,
 }
 
@@ -3282,7 +3285,7 @@ mod tests {
     impl FakeServer {
         fn shown(&self, enabled: bool, port: u16, reach: crate::daemon_config::WebReach) -> WebStatus {
             let lan = Some(std::net::Ipv4Addr::new(192, 168, 0, 237));
-            let idle = crate::serve::web::idle_status(port, reach, lan, &crate::serve::tailscale::Readiness::Absent);
+            let idle = crate::serve::web::idle_status(port, reach, lan, &crate::serve::web::Node::Absent);
             WebStatus { enabled, running: enabled, pid: enabled.then_some(42), ..idle }
         }
     }

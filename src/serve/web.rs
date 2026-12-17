@@ -4,13 +4,15 @@
 //! Its stdin is a pipe this process holds and never writes, so this
 //! process ending, `SIGKILL` included, ends the child too. [`Web::shutdown`]
 //! (the daemon's exit) stops the child but leaves it wanted, as the config
-//! does, and leaves the `tailscale serve` rule for the next daemon.
+//! does.
 //!
-//! Statuses use the last Tailscale readiness: only [`Web::refresh`] and a
-//! run's own check ask the CLI, never under a lock. One thread per wanted
-//! period owns the [`Child`]: only it signals and reaps it, so no signal
-//! reaches a recycled pid. [`Spawn`] builds the command, so tests run `sh`
-//! stand-ins.
+//! With `tailscale`, the child's tailnet node reports its state on the
+//! child's stdout after its banner: the last valid line is the [`Node`]
+//! statuses show, back to [`Node::Idle`] when the run ends. One thread per
+//! wanted period owns the [`Child`]: only it signals and reaps it, so no
+//! signal reaches a recycled pid. [`Spawn`] builds the command and
+//! [`Sidecar`] says whether the node is in this build and has logged in
+//! before, so tests run `sh` stand-ins.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::Ipv4Addr;
@@ -22,12 +24,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::api::{WebReachChoice, WebStatus};
-use super::tailscale::{Readiness, Tailscale};
 use crate::daemon_config::WebReach;
+use crate::web_server::tailnet::{Status, parse_status};
 
-pub type Spawn = Arc<dyn Fn(u16, WebReach, Option<&str>) -> std::io::Result<Command> + Send + Sync>;
+pub const CERTS_OFF: &str = "HTTPS certificates are off in your tailnet: enable them at login.tailscale.com/admin/dns";
+pub const CONNECTING: &str = "connecting to the tailnet";
+pub const NO_SIDECAR: &str = "the Tailscale sidecar isn't in this build";
+
+pub type Spawn = Arc<dyn Fn(u16, WebReach) -> std::io::Result<Command> + Send + Sync>;
 pub type Lan = Arc<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>;
 pub type Free = Arc<dyn Fn(WebReach, u16) -> u16 + Send + Sync>;
+pub type LoggedIn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type OnChange = Box<dyn Fn(WebStatus) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy)]
@@ -71,13 +78,50 @@ impl Backoff {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    Absent,
+    Idle,
+    Reported(Status),
+}
+
+impl Node {
+    pub fn ready_name(&self) -> Option<String> {
+        match self {
+            Node::Reported(Status::Ready { dns_name, .. }) => Some(dns_name.to_ascii_lowercase()),
+            _ => None,
+        }
+    }
+
+    fn available(&self) -> bool {
+        !matches!(self, Node::Absent | Node::Reported(Status::CertsOff))
+    }
+
+    fn why(&self) -> Option<String> {
+        match self {
+            Node::Absent => Some(NO_SIDECAR.into()),
+            Node::Idle | Node::Reported(Status::Ready { .. }) => None,
+            Node::Reported(Status::NeedsLogin { url }) => Some(format!("log in at {url}")),
+            Node::Reported(Status::Connecting) => Some(CONNECTING.into()),
+            Node::Reported(Status::CertsOff) => Some(CERTS_OFF.into()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Sidecar {
+    pub built: bool,
+    pub logged_in: LoggedIn,
+}
+
+pub fn sidecar() -> Sidecar {
+    Sidecar { built: crate::devsbts::available(), logged_in: Arc::new(crate::devsbts::logged_in_before) }
+}
+
 pub fn serve_web() -> Spawn {
-    Arc::new(|port, reach, tailnet| {
+    Arc::new(|port, reach| {
         let mut cmd = Command::new(crate::exe::devsandbox()?);
         cmd.args(["--in-process", "serve-web", "--port", &port.to_string(), "--reach", reach.as_str(), "--exit-with-stdin"]);
-        if let Some(name) = tailnet {
-            cmd.args(["--tailnet-name", name]);
-        }
         Ok(cmd)
     })
 }
@@ -93,43 +137,36 @@ pub fn free() -> Free {
 #[derive(Clone)]
 pub struct Reaches {
     pub lan: Lan,
-    pub tailscale: Tailscale,
+    pub sidecar: Sidecar,
     pub free: Free,
 }
 
-pub fn default_reach(tailscale: &Readiness) -> WebReach {
-    match tailscale {
-        Readiness::Ready { .. } => WebReach::Tailscale,
-        _ => WebReach::Network,
-    }
+pub fn default_reach(built: bool, logged_in: impl FnOnce() -> bool) -> WebReach {
+    if built && logged_in() { WebReach::Tailscale } else { WebReach::Network }
 }
 
-pub fn choices(port: u16, lan: Option<Ipv4Addr>, tailscale: &Readiness) -> Vec<WebReachChoice> {
+pub fn choices(port: u16, lan: Option<Ipv4Addr>, node: &Node) -> Vec<WebReachChoice> {
     let choice = |reach: WebReach, address| WebReachChoice { reach: reach.to_string(), available: true, why: None, address };
     let mut choices = vec![
         choice(WebReach::Machine, Some(crate::web_server::serve::here(port))),
         choice(WebReach::Network, crate::web_server::serve::on_network(lan, port)),
     ];
-    if *tailscale != Readiness::Absent {
-        let ready = tailscale.ready();
-        choices.push(WebReachChoice {
-            available: ready.is_ok(),
-            why: ready.as_ref().err().cloned(),
-            ..choice(WebReach::Tailscale, crate::web_server::serve::on_tailnet(ready.ok(), port))
-        });
+    if *node != Node::Absent {
+        let address = crate::web_server::serve::on_tailnet(node.ready_name().as_deref());
+        choices.push(WebReachChoice { available: node.available(), why: node.why(), ..choice(WebReach::Tailscale, address) });
     }
     choices
 }
 
-pub fn idle_status(port: u16, reach: WebReach, lan: Option<Ipv4Addr>, tailscale: &Readiness) -> WebStatus {
+pub fn idle_status(port: u16, reach: WebReach, lan: Option<Ipv4Addr>, node: &Node) -> WebStatus {
     WebStatus {
         enabled: false,
         running: false,
         pid: None,
         port,
         reach: reach.to_string(),
-        choices: choices(port, lan, tailscale),
-        urls: crate::web_server::serve::urls(reach, port, tailscale.name(), || lan),
+        choices: choices(port, lan, node),
+        urls: crate::web_server::serve::urls(reach, port, node.ready_name().as_deref(), || lan),
         error: None,
         restarts: 0,
     }
@@ -140,7 +177,6 @@ struct State {
     port: u16,
     reach: Option<WebReach>,
     bound: Option<u16>,
-    served: Option<u16>,
     running: bool,
     pid: Option<u32>,
     error: Option<String>,
@@ -153,7 +189,7 @@ struct Inner {
     wake: Condvar,
     spawn: Spawn,
     reaches: Reaches,
-    readiness: Mutex<Readiness>,
+    node: Mutex<Node>,
     timing: Timing,
     on_change: OnChange,
     log: fn(&str),
@@ -177,9 +213,9 @@ enum Line {
 
 impl Web {
     pub fn new(port: u16, reach: Option<WebReach>, spawn: Spawn, reaches: Reaches, timing: Timing, on_change: OnChange, log: fn(&str)) -> Web {
-        let state = State { wanted: false, port, reach, bound: None, served: None, running: false, pid: None, error: None, restarts: 0, stop: false };
-        let readiness = Mutex::new(Readiness::Absent);
-        let inner = Inner { state: Mutex::new(state), wake: Condvar::new(), spawn, reaches, readiness, timing, on_change, log };
+        let state = State { wanted: false, port, reach, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
+        let node = Mutex::new(if reaches.sidecar.built { Node::Idle } else { Node::Absent });
+        let inner = Inner { state: Mutex::new(state), wake: Condvar::new(), spawn, reaches, node, timing, on_change, log };
         Web { inner: Arc::new(inner), run: Mutex::new(None), shut: AtomicBool::new(false) }
     }
 
@@ -191,17 +227,12 @@ impl Web {
         self.inner.status()
     }
 
-    pub fn readiness(&self) -> Readiness {
-        self.inner.cached()
+    pub fn node(&self) -> Node {
+        self.inner.node()
     }
 
-    pub fn refresh(&self) -> Readiness {
-        self.inner.refresh()
-    }
-
-    pub fn runs(&self, port: u16, reach: WebReach) -> bool {
-        let s = self.inner.lock();
-        s.wanted && s.port == port && s.reach == Some(reach)
+    pub fn default_reach(&self) -> WebReach {
+        self.inner.default_reach()
     }
 
     pub fn start(&self, port: u16, reach: WebReach) -> WebStatus {
@@ -210,23 +241,17 @@ impl Web {
             return self.inner.status();
         }
         let alive = run.as_ref().is_some_and(|h| !h.is_finished());
-        let (was, served) = {
+        let was = {
             let s = self.inner.lock();
-            (s.wanted.then_some((s.port, s.reach)), s.served)
+            s.wanted.then_some((s.port, s.reach))
         };
         if alive && was == Some((port, Some(reach))) {
             return self.inner.status();
         }
         self.halt(&mut run);
-        let kept = served.filter(|&old| (old, reach) == (port, WebReach::Tailscale));
-        if let Some(old) = served
-            && kept.is_none()
-        {
-            self.inner.serve_off(old);
-        }
         {
             let mut s = self.inner.lock();
-            *s = State { wanted: true, port, reach: Some(reach), bound: None, served: kept, running: false, pid: None, error: None, restarts: 0, stop: false };
+            *s = State { wanted: true, port, reach: Some(reach), bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
         }
         self.inner.changed();
         let inner = Arc::clone(&self.inner);
@@ -243,18 +268,15 @@ impl Web {
         self.inner.status()
     }
 
+    pub fn not_started(&self, why: &str) {
+        self.inner.lock().error = Some(why.to_string());
+        self.inner.changed();
+    }
+
     pub fn stop(&self) -> WebStatus {
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         self.halt(&mut run);
-        let (was, served) = {
-            let mut s = self.inner.lock();
-            (std::mem::replace(&mut s.wanted, false), s.served.take())
-        };
-        if let Some(port) = served
-            && !self.shut.load(Ordering::SeqCst)
-        {
-            self.inner.serve_off(port);
-        }
+        let was = std::mem::replace(&mut self.inner.lock().wanted, false);
         if was {
             self.inner.changed();
         }
@@ -289,34 +311,32 @@ impl Inner {
 
     fn status(&self) -> WebStatus {
         let s = self.lock();
-        let (reach, served) = (s.reach, s.served);
+        let reach = s.reach;
         let (enabled, running, pid, error, restarts) = (s.wanted, s.running, s.pid, s.error.clone(), s.restarts);
         let port = if enabled { s.bound.unwrap_or(s.port) } else { s.port };
         drop(s);
-        let tailscale = self.cached();
-        let reach = reach.unwrap_or_else(|| default_reach(&tailscale));
+        let node = self.node();
+        let reach = reach.unwrap_or_else(|| self.default_reach());
         let lan = (self.reaches.lan)();
-        let unserved = enabled && reach == WebReach::Tailscale && served.is_none();
-        let tailnet = if unserved { None } else { tailscale.name() };
-        let urls = crate::web_server::serve::urls(reach, port, tailnet, || lan);
-        WebStatus { enabled, running, pid, urls, error, restarts, ..idle_status(port, reach, lan, &tailscale) }
+        WebStatus { enabled, running, pid, error, restarts, ..idle_status(port, reach, lan, &node) }
     }
 
-    fn cached(&self) -> Readiness {
-        self.readiness.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    fn default_reach(&self) -> WebReach {
+        let sidecar = &self.reaches.sidecar;
+        default_reach(sidecar.built, || (sidecar.logged_in)())
     }
 
-    fn refresh(&self) -> Readiness {
-        let fresh = self.reaches.tailscale.readiness();
-        *self.readiness.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
-        fresh
+    fn node(&self) -> Node {
+        self.node.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn serve_off(&self, port: u16) {
-        match self.reaches.tailscale.serve_off(port) {
-            Ok(()) => (self.log)(&format!("web: tailscale serve: removed the rule on port {port}")),
-            Err(why) => (self.log)(&format!("web: tailscale serve: cannot remove the rule on port {port}: {why}")),
+    fn set_node(&self, to: Node) -> bool {
+        let mut node = self.node.lock().unwrap_or_else(|e| e.into_inner());
+        if *node == Node::Absent || *node == to {
+            return false;
         }
+        *node = to;
+        true
     }
 
     fn changed(&self) {
@@ -340,6 +360,7 @@ impl Inner {
             };
             let delay = backoff.after(started.elapsed(), &self.timing);
             (self.log)(&format!("web: {why}; starting it again in {}", crate::render::humanize_secs(delay.as_secs().max(1))));
+            self.set_node(Node::Idle);
             {
                 let mut s = self.lock();
                 (s.running, s.pid, s.error) = (false, None, Some(why));
@@ -368,14 +389,7 @@ impl Inner {
             (self.log)(&format!("web: port {wanted} is in use: using {port}"));
         }
         self.lock().bound = Some(port);
-        let tailnet = match reach {
-            WebReach::Tailscale => match self.refresh().ready() {
-                Ok(name) => Some(name.to_string()),
-                Err(why) => return Ended::Died(why),
-            },
-            WebReach::Machine | WebReach::Network => None,
-        };
-        let spawned = (self.spawn)(port, reach, tailnet.as_deref()).and_then(|mut cmd| {
+        let spawned = (self.spawn)(port, reach).and_then(|mut cmd| {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         });
         let mut child = match spawned {
@@ -401,26 +415,11 @@ impl Inner {
             Line::Out(line) => {
                 (self.log)(&format!("web: {line}"));
                 if !std::mem::replace(&mut heard, true) {
-                    let served = (reach == WebReach::Tailscale).then(|| self.reaches.tailscale.serve_on(port));
-                    match &served {
-                        Some(Ok(())) => (self.log)(&format!("web: tailscale serve: https on port {port} to 127.0.0.1:{port}")),
-                        Some(Err(why)) => (self.log)(&format!("web: tailscale serve: {why}")),
-                        None => {}
-                    }
-                    let mut s = self.lock();
-                    s.running = true;
-                    let stale = match served {
-                        Some(Ok(())) => s.served.replace(port).filter(|&old| old != port),
-                        Some(Err(why)) => {
-                            s.error = Some(format!("tailscale serve: {why}"));
-                            None
-                        }
-                        None => None,
-                    };
-                    drop(s);
-                    if let Some(old) = stale {
-                        self.serve_off(old);
-                    }
+                    self.lock().running = true;
+                    self.changed();
+                } else if let Some(status) = parse_status(&line).filter(|_| reach == WebReach::Tailscale)
+                    && self.set_node(Node::Reported(status))
+                {
                     self.changed();
                 }
             }
@@ -437,6 +436,7 @@ impl Inner {
                 drop(stdin.take());
                 terminate(&mut child, &self.timing);
                 (self.log)("web: stopped");
+                self.set_node(Node::Idle);
                 let mut s = self.lock();
                 (s.running, s.pid) = (false, None);
                 drop(s);

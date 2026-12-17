@@ -17,13 +17,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::IpAddr;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-
-use crate::serve::tailscale::is_tailnet;
 
 use super::assets::{self, Asset};
 use super::daemon::{Daemon, DaemonError};
@@ -38,7 +35,7 @@ use super::terminal::{self, ChildSlot, Exec, Spawn, parse_terminal};
 use super::ws;
 use super::security::{
     COOKIE, PAIR_COOKIE, clear_pair_cookie, client_address, cookie, device_cookie, host_allowed, node_host, node_origin,
-    pair_cookie, parse_pair_cookie, same_origin, through_serve,
+    pair_cookie, parse_pair_cookie, same_origin,
 };
 
 pub const MAX_WAITS_PER_ADDRESS: usize = 2;
@@ -59,7 +56,6 @@ const WRITES: [(&str, Write); 4] =
 
 pub type Hosts = Arc<dyn Fn() -> Arc<HashSet<String>> + Send + Sync>;
 pub type Address = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-pub type Whois = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
 pub type Node = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct App {
@@ -68,9 +64,6 @@ pub struct App {
     dashboard: Arc<Dashboard>,
     hosts: Hosts,
     address: Address,
-    tailnet: Option<String>,
-    whois: Option<Whois>,
-    whois_gate: Mutex<()>,
     node: Node,
     assets: &'static [Asset],
     pair_wait: Duration,
@@ -104,7 +97,6 @@ impl App {
         dashboard: Arc<Dashboard>,
         hosts: Hosts,
         address: Address,
-        tailnet: Option<String>,
         assets: &'static [Asset],
     ) -> App {
         App {
@@ -113,9 +105,6 @@ impl App {
             dashboard,
             hosts,
             address,
-            tailnet,
-            whois: None,
-            whois_gate: Mutex::new(()),
             node: Arc::new(|| None),
             assets,
             pair_wait: PAIR_WAIT,
@@ -124,11 +113,6 @@ impl App {
             spawner: Arc::new(Exec { binary: std::env::current_exe().unwrap_or_else(|_| "devsandbox".into()) }),
             terminal_grace: terminal::GRACE,
         }
-    }
-
-    pub fn with_whois(mut self, whois: Whois) -> App {
-        self.whois = Some(whois);
-        self
     }
 
     pub fn with_node(mut self, node: Node) -> App {
@@ -142,34 +126,27 @@ impl App {
         })
     }
 
-    fn through_serve(&self, request: &Request) -> bool {
-        through_serve(request.header("host"), self.tailnet.as_deref())
-    }
-
     fn secure(&self, request: &Request) -> bool {
-        match &request.via {
-            Via::Tcp(_) => self.through_serve(request),
-            Via::Tailnet(_) => true,
-        }
+        matches!(request.via, Via::Tailnet(_))
     }
 
     fn host_allowed(&self, request: &Request) -> bool {
         match &request.via {
-            Via::Tcp(_) => host_allowed(request.header("host"), &(self.hosts)(), self.tailnet.as_deref()),
+            Via::Tcp(_) => host_allowed(request.header("host"), &(self.hosts)()),
             Via::Tailnet(_) => node_host(request.header("host"), (self.node)().as_deref()),
         }
     }
 
     fn same_origin(&self, request: &Request) -> bool {
         match &request.via {
-            Via::Tcp(_) => same_origin(request.header("origin"), request.header("host"), self.through_serve(request)),
+            Via::Tcp(_) => same_origin(request.header("origin"), request.header("host")),
             Via::Tailnet(_) => node_origin(request.header("origin"), (self.node)().as_deref()),
         }
     }
 
     fn client(&self, request: &Request) -> String {
         match &request.via {
-            Via::Tcp(peer) => client_address(*peer, request.header("x-forwarded-for"), self.through_serve(request)),
+            Via::Tcp(peer) => client_address(*peer),
             Via::Tailnet(preamble) => preamble.address.to_string(),
         }
     }
@@ -316,34 +293,11 @@ impl App {
 
     fn pair(&self, request: &Request) -> Response {
         let address = self.client(request);
-        let name = self.pairing_name(request, &address);
+        let name = pairing_name(request);
         match self.daemon.open(&name, &address) {
             Ok(opened) => Response::json(200, &json!({ "code": opened.code, "name": name }))
                 .cookie(&pair_cookie(&opened.id, &opened.secret, self.secure(request))),
             Err(e) => daemon_error(e),
-        }
-    }
-
-    fn pairing_name(&self, request: &Request, address: &str) -> String {
-        let ua = request.header("user-agent");
-        if let Via::Tailnet(preamble) = &request.via {
-            return match preamble.node.as_deref().and_then(clean_node_name) {
-                Some(node) => node_device_name(&node, ua),
-                None => device_name(ua),
-            };
-        }
-        let tailnet = address.parse::<IpAddr>().ok().filter(|ip| is_tailnet(*ip) && self.through_serve(request));
-        let node = self.whois.as_ref().zip(tailnet).and_then(|(whois, ip)| {
-            let _gate = match self.whois_gate.try_lock() {
-                Ok(gate) => gate,
-                Err(TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(TryLockError::WouldBlock) => return None,
-            };
-            whois(ip)
-        });
-        match node {
-            Some(node) => node_device_name(&node, ua),
-            None => device_name(ua),
         }
     }
 
@@ -401,6 +355,18 @@ impl App {
         let state = if waited.state == "approved" { "unknown" } else { waited.state.as_str() };
         let answer = Response::json(200, &json!({ "state": state }));
         if state == "pending" { answer } else { answer.cookie(&clear_pair_cookie(secure)) }.send(conn)
+    }
+}
+
+fn pairing_name(request: &Request) -> String {
+    let ua = request.header("user-agent");
+    let node = match &request.via {
+        Via::Tailnet(preamble) => preamble.node.as_deref().and_then(clean_node_name),
+        Via::Tcp(_) => None,
+    };
+    match node {
+        Some(node) => node_device_name(&node, ua),
+        None => device_name(ua),
     }
 }
 

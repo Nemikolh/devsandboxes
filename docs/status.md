@@ -1477,15 +1477,12 @@ is frozen: no new work on it.
 
 ### web
 
-- Behind `tailscale serve`, anything reaching the loopback port (another
-  local user, a container through Docker Desktop's host access) can send
-  the tailnet `Host` with any `X-Forwarded-For`: it sidesteps the
-  per-address limits and shows a forged address or node name in the
-  pairing notification. The typed code still binds the approval.
-  → [decisions](architecture/web/decisions.md#behind-serve-the-host-decides); `client_address`
-- A daemon killed outright leaves its `tailscale serve` rule pointing at
-  nothing (serve answers 502) until the next start sets it again.
-  → [decisions](architecture/web/decisions.md#the-daemon-runs-serve-on-its-own-port); `Web::shutdown`
+- A tailnet node waiting for device approval, or in any state other
+  than running or needing a login, shows as `connecting to the
+  tailnet`, never saying why. → [server](architecture/web/server.md#the-tailnet-node); `StatusLine`
+- On a tailnet that gives its nodes no IPv4 address the `tailscale`
+  reach's node never reports `ready`, so it shows `connecting` and no
+  tailnet address. → [server](architecture/web/server.md#the-tailnet-node); `nodeView.ready`
 - Browsers send the device cookie to every port of the host name it was
   set on, so any other web server on this machine reached by the same
   name gets a paired device's token; and a device reaching the server by

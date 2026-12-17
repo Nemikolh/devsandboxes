@@ -5,63 +5,64 @@ rejected. How it works: [overview](overview.md).
 
 ## Where it is reached
 
-A start picks one reach: `tailscale` by default when Tailscale is ready
-(HTTPS through `tailscale serve`, the tailnet's devices only, wherever
-they are), else `network` (every interface, plain HTTP), or `machine`
-(`127.0.0.1`). `web.start` with `tailscale` not ready refuses at once
-with why; a saved `tailscale` at the daemon's start is wanted, and each
-run fails with why until Tailscale is ready. Neither ever falls back to
-`network`. Terminals are reached on all three.
+A start picks one reach: `tailscale` by default once the dashboard's own
+tailnet node has logged in on this machine (HTTPS on
+`https://devsandbox-<machine>.<tailnet>.ts.net/`, the tailnet's devices
+only, wherever they are), else `network` (every interface, plain HTTP),
+or `machine` (`127.0.0.1`). With `tailscale`, `serve-web` runs that node
+itself through the Tailscale sidecar (`devsbts`, a userspace tsnet node
+of its own); `web.start` never waits for it: the run starts, and the
+node reports its state (a login URL on its first start, connecting,
+HTTPS certificates off, ready). It never falls back to `network`.
+Terminals are reached on all three.
 
 - Why: the point is driving sandboxes, zidane included, from a phone.
   Tailscale gives HTTPS with a trusted certificate and reaches the phone
-  away from the local network, with nothing more than Tailscale on both
-  ends; without it, the local network in plain HTTP still works with
-  nothing to install. One choice, not a set: with the network open in
-  plain HTTP, HTTPS on the tailnet adds no safety, and one address keeps
-  one QR code. A silent fallback would open plain HTTP where the user
-  chose HTTPS. At boot Tailscale often connects after the daemon, so a
-  saved choice waits for it rather than failing once.
+  away from the local network; without it, the local network in plain
+  HTTP still works with nothing to install. One choice, not a set: with
+  the network open in plain HTTP, HTTPS on the tailnet adds no safety,
+  and one address keeps one QR code. A silent fallback would open plain
+  HTTP where the user chose HTTPS. A node of its own rather than the
+  machine's Tailscale: nothing on this machine reaches its listener but
+  through the tailnet, so no local process can forge a tailnet request
+  (the peer's address is the connection's and its node `WhoIs`'s, never
+  a header); it needs no root and no
+  serve rule to set, race on a handoff or leave behind; and it works on
+  every Mac whichever Tailscale app is installed, and with none. The
+  default waits for a first login because a node never logged in asks
+  the user for one: a start without a reach must just work.
 - Cost: on `network`, anyone who can watch the network (shared or
   public Wi-Fi) can take a device's cookie in transit, good until that
   device is revoked, and with it act on every sandbox, terminals
   included: a shell where the real tokens of the mounted credentials
   live. That reach is for a network you trust, and the TUI asks before
   starting it. `tailscale` needs MagicDNS and HTTPS certificates on in
-  the tailnet, which puts the machine's name in public Certificate
-  Transparency logs.
+  the tailnet, which puts the node's name in public Certificate
+  Transparency logs; the node is one more device in the tailnet, logged
+  in once per machine, under device approval, key expiry and the
+  tailnet's ACLs like any other (a tailnet where a new device can't join
+  is left with `network` or `machine`); and its Tailscale is the one
+  devsandbox was built with, updated only by a devsandbox release.
 - Rejected: `127.0.0.1` only (no phone); the network opt-in only
   (chosen against: without Tailscale it is the common case); terminals
   off for network devices (chosen against: zidane on the phone is the
   goal); HTTPS with a self-signed certificate (phones warn, and a
   WebSocket to one is refused until the page's certificate is trusted by
-  hand); falling back to `network` when Tailscale isn't ready (above).
-- Code: `src/serve/web.rs` `default_reach`, `choices`;
-  `src/serve/daemon.rs` `WebServing for Shared`;
-  `src/web_server/security.rs` `host_allowed`
-
-## The daemon runs serve on its own port
-
-The daemon sets `tailscale serve --bg --https=<port>
-http://127.0.0.1:<port>` on the web port (7690 by default), and on a
-stop or a switch away turns that port off (`--https=<port> off`) only
-if it set the rule in this run's wanted period; it leaves the rule in
-place on its own exit.
-
-- Why: serve's config is node-wide, and `--https=<port> off` removes
-  whatever is on that port. On 443 the daemon would replace or remove
-  the user's own serve config; the web port is one no other rule
-  normally takes, and turning off only a rule it set leaves anything
-  else alone. Leaving the rule on exit lets a handoff's new daemon, which sets
-  it again (idempotent), take over without a gap or a race removing the
-  new daemon's rule.
-- Cost: an address with a port. A user's own rule on the web port is
-  replaced by `serve_on` and then removed by a stop. A daemon killed outright leaves the rule
-  pointing at nothing (serve answers 502) until the next start.
-- Rejected: 443 (above); the user running `tailscale serve` by hand (one
-  more step, and a stop wouldn't undo it).
-- Code: `src/serve/tailscale.rs` `serve_on`, `serve_off`;
-  `src/serve/web.rs` `Web::stop`, `Web::shutdown`
+  hand); falling back to `network` (above); the machine's
+  `tailscale serve` proxying to a loopback port (anything reaching that
+  port could forge the tailnet `Host` and `X-Forwarded-For`, the serve
+  rule was node-wide state to set and remove, and a daemon killed
+  outright left it answering 502); serve to a unix socket instead (such
+  targets are root-only since TS-2026-005, and the macOS App Store and
+  Standalone apps refuse them); linking tsnet into the binary as
+  `libtailscale` (cgo against musl for the Linux releases, the Go
+  runtime inside `serve-web`, and no TLS listener or `WhoIs` without a
+  Go shim anyway); a pure-Rust node (`tailscale-rs`), for now: it is
+  experimental and doesn't yet fetch HTTPS certificates, answer `WhoIs`
+  or connect directly.
+- Code: `src/serve/web.rs` `default_reach`, `choices`, `Node`;
+  `src/devsbts.rs` `logged_in`; `src/web_server/serve.rs`
+  `start_sidecar`; `devsbts/`
 
 ## A port in use moves the run, not the config
 
@@ -83,43 +84,48 @@ port, and the config is never rewritten.
 - Code: `src/web_server/serve.rs` `free_port`; `src/serve/web.rs`
   `Inner::run_once`
 
-## Behind serve, the host decides
+## The listener decides, never a header
 
-Behind `tailscale serve`, a request whose `Host` is the tailnet name
-came through serve: its `Origin` must be `https://<Host>`, its cookies
-are `Secure`, and its client address is serve's `X-Forwarded-For` when
-the peer is loopback.
+On TCP (`machine`, `network`, and `tailscale`'s `127.0.0.1` for this
+machine's browser) the client is the peer, a write's `Origin` is
+`http://<Host>`, cookies aren't `Secure`, and the `Host` is a loopback
+name or (except with `tailscale`) one of this machine's own addresses. On
+the Tailscale sidecar's unix listener every request came through the
+node: the `Host` is the node's DNS name, the `Origin` `https://<that
+name>`, cookies are `Secure`, and the client address and device name
+are the sidecar's preamble's. No forwarded header is read anywhere.
 
-- Why: serve passes the browser's `Host` on and sets `X-Forwarded-For`
-  itself, replacing the browser's, so for serve's traffic the limits
-  count per device rather than all under loopback, and a pairing names
-  the device's address; the tailnet name is only reached in HTTPS,
-  through serve.
-- Cost: anything reaching the loopback port (another local user, a
-  container through Docker Desktop's host access) can send the tailnet
-  `Host` with any `X-Forwarded-For`, picking its own address: it
-  sidesteps the per-address limits (verifies, pairing waits, the
-  daemon's pairing caps) and shows a forged address in the pairing
-  notification. Accepted: the typed code and the device cookie still
-  gate everything, and the address is only a hint.
-- Rejected: trusting `X-Forwarded-Proto` or `X-Forwarded-Host` (anything
-  reaching the loopback port can send them, and the `Host` already says
-  it); `X-Forwarded-For` from a non-loopback peer (serve connects over
-  loopback; a network client would pick its own address).
-- Code: `src/web_server/security.rs` `through_serve`, `same_origin`,
-  `client_address`
+- Why: the unix listener admits the sidecar's pid alone, so what
+  arrives there is a tailnet peer whose address the connection gave and
+  whose node `WhoIs` gave;
+  anything else can reach a TCP port and send any header, so a header
+  decides nothing. With `tailscale`, the loopback listener is this
+  machine's alone, so a tailnet name sent there is never the node's
+  traffic.
+- Rejected: admitting the tailnet `Host` on the loopback listener with
+  `X-Forwarded-For` as the client (the `tailscale serve` front: anything
+  reaching the port, another local user or a container through Docker
+  Desktop's host access, could pick its own address and sidestep the
+  per-address limits); trusting `X-Forwarded-Proto` or
+  `X-Forwarded-Host`.
+- Code: `src/web_server/app.rs` `App::host_allowed`, `App::same_origin`,
+  `App::client`, `App::secure`; `src/web_server/security.rs`
+  `node_host`, `node_origin`, `client_address`
 
 ## No sign-in by Tailscale identity
 
-Serve's `Tailscale-User-*` headers are never read: pairing stays the
+A tailnet identity (the preamble's node, from `WhoIs`) names the device
+in a pairing request and never lets it in: pairing stays the
 only way in.
 
-- Why: anything reaching the loopback port, a container through Docker
-  Desktop's host access included, can send the headers, and a forwarded
-  address can't be checked against the connection.
-- Rejected: letting the tailnet owner's devices in unpaired by
-  `Tailscale-User-Login`.
-- Code: `src/web_server/security.rs`
+- Why: through the node the identities are real, but every device
+  logged into the user's Tailscale account (a forgotten laptop, a stolen
+  phone not yet removed) would reach the terminals, and access would be
+  revoked in Tailscale's admin console rather than the Devices tab.
+- Rejected: letting the tailnet owner's devices in unpaired by their
+  login.
+- Code: `src/web_server/app.rs` `pairing_name`;
+  `src/web_server/devices.rs` `node_device_name`
 
 ## Terminals outlive their route
 

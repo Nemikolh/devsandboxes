@@ -42,13 +42,20 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   (`web.start`): the daemon runs the server now and whenever it starts
   (`[web] enabled = true` in `daemon.config.toml`); `--port` and the
   reach are saved there too (7690 until set; without `--reach`, the
-  saved reach, else `tailscale` when it is ready, else `network`).
+  saved reach, else `tailscale` once its node has logged in on this
+  machine, else `network`).
   A port in use makes the restart after the failed run listen on the
   next free port above it, the saved one kept.
   `machine` is this machine only (`127.0.0.1`), `network` every
-  interface in plain HTTP, `tailscale` HTTPS on the tailnet through
-  `tailscale serve`; `tailscale` not ready fails with why (`Tailscale
-  isn't connected`, HTTPS certificates off) and changes nothing. It waits up
+  interface in plain HTTP, `tailscale` HTTPS on the tailnet as a device
+  of its own, `devsandbox-<machine>`, at
+  `https://devsandbox-<machine>.<tailnet>.ts.net/` (and `127.0.0.1` for
+  this machine). No Tailscale app or root is needed; the tailnet must
+  have MagicDNS and HTTPS certificates on. Its first start needs a
+  one-time login: the `tailscale` choice's `why` in `web status --json`
+  reads `log in at <url>` until the URL is opened and the device added
+  to the tailnet, then the login is kept. A build without the Tailscale
+  sidecar refuses `tailscale` and changes nothing. It waits up
   to 5 s (`START_WAIT`, polling `web.status`) for the server to listen
   or fail, then prints the status, and once it runs, how to pair: open
   the address on the device, then type the code it shows in the

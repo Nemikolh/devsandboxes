@@ -1751,20 +1751,18 @@ export interface WebStatus {
   port: number;
   /**
    * Where it is reached: the wanted run's, or, stopped, the one a start without a reach would use (the
-   * saved one, else the default: `tailscale` when it is ready, else `network`).
+   * saved one, else the default: `tailscale` when this build has the Tailscale sidecar and its node has
+   * logged in before, else `network`).
    */
   reach: WebReach;
   /**
-   * Every reach a start can pick, with its address: `tailscale` only when its CLI is installed, checked
-   * afresh on each `web.status` (`web.changed` carries the last check).
+   * Every reach a start can pick, with its address: `tailscale` only when this build has the Tailscale
+   * sidecar, showing the last state its node reported (`web.changed` follows each).
    */
   choices: WebReachChoice[];
-  /** Where it is reached: this machine's address first, then the network's or the tailnet's, if any. */
+  /** Where it is reached: this machine's address first, then the network's, or the node's once it is ready, if any. */
   urls: string[];
-  /**
-   * Why the last run ended or couldn't start (the port in use, Tailscale not ready, …), or
-   * `tailscale serve: <why>` when the serve rule couldn't be set.
-   */
+  /** Why the last run ended or couldn't start (the port in use, the Tailscale sidecar exiting, …). */
   error: string | null;
   /** Runs started again after one ended, since the last `web.start`. */
   restarts: number;
@@ -1772,23 +1770,26 @@ export interface WebStatus {
 
 /**
  * Where the web dashboard is reached: this machine only (`127.0.0.1`), the network in plain HTTP, or the
- * tailnet's devices in HTTPS through `tailscale serve`.
+ * tailnet's devices in HTTPS on its own tailnet node `devsandbox-<machine>`.
  */
 export type WebReach = 'machine' | 'network' | 'tailscale';
 
 /** One reach `web.start` can pick, as `web.status` lists it. */
 export interface WebReachChoice {
   reach: WebReach;
-  /** A start with it can succeed now. */
+  /**
+   * A start with it can succeed now: for `tailscale`, false only while its running node reports HTTPS
+   * certificates off in the tailnet.
+   */
   available: boolean;
   /**
-   * Why it isn't available: for `tailscale`, not connected, HTTPS certificates off in the tailnet, or its
-   * CLI failing.
+   * For `tailscale`, its node's state when not ready: `log in at <url>` (once, to add it to the
+   * tailnet), connecting, or HTTPS certificates off; else why it isn't available.
    */
   why: string | null;
   /**
-   * The address a device opens with it; none when it has none now (no LAN address, for `network`;
-   * not ready, for `tailscale`).
+   * The address a device opens with it; none when it has none now (no LAN address, for `network`; the
+   * node not ready, for `tailscale`: `https://<its DNS name>/` once it is).
    */
   address: string | null;
 }
@@ -2411,10 +2412,11 @@ export interface ApiMethods {
   /**
    * Run the web server, now and whenever the daemon starts (`[web] enabled = true` in
    * `daemon.config.toml`, with `port` when given and the reach it uses: `reach`, else the saved one, else
-   * the default: `tailscale` when it is ready, else `network`); restarted when its port or reach changed
-   * or it isn't running. With `tailscale`, the daemon sets a `tailscale serve` rule on the port. `invalid`
-   * for an unknown reach or port 0; `internal` with why when `tailscale` isn't ready (never a fallback to
-   * `network`). Local clients only.
+   * the default: `tailscale` when this build has the Tailscale sidecar and its node has logged in before,
+   * else `network`); restarted when its port or reach changed or it isn't running. With `tailscale`, the
+   * server runs its own tailnet node, whose state `web.status` then shows (a first start shows the URL to
+   * log it in). `invalid` for an unknown reach or port 0; `internal` when this build has no Tailscale
+   * sidecar (never a fallback to `network`). Local clients only.
    */
   'web.start': { params: { port?: number; reach?: WebReach }; result: WebStatus };
   /** Stop the web server and keep it stopped (`[web] enabled = false`). Local clients only. */

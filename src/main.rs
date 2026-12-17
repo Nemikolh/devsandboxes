@@ -509,15 +509,10 @@ enum Command {
         #[arg(long, default_value_t = web_server::serve::DEFAULT_PORT)]
         port: u16,
         /// Where it is reached: `machine` (127.0.0.1), `network` (every
-        /// IPv4 interface) or `tailscale` (127.0.0.1, behind `tailscale
-        /// serve`)
+        /// IPv4 interface) or `tailscale` (127.0.0.1, and its own tailnet
+        /// node)
         #[arg(long, value_enum, default_value_t = daemon_config::WebReach::Network)]
         reach: daemon_config::WebReach,
-        /// This machine's name on the tailnet (`<machine>.<tailnet>.ts.net`),
-        /// the `Host` `tailscale serve` passes through: with `--reach
-        /// tailscale` only, and required with it
-        #[arg(long, required_if_eq("reach", "tailscale"))]
-        tailnet_name: Option<String>,
         /// Exit when stdin ends (the daemon's child: it holds the other end)
         #[arg(long, hide = true)]
         exit_with_stdin: bool,
@@ -711,8 +706,8 @@ enum WebCommand {
         port: Option<u16>,
         /// Where it is reached: `machine` (this machine only), `network`
         /// (plain HTTP on every interface) or `tailscale` (HTTPS on your
-        /// tailnet, through `tailscale serve`); saved, until set
-        /// `tailscale` when it is ready, else `network`
+        /// tailnet, as its own device `devsandbox-<machine>`); saved, until
+        /// set `tailscale` once that device has logged in, else `network`
         #[arg(long, value_enum)]
         reach: Option<daemon_config::WebReach>,
         #[arg(long)]
@@ -1433,8 +1428,8 @@ fn dispatch(
             Ok(())
         }
         #[cfg(unix)]
-        Command::ServeWeb { port, reach, tailnet_name, exit_with_stdin } => {
-            web_server::serve::run(reach, port, tailnet_name.as_deref(), exit_with_stdin)
+        Command::ServeWeb { port, reach, exit_with_stdin } => {
+            web_server::serve::run(reach, port, exit_with_stdin)
         }
         #[cfg(unix)]
         Command::Machine { cmd } => match cmd {
@@ -1604,8 +1599,8 @@ mod tests {
     fn serve_web_parses() {
         let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("devsandbox").chain(args.iter().copied()));
         match parse(&["serve-web"]).unwrap().command {
-            Some(Command::ServeWeb { port, reach, tailnet_name, exit_with_stdin }) => {
-                assert_eq!((port, reach, tailnet_name, exit_with_stdin), (7690, crate::daemon_config::WebReach::Network, None, false))
+            Some(Command::ServeWeb { port, reach, exit_with_stdin }) => {
+                assert_eq!((port, reach, exit_with_stdin), (7690, crate::daemon_config::WebReach::Network, false))
             }
             _ => panic!("not serve-web"),
         }
@@ -1615,15 +1610,9 @@ mod tests {
             }
             _ => panic!("not serve-web --port --reach"),
         }
-        match parse(&["serve-web", "--reach", "tailscale", "--tailnet-name", "mac.tail1.ts.net"]).unwrap().command {
-            Some(Command::ServeWeb { reach, tailnet_name, .. }) => {
-                assert_eq!((reach, tailnet_name.as_deref()), (crate::daemon_config::WebReach::Tailscale, Some("mac.tail1.ts.net")))
-            }
-            _ => panic!("not serve-web --reach tailscale --tailnet-name"),
-        }
-        assert!(parse(&["serve-web", "--reach", "tailscale"]).is_err(), "tailscale needs the tailnet name");
+        assert!(parse(&["serve-web", "--reach", "tailscale", "--tailnet-name", "mac.tail1.ts.net"]).is_err(), "no tailnet name: the node names itself");
         for written in crate::daemon_config::WebReach::ALL {
-            match parse(&["serve-web", "--reach", written.as_str(), "--tailnet-name", "mac.tail1.ts.net"]).unwrap().command {
+            match parse(&["serve-web", "--reach", written.as_str()]).unwrap().command {
                 Some(Command::ServeWeb { reach, .. }) => assert_eq!(reach, written, "the daemon's spawn names every reach as clap reads it"),
                 _ => panic!("not serve-web --reach {written}"),
             }

@@ -272,8 +272,9 @@ for `devsandbox serve` (`[serve] keep-alive`; being a
 the web dashboard's server the daemon runs: `enabled` (false; read when
 the daemon starts), `port`
 (7690), `reach` (`machine`, `network` or `tailscale`; unset until a
-start writes the one it used: `tailscale` when it is ready, else
-`network`; a saved `tailscale` never falls back), which `devsandbox web start|stop` rewrite
+start writes the one it used: `tailscale` once the build has the
+Tailscale sidecar and its node has logged in before, else `network`; a
+saved `tailscale` never falls back), which `devsandbox web start|stop` rewrite
 with `toml_edit`, the rest of the file and its comments kept
 (`daemon_config::set_web`; [server](web/server.md#supervision)). Unknown keys are ignored so a
 newer binary's file still loads. See [daemon](daemon/).

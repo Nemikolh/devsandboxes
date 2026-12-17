@@ -289,10 +289,14 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      (saved with its port, 7690, the next free one above while it is
      taken, and its reach in `daemon.config.toml`:
      `machine`, this machine only; `network`, plain HTTP on every
-     interface; or `tailscale`, HTTPS on the user's tailnet through
-     `tailscale serve`, the default when Tailscale is connected with HTTPS
-     certificates on, else `network`; `tailscale` not ready fails with
-     why) and prints where to reach it; `stop` stops it and keeps it stopped; `status` says whether
+     interface; or `tailscale`, HTTPS on the user's tailnet as its own
+     device `devsandbox-<machine>`, at
+     `https://devsandbox-<machine>.<tailnet>.ts.net/`, needing MagicDNS
+     and HTTPS certificates on in the tailnet but no Tailscale app; the
+     default once that device has logged in, else `network`; its first
+     start needs a one-time login, at the URL `web status --json` shows
+     as the `tailscale` choice's `why`, `log in at <url>`) and prints
+     where to reach it; `stop` stops it and keeps it stopped; `status` says whether
      it runs, where, and its last error (the port in use). A browser opening
      the address pairs by a code the user approves.
    - **`web pending [--json]`**, **`web approve <code>`**, **`web deny

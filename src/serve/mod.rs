@@ -30,7 +30,6 @@ pub mod opens;
 pub mod proto;
 pub mod relay;
 pub mod snapshots;
-pub mod tailscale;
 mod updates;
 pub mod verbs;
 pub mod verbs_client;

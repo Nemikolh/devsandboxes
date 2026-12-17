@@ -192,29 +192,26 @@ devices ([devices](devices.md)); the server's checks, cookies and
 routes: [server](server.md#the-door).
 
 - **Where it is reached.** A start picks one reach (`[web] reach`):
-  `tailscale`, the default when Tailscale is ready, HTTPS on the
+  `tailscale`, the default once its node has logged in, HTTPS on the
   tailnet; else `network`, every interface in plain HTTP; or `machine`,
   `127.0.0.1` only ([why](decisions.md#where-it-is-reached)). No address
   carries a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a
   QR code of the network or tailnet address, as an SVG, from `GET
   /api/address` (`Address`); the TUI's Devices tab shows the same one.
-- **HTTPS behind `tailscale serve`.** With `tailscale`, the daemon runs
-  `serve-web` on `127.0.0.1` and sets a `tailscale serve` rule on the
-  same port in front of it ([server](server.md#supervision)), reached in
-  HTTPS at this machine's tailnet name. The door
-  tells a request that came through serve by its `Host`: it wants the
-  `https://` origin, sets `Secure` cookies and counts the forwarded
-  tailnet address (a hint a local process can forge), never signing
-  anyone in by their Tailscale identity
-  ([why](decisions.md#behind-serve-the-host-decides)).
-- **Its own tailnet node.** With `tailscale`, `serve-web` also runs the
-  Tailscale sidecar, a tailnet node of its own named
-  `devsandbox-<machine>`, whose connections reach it on a unix socket
-  only the sidecar's process may connect to
-  ([server](server.md#the-tailnet-node)). There the door's rules are by
-  listener, not by `Host`: the node's DNS name only, its `https://`
-  origin, `Secure` cookies, and the client address and device name from
-  the node, never a forwarded header.
+- **Its own tailnet node.** With `tailscale`, `serve-web` listens on
+  `127.0.0.1` for this machine's browser only and runs the Tailscale
+  sidecar, a tailnet node of its own named `devsandbox-<machine>`,
+  reached at `https://devsandbox-<machine>.<tailnet>.ts.net/`, whose
+  connections reach it on a unix socket only the sidecar's process may
+  connect to ([server](server.md#the-tailnet-node)). The node logs in
+  once per machine, at a URL `web.status` shows in the `tailscale`
+  choice's `why`, and reports its state to the daemon through
+  `serve-web`'s stdout ([server](server.md#supervision)). The door's
+  rules are by listener, never by a header: on the node's, its DNS name
+  only, its `https://` origin, `Secure` cookies, and the client address
+  and device name from the node; never signing anyone in by their
+  Tailscale identity
+  ([why](decisions.md#the-listener-decides-never-a-header)).
 - **Cookies follow the host name, not the port.** A browser sends the
   device cookie to every port of the host name it was set on: another
   web server on this machine, reached by the same name on another port,

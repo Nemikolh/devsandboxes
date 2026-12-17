@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read, Write as _};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -16,7 +16,6 @@ use crate::web_server::status::row;
 const IPHONE: &str =
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
 const PAGE: &[Asset] = &[("/index.html", b"page", "text/html; charset=utf-8")];
-const TAILNET: &str = "mac.tail1.ts.net";
 const NODE: &str = "devsandbox-mac.tail1.ts.net";
 const NODE_ORIGIN: &str = "https://devsandbox-mac.tail1.ts.net";
 
@@ -29,43 +28,8 @@ struct Rig {
     fake: Arc<Fake>,
     devices: Devices,
     dashboard: Arc<Dashboard>,
-    whois: Arc<FakeWhois>,
     tailnet: http::tests::Socket,
     node: Arc<Mutex<Option<String>>>,
-}
-
-struct FakeWhois {
-    asked: Mutex<Vec<IpAddr>>,
-    answer: Mutex<Option<String>>,
-    held: Mutex<bool>,
-    released: std::sync::Condvar,
-}
-
-impl FakeWhois {
-    fn new() -> Arc<FakeWhois> {
-        Arc::new(FakeWhois {
-            asked: Mutex::default(),
-            answer: Mutex::new(Some("Sam’s iPhone".into())),
-            held: Mutex::new(false),
-            released: std::sync::Condvar::new(),
-        })
-    }
-
-    fn whois(&self, ip: IpAddr) -> Option<String> {
-        self.asked.lock().unwrap().push(ip);
-        let held = self.held.lock().unwrap();
-        drop(self.released.wait_while(held, |held| *held).unwrap());
-        self.answer.lock().unwrap().clone()
-    }
-
-    fn asked(&self) -> Vec<IpAddr> {
-        self.asked.lock().unwrap().clone()
-    }
-
-    fn release(&self) {
-        *self.held.lock().unwrap() = false;
-        self.released.notify_all();
-    }
 }
 
 impl Drop for Rig {
@@ -96,12 +60,9 @@ fn rig_with(spawner: Arc<Script>) -> Rig {
     dashboard.watcher.start();
     let hosts: Hosts = Arc::new(|| Arc::new(["192.168.0.237".to_string()].into()));
     let address: Address = Arc::new(|| Some("http://192.168.0.237:7690/".into()));
-    let whois = FakeWhois::new();
-    let asked = whois.clone();
     let node = Arc::new(Mutex::new(Some(NODE.to_string())));
     let named = node.clone();
-    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), hosts, address, Some(TAILNET.into()), PAGE)
-        .with_whois(Arc::new(move |ip| asked.whois(ip)))
+    let mut app = App::new(Arc::new(fake.clone()), devices.clone(), dashboard.clone(), hosts, address, PAGE)
         .with_node(Arc::new(move || named.lock().unwrap().clone()));
     app.wait_tick = Duration::from_millis(50);
     app.spawner = spawner;
@@ -116,7 +77,7 @@ fn rig_with(spawner: Arc<Script>) -> Rig {
     eventually("the watch", || fake.link_calls().iter().any(|(m, _)| m == "instances.watch"));
     fake.emit("instances.snapshot", snapshot());
     eventually("the instances", || dashboard.watcher.view().instances.len() == 2);
-    Rig { addr, fake, devices, dashboard, whois, tailnet, node }
+    Rig { addr, fake, devices, dashboard, tailnet, node }
 }
 
 #[derive(Debug)]
@@ -402,7 +363,7 @@ fn a_wait_ends_pending_after_its_time() {
     fake.set_waited(Waited::Hold);
     let devices = Devices::new(Arc::new(|_: &str| Ok(None)));
     let dashboard = Arc::new(Dashboard::new(Arc::new(fake.clone()), devices.clone(), Default::default()));
-    let mut app = App::new(Arc::new(fake.clone()), devices, dashboard, Arc::new(|| Arc::new(HashSet::new())), Arc::new(|| None), None, PAGE);
+    let mut app = App::new(Arc::new(fake.clone()), devices, dashboard, Arc::new(|| Arc::new(HashSet::new())), Arc::new(|| None), PAGE);
     app.wait_tick = Duration::from_millis(50);
     app.pair_wait = Duration::from_millis(300);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -461,94 +422,27 @@ fn a_request_naming_another_host_is_refused_and_this_machines_addresses_admitted
     assert!(rig.fake.calls().is_empty());
 }
 
-const SERVED: [(&str, &str); 3] =
-    [("Host", "Mac.Tail1.ts.net:7690"), ("Origin", "https://Mac.Tail1.ts.net:7690"), ("X-Forwarded-For", "100.101.102.103")];
-
 #[test]
-fn a_request_through_serve_is_admitted_on_the_tailnet_name() {
+fn on_tcp_a_tailnet_name_is_no_host() {
     let rig = rig();
-    assert_eq!(rig.get("/", &SERVED).status, 200);
-    assert_eq!(rig.get("/api/me", &[SERVED[0], ("Cookie", &authed())]).json(), json!({"device": "D-1"}));
-    assert_eq!(rig.get("/", &[("Host", "other.tail1.ts.net:7690")]).status, 421);
+    for host in ["mac.tail1.ts.net:7690", "Mac.Tail1.ts.net", NODE] {
+        assert_eq!(rig.get("/", &[("Host", host)]).status, 421, "{host}");
+    }
 }
 
 #[test]
-fn pairing_through_serve_sets_secure_cookies_and_opens_with_the_forwarded_address() {
+fn on_tcp_a_write_wants_the_http_origin() {
     let rig = rig();
-    let r = rig.door("/api/pair", &SERVED);
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.cookies, ["devsandbox_pair=P-REQ.req-secret; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=300; Secure"]);
-    assert_eq!(
-        rig.fake.calls().last().unwrap(),
-        &("webPairing.open".to_string(), json!({"name": "Sam’s iPhone · Safari", "address": "100.101.102.103"}))
-    );
-    assert_eq!(r.json()["name"], "Sam’s iPhone · Safari");
-    assert_eq!(rig.whois.asked(), ["100.101.102.103".parse::<IpAddr>().unwrap()]);
-    rig.fake.set_waited(Waited::Answer("approved", Some("new-token")));
-    let r = rig.door("/api/pair/wait", &[SERVED[0], SERVED[1], SERVED[2], PAIRING]);
-    assert_eq!(
-        r.cookies,
-        [
-            "devsandbox_web=new-token; HttpOnly; SameSite=Strict; Path=/; Max-Age=34560000; Secure",
-            "devsandbox_pair=; HttpOnly; SameSite=Strict; Path=/api/pair; Max-Age=0; Secure",
-        ]
-    );
-}
-
-#[test]
-fn only_a_tailnet_address_through_serve_is_named_from_whois() {
-    let rig = rig();
-    let opened = |rig: &Rig| rig.fake.calls().last().unwrap().1.clone();
-    let lan = ("X-Forwarded-For", "192.168.0.12");
-    assert_eq!(rig.door("/api/pair", &[SERVED[0], SERVED[1], lan]).status, 200);
-    assert_eq!(opened(&rig), json!({"name": "iPhone · Safari", "address": "192.168.0.12"}));
-    assert_eq!(rig.door("/api/pair", &[SERVED[0], SERVED[1]]).status, 200);
-    assert_eq!(opened(&rig), json!({"name": "iPhone · Safari", "address": "127.0.0.1"}));
-    assert_eq!(rig.door("/api/pair", &[SERVED[2]]).status, 200);
-    assert_eq!(opened(&rig), json!({"name": "iPhone · Safari", "address": "127.0.0.1"}), "not through serve");
-    assert!(rig.whois.asked().is_empty());
-}
-
-#[test]
-fn a_tailnet_address_whois_cant_name_keeps_the_user_agent_s_name() {
-    let rig = rig();
-    *rig.whois.answer.lock().unwrap() = None;
-    assert_eq!(rig.door("/api/pair", &SERVED).status, 200);
-    assert_eq!(rig.fake.calls().last().unwrap().1, json!({"name": "iPhone · Safari", "address": "100.101.102.103"}));
-    assert_eq!(rig.whois.asked().len(), 1);
-}
-
-#[test]
-fn one_whois_at_a_time_and_a_pairing_finding_it_busy_keeps_the_user_agent_s_name() {
-    let rig = Arc::new(rig());
-    *rig.whois.held.lock().unwrap() = true;
-    let first = {
-        let rig = rig.clone();
-        thread::spawn(move || rig.door("/api/pair", &SERVED).status)
-    };
-    eventually("the first whois", || rig.whois.asked().len() == 1);
-    let other = ("X-Forwarded-For", "100.101.102.104");
-    assert_eq!(rig.door("/api/pair", &[SERVED[0], SERVED[1], other]).status, 200);
-    assert_eq!(rig.fake.calls().last().unwrap().1, json!({"name": "iPhone · Safari", "address": "100.101.102.104"}));
-    assert_eq!(rig.whois.asked().len(), 1);
-    rig.whois.release();
-    assert_eq!(first.join().unwrap(), 200);
-    assert_eq!(rig.fake.calls().last().unwrap().1, json!({"name": "Sam’s iPhone · Safari", "address": "100.101.102.103"}));
-    assert_eq!(rig.door("/api/pair", &SERVED).status, 200);
-    assert_eq!(rig.whois.asked().len(), 2, "the gate is free again");
-}
-
-#[test]
-fn through_serve_a_write_wants_the_https_origin() {
-    let rig = rig();
-    let plain = ("Origin", "http://mac.tail1.ts.net:7690");
-    assert_eq!(rig.door("/api/pair", &[SERVED[0], plain]).status, 403);
-    assert_eq!(rig.door("/api/pair", &[("Origin", "https://192.168.0.237:7690"), ("Host", "192.168.0.237:7690")]).status, 403);
+    let lan = ("Host", "192.168.0.237:7690");
+    assert_eq!(rig.door("/api/pair", &[lan, ("Origin", "https://192.168.0.237:7690")]).status, 403);
     assert!(rig.fake.calls().is_empty());
+    let r = rig.door("/api/pair", &[lan, ("Origin", "http://192.168.0.237:7690")]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.cookies.iter().all(|c| !c.contains("Secure")), "{:?}", r.cookies);
 }
 
 #[test]
-fn a_forwarded_address_on_another_host_is_ignored_and_the_peer_counted() {
+fn a_forwarded_address_is_ignored_and_the_peer_counted() {
     let rig = rig();
     rig.door("/api/pair", &[("X-Forwarded-For", "100.101.102.103")]);
     assert_eq!(rig.fake.calls().last().unwrap(), &("webPairing.open".to_string(), json!({"name": "iPhone · Safari", "address": "127.0.0.1"})));
@@ -567,31 +461,6 @@ fn a_forwarded_address_on_another_host_is_ignored_and_the_peer_counted() {
     for w in waiting {
         assert_eq!(w.join().unwrap().status, 200);
     }
-}
-
-#[test]
-fn the_wait_slots_count_each_forwarded_address_apart() {
-    let rig = rig();
-    rig.fake.set_waited(Waited::Hold);
-    let waiting: Vec<_> = (0..MAX_WAITS_PER_ADDRESS)
-        .map(|_| {
-            let addr = rig.addr;
-            thread::spawn(move || send(addr, "POST", "/api/pair/wait", &[SERVED[0], SERVED[1], SERVED[2], PAIRING]))
-        })
-        .collect();
-    eventually("the waits", || rig.fake.live_waiters.load(Ordering::SeqCst) == MAX_WAITS_PER_ADDRESS);
-    assert_eq!(rig.door("/api/pair/wait", &[SERVED[0], SERVED[1], SERVED[2], PAIRING]).status, 429, "the same device");
-    let another = ("X-Forwarded-For", "100.64.0.9");
-    let other = thread::spawn({
-        let addr = rig.addr;
-        move || send(addr, "POST", "/api/pair/wait", &[SERVED[0], SERVED[1], another, PAIRING])
-    });
-    eventually("another device's wait", || rig.fake.live_waiters.load(Ordering::SeqCst) == MAX_WAITS_PER_ADDRESS + 1);
-    rig.fake.set_waited(Waited::Answer("pending", None));
-    for w in waiting {
-        assert_eq!(w.join().unwrap().status, 200);
-    }
-    assert_eq!(other.join().unwrap().status, 200);
 }
 
 const SAM_PHONE: &str = "devsbts1 100.101.0.9 Sam%E2%80%99s%20iPhone sam@example.com\n";
@@ -618,7 +487,7 @@ fn on_the_node_a_request_is_admitted_on_its_dns_name_only_and_only_once_it_is_re
         assert_eq!(on_node(&rig, SAM_PHONE, "GET", "/", &[("Host", host)]).status, 200, "{host}");
     }
     assert_eq!(on_node(&rig, SAM_PHONE, "GET", "/api/me", &[("Cookie", &authed())]).json(), json!({"device": "D-1"}));
-    for host in [TAILNET, "127.0.0.1", "localhost:7690", "192.168.0.237", "devsandbox-mac.tail1.ts.net:7690", "evil.example"] {
+    for host in ["mac.tail1.ts.net", "127.0.0.1", "localhost:7690", "192.168.0.237", "devsandbox-mac.tail1.ts.net:7690", "evil.example"] {
         assert_eq!(on_node(&rig, SAM_PHONE, "GET", "/", &[("Host", host)]).status, 421, "{host}");
     }
     assert_eq!(rig.get("/", &[("Host", NODE)]).status, 421, "the node's name is no host on TCP");
@@ -639,7 +508,7 @@ fn on_the_node_a_write_wants_its_https_origin() {
 }
 
 #[test]
-fn pairing_on_the_node_sets_secure_cookies_and_names_the_preambles_node_and_address_without_whois() {
+fn pairing_on_the_node_sets_secure_cookies_and_names_the_preambles_node_and_address() {
     let rig = rig();
     let r = on_node(&rig, SAM_PHONE, "POST", "/api/pair", &[("X-Forwarded-For", "100.64.0.66")]);
     assert_eq!(r.status, 200, "{}", r.body);
@@ -652,7 +521,6 @@ fn pairing_on_the_node_sets_secure_cookies_and_names_the_preambles_node_and_addr
     assert_eq!(nameless.json()["name"], "iPhone · Safari");
     let hidden = on_node(&rig, "devsbts1 100.101.0.11 %E2%80%8B%20 -\n", "POST", "/api/pair", &[]);
     assert_eq!(hidden.json()["name"], "iPhone · Safari", "a node name with nothing visible is none");
-    assert!(rig.whois.asked().is_empty());
     rig.fake.set_waited(Waited::Answer("approved", Some("new-token")));
     let r = on_node(&rig, SAM_PHONE, "POST", "/api/pair/wait", &[PAIRING]);
     assert_eq!(
@@ -1238,16 +1106,6 @@ fn a_terminal_whose_device_cant_be_verified_is_503() {
     let rig = rig_with(script.clone());
     rig.fake.down.store(true, Ordering::SeqCst);
     assert_eq!(upgrade(&rig, &terminal_query(""), &[]).err(), Some(503));
-    assert!(script.spawned().is_empty());
-}
-
-#[test]
-fn through_serve_a_terminal_wants_the_https_origin() {
-    let script = Script::new("exit 0");
-    let rig = rig_with(script.clone());
-    let stopped = format!("instance=web-2&session={SESSION}&cols=80&rows=24");
-    assert_eq!(upgrade(&rig, &stopped, &SERVED).err(), Some(409), "past the Origin and the device");
-    assert_eq!(upgrade(&rig, &stopped, &[SERVED[0], ("Origin", "http://mac.tail1.ts.net:7690")]).err(), Some(403));
     assert!(script.spawned().is_empty());
 }
 

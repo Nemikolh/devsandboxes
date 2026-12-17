@@ -1,6 +1,6 @@
 # Web over an embedded Tailscale node: the dashboard joins the tailnet itself
 
-Status: agreed; in progress (step 1). Replaces the `tailscale` reach's
+Status: agreed; in progress (step 3). Replaces the `tailscale` reach's
 `tailscale serve` front
 ([where it is reached](../../architecture/web/decisions.md#where-it-is-reached));
 the unix-socket variant of that front was dropped for it.
@@ -8,7 +8,7 @@ the unix-socket variant of that front was dropped for it.
 Today the `tailscale` reach runs `serve-web` on `127.0.0.1:<port>` and has
 the machine's Tailscale proxy to it with `tailscale serve`. Anything that
 reaches that loopback port can forge the tailnet `Host` and
-`X-Forwarded-For` ([behind serve, the host decides](../../architecture/web/decisions.md#behind-serve-the-host-decides)).
+`X-Forwarded-For` ([the listener decides](../../architecture/web/decisions.md#the-listener-decides-never-a-header)).
 The socket variant closes that, but needs root (unix-socket serve targets
 are root-only since TS-2026-005) and doesn't work with the macOS App Store
 or Standalone apps (Standalone dropped unix and path targets in v1.106.5).
@@ -200,7 +200,7 @@ reaches users only through a devsandbox release.
 - **No forging at all.** Nothing local reaches the tailnet listener; the
   peer's identity comes from the tailnet, not from headers.
 - **No root, no `tailscale serve` rule** to set, remove, race on handoff,
-  or leave behind (the [own-port](../../architecture/web/decisions.md#the-daemon-runs-serve-on-its-own-port)
+  or leave behind (the own-port
   decision and the killed-daemon 502 limitation go away).
 - **Every platform alike**, App Store Mac included, and machines without
   Tailscale installed.

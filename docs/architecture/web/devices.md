@@ -57,8 +57,8 @@ them, and the page opens a new one.
   hex) for the requesting browser alone. Anyone on the network can open
   one, so it is bounded, each refusal a `Refused` saying which bound and
   when to retry: at most `MAX_PENDING` (5) pending, `MAX_PENDING_PER_ADDRESS`
-  (2) per address (the server's client address, behind `tailscale serve`
-  the forwarded one, which a local process can pick:
+  (2) per address (the server's client address: the peer's, or on the
+  tailnet node the address the node gives:
   [server](server.md#the-door)), and one
   open per address every `OPEN_EVERY` (10 s),
   counted even after that request ends. A request expires `TTL` (5

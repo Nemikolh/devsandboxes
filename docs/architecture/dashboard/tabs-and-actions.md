@@ -136,8 +136,7 @@ always listed. Each keeps its own selected row.
   now` when it has none) and the last run's error; on, `running`,
   `starting…` or `restarting (<n>), <error>`, `S stops it`, each address
   with its reach (`this machine` for loopback, else from `reach`),
-  running with an error (a failed `tailscale serve`, or why the run
-  before this one ended) `last error: <error>` in yellow under the
+  running with an error (why the run before this one ended) `last error: <error>` in yellow under the
   addresses (`LAST_ERROR`, the CLI's `web status` wording), and, when there is no unit file where `devsandbox serve
   install` writes it (`serve::install::unit_installed`, checked by the
   worker with each status; an OS without a service manager counts as

@@ -1012,21 +1012,38 @@ mod tests {
 
     #[test]
     fn an_unavailable_reach_is_greyed_and_refused_with_its_why() {
+        use crate::serve::web::CERTS_OFF;
         let mut status = web(false, false, None);
-        status.choices.push(choice("tailscale", None, Some("Tailscale isn't connected")));
+        status.choices.push(choice("tailscale", None, Some(CERTS_OFF)));
         let mut app = on_devices(status);
         app.on_key(key(KeyCode::Char('s')));
         app.on_key(key(KeyCode::Down));
         let view = picker(&app);
-        assert_eq!(view.body[2], "› tailscale  no address now · Tailscale isn't connected");
+        assert_eq!(view.body[2], format!("› tailscale  no address now · {CERTS_OFF}"));
         assert_eq!((view.dimmed(1), view.dimmed(2)), (false, true));
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_web(), None);
-        assert_eq!(app.status.as_deref(), Some("tailscale: Tailscale isn't connected"));
+        assert_eq!(app.status.as_deref(), Some(format!("tailscale: {CERTS_OFF}").as_str()));
         assert!(matches!(app.modal, Modal::Confirm(_)), "the picker stays");
         app.on_key(key(KeyCode::Down));
         assert_eq!(app.status, None);
         assert_eq!(picker(&app).body[0], "› machine    http://127.0.0.1:7690/", "wraps around, aligned");
+    }
+
+    #[test]
+    fn a_node_logging_in_or_connecting_is_still_a_reach_to_pick() {
+        for why in ["log in at https://login.tailscale.com/a/1f2e3d", crate::serve::web::CONNECTING] {
+            let mut status = web(false, false, None);
+            status.choices.push(WebReachChoice { available: true, ..choice("tailscale", None, Some(why)) });
+            let mut app = on_devices(status);
+            app.on_key(key(KeyCode::Char('s')));
+            app.on_key(key(KeyCode::Down));
+            let view = picker(&app);
+            assert_eq!(view.body[2], "› tailscale  no address now", "{why}");
+            assert!(!view.dimmed(2), "{why}");
+            app.on_key(key(KeyCode::Enter));
+            assert_eq!(app.take_pending_web(), Some(WebPower::Start(WebReach::Tailscale)), "{why}");
+        }
     }
 
     #[test]
@@ -1043,7 +1060,7 @@ mod tests {
 
     #[test]
     fn tailscale_while_off_starts_at_once_and_switching_to_it_confirms_pairing_again_only() {
-        let tailscale = choice("tailscale", Some("https://mac.tail1.ts.net:7690/"), None);
+        let tailscale = choice("tailscale", Some("https://devsandbox-mac.tail1.ts.net/"), None);
         let mut off = web(false, false, None);
         off.choices.push(tailscale.clone());
         let mut app = on_devices(off);
@@ -1136,7 +1153,7 @@ mod tests {
         app.on_key(key(KeyCode::Up));
         let mut status = web(false, false, None);
         status.choices[0] = choice("machine", Some("http://127.0.0.1:7690/"), Some("port 7690 is taken"));
-        status.choices.insert(0, choice("tailscale", Some("https://mac.tail1.ts.net:7690/"), None));
+        status.choices.insert(0, choice("tailscale", Some("https://devsandbox-mac.tail1.ts.net/"), None));
         app.set_web_server(Some(status), true);
         let view = picker(&app);
         assert_eq!(view.body[1], "› machine    http://127.0.0.1:7690/ · port 7690 is taken", "cursor kept on machine");
@@ -1146,11 +1163,11 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("machine: port 7690 is taken"));
 
         let mut gone = web(true, true, None);
-        gone.choices[0] = choice("tailscale", Some("https://mac.tail1.ts.net:7690/"), None);
+        gone.choices[0] = choice("tailscale", Some("https://devsandbox-mac.tail1.ts.net/"), None);
         app.set_web_server(Some(gone), true);
         let view = picker(&app);
         assert_eq!(view.question, "Reach the web dashboard (on network now) from:");
-        assert_eq!(view.body, ["  tailscale  https://mac.tail1.ts.net:7690/", "› network    http://192.168.1.23:7690/ (current)"], "machine gone: on the status's reach");
+        assert_eq!(view.body, ["  tailscale  https://devsandbox-mac.tail1.ts.net/", "› network    http://192.168.1.23:7690/ (current)"], "machine gone: on the status's reach");
 
         app.web_server_lost();
         assert!(matches!(app.modal, Modal::None));
@@ -1273,12 +1290,12 @@ mod tests {
         assert_eq!(app.web_server_lines().len(), 2);
         assert_eq!(app.web_qr_url(), None, "a loopback address only: no QR code");
 
-        let mut unserved = web(true, true, Some("tailscale serve: access denied"));
+        let mut unserved = web(true, true, Some("the Tailscale sidecar exited: exit 1"));
         unserved.urls.truncate(1);
         app.set_web_server(Some(unserved), true);
         assert_eq!(
             app.web_server_lines(),
-            ["running · S stops it", "http://127.0.0.1:7690/  this machine", "last error: tailscale serve: access denied"],
+            ["running · S stops it", "http://127.0.0.1:7690/  this machine", "last error: the Tailscale sidecar exited: exit 1"],
             "running with an error: said under its addresses"
         );
     }
@@ -1296,11 +1313,11 @@ mod tests {
         app.on_key(key(KeyCode::Char('c')));
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.status.as_deref(), Some("no network address: no QR code"));
-        let mut unserved = web(true, true, Some("tailscale serve: access denied"));
+        let mut unserved = web(true, true, Some("the Tailscale sidecar exited: exit 1"));
         unserved.urls.truncate(1);
         app.set_web_server(Some(unserved), true);
         app.on_key(key(KeyCode::Char('c')));
-        assert_eq!(app.status.as_deref(), Some("no network address: no QR code (last error: tailscale serve: access denied)"));
+        assert_eq!(app.status.as_deref(), Some("no network address: no QR code (last error: the Tailscale sidecar exited: exit 1)"));
 
         app.set_web_server(Some(web(true, true, None)), true);
         for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Enter, KeyCode::Char('c')] {

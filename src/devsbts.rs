@@ -14,6 +14,10 @@
 //! file. On Linux, a path just extracted can briefly fail to exec with
 //! ETXTBSY (another thread's fork still holding the write fd): the spawner
 //! retries.
+//!
+//! The node keeps its key and login in `state_dir`. `logged_in_before`
+//! (false on any unreadable state) says it has joined a tailnet here, so a
+//! `tailscale` start needs no login: only then is it the default reach.
 
 use std::ffi::OsString;
 use std::fs;
@@ -27,6 +31,8 @@ use sha2::{Digest, Sha256};
 
 const ZST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/devsbts.zst"));
 const HASH: &str = include_str!(concat!(env!("OUT_DIR"), "/devsbts.sha256"));
+const STATE_FILE: &str = "tailscaled.state";
+const CURRENT_PROFILE: &str = "_current-profile";
 
 pub fn available() -> bool {
     !HASH.is_empty()
@@ -38,6 +44,19 @@ pub fn binary() -> Result<PathBuf> {
     }
     let root = cache_dir_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))?;
     extract(&root, ZST, HASH)
+}
+
+pub fn state_dir() -> Result<PathBuf> {
+    Ok(crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?.join("tsnet"))
+}
+
+pub fn logged_in(state: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(keys)) = serde_json::from_slice(state) else { return false };
+    keys.get(CURRENT_PROFILE).and_then(serde_json::Value::as_str).is_some_and(|profile| !profile.is_empty())
+}
+
+pub fn logged_in_before() -> bool {
+    state_dir().and_then(|dir| Ok(fs::read(dir.join(STATE_FILE))?)).is_ok_and(|state| logged_in(&state))
 }
 
 fn cache_dir_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
@@ -142,6 +161,15 @@ mod tests {
                 Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => std::thread::yield_now(),
                 Err(e) => panic!("{}: {e}", path.display()),
             }
+        }
+    }
+
+    #[test]
+    fn the_node_has_logged_in_once_its_state_names_a_current_profile() {
+        let state = |profile: &str| format!("{{\n  \"_current-profile\": {profile},\n  \"_machinekey\": \"cHJpdmtleQ==\"\n}}");
+        assert!(logged_in(state("\"OGQ2Mg==\"").as_bytes()));
+        for never in [state("\"\""), state("null"), state("3"), "{\"_machinekey\": \"cHJpdmtleQ==\"}".into(), "{}".into(), "[]".into(), "".into(), "{".into()] {
+            assert!(!logged_in(never.as_bytes()), "{never}");
         }
     }
 

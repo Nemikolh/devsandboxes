@@ -93,7 +93,7 @@ pub struct Options {
     pub broker: Option<Arc<crate::broker::serve::Service>>,
     pub web: crate::daemon_config::WebConfig,
     pub web_spawn: Option<super::web::Spawn>,
-    pub web_tailscale: Option<super::tailscale::Tailscale>,
+    pub web_sidecar: Option<super::web::Sidecar>,
     pub web_timing: super::web::Timing,
     pub daemon_config: Option<PathBuf>,
 }
@@ -149,7 +149,7 @@ impl Options {
             broker: None,
             web: Default::default(),
             web_spawn: None,
-            web_tailscale: None,
+            web_sidecar: None,
             web_timing: Default::default(),
             daemon_config: None,
         }
@@ -1567,12 +1567,15 @@ fn start_web(shared: &Arc<Shared>, opts: &Options) {
         }
     });
     let spawn = opts.web_spawn.clone().unwrap_or_else(super::web::serve_web);
-    let tailscale = opts.web_tailscale.clone().unwrap_or_else(super::tailscale::Tailscale::system);
-    let reaches = super::web::Reaches { lan: super::web::lan(), tailscale, free: super::web::free() };
+    let sidecar = opts.web_sidecar.clone().unwrap_or_else(super::web::sidecar);
+    let reaches = super::web::Reaches { lan: super::web::lan(), sidecar, free: super::web::free() };
     let web = super::web::Web::new(opts.web.port, opts.web.reach, spawn, reaches, opts.web_timing, on_change, log);
     let web = shared.web.get_or_init(|| web);
-    if opts.web.enabled {
-        let reach = opts.web.reach.unwrap_or_else(|| super::web::default_reach(&web.refresh()));
+    if opts.web.enabled && opts.web.reach == Some(crate::daemon_config::WebReach::Tailscale) && web.node() == super::web::Node::Absent {
+        log("web: [web] reach = \"tailscale\" but this build has no Tailscale sidecar: not starting");
+        web.not_started(super::web::NO_SIDECAR);
+    } else if opts.web.enabled {
+        let reach = opts.web.reach.unwrap_or_else(|| web.default_reach());
         if opts.web.reach.is_none()
             && let Some(path) = shared.daemon_config.as_deref()
         {
@@ -1590,13 +1593,10 @@ fn start_web(shared: &Arc<Shared>, opts: &Options) {
 impl api::WebServing for Shared {
     fn status(&self) -> api::WebStatus {
         match self.web.get() {
-            Some(web) => {
-                web.refresh();
-                web.status()
-            }
+            Some(web) => web.status(),
             None => {
-                let absent = super::tailscale::Readiness::Absent;
-                super::web::idle_status(crate::daemon_config::WEB_PORT, super::web::default_reach(&absent), super::web::lan()(), &absent)
+                let network = crate::daemon_config::WebReach::Network;
+                super::web::idle_status(crate::daemon_config::WEB_PORT, network, super::web::lan()(), &super::web::Node::Absent)
             }
         }
     }
@@ -1604,20 +1604,11 @@ impl api::WebServing for Shared {
     fn start(&self, port: Option<u16>, reach: Option<crate::daemon_config::WebReach>) -> Result<api::WebStatus> {
         let web = self.web.get().context("this daemon runs no web server")?;
         let path = self.daemon_config.as_deref().context("no daemon.config.toml to keep `[web] enabled` in")?;
-        use crate::daemon_config::WebReach;
-        let running_tailscale = |saved: &crate::daemon_config::WebConfig| web.runs(port.unwrap_or(saved.port), WebReach::Tailscale);
-        let needs_check = |saved: &crate::daemon_config::WebConfig| match reach.or(saved.reach) {
-            Some(WebReach::Tailscale) => !running_tailscale(saved),
-            Some(WebReach::Machine | WebReach::Network) => false,
-            None => true,
-        };
-        let fresh = needs_check(&crate::daemon_config::load_from(path)?.web).then(|| web.refresh());
         let _switch = self.web_switch.lock().unwrap_or_else(|e| e.into_inner());
         let saved = crate::daemon_config::load_from(path)?.web;
-        let tailscale = fresh.unwrap_or_else(|| web.readiness());
-        let reach = reach.or(saved.reach).unwrap_or_else(|| super::web::default_reach(&tailscale));
-        if reach == WebReach::Tailscale && !running_tailscale(&saved) {
-            tailscale.ready().map_err(anyhow::Error::msg)?;
+        let reach = reach.or(saved.reach).unwrap_or_else(|| web.default_reach());
+        if reach == crate::daemon_config::WebReach::Tailscale && web.node() == super::web::Node::Absent {
+            anyhow::bail!(super::web::NO_SIDECAR);
         }
         crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: true, port, reach: Some(reach) })?;
         let port = port.unwrap_or(saved.port);
@@ -3678,8 +3669,8 @@ pub(crate) mod tests {
             host_seam: None,
             broker: None,
             web: Default::default(),
-            web_spawn: Some(Arc::new(|_, _, _| Err(std::io::Error::other("a test daemon runs no web server: set Options.web_spawn")))),
-            web_tailscale: Some(crate::serve::tailscale::Tailscale::new(Arc::new(|_| None), crate::serve::tailscale::TIMEOUT)),
+            web_spawn: Some(Arc::new(|_, _| Err(std::io::Error::other("a test daemon runs no web server: set Options.web_spawn")))),
+            web_sidecar: Some(crate::serve::web::Sidecar { built: false, logged_in: Arc::new(|| false) }),
             web_timing: crate::serve::web::Timing { tick: Duration::from_millis(10), grace: Duration::from_millis(300), ..Default::default() },
             daemon_config: Some(std::env::temp_dir().join(format!("dsv-daemon-config-{}", std::process::id())).join("daemon.config.toml")),
         }
@@ -4799,7 +4790,7 @@ pub(crate) mod tests {
         let seen = Arc::clone(&spawned);
         let web_opts = |spawned: Arc<Mutex<Vec<u16>>>| Options {
             web: crate::daemon_config::WebConfig { enabled: true, port: 7699, reach: Some(crate::daemon_config::WebReach::Machine) },
-            web_spawn: Some(Arc::new(move |port, _, _| {
+            web_spawn: Some(Arc::new(move |port, _| {
                 spawned.lock().unwrap().push(port);
                 let mut cmd = std::process::Command::new("sh");
                 cmd.args(["-c", "echo up; exec cat >/dev/null"]);
@@ -4840,8 +4831,8 @@ pub(crate) mod tests {
         conn.call("web.stop", json!({})).unwrap();
         let before = std::fs::read_to_string(&config).unwrap();
         let r = conn.call("web.start", json!({"reach": "tailscale"})).unwrap();
-        let refused = r.error.expect("tailscale is refused without its CLI").message;
-        assert_eq!(refused, "Tailscale isn't installed: no `tailscale` CLI");
+        let refused = r.error.expect("tailscale is refused without the sidecar").message;
+        assert_eq!(refused, "the Tailscale sidecar isn't in this build");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), before, "refused before the config is written");
         std::fs::write(&config, "[web]\n").unwrap();
         let r = conn.call("web.start", json!({})).unwrap();
@@ -4872,69 +4863,67 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }
 
-    fn tailscale_stand_in(state: &str) -> (crate::serve::tailscale::Tailscale, Arc<Mutex<Vec<String>>>) {
-        let status = format!(r#"{{"BackendState": "{state}", "CertDomains": ["mac.tail1.ts.net"], "Self": {{"DNSName": "mac.tail1.ts.net."}}}}"#);
-        crate::serve::tailscale::tests::stand_in(&format!("if [ \"$1\" = status ]; then echo '{status}'; fi"))
-    }
-
     #[allow(clippy::type_complexity, reason = "a test's recorded spawns")]
-    fn recording_spawn() -> (crate::serve::web::Spawn, Arc<Mutex<Vec<(u16, String, Option<String>)>>>) {
-        let spawned: Arc<Mutex<Vec<(u16, String, Option<String>)>>> = Arc::default();
+    fn recording_spawn(script: &'static str) -> (crate::serve::web::Spawn, Arc<Mutex<Vec<(u16, String)>>>) {
+        let spawned: Arc<Mutex<Vec<(u16, String)>>> = Arc::default();
         let seen = Arc::clone(&spawned);
-        let spawn: crate::serve::web::Spawn = Arc::new(move |port, reach, tailnet| {
-            seen.lock().unwrap().push((port, reach.to_string(), tailnet.map(String::from)));
+        let spawn: crate::serve::web::Spawn = Arc::new(move |port, reach| {
+            seen.lock().unwrap().push((port, reach.to_string()));
             let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "echo up; exec cat >/dev/null"]);
+            cmd.args(["-c", script]);
             Ok(cmd)
         });
         (spawn, spawned)
     }
 
+    fn sidecar(logged_in: bool, asked: Arc<AtomicUsize>) -> crate::serve::web::Sidecar {
+        let logged_in = move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            logged_in
+        };
+        crate::serve::web::Sidecar { built: true, logged_in: Arc::new(logged_in) }
+    }
+
+    fn web_status_until(conn: &mut client::Conn, what: &str, cond: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = conn.call("web.status", json!({})).unwrap().result.unwrap();
+            if cond(&status) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "never {what}: {status}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
-    fn a_ready_tailscale_is_the_default_and_runs_behind_tailscale_serve() {
+    fn a_node_logged_in_before_makes_tailscale_the_default_and_its_ready_line_the_address() {
         let dir = scratch("web-tailscale-ready");
         let config = scratch("web-tailscale-ready-config").join("daemon.config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, "[web]\n").unwrap();
-        let (tailscale, ran) = tailscale_stand_in("Running");
-        let (spawn, spawned) = recording_spawn();
+        let (spawn, spawned) = recording_spawn("echo up; echo connecting; echo 'ready DevSandbox-Mac.tail1.ts.net 100.101.0.7'; exec cat >/dev/null");
         let daemon = spawn_daemon(&dir, Options {
             keep_alive: true,
             web_spawn: Some(spawn),
-            web_tailscale: Some(tailscale),
+            web_sidecar: Some(sidecar(true, Arc::default())),
             daemon_config: Some(config.clone()),
             ..opts(1, 50)
         });
         let mut conn = connect(&dir);
         let idle = conn.call("web.status", json!({})).unwrap().result.unwrap();
-        assert_eq!(idle["reach"], "tailscale", "ready: the default {idle}");
-        assert_eq!(idle["choices"][2], json!({"reach": "tailscale", "available": true, "why": null, "address": "https://mac.tail1.ts.net:7690/"}));
+        assert_eq!(idle["reach"], "tailscale", "logged in before: the default {idle}");
+        assert_eq!(idle["choices"][2], json!({"reach": "tailscale", "available": true, "why": null, "address": null}));
         let r = conn.call("web.start", json!({})).unwrap();
         assert_eq!(r.result.as_ref().unwrap()["reach"], "tailscale", "{r:?}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "[web]\nenabled = true\nreach = \"tailscale\"\n");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let up = loop {
-            let up = conn.call("web.status", json!({})).unwrap().result.unwrap();
-            if up["running"] == true {
-                break up;
-            }
-            assert!(Instant::now() < deadline, "never ran: {up}");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(*spawned.lock().unwrap(), [(7690, "tailscale".into(), Some("mac.tail1.ts.net".into()))]);
-        assert_eq!(up["urls"], json!(["http://127.0.0.1:7690/", "https://mac.tail1.ts.net:7690/"]));
-        conn.call("web.stop", json!({})).unwrap();
-        let served = |ran: &Arc<Mutex<Vec<String>>>| -> Vec<String> { ran.lock().unwrap().iter().filter(|r| r.starts_with("serve")).cloned().collect() };
-        assert_eq!(served(&ran), ["serve --bg --https=7690 http://127.0.0.1:7690", "serve --https=7690 off"]);
-        let checks = |ran: &Arc<Mutex<Vec<String>>>| ran.lock().unwrap().iter().filter(|r| r.starts_with("status")).count();
-        let asked = checks(&ran);
-        conn.call("web.start", json!({"reach": "network"})).unwrap().result.unwrap();
-        while spawned.lock().unwrap().len() < 2 {
-            assert!(Instant::now() < deadline, "never spawned on the network");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        conn.call("web.stop", json!({})).unwrap();
-        assert_eq!(checks(&ran), asked, "a network start, its publishes and its stop never ask tailscale");
+        let up = web_status_until(&mut conn, "ready", |s| s["choices"][2]["address"] != Value::Null);
+        crate::serve::dts::assert_matches("WebStatus", &up);
+        assert_eq!(*spawned.lock().unwrap(), [(7690, "tailscale".into())]);
+        assert_eq!(up["choices"][2], json!({"reach": "tailscale", "available": true, "why": null, "address": "https://devsandbox-mac.tail1.ts.net/"}));
+        assert_eq!(up["urls"], json!(["http://127.0.0.1:7690/", "https://devsandbox-mac.tail1.ts.net/"]));
+        let stopped = conn.call("web.stop", json!({})).unwrap().result.unwrap();
+        assert_eq!((&stopped["choices"][2]["address"], &stopped["urls"]), (&Value::Null, &json!(["http://127.0.0.1:7690/"])), "idle once the run ends");
         conn.call("shutdown", json!({})).unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4942,30 +4931,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_boot_on_a_saved_machine_reach_never_asks_tailscale() {
+    fn a_boot_on_a_saved_reach_never_reads_the_nodes_state() {
         let dir = scratch("web-tailscale-quiet");
         let config = scratch("web-tailscale-quiet-config").join("daemon.config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, "[web]\nenabled = true\nreach = \"machine\"\n").unwrap();
-        let (tailscale, ran) = tailscale_stand_in("Running");
-        let (spawn, spawned) = recording_spawn();
+        let (spawn, spawned) = recording_spawn("echo up; exec cat >/dev/null");
+        let asked: Arc<AtomicUsize> = Arc::default();
         let web = crate::daemon_config::WebConfig { enabled: true, reach: Some(crate::daemon_config::WebReach::Machine), ..Default::default() };
         let daemon = spawn_daemon(&dir, Options {
             keep_alive: true,
             web,
             web_spawn: Some(spawn),
-            web_tailscale: Some(tailscale),
+            web_sidecar: Some(sidecar(true, asked.clone())),
             daemon_config: Some(config.clone()),
             ..opts(1, 50)
         });
         let mut conn = connect(&dir);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while spawned.lock().unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "never spawned");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(ran.lock().unwrap().is_empty(), "{:?}", ran.lock().unwrap());
+        web_status_until(&mut conn, "running", |s| s["running"] == true);
+        assert_eq!(*spawned.lock().unwrap(), [(7690, "machine".into())]);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
         conn.call("shutdown", json!({})).unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4973,47 +4958,65 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_tailscale_not_ready_is_refused_with_why_and_a_saved_one_waits_for_it_at_boot() {
-        let dir = scratch("web-tailscale");
-        let config = scratch("web-tailscale-config").join("daemon.config.toml");
+    fn a_boot_on_a_saved_tailscale_without_the_sidecar_starts_nothing_and_says_why() {
+        let dir = scratch("web-tailscale-absent");
+        let config = scratch("web-tailscale-absent-config").join("daemon.config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         let saved = "[web]\nenabled = true\nreach = \"tailscale\"\n";
         std::fs::write(&config, saved).unwrap();
-        let (tailscale, ran) = tailscale_stand_in("Stopped");
-        let (spawn, spawned) = recording_spawn();
+        let (spawn, spawned) = recording_spawn("echo up; exec cat >/dev/null");
         let web = crate::daemon_config::WebConfig { enabled: true, reach: Some(crate::daemon_config::WebReach::Tailscale), ..Default::default() };
         let daemon = spawn_daemon(&dir, Options {
             keep_alive: true,
             web,
             web_spawn: Some(spawn),
-            web_tailscale: Some(tailscale),
+            web_sidecar: Some(crate::serve::web::Sidecar { built: false, logged_in: Arc::new(|| false) }),
             daemon_config: Some(config.clone()),
             ..opts(1, 50)
         });
         let mut conn = connect(&dir);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            let status = conn.call("web.status", json!({})).unwrap().result.unwrap();
-            if status["error"] != Value::Null {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "no error: {status}");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!((&status["enabled"], &status["running"], &status["error"]), (&json!(true), &json!(false), &json!("Tailscale isn't connected")));
-        assert_eq!(status["choices"][2]["why"], "Tailscale isn't connected");
+        let status = conn.call("web.status", json!({})).unwrap().result.unwrap();
+        assert_eq!(
+            (&status["enabled"], &status["running"], &status["reach"], &status["error"]),
+            (&json!(false), &json!(false), &json!("tailscale"), &json!(crate::serve::web::NO_SIDECAR))
+        );
+        assert_eq!(status["choices"].as_array().unwrap().len(), 2, "{status}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(spawned.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved, "the config untouched");
+        conn.call("shutdown", json!({})).unwrap();
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn tailscale_starts_before_its_node_has_logged_in_and_shows_where_to_log_it_in() {
+        let dir = scratch("web-tailscale");
+        let config = scratch("web-tailscale-config").join("daemon.config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[web]\n").unwrap();
+        let (spawn, spawned) = recording_spawn("echo up; echo 'needs-login https://login.tailscale.com/a/1f2e3d'; exec cat >/dev/null");
+        let daemon = spawn_daemon(&dir, Options {
+            keep_alive: true,
+            web_spawn: Some(spawn),
+            web_sidecar: Some(sidecar(false, Arc::default())),
+            daemon_config: Some(config.clone()),
+            ..opts(1, 50)
+        });
+        let mut conn = connect(&dir);
+        let idle = conn.call("web.status", json!({})).unwrap().result.unwrap();
+        assert_eq!(idle["reach"], "network", "never logged in: the network {idle}");
+        let r = conn.call("web.start", json!({"reach": "tailscale"})).unwrap();
+        assert!(r.error.is_none(), "{r:?}");
+        let up = web_status_until(&mut conn, "asking for a login", |s| s["choices"][2]["why"] != Value::Null);
+        assert_eq!(
+            up["choices"][2],
+            json!({"reach": "tailscale", "available": true, "why": "log in at https://login.tailscale.com/a/1f2e3d", "address": null})
+        );
+        assert_eq!((&up["running"], &up["error"], &up["urls"]), (&json!(true), &Value::Null, &json!(["http://127.0.0.1:7690/"])));
+        assert_eq!(*spawned.lock().unwrap(), [(7690, "tailscale".into())]);
         conn.call("web.stop", json!({})).unwrap();
-        std::fs::write(&config, saved).unwrap();
-        for params in [json!({}), json!({"reach": "tailscale"})] {
-            let r = conn.call("web.start", params).unwrap();
-            assert_eq!(r.error.expect("refused").message, "Tailscale isn't connected");
-        }
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved, "the file untouched");
-        let r = conn.call("web.start", json!({"reach": "network"})).unwrap();
-        assert_eq!(r.result.unwrap()["reach"], "network", "never a fallback, but a choice");
-        conn.call("web.stop", json!({})).unwrap();
-        assert!(spawned.lock().unwrap().iter().all(|(_, reach, _)| reach == "network"), "never spawned unready: {:?}", spawned.lock().unwrap());
-        assert!(ran.lock().unwrap().iter().all(|r| !r.starts_with("serve --bg")), "never served unready");
         conn.call("shutdown", json!({})).unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5027,7 +5030,7 @@ pub(crate) mod tests {
         let config = store.join("daemon.config.toml");
         shared.daemon_config = Some(config.clone());
         let shared = Arc::new(shared);
-        let spawn: crate::serve::web::Spawn = Arc::new(|_, _, _| {
+        let spawn: crate::serve::web::Spawn = Arc::new(|_, _| {
             let mut cmd = std::process::Command::new("sh");
             cmd.args(["-c", "echo up; exec cat >/dev/null"]);
             Ok(cmd)

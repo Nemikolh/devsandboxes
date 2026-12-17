@@ -3657,7 +3657,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
             choices: vec![
                 choice("machine", Some("http://127.0.0.1:7690/"), None),
                 choice("network", Some("http://192.168.1.23:7690/"), None),
-                choice("tailscale", None, Some("Tailscale isn't connected")),
+                choice("tailscale", None, Some(crate::serve::web::CERTS_OFF)),
             ],
             urls: vec!["http://127.0.0.1:7690/".into(), "http://192.168.1.23:7690/".into()],
             error: None,
@@ -3676,7 +3676,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         let picker = render(&app, 160, 40);
         assert!(picker.contains("Start the web dashboard, reached from:"), "{picker}");
         assert!(picker.contains("› network    http://192.168.1.23:7690/"), "{picker}");
-        assert!(picker.contains("tailscale  no address now · Tailscale isn't connected"), "{picker}");
+        assert!(picker.contains(&format!("tailscale  no address now · {}", crate::serve::web::CERTS_OFF)), "{picker}");
         assert!(picker.contains("↑↓ move · enter choose · esc cancel"), "{picker}");
         app.modal = Modal::None;
 
@@ -3716,10 +3716,10 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
 
         let mut unserved = status(true, true);
         unserved.urls.truncate(1);
-        unserved.error = Some("tailscale serve: access denied".into());
+        unserved.error = Some("the Tailscale sidecar exited: exit 1".into());
         app.set_web_server(Some(unserved), true);
         let buf = draw_buffer(&app, 160, 40);
-        let (x, y) = find_cell(&rows_of(&buf), "last error: tailscale serve: access denied");
+        let (x, y) = find_cell(&rows_of(&buf), "last error: the Tailscale sidecar exited: exit 1");
         let (_, url_y) = find_cell(&rows_of(&buf), "http://127.0.0.1:7690/  this machine");
         assert_eq!(y, url_y + 1, "right under the addresses");
         assert_eq!(buf[(x, y)].fg, Color::Yellow);

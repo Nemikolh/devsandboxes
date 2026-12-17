@@ -8,17 +8,18 @@
 //! Where it can be reached follows `--reach` ([`WebReach`]): `machine`
 //! listens on `127.0.0.1`, that address here only; `network` on every IPv4
 //! interface, `127.0.0.1` here and the LAN address (read again on each
-//! ask) on the network; `tailscale` on `127.0.0.1` behind `tailscale
-//! serve`, `https://<--tailnet-name>:<port>/` on the tailnet, the name
-//! required with it and refused without, and also runs the Tailscale
-//! sidecar, its node's connections admitted on a unix socket from its pid
-//! alone and its status lines passed on after the banner; the sidecar's
-//! exit is serve-web's. [`urls`] lists the addresses for `web.status`.
+//! ask) on the network; `tailscale` on `127.0.0.1` for this machine's
+//! browser (loopback names only) and runs the Tailscale sidecar, its
+//! node's connections admitted on a unix socket from its pid alone and its
+//! status lines passed on after the banner, `https://<its DNS name>/` on
+//! the tailnet once it reports `ready`; the sidecar's exit is serve-web's.
+//! [`urls`] lists the addresses for `web.status`.
 //!
 //! Under `--exit-with-stdin` (the daemon's child) it exits when its stdin
 //! ends: the daemon holds the other end, so its death, `SIGKILL` included,
 //! takes the server, and the sidecar holding its stdin, with it.
 
+use std::collections::HashSet;
 use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -34,7 +35,6 @@ use serde_json::Value;
 
 use crate::daemon_config::WebReach;
 use crate::serve::endpoint;
-use crate::serve::tailscale::{self, Tailscale};
 
 use super::app::App;
 use super::daemon::{Daemon, Socket};
@@ -70,26 +70,17 @@ pub fn free_port(reach: WebReach, port: u16) -> u16 {
     (port..=port.saturating_add(PORT_TRIES)).find(|&p| !taken(p)).unwrap_or(port)
 }
 
-pub fn tailnet_name(reach: WebReach, name: Option<&str>) -> Result<Option<String>, String> {
-    let name = match (reach, name) {
-        (WebReach::Tailscale, Some(name)) => name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase(),
-        (WebReach::Tailscale, None) => return Err("`--reach tailscale` needs `--tailnet-name`".into()),
-        (_, None) => return Ok(None),
-        (_, Some(_)) => return Err(format!("`--tailnet-name` goes with `--reach tailscale` only, not `{reach}`")),
-    };
-    let label = |l: &str| {
-        (1..=63).contains(&l.len())
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-    };
-    let labels: Vec<&str> = name.split('.').collect();
-    let numeric = |l: &&str| l.bytes().all(|b| b.is_ascii_digit());
-    let dns = name.len() <= 253 && labels.len() >= 2 && labels.iter().all(|l| label(l)) && !labels.iter().any(numeric);
-    if !dns || name.parse::<IpAddr>().is_ok() || labels.contains(&"localhost") {
-        return Err(format!("`--tailnet-name` must be this machine's tailnet DNS name, got `{}`", crate::open::printable(&name)));
+fn own_hosts(reach: WebReach, read: impl Fn() -> Vec<network::Interface> + Send + Sync + 'static) -> super::app::Hosts {
+    match reach {
+        WebReach::Tailscale => {
+            let loopback_only = Arc::new(HashSet::new());
+            Arc::new(move || loopback_only.clone())
+        }
+        WebReach::Machine | WebReach::Network => {
+            let hosts = Arc::new(network::Hosts::new(read));
+            Arc::new(move || hosts.get())
+        }
     }
-    Ok(Some(name))
 }
 
 pub fn here(port: u16) -> String {
@@ -100,15 +91,15 @@ pub fn on_network(lan: Option<Ipv4Addr>, port: u16) -> Option<String> {
     lan.map(|lan| format!("http://{lan}:{port}/"))
 }
 
-pub fn on_tailnet(tailnet: Option<&str>, port: u16) -> Option<String> {
-    tailnet.map(|name| format!("https://{name}:{port}/"))
+pub fn on_tailnet(node: Option<&str>) -> Option<String> {
+    node.map(|name| format!("https://{name}/"))
 }
 
-fn network(reach: WebReach, tailnet: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>, port: u16) -> Option<String> {
+fn network(reach: WebReach, node: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>, port: u16) -> Option<String> {
     match reach {
         WebReach::Machine => None,
         WebReach::Network => on_network(lan(), port),
-        WebReach::Tailscale => on_tailnet(tailnet, port),
+        WebReach::Tailscale => on_tailnet(node),
     }
 }
 
@@ -118,15 +109,12 @@ fn banner(reach: WebReach, network: Option<&str>, port: u16) -> String {
         (WebReach::Machine, _) => format!("devsandbox web: {here} on this machine only"),
         (WebReach::Network, Some(network)) => format!("devsandbox web: {here} on this machine, {network} on your network"),
         (WebReach::Network, None) => format!("devsandbox web: {here} on this machine (no network address a phone could reach)"),
-        (WebReach::Tailscale, Some(tailnet)) => {
-            format!("devsandbox web: {tailnet} on your tailnet (through tailscale serve), {here} on this machine")
-        }
-        (WebReach::Tailscale, None) => format!("devsandbox web: {here} on this machine (no tailnet name)"),
+        (WebReach::Tailscale, _) => format!("devsandbox web: {here} on this machine, on your tailnet once its node is ready"),
     }
 }
 
-pub fn urls(reach: WebReach, port: u16, tailnet: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<String> {
-    std::iter::once(here(port)).chain(network(reach, tailnet, lan, port)).collect()
+pub fn urls(reach: WebReach, port: u16, node: Option<&str>, lan: impl FnOnce() -> Option<Ipv4Addr>) -> Vec<String> {
+    std::iter::once(here(port)).chain(network(reach, node, lan, port)).collect()
 }
 
 fn exit_at_eof(mut input: impl Read, exit: impl FnOnce()) {
@@ -270,7 +258,7 @@ struct Sidecar {
 fn start_sidecar(handler: http::Handler, latest: Latest) -> Result<Sidecar> {
     let (listener, socket, lock) = sidecar_listener(&endpoint::socket_dir()?, LOCK_WAIT)?;
     let binary = crate::devsbts::binary()?;
-    let state = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?.join("tsnet");
+    let state = crate::devsbts::state_dir()?;
     let hostname = node_hostname(&crate::serve::machines::link::hostname());
     let mut child = retry_busy(|| sidecar_command(&binary, &state, &hostname, &socket).spawn(), SPAWN_TRIES, SPAWN_PAUSE)
         .with_context(|| format!("cannot run the Tailscale sidecar {}", binary.display()))?;
@@ -291,8 +279,7 @@ fn start_sidecar(handler: http::Handler, latest: Latest) -> Result<Sidecar> {
     Ok(Sidecar { _lock: lock, _stdin: stdin })
 }
 
-pub fn run(reach: WebReach, port: u16, tailnet: Option<&str>, exit_with_stdin: bool) -> Result<()> {
-    let tailnet = tailnet_name(reach, tailnet).map_err(anyhow::Error::msg)?;
+pub fn run(reach: WebReach, port: u16, exit_with_stdin: bool) -> Result<()> {
     if exit_with_stdin {
         std::thread::Builder::new()
             .name("serve-web-stdin".into())
@@ -302,8 +289,9 @@ pub fn run(reach: WebReach, port: u16, tailnet: Option<&str>, exit_with_stdin: b
     let listen = listen_on(reach);
     let listener = TcpListener::bind(SocketAddr::new(listen, port)).with_context(|| format!("cannot listen on {listen} port {port}"))?;
     let bound = listener.local_addr().context("cannot read the listening address")?.port();
-    let named = tailnet.clone();
-    let address = move || network(reach, named.as_deref(), || network::lan_address(&network::interfaces()), bound);
+    let latest: Latest = Arc::default();
+    let node = latest.clone();
+    let address = move || network(reach, ready_name(&node).as_deref(), || network::lan_address(&network::interfaces()), bound);
     println!("{}", banner(reach, address().as_deref(), bound));
 
     let socket: Arc<dyn Daemon> = Arc::new(Socket);
@@ -313,13 +301,11 @@ pub fn run(reach: WebReach, port: u16, tailnet: Option<&str>, exit_with_stdin: b
     let dashboard = Arc::new(Dashboard::new(socket.clone(), devices.clone(), env));
     dashboard.start();
 
-    let hosts = Arc::new(network::Hosts::new(network::interfaces));
-    let mut app = App::new(socket, devices, dashboard, Arc::new(move || hosts.get()), Arc::new(address), tailnet, assets::ASSETS);
-    let latest: Latest = Arc::default();
+    let hosts = own_hosts(reach, network::interfaces);
+    let mut app = App::new(socket, devices, dashboard, hosts, Arc::new(address), assets::ASSETS);
     if reach == WebReach::Tailscale {
-        let tailscale = Tailscale::new(tailscale::system_cli(), tailscale::WHOIS_TIMEOUT);
         let node = latest.clone();
-        app = app.with_whois(Arc::new(move |ip| tailscale.whois(ip))).with_node(Arc::new(move || ready_name(&node)));
+        app = app.with_node(Arc::new(move || ready_name(&node)));
     }
     let handler = Arc::new(app).handler();
     let _sidecar = match reach {
@@ -353,50 +339,36 @@ mod tests {
         assert_eq!(urls(WebReach::Network, 7690, None, lan), ["http://127.0.0.1:7690/", "http://192.168.0.237:7690/"]);
         assert_eq!(urls(WebReach::Network, 7690, None, || None), ["http://127.0.0.1:7690/"]);
         assert_eq!(urls(WebReach::Machine, 7699, None, lan), ["http://127.0.0.1:7699/"]);
-        let tailnet = Some("mac.tail1.ts.net");
-        assert_eq!(urls(WebReach::Tailscale, 7690, tailnet, lan), ["http://127.0.0.1:7690/", "https://mac.tail1.ts.net:7690/"]);
+        let node = Some("devsandbox-mac.tail1.ts.net");
+        assert_eq!(urls(WebReach::Tailscale, 7690, node, lan), ["http://127.0.0.1:7690/", "https://devsandbox-mac.tail1.ts.net/"]);
         assert_eq!(urls(WebReach::Tailscale, 7690, None, lan), ["http://127.0.0.1:7690/"]);
     }
 
     #[test]
-    fn on_the_tailnet_it_is_https_on_the_tailnet_name_and_127_0_0_1_here() {
-        let network = network(WebReach::Tailscale, Some("mac.tail1.ts.net"), || panic!("never asks for the LAN address"), 7690);
-        assert_eq!(network.as_deref(), Some("https://mac.tail1.ts.net:7690/"));
+    fn on_the_tailnet_it_is_https_on_the_ready_nodes_name_on_443_and_127_0_0_1_here() {
+        let never = || panic!("never asks for the LAN address");
+        assert_eq!(network(WebReach::Tailscale, Some("devsandbox-mac.tail1.ts.net"), never, 7690).as_deref(), Some("https://devsandbox-mac.tail1.ts.net/"));
+        assert_eq!(network(WebReach::Tailscale, None, never, 7690), None, "not ready: no tailnet address");
         assert_eq!(
-            banner(WebReach::Tailscale, network.as_deref(), 7690),
-            "devsandbox web: https://mac.tail1.ts.net:7690/ on your tailnet (through tailscale serve), http://127.0.0.1:7690/ on this machine"
+            banner(WebReach::Tailscale, None, 7690),
+            "devsandbox web: http://127.0.0.1:7690/ on this machine, on your tailnet once its node is ready"
         );
-    }
-
-    #[test]
-    fn the_tailnet_name_goes_with_tailscale_only_and_is_a_lowercase_dns_name_without_its_root_dot() {
-        assert_eq!(tailnet_name(WebReach::Tailscale, Some("Mac.Tail1.ts.net.")), Ok(Some("mac.tail1.ts.net".into())));
-        assert_eq!(tailnet_name(WebReach::Network, None), Ok(None));
-        assert_eq!(tailnet_name(WebReach::Machine, None), Ok(None));
-        assert_eq!(tailnet_name(WebReach::Tailscale, None), Err("`--reach tailscale` needs `--tailnet-name`".into()));
-        assert_eq!(
-            tailnet_name(WebReach::Network, Some("mac.tail1.ts.net")),
-            Err("`--tailnet-name` goes with `--reach tailscale` only, not `network`".into())
-        );
-        assert_eq!(tailnet_name(WebReach::Tailscale, Some("mac-1.tail1.ts.net")), Ok(Some("mac-1.tail1.ts.net".into())));
-        for bad in ["", ".", "mac..ts.net", "-mac.ts.net", "mac-.ts.net", "mac.ts.net:7690", "mac_1.ts.net", "[::1]", "évil.ts.net"] {
-            assert!(tailnet_name(WebReach::Tailscale, Some(bad)).is_err(), "{bad}");
-        }
-        assert!(tailnet_name(WebReach::Tailscale, Some(&format!("{}.ts.net", "a".repeat(64)))).is_err(), "a label past 63");
-    }
-
-    #[test]
-    fn the_tailnet_name_is_never_a_loopback_name_an_ip_literal_or_a_single_label() {
-        for bad in ["localhost", "LOCALHOST.", "localhost.localdomain", "mac.localhost", "127.0.0.1", "100.64.0.1", "::1", "fd7a:115c:a1e0::1", "mac", "mac.", "1.ts.net", "mac.123"] {
-            assert!(tailnet_name(WebReach::Tailscale, Some(bad)).is_err(), "{bad}");
-        }
     }
 
     #[test]
     fn machine_and_tailscale_listen_on_loopback_and_network_on_every_ipv4_interface() {
         assert_eq!(listen_on(WebReach::Machine).to_string(), "127.0.0.1");
         assert_eq!(listen_on(WebReach::Network).to_string(), "0.0.0.0");
-        assert_eq!(listen_on(WebReach::Tailscale).to_string(), "127.0.0.1", "tailscale serve reaches it on loopback");
+        assert_eq!(listen_on(WebReach::Tailscale).to_string(), "127.0.0.1", "this machine's browser; the tailnet comes through the node");
+    }
+
+    #[test]
+    fn with_tailscale_the_tcp_door_has_no_own_addresses_and_never_reads_the_interfaces() {
+        let lan = || vec![network::Interface { address: "192.168.1.2".parse().unwrap(), internal: false }];
+        assert!(own_hosts(WebReach::Tailscale, || panic!("never reads the interfaces"))().is_empty());
+        for reach in [WebReach::Machine, WebReach::Network] {
+            assert!(own_hosts(reach, lan)().contains("192.168.1.2"), "{reach}");
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ use std::time::Duration;
 pub const MAX_CACHED: usize = 1000;
 pub const MAX_VERIFIES_PER_ADDRESS: usize = 4;
 pub const RECHECK: Duration = Duration::from_secs(5);
+pub const NODE_NAME_CHARS: usize = 40;
 
 pub type Verify = Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
 type Closer = Arc<dyn Fn() + Send + Sync>;
@@ -309,7 +310,7 @@ pub fn device_name(ua: Option<&str>) -> String {
 
 pub fn clean_node_name(node: &str) -> Option<String> {
     let kept: String = node.chars().filter(|c| !crate::web_devices::devices::hidden(*c)).collect();
-    let kept: String = kept.trim().chars().take(crate::serve::tailscale::NODE_NAME_CHARS).collect();
+    let kept: String = kept.trim().chars().take(NODE_NAME_CHARS).collect();
     let kept = kept.trim_end();
     (!kept.is_empty()).then(|| kept.to_string())
 }
@@ -352,7 +353,7 @@ mod tests {
         assert_eq!(node_device_name("Sam’s iPhone", Some(iphone)), "Sam’s iPhone · Safari");
         assert_eq!(node_device_name("Sam’s iPhone", Some("curl/8.7.1")), "Sam’s iPhone · Browser");
         assert_eq!(node_device_name("Sam’s iPhone", None), "Sam’s iPhone · Browser");
-        let node = "n".repeat(crate::serve::tailscale::NODE_NAME_CHARS);
+        let node = "n".repeat(NODE_NAME_CHARS);
         for (marks, browser) in BROWSERS {
             let name = node_device_name(&node, Some(marks[0]));
             assert!(name.ends_with(browser), "{name}");
@@ -361,8 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_name_from_the_sidecar_is_cleaned_and_capped_as_whois_names_are() {
-        use crate::serve::tailscale::NODE_NAME_CHARS;
+    fn a_node_name_from_the_sidecar_is_cleaned_and_capped() {
         assert_eq!(clean_node_name("  Sam’s iPhone ").as_deref(), Some("Sam’s iPhone"));
         assert_eq!(clean_node_name("Sam\u{202e}s\u{7}\u{200b} iPhone").as_deref(), Some("Sams iPhone"));
         assert_eq!(clean_node_name(&"é".repeat(NODE_NAME_CHARS + 5)), Some("é".repeat(NODE_NAME_CHARS)));

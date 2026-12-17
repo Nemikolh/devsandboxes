@@ -12,16 +12,16 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `Conn`, `Response`, `EventStream`, `reason`), `src/web_server/ws.rs`
 (`accept`, `accept_key`, `accept_with`, `Timeouts`, `WebSocket`,
 `Reader`, `Writer`, `Message`, `MAX_MESSAGE`), `src/web_server/serve.rs`
-(`run`, `tailnet_name`, `urls`, `DEFAULT_PORT`, `start_sidecar`,
+(`run`, `urls`, `on_tailnet`, `DEFAULT_PORT`, `start_sidecar`,
 `sidecar_listener`, `node_hostname`, `forward_status`, `supervise`,
 `retry_busy`, `lock_sidecar`, `admits`, `SIDECAR_SOCKET`, `SIDECAR_LOCK`),
-`src/web_server/app.rs` (`App`, `Whois`, `Node`, `retry_after`, `parse_action`,
+`src/web_server/app.rs` (`App`, `Node`, `pairing_name`, `retry_after`, `parse_action`,
 `parse_end_session`, `MAX_WAITS_PER_ADDRESS`),
-`src/web_server/security.rs` (`through_serve`, `host_allowed`,
+`src/web_server/security.rs` (`host_allowed`,
 `same_origin`, `node_host`, `node_origin`, `client_address`, `cookie`, `device_cookie`, `pair_cookie`,
 `clear_pair_cookie`, `parse_pair_cookie`), `src/web_server/devices.rs`
 (`Devices`, `Tracked`, `device_name`, `node_device_name`, `clean_node_name`,
-`is_device_token`, `MAX_CACHED`,
+`is_device_token`, `MAX_CACHED`, `NODE_NAME_CHARS`,
 `MAX_VERIFIES_PER_ADDRESS`, `RECHECK`), `src/web_server/network.rs`
 (`interfaces`, `own_addresses`, `lan_address`, `Hosts`),
 `src/web_server/daemon.rs` (`Daemon`, `Waiter`, `Link`, `VerbFailed`,
@@ -39,18 +39,20 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `src/web_server/tailnet.rs` (`read_preamble`, `Preamble`,
 `PREAMBLE_MAX`, `parse_status`, `Status`), `build.rs` (`embed_web`,
 `embed_devsbts`, `go_target`), `scripts/build-web.sh`,
-`scripts/build-devsbts.sh`, `src/devsbts.rs` (`available`, `binary`),
+`scripts/build-devsbts.sh`, `src/devsbts.rs` (`available`, `binary`,
+`state_dir`, `logged_in`, `logged_in_before`),
 `devsbts/` (`main.go`, `status.go` `StatusLine`, `preamble.go`
 `Preamble`, `EscapeField`, `PreambleMax`, `exposure_test.go`),
 `src/serve/endpoint.rs` (`peer_pid`, `peer_is_own_user`); supervised by
-`src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`),
+`src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`,
+`Node`, `Sidecar`, `default_reach`, `choices`),
 `src/serve/daemon.rs` (`start_web`, `Shared`'s `api::WebServing`),
 `src/daemon_config.rs` (`WebConfig`, `set_web`).
 
 ## The subcommand
 
 `devsandbox serve-web [--port N] [--reach machine|network|tailscale]
-[--tailnet-name <name>] [--exit-with-stdin]` (hidden; `run`):
+[--exit-with-stdin]` (hidden; `run`):
 port 7690 and reach `network` by default. It binds where the reach
 says (`listen_on`: `machine` and `tailscale` on `127.0.0.1`, `network`
 on `0.0.0.0`), prints one line on stdout and serves until killed. Where
@@ -60,14 +62,13 @@ http://127.0.0.1:<port>/ on this machine, http://<lan_address>:<port>/
 on your network` (`on this machine (no network address a phone could
 reach)` when there is no such address) and answers the network address; `machine` says
 `http://127.0.0.1:<port>/ on this machine only` and answers no network
-address; `tailscale` says `devsandbox web: https://<tailnet name>:<port>/
-on your tailnet (through tailscale serve), http://127.0.0.1:<port>/ on
-this machine` and answers the `https://` address. `--tailnet-name` is
-this machine's name on the tailnet, the `Host` `tailscale serve` passes
-through: required with `tailscale` and refused with any other reach
-(`tailnet_name`, which also trims its root `.`, lowercases it and wants
-a DNS name of two labels or more, never `localhost`, an IP literal or an
-all-numeric label). It is a client of the daemon's socket, as
+address; `tailscale` says `devsandbox web: http://127.0.0.1:<port>/ on
+this machine, on your tailnet once its node is ready` (no name is known
+yet) and answers `https://<the node's DNS name>/` once the node reports
+`ready` (`on_tailnet`; port 443, the node being the dashboard's alone),
+none before. With `tailscale` its TCP listener is this machine's
+browser's: its `Host` must be a loopback name, never one of the
+machine's own addresses nor a tailnet name. It is a client of the daemon's socket, as
 `client:"web"`: every call goes through `serve::client::connect`, so it
 lazily starts a daemon like any command, except under `--in-process`,
 where a missing daemon is only unreachable. `--exit-with-stdin` makes it
@@ -83,14 +84,15 @@ so the daemon's restart starts the node again.
 ## Supervision
 
 The daemon runs it (`serve::web::Web`), as `<this binary> --in-process
-serve-web --port P --reach R --exit-with-stdin [--tailnet-name N]`
+serve-web --port P --reach R --exit-with-stdin`
 (`serve_web`, the binary resolved per spawn, `exe::devsandbox`):
 
 - **On and off.** `daemon.config.toml` `[web]` (`WebConfig`: `enabled`,
   `port` 7690, `reach`) is read at the daemon's start; with `enabled` it
   starts the server (`start_web`). A start without a reach uses the
   saved one, else the default (`serve::web::default_reach`: `tailscale`
-  when it is ready, else `network`), and every start writes the reach it used, the start at the daemon's
+  when the build has the sidecar and its node has logged in before, else
+  `network`), and every start writes the reach it used, the start at the daemon's
   start included, so later starts and restarts keep it. `web.start
   {port?, reach?}` writes `enabled = true`, the port it was given and
   that reach (`daemon_config::set_web`, with `toml_edit`: the rest of the
@@ -99,11 +101,12 @@ serve-web --port P --reach R --exit-with-stdin [--tailnet-name N]`
   (running, starting, or waiting out its backoff), that run is kept with
   its backoff and restart count, else it is stopped and started again.
   `web.stop` writes `enabled = false` and stops it. `web.start` with
-  `tailscale` not ready refuses at once with why, before writing the
-  file (a `tailscale` run already wanted on that port is kept without a
-  check); a saved `tailscale` at the daemon's start is wanted, and each
-  run fails with why until Tailscale is ready (below). Neither ever
-  falls back to `network`. One lock
+  `tailscale` refuses, before writing the file, only in a build without
+  the sidecar (`the Tailscale sidecar isn't in this build`); otherwise
+  it starts whatever the node's state, which then shows in the status
+  (below); likewise a saved `tailscale` at the daemon's start in such a
+  build starts nothing, the status not enabled with that `error`
+  (`Web::not_started`). Never a fallback to `network`. One lock
   (`Shared::web_switch`) holds each start or stop across its config
   write and the server's start or stop, so the file and the server
   agree. A config that is a symlink is written through to its target,
@@ -119,45 +122,29 @@ serve-web --port P --reach R --exit-with-stdin [--tailnet-name N]`
   A start's first run takes the saved port; each later run takes the
   first free one from it, up to 20 above (`serve::free_port`, probed
   where the reach listens, else the saved one), logged as `web: port P
-  is in use: using Q`. `port`, `urls` and the `tailscale serve` rule
-  follow the port in use (a rule on an earlier one is turned off once
-  the new one is set); the config keeps the saved port
+  is in use: using Q`. `port` and `urls` follow the port in use; the
+  config keeps the saved port
   ([why](decisions.md#a-port-in-use-moves-the-run-not-the-config)).
-- **Is Tailscale ready.** `serve::tailscale::Tailscale` runs the
-  `tailscale` CLI (on `PATH`, else on macOS the app's bundled
-  `/Applications/Tailscale.app/Contents/MacOS/Tailscale`: `find`), each
-  run killed after 5 s (`TIMEOUT`). `readiness` reads `tailscale status
-  --json` (`serve::tailscale::readiness`): no CLI, `Absent`, and
-  `choices` doesn't list `tailscale`; `BackendState` not `Running`,
-  "Tailscale isn't connected"; `CertDomains` empty or absent, HTTPS
+- **The node's state.** `Web` keeps a `Node`: `Absent` in a build
+  without the sidecar (`Sidecar::built`, `devsbts::available`), and
+  `choices` doesn't list `tailscale`; `Idle` while no `tailscale` run
+  is up; else the last `Status` a `tailscale` run reported. After a
+  `tailscale` child's first stdout line, each line `parse_status`
+  accepts (*The tailnet node*) replaces it and, when it changed,
+  publishes `web.changed`; any line is logged as `web: <line>`. The end
+  of a run (a stop, a death) sets it back to `Idle`. The `tailscale`
+  choice follows it (`choices`): `Idle`, available with no address;
+  `needs-login`, available, `why` `log in at <url>` (keeping it running
+  is how the login completes); `connecting`, available, `why`
+  `connecting to the tailnet`; `certs-off`, unavailable, `why` HTTPS
   certificates off (enable them in the admin console's DNS page);
-  else ready, named by `Self.DNSName` (its root dot dropped, checked
-  as `serve::tailnet_name` checks `--tailnet-name`). A CLI that fails,
-  times out or answers what it can't read is offered but unavailable,
-  with why. `Web` keeps the last readiness, which every status and
-  `web.changed` uses (`Absent` until first asked); only three things
-  ask the CLI again (`Web::refresh`): each `web.status`, so certificates
-  turned on show at the next look; a `web.start` whose reach needs it
-  (`tailscale` not already running there, or no reach given or saved, so
-  the default is decided), and the start at the daemon's start in that
-  last case; and each `tailscale` run before it spawns. None runs under
-  `web_switch`, the supervisor's locks or `State`'s, and a daemon
-  starting on a saved `machine` or `network` never runs the CLI.
-- **`tailscale serve`.** A `tailscale` run asks readiness for the
-  tailnet name first (not ready: the run fails with why and the backoff
-  tries again), spawns `serve-web --reach tailscale --tailnet-name
-  <name>`, and once its address line is out runs `tailscale serve --bg
-  --https=<port> http://127.0.0.1:<port>` (`serve_on`) before it counts
-  as `running`; a failure is logged and the status's `error` is
-  `tailscale serve: <its last stderr line>`, the child left running on
-  loopback and the tailnet address left out of `urls` (its `choices`
-  entry keeps it). `Web::stop`, and a start on another reach or port,
-  run `tailscale serve --https=<port> off` (`serve_off`) for the old
-  port once the child is halted, only when `serve_on` succeeded in that
-  wanted period (`State::served`; a start on the same tailscale port
-  keeps it); `Web::shutdown` leaves the rule for the next daemon, which
-  sets it again (both idempotent)
-  ([why](decisions.md#the-daemon-runs-serve-on-its-own-port)).
+  `ready`, available, address `https://<dns name>/`, lowercased, also
+  in `urls` after this machine's. "Logged in before", for the default,
+  is `devsbts::logged_in_before`: `<data dir>/tsnet/tailscaled.state`
+  (tsnet's file store, `devsbts::state_dir`) a JSON object whose
+  `_current-profile` is a non-empty string (base64 of the profile id;
+  `logged_in`), read only when a default is decided and never in a
+  build without the sidecar.
 - **Stopping.** Its stdin is closed and `SIGTERM` sent at once, then
   `SIGKILL` if it is still there 2 s later, and it is reaped. Only the owning thread signals
   or reaps it, so no signal reaches a recycled pid.
@@ -176,7 +163,7 @@ serve-web --port P --reach R --exit-with-stdin [--tailnet-name N]`
   died, stopped) as `web.changed` on topic `web`: `enabled`, `running`,
   `pid`, `port`, `reach` (unset in the config: the default of the
   moment), `choices` (`serve::web::choices`: each reach a start can
-  pick, with its address, `tailscale` with its readiness), `urls`
+  pick, with its address, `tailscale` with its node's state), `urls`
   (`serve::urls`), `error`,
   `restarts` (since the last start)
   ([API](../../reference/api.md#web-server)).
@@ -271,7 +258,7 @@ or control characters, and `None` for anything else.
   (`endpoint::peer_is_own_user`) and its pid the sidecar's
   (`endpoint::peer_pid`; `admits`).
 - **The child.** `devsbts::binary` run with `--dir <data dir>/tsnet`
-  (`daemon_config::data_dir_from`), `--hostname <node_hostname>` and
+  (`devsbts::state_dir`), `--hostname <node_hostname>` and
   `--socket <that socket>`, stdin piped and held for good (so the
   sidecar ends with `serve-web`, `SIGKILL` included), stdout piped,
   stderr inherited. A spawn failing with `ETXTBSY` is tried again, up to
@@ -332,31 +319,22 @@ Only a browser that is one of the daemon's paired devices gets past it
   `ready` yet, or another name, 421); writes and terminals want `Origin`
   exactly `https://<that name>` (`node_origin`; 403); cookies are
   `Secure`; the client address is the preamble's; the pairing name is
-  the preamble's node; and no forwarded header is read, nor `whois`
-  run. The rest of this list is the TCP listener's (`Via::Tcp`).
-- **Through serve.** A request whose `Host` names the tailnet name
-  (`--tailnet-name`; port dropped, any case) came through `tailscale
-  serve` (`through_serve`), which passes the browser's `Host` on. Its
-  scheme follows from that host alone: no `X-Forwarded-Proto`, and no
-  `Tailscale-User-*` header, is ever read
-  ([decisions](decisions.md#no-sign-in-by-tailscale-identity)).
-- **Host and Origin.** `host_allowed` admits loopback names, this
-  machine's own addresses (`own_addresses` over `getifaddrs`, IPv6 in
-  brackets, read again at most every 5 s by `Hosts`) and the tailnet
-  name, on any port, else 421. Writes (`/api/actions`,
+  the preamble's node. The rest of this list is the TCP listener's
+  (`Via::Tcp`). No forwarded header (`X-Forwarded-*`,
+  `Tailscale-User-*`) is read on either
+  ([why](decisions.md#the-listener-decides-never-a-header)), and a
+  tailnet identity never lets a device in
+  ([why](decisions.md#no-sign-in-by-tailscale-identity)).
+- **Host and Origin.** `host_allowed` admits loopback names and, but
+  with `tailscale`, this machine's own addresses (`own_addresses` over
+  `getifaddrs`, IPv6 in brackets, read again at most every 5 s by
+  `Hosts`), on any port, else 421. Writes (`/api/actions`,
   `/api/sessions/end`, `/api/pair`, `/api/pair/wait`) are POST only
-  (405) with `Origin` exactly `https://<Host>` through serve and
-  `http://<Host>` otherwise (`same_origin`; 403): `SameSite` doesn't
-  stop another local site, every localhost port being one site.
+  (405) with `Origin` exactly `http://<Host>` (`same_origin`; 403):
+  `SameSite` doesn't stop another local site, every localhost port
+  being one site.
 - **Client address.** What the limits count and pairing names
-  (`client_address`): the peer's IP, a mapped IPv4 unwrapped; through
-  serve from a loopback peer, the `X-Forwarded-For` serve sets (one IP
-  address, replacing any the browser sent), the peer when it is missing
-  or not one address. Anything reaching the loopback port can send the
-  tailnet `Host` with any `X-Forwarded-For` and pick its own address,
-  past the per-address limits and into the pairing notification: the
-  address is a hint, never a credential
-  ([cost](decisions.md#behind-serve-the-host-decides)).
+  (`client_address`): the peer's IP, a mapped IPv4 unwrapped.
 - **The device check.** Every `/api/` route but `/api/pair` and
   `/api/pair/wait` goes through `Devices` (`/api/me` too: it says
   whether the check passed): a cookie that isn't 64 lowercase hex is
@@ -380,33 +358,21 @@ Only a browser that is one of the daemon's paired devices gets past it
   `HttpOnly`, `SameSite=Strict`, `Path=/`, a 400-day `Max-Age`, the
   longest browsers keep); `devsandbox_pair` a pairing request's id and
   secret (`pair_cookie`: `HttpOnly`, `SameSite=Strict`,
-  `Path=/api/pair`, 5 minutes); both `Secure` through serve. A browser
+  `Path=/api/pair`, 5 minutes); both `Secure` on the node's listener
+  only (`App::secure`). A browser
   keeps them per host name, whatever the port
   ([overview](overview.md#the-door)).
 - **Routes.** `GET /api/me` (`{device}`, or 401 `{paired: false,
   stale}`, `stale` when a device cookie was sent), `POST /api/pair`
   (`webPairing.open` with the client address and a name, the code and
   name in the body and `devsandbox_pair` holding id and secret; the
-  name is `device_name` from the User-Agent, "iPhone · Safari", except
-  through serve from a tailnet address (`serve::tailscale::is_tailnet`:
-  `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, a mapped IPv4 unwrapped),
-  where `App`'s `Whois` names the node and `node_device_name` adds the
-  User-Agent's browser, "Sam’s iPhone · Safari"; no node name, the
-  User-Agent's. On the sidecar's listener the node is the preamble's,
-  cleaned and cut as `whois_name` does (`clean_node_name`), with no
-  `whois`. `run` sets `Whois` under `--reach tailscale` only:
-  `Tailscale::whois` runs `tailscale whois --json <address>` before the
-  daemon call (and its per-address limits), killed after 2 s
-  (`WHOIS_TIMEOUT`), one at a time: a pairing that finds one running
-  takes the User-Agent's name without waiting, so no flood of pairings
-  runs a flood of subprocesses. `whois_name`
-  takes `Node.Hostinfo.Hostname`, else (missing, or `localhost`, as iOS
-  reports it) `Node.ComputedName`, the admin console's name, without
-  control or invisible formatting characters, trimmed, at most
-  `NODE_NAME_CHARS` (40) characters, so the whole fits a device name;
-  any failure is no node name. A forged `X-Forwarded-For` picks the
-  node as it picks the address: both are hints, the typed code binds
-  the approval), `POST /api/pair/wait` (the request's state;
+  name (`pairing_name`) is `device_name` from the User-Agent, "iPhone ·
+  Safari", except on the sidecar's listener, where the preamble's node,
+  without control or invisible formatting characters, trimmed, at most
+  `NODE_NAME_CHARS` (40) characters (`clean_node_name`), so the whole
+  fits a device name, gets the User-Agent's browser added
+  (`node_device_name`), "Sam’s iPhone · Safari"; no node name left, the
+  User-Agent's; the typed code binds the approval), `POST /api/pair/wait` (the request's state;
   `approved` sets `devsandbox_web` and clears `devsandbox_pair`, the
   token never in a body; an ended request clears it too; the daemon
   answers each outcome once, so a browser that hangs up just as
