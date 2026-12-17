@@ -11,7 +11,7 @@ use crate::broker::asks::Answer;
 use crate::build_log::Tail;
 use crate::commands::vscode::Goto;
 use crate::config::SandboxText;
-use crate::daemon_config::WebReach;
+use crate::daemon_config::WebReaches;
 use crate::serve::api::WebReachChoice;
 use crate::snapshot::PhaseRow;
 use crate::tui::data::{ContainerStatus, InstanceRow, Node};
@@ -20,7 +20,7 @@ use crate::tui::prompt::PromptAction;
 use crate::serve::verbs_client::identity::{Choice, Group};
 use crate::tui::remote::{Route, instance_key, qualify, sandbox_key, service_key};
 
-use super::devices::reach_lines;
+use super::devices::{reach_lines, unavailable_why};
 use super::identity::IdentityOn;
 use super::{App, Tab};
 
@@ -72,9 +72,9 @@ Devices tab (browsers paired with the web dashboard)
   asking to pair are listed next (the header counts them).
   ↑/k ↓/j     move selection
   s           start the web dashboard's server: pick where it is reached
-              (network asks first: plain HTTP)
-  e           change where it is reached (a switch restarts it, after a
-              y/n: devices pair again on the new address)
+              (local / network / tailscale, any of them: space turns one
+              on/off, enter applies; network asks first: plain HTTP)
+  e           change where it is reached (a changed set restarts it)
   S           stop it, after a y/n
   c           its QR code, full size (esc/q/enter close)
   click       an address: open it in the browser (copied where there is
@@ -314,7 +314,7 @@ impl ConfirmModal {
             Confirmed::IdentityOffer(_) => "u update · c continue as is · l/esc later",
             Confirmed::Profile { .. } => "↑↓ move · enter switch · esc cancel",
             Confirmed::Attach { .. } => "↑↓ move · enter attach · esc cancel",
-            Confirmed::WebReach { .. } => "↑↓ move · enter choose · esc cancel",
+            Confirmed::WebReach { .. } => "↑↓ move · space on/off · enter apply · esc cancel",
             Confirmed::Access { kind: AccessKind::Scope, .. } => "o once · i this instance · a always · d deny · esc later",
             Confirmed::Access { kind: AccessKind::Presence, .. } => "o once · i this instance · d deny · esc later",
             Confirmed::Access { kind: AccessKind::Login, .. } => "o confirm · d deny · esc later",
@@ -333,7 +333,7 @@ impl ConfirmModal {
             Confirmed::IdentityOffer(_) => "[u] update  [c] continue as is  [l] later",
             Confirmed::Profile { .. } => "[enter] switch  [esc] cancel",
             Confirmed::Attach { .. } => "[enter] attach (an attached one is taken over)  [esc] cancel",
-            Confirmed::WebReach { .. } => "[enter] choose  [esc] cancel",
+            Confirmed::WebReach { .. } => "[space] on/off  [enter] apply  [esc] cancel",
             Confirmed::Access { kind: AccessKind::Scope, .. } => "[o] once  [i] this instance  [a] always  [d] deny  [esc] later",
             Confirmed::Access { kind: AccessKind::Presence, .. } => "[o] once  [i] this instance (this target)  [d] deny  [esc] later",
             Confirmed::Access { kind: AccessKind::Login, .. } => "[o] confirm (store the tokens)  [d] deny  [esc] later",
@@ -383,8 +383,8 @@ pub(super) enum Confirmed {
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
     DeviceRevoke { id: String, name: String },
     WebStop,
-    WebReach { choices: Vec<WebReachChoice>, running: Option<String>, cursor: usize },
-    WebStart { reach: WebReach, running: Option<String> },
+    WebReach { choices: Vec<WebReachChoice>, base: Vec<WebReachChoice>, cursor: usize },
+    WebStart { reaches: WebReaches, running: Option<WebReaches> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -712,21 +712,22 @@ impl App {
                 view.body = session_lines(sessions, *cursor);
             }
             Modal::Confirm(view) if matches!(view.action, Confirmed::WebReach { .. }) => {
-                let Confirmed::WebReach { choices, running, cursor } = &mut view.action else { return };
+                let Confirmed::WebReach { choices, cursor, .. } = &mut view.action else { return };
                 let n = choices.len();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') if n > 0 => *cursor = (*cursor + n - 1) % n,
                     KeyCode::Down | KeyCode::Char('j') if n > 0 => *cursor = (*cursor + 1) % n,
-                    KeyCode::Enter => {
-                        let Some(choice) = choices.get(*cursor).cloned() else { return };
-                        if !choice.available {
-                            let why = choice.why.unwrap_or_else(|| "not available now".into());
-                            self.status = Some(format!("{}: {why}", choice.reach));
+                    KeyCode::Char(' ') => {
+                        let Some(choice) = choices.get_mut(*cursor) else { return };
+                        if !choice.on && !choice.available {
+                            self.status = Some(unavailable_why(choice));
                             return;
                         }
-                        self.modal = Modal::None;
-                        self.status = None;
-                        self.web_reach_picked(choice);
+                        choice.on = !choice.on;
+                    }
+                    KeyCode::Enter => {
+                        let choices = choices.clone();
+                        self.web_reaches_picked(choices);
                         return;
                     }
                     KeyCode::Esc | KeyCode::Char('q') => {
@@ -736,7 +737,7 @@ impl App {
                     }
                     _ => return,
                 }
-                view.body = reach_lines(choices, running.as_deref(), *cursor);
+                view.body = reach_lines(choices, *cursor);
                 self.status = None;
             }
             Modal::Confirm(view) => {
@@ -769,7 +770,7 @@ impl App {
                     (Confirmed::DeviceRevoke { .. }, _) => {}
                     (Confirmed::WebStop, Some(true)) => self.web_stop_confirmed(),
                     (Confirmed::WebStop, _) => {}
-                    (Confirmed::WebStart { reach, .. }, Some(true)) => self.web_start_confirmed(reach),
+                    (Confirmed::WebStart { reaches, .. }, Some(true)) => self.web_start_confirmed(reaches),
                     (Confirmed::WebStart { .. }, _) => {}
                     (
                         Confirmed::Identity { .. }

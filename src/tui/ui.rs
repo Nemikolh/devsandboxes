@@ -3680,6 +3680,23 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(!buf[(x, y)].modifier.contains(Modifier::DIM));
         let (x, y) = find_cell(&rows, &format!("log in at {login}"));
         assert!(buf[(x, y)].modifier.contains(Modifier::DIM), "its why is a dimmed hint");
+        app.modal = Modal::None;
+
+        let tailnet = "https://devsandbox-mac.tail1.ts.net/";
+        let mut both = status(true, "network", "");
+        both.reaches = vec!["network".into(), "tailscale".into()];
+        both.choices[2] = WebReachChoice { reach: "tailscale".into(), on: true, available: true, why: None, address: Some(tailnet.into()) };
+        both.urls = vec!["http://192.168.1.23:7690/".into(), tailnet.into()];
+        app.set_web_server(Some(both), true);
+        let buf = draw_buffer(&app, 160, 40);
+        let rows = rows_of(&buf);
+        let (_, net_y) = find_cell(&rows, "http://192.168.1.23:7690/  your network, plain HTTP");
+        let (x, y) = find_cell(&rows, &format!("{tailnet}  tailscale"));
+        assert_eq!(y, net_y + 1, "every reach on, listed");
+        assert!((x..x + tailnet.len() as u16).all(|x| buf[(x, y)].modifier.contains(Modifier::UNDERLINED)), "the tailnet address is a link");
+        assert!(rows.iter().any(|r| r.contains("c shows the QR code")));
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('c')));
+        assert!(matches!(&app.modal, Modal::Qr(url) if url == tailnet), "the QR code prefers the tailnet");
     }
 
     #[test]
@@ -3745,9 +3762,15 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('s')));
         let picker = render(&app, 160, 40);
         assert!(picker.contains("Start the web dashboard, reached from:"), "{picker}");
-        assert!(picker.contains("› network    http://192.168.1.23:7690/"), "{picker}");
-        assert!(picker.contains(&format!("tailscale  no address now · {}", crate::serve::web::CERTS_OFF)), "{picker}");
-        assert!(picker.contains("↑↓ move · enter choose · esc cancel"), "{picker}");
+        assert!(picker.contains("  [ ] local      http://127.0.0.1:7690/"), "{picker}");
+        assert!(picker.contains("› [x] network    http://192.168.1.23:7690/"), "{picker}");
+        assert!(picker.contains(&format!("[ ] tailscale  no address now · {}", crate::serve::web::CERTS_OFF)), "{picker}");
+        assert!(picker.contains("[space] on/off  [enter] apply  [esc] cancel"), "{picker}");
+        assert!(picker.contains("↑↓ move · space on/off · enter apply · esc cancel"), "{picker}");
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Up));
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char(' ')));
+        let toggled = render(&app, 160, 40);
+        assert!(toggled.contains("› [x] local      http://127.0.0.1:7690/"), "{toggled}");
         app.modal = Modal::None;
 
         app.set_web_server(Some(status(true, true)), false);
@@ -3786,6 +3809,9 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
 
         let mut unserved = status(true, true);
         unserved.urls.truncate(1);
+        unserved.reaches = vec!["local".into()];
+        unserved.choices[0].on = true;
+        unserved.choices[1].on = false;
         unserved.error = Some("the Tailscale sidecar exited: exit 1".into());
         app.set_web_server(Some(unserved), true);
         let buf = draw_buffer(&app, 160, 40);

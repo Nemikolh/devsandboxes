@@ -107,18 +107,24 @@ mod tests {
     fn status(enabled: bool, error: Option<&str>, urls: &[&str]) -> WebStatus {
         let choice = |reach: &str, address: &str| WebReachChoice {
             reach: reach.into(),
-            on: reach == "network",
+            on: urls.contains(&address),
             available: true,
             why: None,
             address: Some(address.into()),
         };
+        let network = urls.iter().copied().find(|u| !u.contains("127.0.0.1")).unwrap_or(LAN);
+        let choices = vec![choice("local", "http://127.0.0.1:7690/"), choice("network", network)];
+        let mut reaches: Vec<String> = choices.iter().filter(|c| c.on).map(|c| c.reach.clone()).collect();
+        if reaches.is_empty() {
+            reaches.push("network".into());
+        }
         WebStatus {
             enabled,
             running: enabled && error.is_none(),
             pid: Some(42),
             port: 7690,
-            reaches: vec!["network".into()],
-            choices: vec![choice("local", "http://127.0.0.1:7690/"), choice("network", LAN)],
+            reaches,
+            choices,
             urls: urls.iter().map(|u| u.to_string()).collect(),
             error: error.map(String::from),
             restarts: 2,

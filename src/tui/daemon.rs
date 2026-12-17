@@ -596,14 +596,14 @@ fn pairing_outcome(name: &str, r: Response) -> PairingOutcome {
     }
 }
 
-fn web_power_call(power: WebPower) -> (&'static str, Value) {
+fn web_power_call(power: &WebPower) -> (&'static str, Value) {
     match power {
-        WebPower::Start(reach) => ("web.start", json!({ "reaches": [reach.as_str()] })),
+        WebPower::Start(reaches) => ("web.start", json!({ "reaches": reaches.iter().map(|r| r.as_str()).collect::<Vec<_>>() })),
         WebPower::Stop => ("web.stop", json!({})),
     }
 }
 
-fn web_power_outcome(power: WebPower, answer: Answer) -> Result<(WebStatus, String), String> {
+fn web_power_outcome(power: &WebPower, answer: Answer) -> Result<(WebStatus, String), String> {
     let (verb, done) = match power {
         WebPower::Start(_) => ("web start", "started the web dashboard"),
         WebPower::Stop => ("web stop", "stopped the web dashboard"),
@@ -949,8 +949,8 @@ impl Worker<'_> {
     }
 
     fn web(&mut self, power: WebPower) {
-        let answer = self.one_shot("web", web_power_call(power));
-        match web_power_outcome(power, answer) {
+        let answer = self.one_shot("web", web_power_call(&power));
+        match web_power_outcome(&power, answer) {
             Ok((status, line)) => {
                 self.send(DaemonUpdate::WebServer { status, boot_start: boot_start() });
                 self.send(DaemonUpdate::Status(line));
@@ -1400,10 +1400,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (_utx, updates) = mpsc::channel();
         let worker = DaemonWorker { tx: Some(tx), updates, connected: Arc::default(), handle: None };
-        let start = WebPower::Start(WebReach::Network);
-        worker.web(start);
+        let start = WebPower::Start(WebReaches::from([WebReach::Network, WebReach::Tailscale]));
+        worker.web(start.clone());
         worker.web(WebPower::Stop);
-        assert_eq!(rx.try_recv().unwrap(), Cmd::Web(start));
+        assert_eq!(rx.try_recv().unwrap(), Cmd::Web(start.clone()));
         assert_eq!(rx.try_recv().unwrap(), Cmd::Web(WebPower::Stop));
 
         let fake = Fake(Default::default());
@@ -1413,14 +1413,14 @@ mod tests {
             Ok(v) => Answer::Ok(v),
             Err(e) => Answer::Refused(e.message),
         };
-        assert_eq!(web_power_call(start), ("web.start", json!({"reaches": ["network"]})));
-        let started = web_power_outcome(start, ask(web_power_call(start)));
+        assert_eq!(web_power_call(&start), ("web.start", json!({"reaches": ["network", "tailscale"]})));
+        let started = web_power_outcome(&start, ask(web_power_call(&start)));
         assert_eq!(started, Ok((web_status(true), "started the web dashboard".into())));
-        let local = WebPower::Start(WebReach::Local);
-        assert_eq!(web_power_outcome(local, ask(web_power_call(local))), started);
-        let sent = [(None, Some(WebReaches::from([WebReach::Network]))), (None, Some(WebReaches::from([WebReach::Local])))];
-        assert_eq!(*fake.0.lock().unwrap(), sent, "the reach picked, no port: the daemon's config decides");
-        let stopped = web_power_outcome(WebPower::Stop, ask(web_power_call(WebPower::Stop)));
+        let local = WebPower::Start(WebReaches::from([WebReach::Local]));
+        assert_eq!(web_power_outcome(&local, ask(web_power_call(&local))), started);
+        let sent = [(None, Some(WebReaches::from([WebReach::Network, WebReach::Tailscale]))), (None, Some(WebReaches::from([WebReach::Local])))];
+        assert_eq!(*fake.0.lock().unwrap(), sent, "the set picked, no port: the daemon's config decides");
+        let stopped = web_power_outcome(&WebPower::Stop, ask(web_power_call(&WebPower::Stop)));
         assert_eq!(stopped, Ok((web_status(false), "stopped the web dashboard".into())));
         assert_eq!(web_status_reply(ask(("web.status", json!({})))), Ok(web_status(false)));
 
@@ -1429,9 +1429,9 @@ mod tests {
             Err(e) => Answer::Refused(e.message),
             Ok(v) => panic!("{v}"),
         };
-        assert_eq!(web_power_outcome(start, refused), Err("web start: this daemon runs no web server".into()));
+        assert_eq!(web_power_outcome(&start, refused), Err("web start: this daemon runs no web server".into()));
         let down = Answer::Unreachable(needs_serve("web", Some("down")));
-        assert_eq!(web_power_outcome(WebPower::Stop, down), Err("web: needs devsandbox serve (down)".into()));
+        assert_eq!(web_power_outcome(&WebPower::Stop, down), Err("web: needs devsandbox serve (down)".into()));
     }
 
     #[test]

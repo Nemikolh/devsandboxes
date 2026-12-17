@@ -135,14 +135,15 @@ always listed. Each keeps its own selected row.
   the `choices` entry of `reaches`, the set a start would use, when it
   is one reach; `no address now` when it has none; several, listed in
   its place) and the last run's error; on, `running`,
-  `starting…` or `restarting (<n>), <error>`, `S stops it`, each address
-  with its reach (from the `choices` entry with that address: `this
-  machine`, `your network, plain HTTP` or `tailscale`), with
-  `tailscale` on its node's state from its `choices` entry
-  (`App::web_login_url`): `<url>  log in to add this machine's dashboard
-  node to your tailnet` (`LOG_IN_NOTE`) while it needs a login, the URL a
-  link as the addresses are, `connecting to the tailnet` dimmed, HTTPS
-  certificates off in yellow,
+  `starting…` or `restarting (<n>), <error>`, `S stops it`, then a line
+  per `choices` entry that is on, in their order: its address and reach
+  (`this machine`, `your network, plain HTTP` or `tailscale`);
+  `network` without an address says `NO_LAN`; `tailscale` without one
+  says its node's state (`App::web_login_url`): `<url>  log in to add
+  this machine's dashboard node to your tailnet` (`LOG_IN_NOTE`) while
+  it needs a login, the URL a link as the addresses are, `connecting to
+  the tailnet` dimmed, HTTPS certificates off in yellow, else
+  `NODE_PENDING`;
   running with an error (why the run before this one ended) `last error: <error>` in yellow under the
   addresses (`LAST_ERROR`, the CLI's `web status` wording), and, when there is no unit file where `devsandbox serve
   install` writes it (`serve::install::unit_installed`, checked by the
@@ -152,8 +153,10 @@ always listed. Each keeps its own selected row.
   address is underlined and a click opens it in the browser, or copies
   it where there is no desktop to open it on
   ([selection.md](selection.md#routing)); the off line's address is no
-  link. The panel is selectable (`RegionId::WebServer`). On, with a network
-  or tailnet address (`network_url`, `App::web_qr_url`), the panel says
+  link. The panel is selectable (`RegionId::WebServer`). On, with a tailnet
+  or network address (`App::web_qr_url`: the tailnet one while
+  `tailscale` is on and its node ready, else the network one while
+  `network` is on and has one, as `GET /api/address` prefers), the panel says
   `c shows the QR code`, and `c` opens `Modal::Qr`: that address drawn
   as a QR code (`qr::cells`, low error correction, each cell a 2×2 grid
   of sub-pixels drawn with the quadrant glyphs (`qr::glyph`), indexed
@@ -173,28 +176,34 @@ always listed. Each keeps its own selected row.
   daemon is lost (`App::show_web_qr`); on without such an address, `c`
   says `no network address: no QR code`, with `(last error: <error>)`
   when there is one. `s` while off, and `e` on or off,
-  open the reach picker (`App::pick_web_reach`, `Confirmed::WebReach`):
-  a row per `web.status` choice, `<reach>  <address or no address
-  now>`, the cursor on the first reach that is on, the running one
-  marked `(current)` when it alone is on; an
-  unavailable one is dimmed (`ConfirmModal::dimmed`) with its `why`, and
-  `enter` on it puts the why in the status line; an available one's
-  `why` (the node needing a login, or connecting) follows its address
-  as a dimmed hint (`ConfirmModal::hint`) and the row picks as any other. `↑↓`/`j`/`k` move,
-  `enter` picks, `esc`/`q` cancel; `s` while on says `e` changes where.
-  A pick (`App::web_reach_picked`) is a set of that one reach: the
-  running set closes with a status line; `network` asks first (plain HTTP: anyone watching the
-  network can take a paired device's session, terminals included), a
-  different reach while on asks first (a switch restarts the server and
-  devices pair again on the new address, cookies being per host name;
-  old entries stay listed until revoked), one y/n carrying both when
-  both hold (`Confirmed::WebStart`); anything else starts at once. A
-  new status rebuilds an open picker, the cursor kept on its reach while
-  listed, and closes an open `WebStart` whose server was turned on or
-  off or moved since it asked (`the web dashboard changed: pick
-  again`); a lost daemon closes either (`App::follow_web_reach`). A
-  start queues `pending_web` (`WebPower::Start(reach)`, `web.start
-  {reaches: [reach]}`); `S` asks `Stop the web
+  open the reach picker (`App::pick_web_reach`, `Confirmed::WebReach`),
+  toggles in the Inbox forms' several-pick look: a row per `web.status`
+  choice, `[x]` or `[ ]` then `<reach>  <address or no address now>`,
+  checked from the choice's `on` (the running set, or stopped, the set a
+  start would use), the cursor on the first reach that is on. An
+  unavailable one is dimmed (`ConfirmModal::dimmed`) with its `why`; an
+  available one's `why` (the node needing a login, or connecting)
+  follows its address as a dimmed hint (`ConfirmModal::hint`) and the
+  row toggles as any other. `↑↓`/`j`/`k` move, `space` turns the reach
+  under the cursor on or off (an unavailable one can't be turned on: its
+  why goes to the status line; turned off, it can), `enter` applies the
+  set, `esc`/`q` cancel; `s` while on says `e` changes where.
+  Applying (`App::web_reaches_picked`) the running set again closes
+  with a status line, an unavailable reach in it included; else the
+  picker stays open with a status line when the set holds an
+  unavailable reach or is empty (`at least one reach`);
+  a set adding `network` to what runs (all of it while off) asks first
+  (`Confirmed::WebStart`: plain HTTP, anyone watching the network can
+  take a paired device's session, terminals included); anything else
+  starts at once, a changed set restarting the server. A new status
+  rebuilds an open picker, the cursor kept on its reach while listed,
+  the rows the user toggled (those differing from the status the picker
+  was last built from) kept, every other row checked from the new
+  status, and closes an open `WebStart` whose server was
+  turned on or off or changed set since it asked (`the web dashboard
+  changed: pick again`); a lost daemon closes either
+  (`App::follow_web_reach`). A start queues `pending_web`
+  (`WebPower::Start(reaches)`, `web.start {reaches: [...]}`); `S` asks `Stop the web
   dashboard?` (`Confirmed::WebStop`, it cuts off every browser) and a
   yes queues `WebPower::Stop` (`web.stop`), both sent as `Cmd::Web`. An
   answer refreshes the panel and says `started|stopped the web
@@ -292,7 +301,7 @@ fills the modal if it is still the one open:
   revoke, the web server's stop and start (`Confirmed::DeviceRevoke`,
   `Confirmed::WebStop`, `Confirmed::WebStart`, y/n: Devices tab), and
   the web server's reach picker (`Confirmed::WebReach`, the picker keys,
-  `enter` choosing).
+  `space` toggling, `enter` applying).
 - `Pairing`: a pairing request's code field
   ([Pairing requests](#pairing-requests)).
 - `Qr`: the web server's network address as a QR code (Devices tab).
