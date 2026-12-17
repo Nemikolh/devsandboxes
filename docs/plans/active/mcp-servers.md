@@ -1,7 +1,7 @@
 # MCP servers
 
-Status: in progress, rollout steps 1-5 built but for the live
-Codex check (*Rollout*). Native claims for hosted MCP servers from a
+Status: in progress, rollout steps 1-5 built and checked live; next,
+step 6 (*Rollout*). Native claims for hosted MCP servers from a
 list devsandbox ships (Linear, Notion, Slack, Sentry, …), so an agent's
 MCP OAuth token lives on the host and the broker spends it. Reverses the
 rejection of MCP tokens at home in
@@ -319,8 +319,9 @@ here.
    and CA use; the broker's record of replaced tokens and `run`'s
    warning. Then Codex, once both work: its MCP client honors
    `HTTPS_PROXY` and the system store, so it needs no wiring of its
-   own; its CIMD client is accepted in the captured login. Left: the
-   live check.
+   own; its CIMD client is accepted in the captured login. Checked live:
+   a host login lists Linear's tools in Codex, `codex mcp login` is
+   captured as the host's and `codex mcp logout` leaves it.
 5. A login started in the sandbox, captured by the host (above),
    turned on for `mcp:linear` and `mcp:notion`.
 6. The rest of the dynamic-registration servers.

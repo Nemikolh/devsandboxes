@@ -45,8 +45,9 @@ limitation means editing this file in the same commit.
   refreshes answered by the broker, and an agent's logout (a revocation
   on `/token`) refused whatever the grant, naming where to revoke the
   host's login, Codex's client metadata document client id accepted as
-  the agent's. Next: Codex checked live (rollout step 4), then the rest
-  of the dynamic-registration servers (step 6).
+  the agent's, all checked live with zidane, Claude Code, `mcp-remote`
+  and Codex. Next: the rest of the dynamic-registration servers (step
+  6).
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
