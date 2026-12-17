@@ -44,9 +44,9 @@ limitation means editing this file in the same commit.
   to the instance's profile), the agent getting phantoms and its
   refreshes answered by the broker, and an agent's logout (a revocation
   on `/token`) refused whatever the grant, naming where to revoke the
-  host's login. Next: Linear and Notion checked live with zidane,
-  Claude Code and `mcp-remote`, a captured login included, then Codex
-  (rollout steps 4 and 5).
+  host's login, Codex's client metadata document client id accepted as
+  the agent's. Next: Codex checked live (rollout step 4), then the rest
+  of the dynamic-registration servers (step 6).
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
@@ -604,6 +604,10 @@ is frozen: no new work on it.
   `401` reaches the agent, and while a host login exists the agent
   can't log in itself there, the auth routes refused.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- `codex mcp list` shows Linear and Notion `Not logged in` in a sandbox
+  whose host login Codex uses: Codex reads the status from its own
+  store and the server's metadata, whatever its `GET /mcp` answers.
+  → [providers](architecture/credentials/providers.md#codex)
 - An MCP listening stream (`GET /mcp`, Notion's `GET /sse`) silent for
   5 minutes is cut by the broker (`broker::upstream::IDLE`), in every
   sandbox wired for Linear and Notion, logged in or not; whether each

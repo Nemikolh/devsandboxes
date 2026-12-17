@@ -278,14 +278,15 @@ one host, `mcp.linear.app` or `mcp.notion.com`:
   a credential is granted and passed with none; the `/.well-known/`
   metadata `GET`s always pass ([broker](broker.md#policy)).
 - **Brokered**: an agent's own login from the sandbox (zidane's, Claude
-  Code's) is captured by the host, a second way to log in beside
+  Code's, Codex's: *Codex*) is captured by the host, a second way to log in beside
   `devsandbox login`: `register` `https://<host>/register`, `authorize`
   `https://<host>/authorize`, `redirectUri` `loopback`, `token`
   `https://<host>/token`, a `form` body, `revoke` the same `/token`
   (RFC 7009, as both servers serve it), `resource`
   `https://<host>/mcp`, no account field, `hold` 300, as `anthropic`'s:
   the agent's code exchange waits on the home's confirmation. The
-  broker answers the agent's registration with a phantom client, the
+  broker answers the agent's registration with a phantom client (an
+  agent naming a client metadata document registers nothing), the
   authorize URL the agent opens gets devsandbox's own client,
   registered from the host for the agent's loopback callback, and the
   agent's code exchange goes out with that client, its secret, the
@@ -324,6 +325,32 @@ built-in*); `access."mcp:linear".enabled = false` keeps one off a
 sandbox. `builtin::tests` holds each claim's shape and version, and
 checks its pinned endpoints against the live server's metadata when it
 is reachable, the canary for a server that moved them.
+
+### Codex
+
+Read from Codex's source (`rust-v0.178.0`) and checked against a local
+TLS server standing in for `mcp.linear.app`. Codex's MCP client routes
+through `HTTPS_PROXY` and trusts the system bundle `run` installs the
+member CA in (`commands::run::claims::install_trust`), so it needs
+nothing beyond what every intercept instance gets;
+`CODEX_CA_CERTIFICATE`, else `SSL_CERT_FILE`, applies to it as to its
+model calls (*How a feature wires a built-in*).
+
+- **Bare use**: a call answered `200` needs no login in Codex, so the
+  host's token reaches its tool calls. `codex mcp list` still shows the
+  server `Not logged in`: Codex derives that status from its own store
+  and the server's OAuth metadata, which always passes, whatever its
+  `GET /mcp` answers.
+- **Captured login**: `codex mcp login <server>` never registers when the
+  server's metadata takes client metadata documents, as Linear's and
+  Notion's do: its authorize URL names Codex's CIMD client id
+  (`https://chatgpt.com/oauth/codex/client.json`), which the broker
+  accepts as the agent's client ([brokered login](broker.md#brokered-login)).
+  Its callback is a loopback `127.0.0.1:<port>/callback`; its refresh
+  sends that client id and `resource`, answered by the broker. It keeps
+  the phantoms in the keyring or `~/.codex/.credentials.json`.
+- **Logout**: `codex mcp logout` deletes its own store and revokes
+  nothing, so the broker's revocation refusal never comes into play.
 
 ## `anthropic`
 

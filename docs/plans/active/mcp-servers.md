@@ -1,7 +1,7 @@
 # MCP servers
 
 Status: in progress, rollout steps 1-5 built but for the live
-per-agent check and Codex (*Rollout*). Native claims for hosted MCP servers from a
+Codex check (*Rollout*). Native claims for hosted MCP servers from a
 list devsandbox ships (Linear, Notion, Slack, Sentry, …), so an agent's
 MCP OAuth token lives on the host and the broker spends it. Reverses the
 rejection of MCP tokens at home in
@@ -71,9 +71,8 @@ agent does with them, for MCP traffic, is to be checked per agent
 
 - Claude Code documents the proxy and CA variables for MCP sign-in;
   tool calls after it, unconfirmed;
-- Codex: `CODEX_CA_CERTIFICATE`, else `SSL_CERT_FILE`, and only the
-  `chatgpt` wiring sets the first; its MCP client's proxy use,
-  unconfirmed;
+- Codex: honors `HTTPS_PROXY` and the system store, checked
+  ([providers](../../architecture/credentials/providers.md#codex));
 - zidane (Bun) and `mcp-remote` (Node, through `NODE_USE_ENV_PROXY`):
   unconfirmed.
 
@@ -318,11 +317,10 @@ here.
    zidane and `mcp-remote`: recorded calls per agent as in
    `tests/fixtures/agents/`, plus docker tests with each agent's proxy
    and CA use; the broker's record of replaced tokens and `run`'s
-   warning. Then Codex,
-   once both work: whether its MCP client
-   honors `HTTPS_PROXY` and the system store, and if not, the
-   `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a proxy setting in its
-   config, set by devsandbox for every sandbox.
+   warning. Then Codex, once both work: its MCP client honors
+   `HTTPS_PROXY` and the system store, so it needs no wiring of its
+   own; its CIMD client is accepted in the captured login. Left: the
+   live check.
 5. A login started in the sandbox, captured by the host (above),
    turned on for `mcp:linear` and `mcp:notion`.
 6. The rest of the dynamic-registration servers.
