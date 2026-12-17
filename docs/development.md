@@ -15,6 +15,10 @@ changes (docs, comments, commits) are in `AGENTS.md`.
   rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
   ```
 
+- **Go** 1.21 or later, for the Tailscale sidecar (`devsbts/`): a local
+  Go older than `devsbts/go.mod`'s `toolchain` line fetches that version
+  on first use under `GOTOOLCHAIN=auto` (its default), and a newer one is
+  used as is; `GOTOOLCHAIN=local` disables the fetch.
 - **Node and pnpm**, for the web page (`web/`) and the docs site
   (`site/`): the Node version each `package.json`'s `engines` names
   (`web/`: 22.18 or later), and pnpm at the version its
@@ -42,6 +46,7 @@ changes (docs, comments, commits) are in `AGENTS.md`.
 ```sh
 scripts/build-devsbd.sh   # the helper, both arches, into target/devsbd/
 scripts/build-web.sh      # the page, into target/web/dist/
+scripts/build-devsbts.sh  # the sidecar, this host's target (or GOOS/GOARCH), into target/devsbts/
 cargo build               # target/debug/devsandbox
 ```
 

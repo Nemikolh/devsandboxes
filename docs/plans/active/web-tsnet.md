@@ -1,6 +1,6 @@
 # Web over an embedded Tailscale node: the dashboard joins the tailnet itself
 
-Status: agreed; not started. Replaces the `tailscale` reach's
+Status: agreed; in progress (step 1). Replaces the `tailscale` reach's
 `tailscale serve` front
 ([where it is reached](../../architecture/web/decisions.md#where-it-is-reached));
 the unix-socket variant of that front was dropped for it.
@@ -62,13 +62,16 @@ this machine can reach it except through the tailnet.
 
 ### A sidecar, not a linked library
 
-A small Go program (`devsbts`, name open) built with `CGO_ENABLED=0` for
+A small Go program (`devsbts/`) built with `CGO_ENABLED=0` for
 each release target, embedded by `build.rs` and extracted at runtime, as
 `devsbd` is. `serve-web` runs it as a child. Rejected for now: linking
 tsnet as a C archive (`libtailscale`) into the Rust binary. That needs cgo
 against musl for the Linux releases, puts the Go runtime in the
 `serve-web` process, and `libtailscale` exposes no TLS listener or `WhoIs`,
-so a Go shim would be needed anyway.
+so a Go shim would be needed anyway. Also rejected for now: a pure-Rust
+node (`tailscale-rs`, experimental), until it fetches HTTPS certificates,
+answers `WhoIs` and connects directly; it would replace `devsbts/` only,
+nothing behind the preamble.
 
 ### The node
 
@@ -88,8 +91,9 @@ so a Go shim would be needed anyway.
   (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS), so no other process,
   same user included, can pose as it.
 - The sidecar terminates TLS and, per connection, writes one preamble line
-  (the peer's address, node name and login) before the decrypted HTTP
-  stream. `serve-web` reads the preamble, then serves HTTP as today. No
+  before the decrypted HTTP stream: `devsbts1 <peer-ip> <node> <login>\n`,
+  each field percent-escaped (`-` when `WhoIs` has none); a malformed line
+  or one past 512 bytes closes the connection. `serve-web` reads the preamble, then serves HTTP as today. No
   forwarded header is ever read.
 - Behind it the door's rules are by listener, not by `Host`: every request
   on it came through the node, its `Origin` must be
@@ -114,8 +118,9 @@ so a Go shim would be needed anyway.
 
 No `tailscale` CLI is involved. The sidecar reports its state to
 `serve-web`: needs login (with the URL), connecting, HTTPS certificates
-off, or ready with the node's DNS name. `serve-web` passes each change on
-to the daemon as a stdout line, as it already sends its address line, and
+off, or ready with the node's DNS name and address, one stdout line each
+(`needs-login <url>`, `connecting`, `certs-off`, `ready <dns-name> <ip>`).
+`serve-web` passes each line on to the daemon unchanged on its stdout, as it already sends its address line, and
 the daemon's `web.status` carries the last one.
 
 ### Recommended access policy
@@ -179,8 +184,9 @@ with; unlike the system's Tailscale it doesn't update itself, and a fix
 reaches users only through a devsandbox release.
 
 - **Exposure.** The node runs as the user, not root, and enables nothing
-  but the TLS listener: no Tailscale SSH, serve, funnel, routes, exit node
-  or Taildrop (a test asserts it). Only tailnet peers the ACLs allow reach
+  but the TLS listener beyond tsnet's built-in PeerAPI: no Tailscale SSH,
+  serve, funnel, routes, exit node, Taildrop or local loopback proxy (a
+  test asserts it). Only tailnet peers the ACLs allow reach
   it, and pairing still stands behind it. The 2026 bulletins on serve and
   SSH (TS-2026-005, -014, -016) touch code it never enables.
 - **Tracking (required).** Dependabot on the sidecar's Go module
@@ -232,7 +238,8 @@ reaches users only through a devsandbox release.
    `govulncheck` CI job.
 2. **`serve-web` behind it.** The unix listener with the peer-pid check,
    the preamble, the door's rules by listener, the loopback listener for
-   this machine.
+   this machine. Until step 3, that loopback listener still admits the
+   tailnet `Host`, so the `tailscale serve` front keeps working.
 3. **The reach in the daemon.** Readiness from the sidecar, the login URL
    in `web.status`, the auth key, the key guard covering the state dir;
    the `serve` front removed (`serve::tailscale`'s serve rule and
