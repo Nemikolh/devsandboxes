@@ -88,15 +88,16 @@ serve-web --port P --reach R --exit-with-stdin`
 (`serve_web`, the binary resolved per spawn, `exe::devsandbox`):
 
 - **On and off.** `daemon.config.toml` `[web]` (`WebConfig`: `enabled`,
-  `port` 7690, `reach`) is read at the daemon's start; with `enabled` it
-  starts the server (`start_web`). A start without a reach uses the
+  `port` 7690, `reach`, `tailscale-auth-key`) is read at the daemon's
+  start; with `enabled` it starts the server (`start_web`). A start without a reach uses the
   saved one, else the default (`serve::web::default_reach`: `tailscale`
   when the build has the sidecar and its node has logged in before, else
   `network`), and every start writes the reach it used, the start at the daemon's
   start included, so later starts and restarts keep it. `web.start
   {port?, reach?}` writes `enabled = true`, the port it was given and
   that reach (`daemon_config::set_web`, with `toml_edit`: the rest of the
-  file and its comments kept, written to a temp file then renamed), reads
+  file and its comments kept, written to a temp file created 0600 then
+  renamed), reads
   the saved `port`, and starts it there; already wanted there
   (running, starting, or waiting out its backoff), that run is kept with
   its backoff and restart count, else it is stopped and started again.
@@ -111,6 +112,24 @@ serve-web --port P --reach R --exit-with-stdin`
   write and the server's start or stop, so the file and the server
   agree. A config that is a symlink is written through to its target,
   the file's permissions kept, from a temp file of its own per write.
+- **The auth key.** Each start reads `[web] tailscale-auth-key` with the
+  rest of `[web]` (the file as it is at that `web.start`, or at the
+  daemon's start) and keeps it for every run of that start; a start
+  where the server already runs with another key restarts it. With
+  `tailscale` only, a non-empty key goes into the child's environment
+  as `TS_AUTHKEY` (`serve_web`), never its argv (`ps` shows argv), a
+  log line or `web.status`; `daemon_config::AuthKey`'s `Debug` hides
+  it. The daemon takes `TS_AUTHKEY` (else `TS_AUTH_KEY`) out of its own
+  environment first thing in `serve`, before any thread, so none of its
+  children inherits it (`take_inherited_auth_key`,
+  `Options::web_inherited_auth_key`), and keeps it as the key of a
+  start whose config has none or an empty one; with both, the config's
+  wins (`daemon_config::auth_key`;
+  [why](decisions.md#the-auth-key-from-the-config-wins)). The key
+  only counts with `tailscale`: on another reach a start with another
+  key keeps the run. `set_web` never touches the key, and a parse error
+  names the line, column and message only, never the file's text
+  (`daemon_config::located`).
 - **Restarts.** One thread per wanted period owns the child: it spawns
   it with piped stdin, stdout and stderr, and polls it every 50 ms. A
   child that ends (or can't spawn) is started again after 1 s, 2 s, 4 s
@@ -197,7 +216,12 @@ runs in a process apart from `serve-web` and the daemon.
 - **Running it.** `devsbts --dir <state dir> --hostname <name> --socket
   <unix socket>`, all three required (usage on stderr, exit 2,
   otherwise). The state dir (created 0700) keeps the node's key and
-  login; an auth key, if any, comes from `TS_AUTHKEY`. It exits on
+  login, and no container reaches it: `key_guard` refuses a bind or
+  build path covering it or inside it
+  ([fleet](../daemon/fleet.md), *Key at rest*); an auth key, if any,
+  comes from `TS_AUTHKEY` (else `TS_AUTH_KEY`), which the daemon sets
+  from `[web] tailscale-auth-key` or the one it was started with
+  (*Supervision*), and is used only by a node not logged in yet; a tagged key makes a tagged node. It exits on
   stdin EOF (its parent holds stdin) and on `SIGTERM`; a fatal error
   goes to stderr with exit 1. tsnet's logs stay in the state dir, never
   uploaded (`TS_NO_LOGS_NO_SUPPORT`).
@@ -261,8 +285,9 @@ or control characters, and `None` for anything else.
   (`devsbts::state_dir`), `--hostname <node_hostname>` and
   `--socket <that socket>`, stdin piped and held for good (so the
   sidecar ends with `serve-web`, `SIGKILL` included), stdout piped,
-  stderr inherited. A spawn failing with `ETXTBSY` is tried again, up to
-  10 times 20 ms apart (`retry_busy`). `node_hostname` is
+  stderr inherited, and `serve-web`'s environment, the auth key
+  included, inherited unchanged (`sidecar_command`). A spawn failing
+  with `ETXTBSY` is tried again, up to 10 times 20 ms apart (`retry_busy`). `node_hostname` is
   `devsandbox-` and the first label of the machine's hostname
   (`serve::machines::link::hostname`) lowercased, kept to `a-z 0-9 -`,
   trimmed of `-` and cut so the whole is at most 63 bytes, `unknown`
@@ -424,7 +449,9 @@ event streams read:
   for its state (409 `can't <verb> \`<name>\` while it's <label>`), no
   job running on it (`Busy`, 409); 202 `{job}`. `Jobs` runs each on its
   own connection (`Daemon::run_verb`, the client's `call_streaming`)
-  with `{root, env, instance}`, `env` this process's whole environment,
+  with `{root, env, instance}`, `env` this process's whole environment
+  but `TS_AUTHKEY` and `TS_AUTH_KEY` (`verb_env`: the auth key is the
+  sidecar's alone),
   `force: true` for a rebuild. `output` appends to the job's text (the
   newest 256 KiB, cut at a character boundary) and goes to every
   stream; `progress` sets `phase`; the answer ends it `done` (exit 0) or
@@ -475,7 +502,8 @@ or `zidane`, `cols` and `rows` 1 to 1000; 400), and a watched instance
   -t -- <instance> env TERM=xterm-256color COLORTERM=truecolor
   <program>` (`exec_args`; `--` so neither the instance nor the program
   parses as a flag) on a PTY (`open_pty`, portable-pty) of the page's
-  size, with this process's environment plus `TERM=xterm-256color`, in
+  size, with this process's environment but `TS_AUTHKEY` and
+  `TS_AUTH_KEY` (`pty_command`) plus `TERM=xterm-256color`, in
   `$HOME`. `<program>` is `zidane` or `exec`'s own login shell
   (`LOGIN_SHELL` is `commands::exec::SHELL_FALLBACK_CMD`), so a shell
   from here is the one the CLI opens. The session id is the page's: the

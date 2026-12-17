@@ -54,7 +54,12 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   have MagicDNS and HTTPS certificates on. Its first start needs a
   one-time login: the `tailscale` choice's `why` in `web status --json`
   reads `log in at <url>` until the URL is opened and the device added
-  to the tailnet, then the login is kept. A build without the Tailscale
+  to the tailnet, then the login is kept. On a headless machine, an
+  auth key from the admin console joins it with no login:
+  `tailscale-auth-key = "tskey-auth-…"` under `[web]` in
+  `daemon.config.toml`, or `TS_AUTHKEY` in the environment the daemon
+  starts with (the config's wins; the daemon passes it to its node
+  alone); a tagged key makes a tagged node. A build without the Tailscale
   sidecar refuses `tailscale` and changes nothing. It waits up
   to 5 s (`START_WAIT`, polling `web.status`) for the server to listen
   or fail, then prints the status, and once it runs, how to pair: open

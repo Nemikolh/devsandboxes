@@ -276,7 +276,12 @@ start writes the one it used: `tailscale` once the build has the
 Tailscale sidecar and its node has logged in before, else `network`; a
 saved `tailscale` never falls back), which `devsandbox web start|stop` rewrite
 with `toml_edit`, the rest of the file and its comments kept
-(`daemon_config::set_web`; [server](web/server.md#supervision)). Unknown keys are ignored so a
+(`daemon_config::set_web`; [server](web/server.md#supervision)), and
+`tailscale-auth-key` (unset; read at each start: the auth key a
+`tailscale` node not logged in yet joins with, passed as `TS_AUTHKEY`
+over one the daemon inherited; empty is unset), which they never touch.
+That key makes the file a secret: no container may reach it
+(`key_guard`). Unknown keys are ignored so a
 newer binary's file still loads. See [daemon](daemon/).
 
 Limitations: [status.md](../status.md#config)

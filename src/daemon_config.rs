@@ -5,11 +5,13 @@
 //! still loads in an older one.
 //!
 //! It also names the per-user files no container may reach (member key,
-//! credentials, member CA, web devices, package store). They live here, not in `serve` or
+//! credentials, member CA, web devices, package store, the tailnet node's
+//! state, this file for its auth key). They live here, not in `serve` or
 //! `broker`, because the run pipeline guards them on every platform
 //! (`key_guard`): a container that could write the credentials would approve
 //! its own claims, the CA cert would get its own CA installed in the others,
-//! the web devices would pair its own browser with the dashboard,
+//! the web devices would pair its own browser with the dashboard, the
+//! tailnet node's key or the auth key would put its own node on the tailnet,
 //! the package store would poison every other instance's installs.
 #![cfg_attr(not(unix), allow(dead_code, reason = "only `serve` (unix-only) reads it so far"))]
 
@@ -51,6 +53,33 @@ pub struct WebConfig {
     pub enabled: bool,
     pub port: u16,
     pub reach: Option<WebReach>,
+    pub tailscale_auth_key: Option<AuthKey>,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct AuthKey(pub String);
+
+impl AuthKey {
+    pub fn given(&self) -> Option<&str> {
+        Some(self.0.as_str()).filter(|k| !k.is_empty())
+    }
+}
+
+pub const AUTH_KEY_ENV: [&str; 2] = ["TS_AUTHKEY", "TS_AUTH_KEY"];
+
+pub fn inherited_auth_key(var: impl Fn(&str) -> Option<String>) -> Option<AuthKey> {
+    AUTH_KEY_ENV.iter().filter_map(|name| var(name)).find(|k| !k.is_empty()).map(AuthKey)
+}
+
+pub fn auth_key(from_config: Option<AuthKey>, inherited: Option<&AuthKey>) -> Option<AuthKey> {
+    from_config.filter(|k| k.given().is_some()).or_else(|| inherited.cloned())
+}
+
+impl std::fmt::Debug for AuthKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthKey(<redacted>)")
+    }
 }
 
 /// `[web] reach`: where the web dashboard is reached.
@@ -100,7 +129,7 @@ pub const WEB_PORT: u16 = 7690;
 
 impl Default for WebConfig {
     fn default() -> Self {
-        WebConfig { enabled: false, port: WEB_PORT, reach: None }
+        WebConfig { enabled: false, port: WEB_PORT, reach: None, tailscale_auth_key: None }
     }
 }
 
@@ -116,8 +145,10 @@ pub fn path() -> Result<PathBuf> {
 }
 
 fn path_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
-    Ok(data_dir_from(xdg_data_home, home)?.join("daemon.config.toml"))
+    Ok(data_dir_from(xdg_data_home, home)?.join(DAEMON_CONFIG))
 }
+
+pub const DAEMON_CONFIG: &str = "daemon.config.toml";
 
 pub fn data_dir_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
     let base = xdg_data_home
@@ -150,6 +181,11 @@ pub const ASKS: &str = "asks.json";
 pub const WEB_DEVICES: &str = "web-devices.json";
 pub const MEMBER_CA_KEY: &str = "member-ca.key";
 pub const MEMBER_CA_CERT: &str = "member-ca.toml";
+pub const TAILNET_NODE: &str = "tsnet";
+
+pub fn tailnet_node_dir(data: &Path) -> PathBuf {
+    data.join(TAILNET_NODE)
+}
 
 pub fn credential_files(data: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -189,7 +225,14 @@ pub fn load_from(path: &Path) -> Result<DaemonConfig> {
 }
 
 fn parse(contents: &str) -> Result<DaemonConfig> {
-    Ok(toml::from_str(contents)?)
+    toml::from_str(contents).map_err(|e| anyhow::anyhow!(located(contents, e.span(), e.message())))
+}
+
+fn located(contents: &str, span: Option<std::ops::Range<usize>>, message: &str) -> String {
+    let Some(before) = span.and_then(|s| contents.get(..s.start)) else { return message.to_string() };
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+    format!("line {line}, column {column}: {message}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +257,7 @@ pub fn set_web(path: &Path, change: WebChange) -> Result<()> {
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, edited).with_context(|| format!("cannot write {}", tmp.display())).and_then(|()| {
+    let written = write_private(&tmp, edited.as_bytes()).with_context(|| format!("cannot write {}", tmp.display())).and_then(|()| {
         if let Ok(meta) = std::fs::metadata(path) {
             std::fs::set_permissions(&tmp, meta.permissions()).with_context(|| format!("cannot set {}'s permissions", tmp.display()))?;
         }
@@ -224,6 +267,16 @@ pub fn set_web(path: &Path, change: WebChange) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
 }
 
 fn through_links(path: &Path) -> PathBuf {
@@ -239,7 +292,8 @@ fn through_links(path: &Path) -> PathBuf {
 
 fn edit_web(contents: &str, change: WebChange) -> Result<String> {
     parse(contents)?;
-    let mut doc: toml_edit::DocumentMut = contents.parse()?;
+    let mut doc: toml_edit::DocumentMut =
+        contents.parse().map_err(|e: toml_edit::TomlError| anyhow::anyhow!(located(contents, e.span(), e.message())))?;
     let web = doc
         .entry("web")
         .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
@@ -328,7 +382,7 @@ mod tests {
         assert_eq!((c.web.enabled, c.web.port, c.web.reach), (false, 7690, None));
         assert_eq!(parse("[web]\n").unwrap(), c);
         let c = parse("[web]\nenabled = true\nport = 7699\nreach = \"machine\"\n").unwrap();
-        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine) });
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine), tailscale_auth_key: None });
         assert_eq!(parse("[web]\nreach = \"network\"\n").unwrap().web.reach, Some(WebReach::Network));
         assert!(parse("[web]\nreach = \"everywhere\"\n").is_err());
         assert!(parse("[web]\nport = 70000\n").is_err());
@@ -355,7 +409,7 @@ mod tests {
         assert!(edited.starts_with("# mine\n[serve]\nkeep-alive = true # always\n\n# the dashboard\n[web]\n# on?\nenabled = true # for now\nport = 7699\n"), "{edited}");
         let c = parse(&edited).unwrap();
         assert!(edited.ends_with("port = 7699\nreach = \"machine\"\n"), "{edited}");
-        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine) });
+        assert_eq!(c.web, WebConfig { enabled: true, port: 7699, reach: Some(WebReach::Machine), tailscale_auth_key: None });
         assert!(c.serve.keep_alive);
         let stopped = edit_web(&edited, WebChange { enabled: false, port: None, reach: None }).unwrap();
         assert_eq!(parse(&stopped).unwrap().web.port, 7699, "stopping keeps where");
@@ -364,6 +418,72 @@ mod tests {
 
         assert!(edit_web("web = 1\n", start).is_err());
         assert!(edit_web("[serve]\nkeep-alive = \"yes\"\n", start).is_err(), "an invalid file is left alone");
+    }
+
+    #[test]
+    fn the_tailscale_auth_key_parses_an_empty_one_is_none_and_debug_never_shows_it() {
+        let c = parse("[web]\ntailscale-auth-key = \"tskey-auth-k1-s3cr3t\"\n").unwrap();
+        let key = c.web.tailscale_auth_key.clone().unwrap();
+        assert_eq!(key.given(), Some("tskey-auth-k1-s3cr3t"));
+        assert!(!format!("{c:?}").contains("s3cr3t"), "{c:?}");
+        assert_eq!(parse("[web]\ntailscale-auth-key = \"\"\n").unwrap().web.tailscale_auth_key.unwrap().given(), None);
+        assert!(parse("[web]\ntailscale-auth-key = 1\n").is_err());
+    }
+
+    #[test]
+    fn a_parse_error_says_where_and_what_but_never_quotes_the_file() {
+        for file in [
+            "[web]\nenabled = true\ntailscale-auth-key = \"tskey-auth-s3cr3t\n",
+            "[web]\ntailscale-auth-key = tskey-auth-s3cr3t\n",
+            "[web]\ntailscale-auth-key = \"tskey-auth-s3cr3t\" junk\n",
+        ] {
+            let parsed = format!("{:#}", parse(file).unwrap_err());
+            let edited = format!("{:#}", edit_web(file, WebChange { enabled: true, port: None, reach: None }).unwrap_err());
+            for err in [&parsed, &edited] {
+                assert!(!err.contains("s3cr3t"), "{err}");
+                assert!(err.starts_with("line "), "{err}");
+            }
+        }
+        assert!(format!("{:#}", parse("[serve]\nkeep-alive = \"yes\"\n").unwrap_err()).starts_with("line 2, column 14: "));
+    }
+
+    #[test]
+    fn the_inherited_auth_key_is_ts_authkey_else_ts_auth_key_and_the_configs_wins() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+        };
+        let given = |k: Option<AuthKey>| k.map(|k| k.0);
+        assert_eq!(given(inherited_auth_key(env(&[("TS_AUTHKEY", "a"), ("TS_AUTH_KEY", "b")]))), Some("a".into()));
+        assert_eq!(given(inherited_auth_key(env(&[("TS_AUTHKEY", ""), ("TS_AUTH_KEY", "b")]))), Some("b".into()));
+        assert_eq!(inherited_auth_key(env(&[("TS_AUTHKEY", "")])), None);
+        let inherited = AuthKey("env".into());
+        assert_eq!(given(auth_key(Some(AuthKey("file".into())), Some(&inherited))), Some("file".into()));
+        assert_eq!(given(auth_key(Some(AuthKey(String::new())), Some(&inherited))), Some("env".into()));
+        assert_eq!(given(auth_key(None, Some(&inherited))), Some("env".into()));
+        assert_eq!(auth_key(None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("devsandbox-daemon-config-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("daemon.config.toml");
+        set_web(&path, WebChange { enabled: true, port: None, reach: None }).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_and_stopping_keep_the_auth_key_and_its_comments() {
+        let file = "[web]\n# headless login\ntailscale-auth-key = \"tskey-auth-k1-s3cr3t\" # tagged\nenabled = false\n";
+        let started = edit_web(file, WebChange { enabled: true, port: Some(7699), reach: Some(WebReach::Tailscale) }).unwrap();
+        let stopped = edit_web(&started, WebChange { enabled: false, port: None, reach: None }).unwrap();
+        for edited in [&started, &stopped] {
+            assert!(edited.starts_with("[web]\n# headless login\ntailscale-auth-key = \"tskey-auth-k1-s3cr3t\" # tagged\n"), "{edited}");
+            assert_eq!(parse(edited).unwrap().web.tailscale_auth_key.unwrap().given(), Some("tskey-auth-k1-s3cr3t"));
+        }
     }
 
     #[test]

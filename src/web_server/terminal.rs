@@ -92,16 +92,28 @@ pub trait Spawn: Send + Sync {
 
 pub fn open_pty(argv: Vec<String>, cols: u16, rows: u16, cwd: Option<PathBuf>) -> Result<Spawned, String> {
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| format!("cannot open a pty: {e}"))?;
-    let mut cmd = CommandBuilder::from_argv(argv.into_iter().map(Into::into).collect());
-    cmd.env("TERM", "xterm-256color");
-    if let Some(cwd) = cwd {
-        cmd.cwd(cwd);
-    }
+    let cmd = pty_command(argv, cwd);
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let output = pair.master.try_clone_reader().map_err(|e| format!("cannot read the pty: {e}"))?;
     let input = pair.master.take_writer().map_err(|e| format!("cannot write the pty: {e}"))?;
     Ok(Spawned { master: pair.master, child, output, input })
+}
+
+fn pty_command(argv: Vec<String>, cwd: Option<PathBuf>) -> CommandBuilder {
+    let mut cmd = CommandBuilder::from_argv(argv.into_iter().map(Into::into).collect());
+    cmd.env("TERM", "xterm-256color");
+    without_auth_key(&mut cmd);
+    if let Some(cwd) = cwd {
+        cmd.cwd(cwd);
+    }
+    cmd
+}
+
+fn without_auth_key(cmd: &mut CommandBuilder) {
+    for name in crate::daemon_config::AUTH_KEY_ENV {
+        cmd.env_remove(name);
+    }
 }
 
 pub struct Exec {

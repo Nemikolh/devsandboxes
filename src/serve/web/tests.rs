@@ -36,7 +36,7 @@ fn on(script: &str, sidecar: Sidecar) -> Harness {
     let script = script.to_string();
     let spawned: Spawned = Arc::default();
     let log = Arc::clone(&spawned);
-    let spawn: Spawn = Arc::new(move |port, reach| {
+    let spawn: Spawn = Arc::new(move |port, reach, _| {
         log.lock().unwrap().push((port, reach));
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &script]);
@@ -101,11 +101,86 @@ fn the_backoff_doubles_to_its_cap_and_resets_after_a_long_run() {
 #[test]
 fn serve_web_gets_the_port_and_reach_only() {
     let args = |reach| {
-        let cmd = serve_web()(7690, reach).unwrap();
+        let cmd = serve_web()(7690, reach, Some(&key("tskey-auth-k1-s3cr3t"))).unwrap();
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     };
     assert_eq!(args(WebReach::Tailscale), "--in-process serve-web --port 7690 --reach tailscale --exit-with-stdin");
     assert_eq!(args(WebReach::Network), "--in-process serve-web --port 7690 --reach network --exit-with-stdin");
+}
+
+fn key(k: &str) -> AuthKey {
+    AuthKey(k.into())
+}
+
+#[test]
+fn the_auth_key_is_in_serve_webs_environment_with_tailscale_only() {
+    let env = |reach, auth_key: Option<AuthKey>| {
+        let cmd = serve_web()(7690, reach, auth_key.as_ref()).unwrap();
+        cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect::<Vec<_>>()
+    };
+    let given = Some(key("tskey-auth-k1-s3cr3t"));
+    assert_eq!(env(WebReach::Tailscale, given.clone()), [("TS_AUTHKEY".to_string(), Some("tskey-auth-k1-s3cr3t".to_string()))]);
+    for reach in [WebReach::Machine, WebReach::Network] {
+        assert_eq!(env(reach, given.clone()), [], "{reach}");
+    }
+    assert_eq!(env(WebReach::Tailscale, None), [], "none set: an inherited one stays");
+    assert_eq!(env(WebReach::Tailscale, Some(key(""))), [], "an empty one is none");
+}
+
+#[test]
+fn the_same_key_keeps_a_tailscale_run_and_a_key_never_restarts_another_reach() {
+    let keys: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen = Arc::clone(&keys);
+    let spawned: Spawned = Arc::default();
+    let log = Arc::clone(&spawned);
+    let spawn: Spawn = Arc::new(move |port, reach, auth_key| {
+        log.lock().unwrap().push((port, reach));
+        seen.lock().unwrap().push(auth_key.map(|k| k.0.clone()));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo up; exec cat >/dev/null"]);
+        Ok(cmd)
+    });
+    let h = with(spawn, Arc::clone(&spawned), built(true));
+    h.web.start(7690, WebReach::Tailscale, Some(key("tskey-first")));
+    until("running", || h.web.status().running);
+    let pid = h.web.status().pid;
+    h.web.start(7690, WebReach::Tailscale, Some(key("tskey-first")));
+    assert_eq!((h.web.status().pid, spawned.lock().unwrap().len()), (pid, 1), "same key: kept");
+    h.web.start(7690, WebReach::Network, Some(key("tskey-first")));
+    until("on the network", || h.web.status().running && spawned.lock().unwrap().len() == 2);
+    let pid = h.web.status().pid;
+    for other in [Some(key("tskey-second")), None] {
+        h.web.start(7690, WebReach::Network, other);
+        assert_eq!((h.web.status().pid, spawned.lock().unwrap().len()), (pid, 2), "network: a key changes nothing");
+    }
+    assert_eq!(*keys.lock().unwrap(), [Some("tskey-first".to_string()), None], "never handed to another reach");
+    h.web.stop();
+}
+
+#[test]
+fn every_run_of_a_start_gets_its_auth_key_and_another_key_restarts_it() {
+    let keys: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen = Arc::clone(&keys);
+    let spawned: Spawned = Arc::default();
+    let log = Arc::clone(&spawned);
+    let spawn: Spawn = Arc::new(move |port, reach, auth_key| {
+        log.lock().unwrap().push((port, reach));
+        seen.lock().unwrap().push(auth_key.map(|k| k.0.clone()));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo up; exit 1"]);
+        Ok(cmd)
+    });
+    let h = with(spawn, Arc::clone(&spawned), built(true));
+    h.web.start(7690, WebReach::Tailscale, Some(key("tskey-first")));
+    until("a second run", || keys.lock().unwrap().len() >= 2);
+    assert_eq!(keys.lock().unwrap()[..2], [Some("tskey-first".to_string()), Some("tskey-first".to_string())]);
+    let runs = keys.lock().unwrap().len();
+    h.web.start(7690, WebReach::Tailscale, Some(key("tskey-first")));
+    h.web.start(7690, WebReach::Tailscale, Some(key("tskey-second")));
+    until("a run with the new key", || keys.lock().unwrap().iter().skip(runs).any(|k| k.as_deref() == Some("tskey-second")));
+    h.web.stop();
+    let status = serde_json::to_string(&h.web.status()).unwrap();
+    assert!(!status.contains("tskey-"), "{status}");
 }
 
 #[test]
@@ -145,7 +220,7 @@ fn an_unset_reach_shows_the_default_of_the_moment() {
 fn with_tailscale_each_status_line_after_the_banner_is_the_node_and_the_end_of_the_run_idles_it() {
     let script = format!("echo up; echo connecting; echo 'needs-login {LOGIN}'; echo 'some log'; echo 'ready {NODE} 100.101.0.7'; exec cat >/dev/null");
     let h = on(&script, built(false));
-    h.web.start(7690, WebReach::Tailscale);
+    h.web.start(7690, WebReach::Tailscale, None);
     until("ready", || h.web.node() == ready());
     let up = h.web.status();
     assert_eq!((up.running, up.error, up.urls.as_slice()), (true, None, ["http://127.0.0.1:7690/".to_string(), format!("https://{NODE}/")].as_slice()));
@@ -162,13 +237,13 @@ fn with_tailscale_each_status_line_after_the_banner_is_the_node_and_the_end_of_t
 #[test]
 fn a_status_line_as_the_banner_or_on_another_reach_is_only_logged() {
     let h = on(&format!("echo 'ready {NODE} 100.101.0.7'; echo 'ready {NODE} 100.101.0.7'; exec cat >/dev/null"), built(true));
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("running", || h.web.status().running);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(h.web.node(), Node::Idle, "the network's server has no node");
     h.web.stop();
     let h = on(&format!("echo 'ready {NODE} 100.101.0.7'; exec cat >/dev/null"), built(true));
-    h.web.start(7690, WebReach::Tailscale);
+    h.web.start(7690, WebReach::Tailscale, None);
     until("running", || h.web.status().running);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(h.web.node(), Node::Idle, "the first line is the banner");
@@ -178,7 +253,7 @@ fn a_status_line_as_the_banner_or_on_another_reach_is_only_logged() {
 #[test]
 fn a_tailscale_run_that_dies_idles_the_node_until_the_next_reports() {
     let h = on(&format!("echo up; echo 'ready {NODE} 100.101.0.7'; sleep 0.1; exit 1"), built(true));
-    h.web.start(7690, WebReach::Tailscale);
+    h.web.start(7690, WebReach::Tailscale, None);
     until("ready", || h.web.node() == ready());
     until("died", || h.web.status().error.is_some());
     assert_eq!(h.web.node(), Node::Idle);
@@ -188,7 +263,7 @@ fn a_tailscale_run_that_dies_idles_the_node_until_the_next_reports() {
 #[test]
 fn without_the_sidecar_the_node_stays_absent_whatever_the_child_prints() {
     let h = on(&format!("echo up; echo 'ready {NODE} 100.101.0.7'; exec cat >/dev/null"), absent());
-    h.web.start(7690, WebReach::Tailscale);
+    h.web.start(7690, WebReach::Tailscale, None);
     until("running", || h.web.status().running);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(h.web.node(), Node::Absent);
@@ -206,7 +281,7 @@ fn it_runs_once_started_and_its_status_follows() {
     assert_eq!(idle.choices, choices(7690, Some(Ipv4Addr::new(192, 168, 0, 237)), &Node::Absent));
     assert!(!h.web.wanted());
 
-    h.web.start(7699, WebReach::Machine);
+    h.web.start(7699, WebReach::Machine, None);
     assert!(h.web.wanted(), "held from the start");
     until("running", || h.web.status().running);
     let up = h.web.status();
@@ -231,18 +306,18 @@ fn it_runs_once_started_and_its_status_follows() {
 #[test]
 fn starting_again_where_it_runs_keeps_it_and_elsewhere_restarts_it() {
     let h = sh("echo up; exec cat >/dev/null");
-    h.web.start(7699, WebReach::Network);
+    h.web.start(7699, WebReach::Network, None);
     until("running", || h.web.status().running);
     let pid = h.web.status().pid;
-    h.web.start(7699, WebReach::Network);
+    h.web.start(7699, WebReach::Network, None);
     assert_eq!((h.web.status().pid, h.spawned.lock().unwrap().len()), (pid, 1), "same place: kept");
-    h.web.start(7700, WebReach::Network);
+    h.web.start(7700, WebReach::Network, None);
     until("running again", || h.web.status().running);
     assert_eq!(h.spawned.lock().unwrap().len(), 2);
     assert_ne!(h.web.status().pid, pid);
     assert!(gone(pid.unwrap()), "the old run is stopped first");
     assert_eq!(h.web.status().port, 7700);
-    h.web.start(7700, WebReach::Machine);
+    h.web.start(7700, WebReach::Machine, None);
     until("running on this machine", || h.web.status().running);
     assert_eq!(h.spawned.lock().unwrap()[2], (7700, WebReach::Machine), "another reach: restarted");
     assert_eq!(h.web.status().reach, "machine");
@@ -268,19 +343,19 @@ fn the_choices_are_this_machine_and_the_network_with_their_addresses() {
 #[test]
 fn starting_again_while_it_starts_or_backs_off_keeps_that_run() {
     let h = sh("sleep 0.3; echo up; exec cat >/dev/null");
-    h.web.start(7699, WebReach::Network);
+    h.web.start(7699, WebReach::Network, None);
     until("spawned", || h.web.status().pid.is_some());
     let pid = h.web.status().pid;
-    h.web.start(7699, WebReach::Network);
+    h.web.start(7699, WebReach::Network, None);
     assert_eq!((h.web.status().pid, h.spawned.lock().unwrap().len()), (pid, 1), "still starting: kept");
     until("running", || h.web.status().running);
     h.web.stop();
 
     let h = sh("echo busy >&2; exit 1");
-    h.web.start(7699, WebReach::Network);
+    h.web.start(7699, WebReach::Network, None);
     until("backing off after two runs", || h.web.status().restarts >= 1 && h.web.status().pid.is_none());
     let before = h.web.status().restarts;
-    h.web.start(7699, WebReach::Network);
+    h.web.start(7699, WebReach::Network, None);
     let kept = h.web.status();
     assert!(kept.restarts >= before && kept.error.is_some(), "backoff and count kept: {kept:?}");
     h.web.stop();
@@ -289,7 +364,7 @@ fn starting_again_while_it_starts_or_backs_off_keeps_that_run() {
 #[test]
 fn shutting_down_stops_the_child_but_leaves_it_wanted() {
     let h = sh("echo up; exec cat >/dev/null");
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("running", || h.web.status().running);
     let pid = h.web.status().pid.unwrap();
     h.web.shutdown();
@@ -297,7 +372,7 @@ fn shutting_down_stops_the_child_but_leaves_it_wanted() {
     let s = h.web.status();
     assert_eq!((s.enabled, s.running, s.pid), (true, false, None));
     assert!(h.seen.lock().unwrap().iter().all(|s| s.enabled), "never published as disabled");
-    h.web.start(7691, WebReach::Network);
+    h.web.start(7691, WebReach::Network, None);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(h.spawned.lock().unwrap().len(), 1, "a start after the shutdown spawns nothing");
 }
@@ -305,7 +380,7 @@ fn shutting_down_stops_the_child_but_leaves_it_wanted() {
 #[test]
 fn a_dead_server_is_started_again_with_a_backoff_and_says_why() {
     let h = sh("echo 'devsandbox: cannot listen on 0.0.0.0 port 7690: Address already in use' >&2; exit 1");
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     let started = Instant::now();
     until("three runs", || h.spawned.lock().unwrap().len() >= 3);
     assert!(started.elapsed() >= T.first + T.first * 2, "50 ms then 100 ms between runs: {:?}", started.elapsed());
@@ -322,7 +397,7 @@ fn a_dead_server_is_started_again_with_a_backoff_and_says_why() {
     assert_eq!(h.spawned.lock().unwrap().len(), runs, "no run after a stop");
 
     let h = sh("echo up; exec cat >/dev/null");
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("running", || h.web.status().running);
     unsafe { libc::kill(h.web.status().pid.unwrap() as libc::pid_t, libc::SIGKILL) };
     until("started again", || h.spawned.lock().unwrap().len() == 2 && h.web.status().running);
@@ -338,14 +413,14 @@ fn a_run_after_a_failure_moves_to_a_free_port_and_its_status_follows() {
     let script = format!("if [ -e {0} ]; then echo up; exec cat >/dev/null; fi; touch {0}; echo 'Address already in use' >&2; exit 1", once.display());
     let spawned: Spawned = Arc::default();
     let log = Arc::clone(&spawned);
-    let spawn: Spawn = Arc::new(move |port, reach| {
+    let spawn: Spawn = Arc::new(move |port, reach, _| {
         log.lock().unwrap().push((port, reach));
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &script]);
         Ok(cmd)
     });
     let h = with_free(spawn, Arc::clone(&spawned), built(true), Arc::new(|_, port| port + 1));
-    h.web.start(7690, WebReach::Tailscale);
+    h.web.start(7690, WebReach::Tailscale, None);
     until("running", || h.web.status().running);
     let ports: Vec<u16> = spawned.lock().unwrap().iter().map(|s| s.0).collect();
     assert_eq!(ports, [7690, 7691], "the saved port first");
@@ -361,12 +436,12 @@ fn a_spawn_that_fails_is_tried_again() {
     let spawned: Spawned = Arc::default();
     let tries = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&tries);
-    let spawn: Spawn = Arc::new(move |_, _| {
+    let spawn: Spawn = Arc::new(move |_, _, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         Ok(Command::new("/nonexistent/devsandbox"))
     });
     let h = with(spawn, spawned, absent());
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("two tries", || tries.load(Ordering::SeqCst) >= 2);
     let error = h.web.status().error.unwrap();
     assert!(error.starts_with("cannot start the web server: "), "{error}");
@@ -379,7 +454,7 @@ fn stopping_sends_term_then_kill_after_the_grace() {
     let mark = dir.join("got");
     let script = format!("trap 'echo term >> {}' TERM; echo up; while :; do sleep 0.02; done", mark.display());
     let h = sh(&script);
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("running", || h.web.status().running);
     let pid = h.web.status().pid.unwrap();
     let asked = Instant::now();
@@ -389,7 +464,7 @@ fn stopping_sends_term_then_kill_after_the_grace() {
     assert_eq!(std::fs::read_to_string(&mark).unwrap(), "term\n", "TERM first");
 
     let h = sh("echo up; exec cat >/dev/null");
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("running", || h.web.status().running);
     let asked = Instant::now();
     h.web.stop();
@@ -403,7 +478,7 @@ fn its_stdin_ends_with_the_supervisor() {
     let mark = dir.join("eof");
     let script = format!("trap '' TERM; echo up; cat >/dev/null; echo eof > {}", mark.display());
     let h = sh(&script);
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("running", || h.web.status().running);
     std::thread::sleep(Duration::from_millis(50));
     assert!(!mark.exists(), "stdin stays open while it runs");
@@ -417,7 +492,7 @@ fn its_stdin_ends_with_the_supervisor() {
 #[test]
 fn dropping_it_stops_the_server() {
     let h = sh("echo up; exec cat >/dev/null");
-    h.web.start(7690, WebReach::Network);
+    h.web.start(7690, WebReach::Network, None);
     until("running", || h.web.status().running);
     let pid = h.web.status().pid.unwrap();
     drop(h);

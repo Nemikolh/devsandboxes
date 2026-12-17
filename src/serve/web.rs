@@ -10,9 +10,11 @@
 //! child's stdout after its banner: the last valid line is the [`Node`]
 //! statuses show, back to [`Node::Idle`] when the run ends. One thread per
 //! wanted period owns the [`Child`]: only it signals and reaps it, so no
-//! signal reaches a recycled pid. [`Spawn`] builds the command and
-//! [`Sidecar`] says whether the node is in this build and has logged in
-//! before, so tests run `sh` stand-ins.
+//! signal reaches a recycled pid. [`Spawn`] builds the command, with
+//! `tailscale` the start's auth key in its environment (never its argv,
+//! which `ps` shows, nor a log or a status), and [`Sidecar`] says whether
+//! the node is in this build and has logged in before, so tests run `sh`
+//! stand-ins.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::Ipv4Addr;
@@ -24,14 +26,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::api::{WebReachChoice, WebStatus};
-use crate::daemon_config::WebReach;
+use crate::daemon_config::{AuthKey, WebReach};
 use crate::web_server::tailnet::{Status, parse_status};
 
 pub const CERTS_OFF: &str = "HTTPS certificates are off in your tailnet: enable them at login.tailscale.com/admin/dns";
 pub const CONNECTING: &str = "connecting to the tailnet";
 pub const NO_SIDECAR: &str = "the Tailscale sidecar isn't in this build";
 
-pub type Spawn = Arc<dyn Fn(u16, WebReach) -> std::io::Result<Command> + Send + Sync>;
+pub type Spawn = Arc<dyn Fn(u16, WebReach, Option<&AuthKey>) -> std::io::Result<Command> + Send + Sync>;
 pub type Lan = Arc<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>;
 pub type Free = Arc<dyn Fn(WebReach, u16) -> u16 + Send + Sync>;
 pub type LoggedIn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -119,9 +121,14 @@ pub fn sidecar() -> Sidecar {
 }
 
 pub fn serve_web() -> Spawn {
-    Arc::new(|port, reach| {
+    Arc::new(|port, reach, auth_key| {
         let mut cmd = Command::new(crate::exe::devsandbox()?);
         cmd.args(["--in-process", "serve-web", "--port", &port.to_string(), "--reach", reach.as_str(), "--exit-with-stdin"]);
+        if reach == WebReach::Tailscale
+            && let Some(key) = auth_key.and_then(AuthKey::given)
+        {
+            cmd.env(crate::daemon_config::AUTH_KEY_ENV[0], key);
+        }
         Ok(cmd)
     })
 }
@@ -176,6 +183,7 @@ struct State {
     wanted: bool,
     port: u16,
     reach: Option<WebReach>,
+    auth_key: Option<AuthKey>,
     bound: Option<u16>,
     running: bool,
     pid: Option<u32>,
@@ -213,7 +221,7 @@ enum Line {
 
 impl Web {
     pub fn new(port: u16, reach: Option<WebReach>, spawn: Spawn, reaches: Reaches, timing: Timing, on_change: OnChange, log: fn(&str)) -> Web {
-        let state = State { wanted: false, port, reach, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
+        let state = State { wanted: false, port, reach, auth_key: None, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
         let node = Mutex::new(if reaches.sidecar.built { Node::Idle } else { Node::Absent });
         let inner = Inner { state: Mutex::new(state), wake: Condvar::new(), spawn, reaches, node, timing, on_change, log };
         Web { inner: Arc::new(inner), run: Mutex::new(None), shut: AtomicBool::new(false) }
@@ -235,7 +243,8 @@ impl Web {
         self.inner.default_reach()
     }
 
-    pub fn start(&self, port: u16, reach: WebReach) -> WebStatus {
+    pub fn start(&self, port: u16, reach: WebReach, auth_key: Option<AuthKey>) -> WebStatus {
+        let auth_key = auth_key.filter(|_| reach == WebReach::Tailscale);
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         if self.shut.load(Ordering::SeqCst) {
             return self.inner.status();
@@ -243,15 +252,15 @@ impl Web {
         let alive = run.as_ref().is_some_and(|h| !h.is_finished());
         let was = {
             let s = self.inner.lock();
-            s.wanted.then_some((s.port, s.reach))
+            s.wanted.then(|| (s.port, s.reach, s.auth_key.clone()))
         };
-        if alive && was == Some((port, Some(reach))) {
+        if alive && was == Some((port, Some(reach), auth_key.clone())) {
             return self.inner.status();
         }
         self.halt(&mut run);
         {
             let mut s = self.inner.lock();
-            *s = State { wanted: true, port, reach: Some(reach), bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
+            *s = State { wanted: true, port, reach: Some(reach), auth_key, bound: None, running: false, pid: None, error: None, restarts: 0, stop: false };
         }
         self.inner.changed();
         let inner = Arc::clone(&self.inner);
@@ -388,8 +397,12 @@ impl Inner {
         if port != wanted {
             (self.log)(&format!("web: port {wanted} is in use: using {port}"));
         }
-        self.lock().bound = Some(port);
-        let spawned = (self.spawn)(port, reach).and_then(|mut cmd| {
+        let auth_key = {
+            let mut s = self.lock();
+            s.bound = Some(port);
+            s.auth_key.clone()
+        };
+        let spawned = (self.spawn)(port, reach, auth_key.as_ref()).and_then(|mut cmd| {
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         });
         let mut child = match spawned {

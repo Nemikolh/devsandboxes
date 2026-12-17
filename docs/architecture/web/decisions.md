@@ -64,6 +64,34 @@ Terminals are reached on all three.
   `src/devsbts.rs` `logged_in`; `src/web_server/serve.rs`
   `start_sidecar`; `devsbts/`
 
+## The auth key from the config wins
+
+`[web] tailscale-auth-key` reaches the sidecar as `TS_AUTHKEY` in
+`serve-web`'s environment, `tailscale` runs only. A `TS_AUTHKEY` (or
+`TS_AUTH_KEY`) the daemon was started with is taken out of its
+environment before it starts a thread and used only when the config has
+none; the config's wins when both are set. Nothing else gets the key:
+not the daemon's other children, nor the verbs and terminals the
+dashboard runs (`serve-web` strips both names from their environment).
+
+- Why: the config is what the user set for this dashboard; an
+  environment variable is often left over from another tool's setup.
+  The environment, not a flag: argv is readable by any process on the
+  machine (`ps`). The daemon's children (verbs running repo lifecycle
+  commands on the host, terminals into containers) have no use for the
+  key, and any of them could leak it. Removing it from the environment
+  is only sound single-threaded, which `serve` is at its first line.
+- Rejected: the environment winning (a stale shell variable would beat
+  the file the user just edited); `--auth-key` on `serve-web` or
+  `devsbts` (argv); a key file the sidecar reads (one more secret file
+  to guard, for no gain over the config the guard already covers);
+  stripping the names at each place the daemon spawns (many places, and
+  one missed leaks it).
+- Code: `src/serve/daemon.rs` `take_inherited_auth_key`;
+  `src/daemon_config.rs` `auth_key`; `src/serve/web.rs` `serve_web`;
+  `src/web_server/serve.rs` `verb_env`; `src/web_server/terminal.rs`
+  `pty_command`
+
 ## A port in use moves the run, not the config
 
 A run after a failed one listens on the first free port from the saved

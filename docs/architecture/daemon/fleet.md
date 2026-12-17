@@ -1992,13 +1992,18 @@ signatures, signed statements and the rollback rule.
   `member-ca.toml` ([member CA](../credentials/ca.md)), the web
   dashboard's `web-devices.json` ([web devices](../web/devices.md)), and
   their `.lock`s;
-  [credentials CLI](../../reference/credentials-cli.md)), each as written and
+  [credentials CLI](../../reference/credentials-cli.md)), and
+  `daemon.config.toml` (`daemon_config::DAEMON_CONFIG`: its `[web]
+  tailscale-auth-key`), each as written and
   resolved; a host path covers them when it is one of them or a dir
   above (`$HOME`, `~/.local/share`, the data dir, `/`), taken as written
   (made absolute, `..` dropped as the runtime cleans it, `~` as `$HOME`)
   and resolved (symlinks). The [package cache](package-cache.md)'s store
   (`daemon_config::package_store`, `Guard::with_package_store`) is guarded
-  as a whole dir: a path covering it or inside it is refused.
+  as a whole dir: a path covering it or inside it is refused; so are the
+  web dashboard's tailnet node state (`daemon_config::tailnet_node_dir`,
+  `<data dir>/tsnet`, its private key and login;
+  [server](../web/server.md#the-tailnet-node)).
   `key_guard::check_argv` runs on the final argv
   of every container devsandbox creates (`run_container`,
   `services::ensure_service`) and of every build (`image::base_image_for`,

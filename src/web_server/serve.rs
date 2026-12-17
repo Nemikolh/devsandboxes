@@ -243,6 +243,10 @@ fn admits(pid: u32) -> impl Fn(&endpoint::Stream) -> bool + Send + 'static {
     move |stream| endpoint::peer_is_own_user(stream) && endpoint::peer_pid(stream) == Some(pid)
 }
 
+fn verb_env(vars: impl Iterator<Item = (String, String)>) -> serde_json::Map<String, Value> {
+    vars.filter(|(k, _)| !crate::daemon_config::AUTH_KEY_ENV.contains(&k.as_str())).map(|(k, v)| (k, Value::String(v))).collect()
+}
+
 fn sidecar_command(binary: &Path, state: &Path, hostname: &str, socket: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.arg("--dir").arg(state).arg("--hostname").arg(hostname).arg("--socket").arg(socket);
@@ -297,7 +301,7 @@ pub fn run(reach: WebReach, port: u16, exit_with_stdin: bool) -> Result<()> {
     let socket: Arc<dyn Daemon> = Arc::new(Socket);
     let verifier = socket.clone();
     let devices = Devices::new(Arc::new(move |token: &str| verifier.verify(token).map_err(|e| e.to_string())));
-    let env = std::env::vars().map(|(k, v)| (k, Value::String(v))).collect();
+    let env = verb_env(std::env::vars());
     let dashboard = Arc::new(Dashboard::new(socket.clone(), devices.clone(), env));
     dashboard.start();
 
@@ -495,6 +499,17 @@ mod tests {
         assert_eq!(tried(2, busy), (Ok(()), 3));
         assert_eq!(tried(9, busy), (Err(Some(libc::ETXTBSY)), 4));
         assert_eq!(tried(9, || io::Error::from_raw_os_error(libc::ENOENT)), (Err(Some(libc::ENOENT)), 1));
+    }
+
+    #[test]
+    fn the_auth_key_reaches_the_sidecar_but_never_the_verbs_the_dashboard_runs() {
+        let vars = [("PATH", "/bin"), ("TS_AUTHKEY", "tskey-a"), ("TS_AUTH_KEY", "tskey-b"), ("TS_AUTHKEY_X", "x")];
+        let env = verb_env(vars.into_iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["PATH", "TS_AUTHKEY_X"]);
+        let cmd = sidecar_command(Path::new("/bin/devsbts"), Path::new("/d/tsnet"), "devsandbox-mac", Path::new("/s/web-tailnet.sock"));
+        assert_eq!(cmd.get_envs().count(), 0, "the sidecar inherits serve-web's environment, the auth key included");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--dir", "/d/tsnet", "--hostname", "devsandbox-mac", "--socket", "/s/web-tailnet.sock"]);
     }
 
     struct Scratch(PathBuf);

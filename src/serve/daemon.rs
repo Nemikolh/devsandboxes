@@ -95,6 +95,7 @@ pub struct Options {
     pub web_spawn: Option<super::web::Spawn>,
     pub web_sidecar: Option<super::web::Sidecar>,
     pub web_timing: super::web::Timing,
+    pub web_inherited_auth_key: Option<crate::daemon_config::AuthKey>,
     pub daemon_config: Option<PathBuf>,
 }
 
@@ -151,6 +152,7 @@ impl Options {
             web_spawn: None,
             web_sidecar: None,
             web_timing: Default::default(),
+            web_inherited_auth_key: None,
             daemon_config: None,
         }
     }
@@ -169,6 +171,7 @@ pub enum Exit {
 }
 
 pub fn serve(socket_dir: Option<PathBuf>, keep_alive: bool) -> Result<()> {
+    let inherited = take_inherited_auth_key();
     let dir = match socket_dir {
         Some(dir) => dir,
         None => endpoint::socket_dir()?,
@@ -177,7 +180,7 @@ pub fn serve(socket_dir: Option<PathBuf>, keep_alive: bool) -> Result<()> {
         log(&format!("warning: {e:#}; using defaults"));
         Default::default()
     });
-    let opts = Options { web: config.web, ..Options::new(keep_alive || config.serve.keep_alive) };
+    let opts = Options { web: config.web, web_inherited_auth_key: inherited, ..Options::new(keep_alive || config.serve.keep_alive) };
     match run(&dir, &opts)? {
         Exit::AlreadyRunning => {}
         Exit::Idle => log("idle, exiting"),
@@ -185,6 +188,14 @@ pub fn serve(socket_dir: Option<PathBuf>, keep_alive: bool) -> Result<()> {
         Exit::Shutdown => log("shutdown requested, exiting"),
     }
     Ok(())
+}
+
+fn take_inherited_auth_key() -> Option<crate::daemon_config::AuthKey> {
+    let key = crate::daemon_config::inherited_auth_key(|name| std::env::var(name).ok());
+    for name in crate::daemon_config::AUTH_KEY_ENV {
+        unsafe { std::env::remove_var(name) };
+    }
+    key
 }
 
 pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
@@ -229,6 +240,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     shared.socket_dir = dir.to_path_buf();
     shared.desktop = opts.host;
     shared.daemon_config = opts.daemon_config.clone().or_else(|| crate::daemon_config::path().ok());
+    shared.web_inherited_auth_key = opts.web_inherited_auth_key.clone();
     shared.local_capacity = opts.local_capacity.clone();
     if let Some(installed) = &opts.runtime_installed {
         shared.installed = Arc::clone(installed);
@@ -795,6 +807,7 @@ struct Shared {
     web: OnceLock<super::web::Web>,
     web_switch: Mutex<()>,
     daemon_config: Option<PathBuf>,
+    web_inherited_auth_key: Option<crate::daemon_config::AuthKey>,
     desktop: bool,
 }
 
@@ -859,6 +872,7 @@ impl Shared {
             web: OnceLock::new(),
             web_switch: Mutex::default(),
             daemon_config: None,
+            web_inherited_auth_key: None,
             desktop: false,
         }
     }
@@ -1586,7 +1600,8 @@ fn start_web(shared: &Arc<Shared>, opts: &Options) {
             }
         }
         log(&format!("web: [web] enabled: starting the web server, reach {reach}, port {}", opts.web.port));
-        web.start(opts.web.port, reach);
+        let auth_key = crate::daemon_config::auth_key(opts.web.tailscale_auth_key.clone(), shared.web_inherited_auth_key.as_ref());
+        web.start(opts.web.port, reach, auth_key);
     }
 }
 
@@ -1613,7 +1628,8 @@ impl api::WebServing for Shared {
         crate::daemon_config::set_web(path, crate::daemon_config::WebChange { enabled: true, port, reach: Some(reach) })?;
         let port = port.unwrap_or(saved.port);
         log(&format!("web: starting the web server, reach {reach}, port {port}"));
-        Ok(web.start(port, reach))
+        let auth_key = crate::daemon_config::auth_key(saved.tailscale_auth_key, self.web_inherited_auth_key.as_ref());
+        Ok(web.start(port, reach, auth_key))
     }
 
     fn stop(&self) -> Result<api::WebStatus> {
@@ -3669,9 +3685,10 @@ pub(crate) mod tests {
             host_seam: None,
             broker: None,
             web: Default::default(),
-            web_spawn: Some(Arc::new(|_, _| Err(std::io::Error::other("a test daemon runs no web server: set Options.web_spawn")))),
+            web_spawn: Some(Arc::new(|_, _, _| Err(std::io::Error::other("a test daemon runs no web server: set Options.web_spawn")))),
             web_sidecar: Some(crate::serve::web::Sidecar { built: false, logged_in: Arc::new(|| false) }),
             web_timing: crate::serve::web::Timing { tick: Duration::from_millis(10), grace: Duration::from_millis(300), ..Default::default() },
+            web_inherited_auth_key: None,
             daemon_config: Some(std::env::temp_dir().join(format!("dsv-daemon-config-{}", std::process::id())).join("daemon.config.toml")),
         }
     }
@@ -4789,8 +4806,8 @@ pub(crate) mod tests {
         let spawned: Arc<Mutex<Vec<u16>>> = Arc::default();
         let seen = Arc::clone(&spawned);
         let web_opts = |spawned: Arc<Mutex<Vec<u16>>>| Options {
-            web: crate::daemon_config::WebConfig { enabled: true, port: 7699, reach: Some(crate::daemon_config::WebReach::Machine) },
-            web_spawn: Some(Arc::new(move |port, _| {
+            web: crate::daemon_config::WebConfig { enabled: true, port: 7699, reach: Some(crate::daemon_config::WebReach::Machine), ..Default::default() },
+            web_spawn: Some(Arc::new(move |port, _, _| {
                 spawned.lock().unwrap().push(port);
                 let mut cmd = std::process::Command::new("sh");
                 cmd.args(["-c", "echo up; exec cat >/dev/null"]);
@@ -4867,7 +4884,7 @@ pub(crate) mod tests {
     fn recording_spawn(script: &'static str) -> (crate::serve::web::Spawn, Arc<Mutex<Vec<(u16, String)>>>) {
         let spawned: Arc<Mutex<Vec<(u16, String)>>> = Arc::default();
         let seen = Arc::clone(&spawned);
-        let spawn: crate::serve::web::Spawn = Arc::new(move |port, reach| {
+        let spawn: crate::serve::web::Spawn = Arc::new(move |port, reach, _| {
             seen.lock().unwrap().push((port, reach.to_string()));
             let mut cmd = std::process::Command::new("sh");
             cmd.args(["-c", script]);
@@ -4924,6 +4941,82 @@ pub(crate) mod tests {
         assert_eq!(up["urls"], json!(["http://127.0.0.1:7690/", "https://devsandbox-mac.tail1.ts.net/"]));
         let stopped = conn.call("web.stop", json!({})).unwrap().result.unwrap();
         assert_eq!((&stopped["choices"][2]["address"], &stopped["urls"]), (&Value::Null, &json!(["http://127.0.0.1:7690/"])), "idle once the run ends");
+        conn.call("shutdown", json!({})).unwrap();
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    fn boot_keys(tag: &str, file: &str, inherited: Option<&str>) -> Vec<Option<String>> {
+        let dir = scratch(&format!("web-boot-key-{tag}"));
+        let config = scratch(&format!("web-boot-key-{tag}-config")).join("daemon.config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, file).unwrap();
+        let keys: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let seen = Arc::clone(&keys);
+        let spawn: crate::serve::web::Spawn = Arc::new(move |_, _, auth_key| {
+            seen.lock().unwrap().push(auth_key.map(|k| k.0.clone()));
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "echo up; exec cat >/dev/null"]);
+            Ok(cmd)
+        });
+        let daemon = spawn_daemon(&dir, Options {
+            keep_alive: true,
+            web: crate::daemon_config::load_from(&config).unwrap().web,
+            web_spawn: Some(spawn),
+            web_sidecar: Some(sidecar(true, Arc::default())),
+            web_inherited_auth_key: inherited.map(|k| crate::daemon_config::AuthKey(k.into())),
+            daemon_config: Some(config.clone()),
+            ..opts(1, 50)
+        });
+        let mut conn = connect(&dir);
+        web_status_until(&mut conn, "running", |s| s["running"] == true);
+        conn.call("web.stop", json!({})).unwrap();
+        conn.call("shutdown", json!({})).unwrap();
+        assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+        keys.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn the_boot_start_passes_the_configs_auth_key_else_the_inherited_one() {
+        let on = "[web]\nenabled = true\nreach = \"tailscale\"\n";
+        let with_key = format!("{on}tailscale-auth-key = \"tskey-file\"\n");
+        assert_eq!(boot_keys("file", &with_key, Some("tskey-env")), [Some("tskey-file".to_string())]);
+        assert_eq!(boot_keys("env", on, Some("tskey-env")), [Some("tskey-env".to_string())]);
+        assert_eq!(boot_keys("none", on, None), [None]);
+    }
+
+    #[test]
+    fn a_web_start_passes_the_auth_key_the_file_has_now() {
+        let dir = scratch("web-auth-key");
+        let config = scratch("web-auth-key-config").join("daemon.config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[web]\n").unwrap();
+        let keys: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let seen = Arc::clone(&keys);
+        let spawn: crate::serve::web::Spawn = Arc::new(move |_, _, auth_key| {
+            seen.lock().unwrap().push(auth_key.map(|k| k.0.clone()));
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "echo up; exec cat >/dev/null"]);
+            Ok(cmd)
+        });
+        let daemon = spawn_daemon(&dir, Options {
+            keep_alive: true,
+            web_spawn: Some(spawn),
+            web_sidecar: Some(sidecar(true, Arc::default())),
+            daemon_config: Some(config.clone()),
+            ..opts(1, 50)
+        });
+        let mut conn = connect(&dir);
+        std::fs::write(&config, "[web]\ntailscale-auth-key = \"tskey-auth-now\"\n").unwrap();
+        let r = conn.call("web.start", json!({"reach": "tailscale"})).unwrap().result.unwrap();
+        assert!(!r.to_string().contains("tskey-"), "{r}");
+        web_status_until(&mut conn, "running", |s| s["running"] == true);
+        assert_eq!(*keys.lock().unwrap(), [Some("tskey-auth-now".to_string())]);
+        assert!(std::fs::read_to_string(&config).unwrap().starts_with("[web]\ntailscale-auth-key = \"tskey-auth-now\"\n"));
+        conn.call("web.stop", json!({})).unwrap();
         conn.call("shutdown", json!({})).unwrap();
         assert_eq!(daemon.join().unwrap().unwrap(), Exit::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
@@ -5030,7 +5123,7 @@ pub(crate) mod tests {
         let config = store.join("daemon.config.toml");
         shared.daemon_config = Some(config.clone());
         let shared = Arc::new(shared);
-        let spawn: crate::serve::web::Spawn = Arc::new(|_, _| {
+        let spawn: crate::serve::web::Spawn = Arc::new(|_, _, _| {
             let mut cmd = std::process::Command::new("sh");
             cmd.args(["-c", "echo up; exec cat >/dev/null"]);
             Ok(cmd)

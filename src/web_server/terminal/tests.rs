@@ -100,3 +100,17 @@ fn a_socket_closed_before_the_spawn_spawns_nothing() {
     finished.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(script.spawned().is_empty());
 }
+
+#[test]
+fn a_terminals_command_never_carries_the_tailnet_auth_key() {
+    let mut cmd = CommandBuilder::new("devsandbox");
+    cmd.env("TS_AUTHKEY", "tskey-a");
+    cmd.env("TS_AUTH_KEY", "tskey-b");
+    cmd.env("PATH", "/bin");
+    without_auth_key(&mut cmd);
+    assert_eq!((cmd.get_env("TS_AUTHKEY"), cmd.get_env("TS_AUTH_KEY")), (None, None));
+    assert_eq!(cmd.get_env("PATH"), Some(std::ffi::OsStr::new("/bin")));
+    let built = pty_command(vec!["devsandbox".into(), "exec".into()], None);
+    assert_eq!((built.get_env("TS_AUTHKEY"), built.get_env("TS_AUTH_KEY")), (None, None));
+    assert_eq!(built.get_env("TERM"), Some(std::ffi::OsStr::new("xterm-256color")));
+}

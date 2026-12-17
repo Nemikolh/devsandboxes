@@ -1,22 +1,22 @@
 //! The key guard (docs/architecture/daemon/fleet.md, *Member identity*):
 //! no container devsandbox creates or image it builds may reach the member
 //! key files (`daemon_config::member_key_files`), the credential broker's
-//! files beside them (`daemon_config::credential_files`), the package
-//! cache's store, which every instance's installs trust, nor the git
-//! guard's files (`git_guard::guarded`), which decide what the user's
-//! checkout gets back. Unlike the worker policy, this holds on every host,
-//! for every config and trust level, and no allowance lifts it: the guard
-//! reads no fleet root and no `member.toml`.
+//! files beside them (`daemon_config::credential_files`), the daemon config
+//! (its Tailscale auth key), the web dashboard's tailnet node state
+//! (`daemon_config::tailnet_node_dir`), the package cache's store, nor the
+//! git guard's files (`git_guard::guarded`). Unlike the worker policy, this
+//! holds on every host, for every config and trust level, and no allowance
+//! lifts it: the guard reads no fleet root and no `member.toml`.
 //!
 //! Refused: a bind or build path (context, dockerfile, `--build-context`,
 //! `--secret`, `--ssh`) that is one of those files or a dir above them
-//! (`$HOME`, the data dir, `/`), and for the store and the git guard's
-//! tree a path inside them too (a writable bind of `blobs/` is as good as
-//! the whole). A guarded file counts before it exists, as written and as
-//! resolved. Every runtime `run`/`build` spawn passes [`check_argv`] on its
-//! final argv; a config's `mounts` pass [`check_mount`] before their
-//! missing sources are created. With no data or cache dir in the env there
-//! is nothing to guard.
+//! (`$HOME`, the data dir, `/`), and for the node state, the store and the
+//! git guard's tree a path inside them too (a writable bind of `blobs/` is
+//! as good as the whole). A guarded file counts before it exists, as
+//! written and as resolved. Every runtime `run`/`build` spawn passes
+//! [`check_argv`] on its final argv; a config's `mounts` pass
+//! [`check_mount`] before their missing sources are created. With no data
+//! or cache dir in the env there is nothing to guard.
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -53,6 +53,8 @@ const MEMBER_KEY: &str = "this member's private key (fleet identity)";
 const CREDENTIALS: &str = "this host's credentials (credential broker)";
 const PACKAGES: &str = "the package cache's store";
 const GIT_GUARD: &str = "the git guard's record and set-aside items";
+const TAILNET_NODE: &str = "the web dashboard's tailnet node state (its private key)";
+const DAEMON_CONFIG: &str = "the daemon config (its Tailscale auth key)";
 
 #[derive(Debug, Clone, Default)]
 pub struct Guard {
@@ -83,12 +85,15 @@ impl Guard {
             .map(|k| (k, MEMBER_KEY))
             .chain(crate::daemon_config::credential_files(&data).into_iter().map(|k| (k, CREDENTIALS)))
             .chain(git_guard_files.into_iter().map(|k| (k, GIT_GUARD)))
+            .chain([(data.join(crate::daemon_config::DAEMON_CONFIG), DAEMON_CONFIG)])
             .map(|(k, guards)| {
                 let resolved = worker_policy::resolve(&k).unwrap_or_else(|| k.clone());
                 (k, resolved, guards)
             })
             .collect();
-        Guard { keys, trees: Vec::new(), home }.with_tree(&git_guard_tree, GIT_GUARD)
+        Guard { keys, trees: Vec::new(), home }
+            .with_tree(&git_guard_tree, GIT_GUARD)
+            .with_tree(&crate::daemon_config::tailnet_node_dir(&data), TAILNET_NODE)
     }
 
     pub fn with_package_store(self, store: &Path) -> Guard {
@@ -485,6 +490,50 @@ mod tests {
             let path = data.join(ok).display().to_string();
             assert_eq!(g.check_argv(&run(&["-v", &format!("{path}:/g")])), Ok(()), "{ok}");
         }
+    }
+
+    #[test]
+    fn the_tailnet_node_state_is_refused_covered_or_inside_even_before_it_exists() {
+        let (_, home, data) = fixture("tsnet");
+        let g = Guard::for_data(&data, Some(home.clone()));
+        let s = |p: &Path| p.display().to_string();
+        let node = data.join("tsnet");
+        for source in [s(&node), s(&node.join("tailscaled.state")), s(&node.join("logs/sub")), format!("{}/x/..", s(&node))] {
+            for extra in [
+                vec!["-v".to_string(), format!("{source}:/t")],
+                vec![format!("--volume={source}:/t:ro")],
+                vec!["--mount".to_string(), format!("type=bind,source={source},target=/t")],
+            ] {
+                let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+                let err = g.check_argv(&run(&extra)).unwrap_err();
+                assert!(err.to_string().contains("the web dashboard's tailnet node state (its private key)"), "{source}: {err}");
+            }
+            let err = g.check_argv(&argv(&["build", "-t", "t", &source])).unwrap_err();
+            assert_eq!(err.what, "build context", "{source}");
+            let err = g.check_argv(&argv(&["build", "-t", "t", "--secret", &format!("id=n,src={source}"), "/x"])).unwrap_err();
+            assert_eq!(err.what, "build secret", "{source}");
+        }
+        for above in [s(&data), s(&home), "~".to_string(), "/".to_string()] {
+            assert!(g.check_argv(&run(&["-v", &format!("{above}:/t")])).is_err(), "{above}");
+        }
+        for ok in ["tsnet-old", "tsnet.bak", "web-tailnet"] {
+            let path = data.join(ok).display().to_string();
+            assert_eq!(g.check_argv(&run(&["-v", &format!("{path}:/t")])), Ok(()), "{ok}");
+        }
+    }
+
+    #[test]
+    fn the_daemon_config_is_refused_like_the_credentials() {
+        let (_, home, data) = fixture("daemon-config");
+        let g = Guard::for_data(&data, Some(home.clone()));
+        let path = data.join("daemon.config.toml");
+        let err = g.check_argv(&run(&["-v", &format!("{}:/c:ro", path.display())])).unwrap_err();
+        assert_eq!(err.key, path);
+        assert!(err.to_string().contains("the daemon config (its Tailscale auth key)"), "{err}");
+        let err = g.check_argv(&argv(&["build", "-t", "t", "-f", &path.display().to_string(), "/x"])).unwrap_err();
+        assert_eq!(err.what, "build file");
+        let sibling = data.join("daemon.config.toml.bak").display().to_string();
+        assert_eq!(g.check_argv(&run(&["-v", &format!("{sibling}:/c")])), Ok(()));
     }
 
     #[test]

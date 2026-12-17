@@ -47,7 +47,7 @@ pub fn binary() -> Result<PathBuf> {
 }
 
 pub fn state_dir() -> Result<PathBuf> {
-    Ok(crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?.join("tsnet"))
+    Ok(crate::daemon_config::tailnet_node_dir(&crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))?))
 }
 
 pub fn logged_in(state: &[u8]) -> bool {
