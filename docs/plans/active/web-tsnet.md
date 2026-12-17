@@ -100,7 +100,8 @@ nothing behind the preamble.
   `https://<node name>`, its cookies are `Secure`, its client address and
   device name come from the preamble.
 - `local` and `network` keep their TCP listener; `tailscale` opens none
-  (each reach is its own toggle: [web-reaches](web-reaches.md)).
+  (each reach is its own toggle,
+  [where it is reached](../../architecture/web/decisions.md#where-it-is-reached)).
 
 ### Logging the node in
 
