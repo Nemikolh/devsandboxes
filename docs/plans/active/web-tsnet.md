@@ -251,4 +251,4 @@ rewrites the decisions *Where it is reached*, *Behind serve, the host
 decides*, *The daemon runs serve on its own port* and *No sign-in by
 Tailscale identity* (its why becomes the one above: identities are no
 longer forgeable, but pairing stays the door), and closes the
-forged-`X-Forwarded-For` limitation.
+forged-`X-Forwarded-For` and killed-daemon 502 limitations.
