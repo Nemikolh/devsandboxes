@@ -74,7 +74,7 @@ through `#[path]`, `scripts/build-web.sh` after touching `web/`, and
 picks the new output up. `DEVSANDBOX_DEVSBD_REQUIRED=1`,
 `DEVSANDBOX_WEB_REQUIRED=1` and `DEVSANDBOX_DEVSBTS_REQUIRED=1` make a
 missing helper, page or sidecar a build error (the sidecar's only for a
-target that has one); CI and releases set the first two.
+target that has one); CI and releases set all three.
 
 A no-change build recompiles nothing. `build.rs` never watches a missing
 path (`rerun-if-changed` on one is always stale): a missing helper arch

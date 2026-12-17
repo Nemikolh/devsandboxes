@@ -29,6 +29,11 @@ jobs:
         with:
           node-version: 24
       - run: scripts/build-web.sh
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: devsbts/go.mod
+          cache-dependency-path: devsbts/go.sum
+      - run: scripts/build-devsbts.sh
       # tests/service_manager.rs needs a systemd user manager; the runner has
       # no login session, so linger starts one.
       - name: Start a systemd user manager
@@ -41,6 +46,7 @@ jobs:
         env:
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
           DEVSANDBOX_WEB_REQUIRED: "1"
+          DEVSANDBOX_DEVSBTS_REQUIRED: "1"
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
       # The zidane agent extensions (.zidane/extensions) used in this repo.
       - uses: pnpm/action-setup@v6
@@ -58,6 +64,22 @@ jobs:
           bun-version: 1.4.4
       - run: pnpm test
         working-directory: .zidane/extensions
+
+  devsbts:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: devsbts
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: devsbts/go.mod
+          cache-dependency-path: devsbts/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - run: govulncheck ./...
 
   # The same suite under rootless podman (the runner user), the runtime mode
   # the docker job can't reach. Gated tests follow DEVSANDBOX_RUNTIME

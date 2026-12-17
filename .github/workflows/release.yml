@@ -76,12 +76,18 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             platform: linux/x86_64
+            goos: linux
+            goarch: amd64
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             platform: linux/aarch64
+            goos: linux
+            goarch: arm64
           - target: aarch64-apple-darwin
             os: macos-latest
             platform: macos/aarch64
+            goos: darwin
+            goarch: arm64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             platform: windows/x86_64
@@ -117,6 +123,16 @@ jobs:
           node-version: 24
       - if: ${{ !contains(matrix.target, 'windows') }}
         run: scripts/build-web.sh
+      - if: ${{ !contains(matrix.target, 'windows') }}
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: devsbts/go.mod
+          cache-dependency-path: devsbts/go.sum
+      - if: ${{ !contains(matrix.target, 'windows') }}
+        run: scripts/build-devsbts.sh
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
       - run: cargo build --release --target ${{ matrix.target }}
         env:
           # Static CRT on Windows so the binary doesn't need the VC++ redistributable
@@ -124,6 +140,7 @@ jobs:
           DEVSANDBOX_DEVSBD_DIR: ${{ runner.temp }}/devsbd
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
           DEVSANDBOX_WEB_REQUIRED: ${{ contains(matrix.target, 'windows') && '' || '1' }}
+          DEVSANDBOX_DEVSBTS_REQUIRED: ${{ contains(matrix.target, 'windows') && '' || '1' }}
           # Stamps the fleet `Hello` as `published` (build.rs `stamp_build`):
           # these archives are the release assets a fleet member downloads to
           # follow a hub on this version (`fleet::update::asset_name`).
