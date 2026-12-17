@@ -207,6 +207,14 @@ routes: [server](server.md#the-door).
   tailnet address (a hint a local process can forge), never signing
   anyone in by their Tailscale identity
   ([why](decisions.md#behind-serve-the-host-decides)).
+- **Its own tailnet node.** With `tailscale`, `serve-web` also runs the
+  Tailscale sidecar, a tailnet node of its own named
+  `devsandbox-<machine>`, whose connections reach it on a unix socket
+  only the sidecar's process may connect to
+  ([server](server.md#the-tailnet-node)). There the door's rules are by
+  listener, not by `Host`: the node's DNS name only, its `https://`
+  origin, `Secure` cookies, and the client address and device name from
+  the node, never a forwarded header.
 - **Cookies follow the host name, not the port.** A browser sends the
   device cookie to every port of the host name it was set on: another
   web server on this machine, reached by the same name on another port,

@@ -226,13 +226,11 @@ fn peer_uid(stream: &Stream) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
 pub fn peer_pid(stream: &Stream) -> Option<u32> {
     peer_cred(stream).and_then(|cred| u32::try_from(cred.pid).ok()).filter(|&pid| pid > 0)
 }
 
 #[cfg(target_os = "macos")]
-#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
 pub fn peer_pid(stream: &Stream) -> Option<u32> {
     let mut pid: libc::pid_t = 0;
     let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
@@ -249,7 +247,6 @@ pub fn peer_pid(stream: &Stream) -> Option<u32> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
 pub fn peer_pid(_: &Stream) -> Option<u32> {
     None
 }

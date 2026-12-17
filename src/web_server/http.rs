@@ -82,7 +82,6 @@ pub fn serve_with(listener: TcpListener, handler: Handler, limits: Limits) {
     }
 }
 
-#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
 pub fn serve_unix_with(listener: UnixListener, admit: impl Fn(&UnixStream) -> bool, handler: Handler, limits: Limits) {
     let open = Arc::new(AtomicUsize::new(0));
     loop {

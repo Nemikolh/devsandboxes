@@ -115,7 +115,6 @@ fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.into())
 }
 
-#[allow(dead_code, reason = "not read until serve-web runs the Tailscale sidecar")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     NeedsLogin { url: String },
@@ -124,7 +123,6 @@ pub enum Status {
     Ready { dns_name: String, address: Ipv4Addr },
 }
 
-#[allow(dead_code, reason = "not called until serve-web runs the Tailscale sidecar")]
 pub fn parse_status(line: &str) -> Option<Status> {
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
     match (word, rest) {

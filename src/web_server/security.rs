@@ -11,6 +11,11 @@
 //! `X-Forwarded-For` serve sets when its peer is loopback. The scheme
 //! follows the host: no `X-Forwarded-Proto` nor `Tailscale-User-*` header
 //! is read.
+//!
+//! On the Tailscale sidecar's unix listener every request came through the
+//! node: its `Host` must be the node's DNS name ([`node_host`]), its
+//! `Origin` `https://<that name>` ([`node_origin`]), its cookies `Secure`;
+//! no forwarded header is read there at all.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -41,6 +46,15 @@ pub fn host_allowed(host: Option<&str>, own: &HashSet<String>, tailnet: Option<&
     let Some(host) = host.filter(|h| !h.is_empty()) else { return false };
     let name = host_name(host);
     LOOPBACK_HOSTS.contains(&name.as_str()) || own.contains(&name) || through_serve(Some(host), tailnet)
+}
+
+pub fn node_host(host: Option<&str>, node: Option<&str>) -> bool {
+    let (Some(host), Some(node)) = (host, node.filter(|n| !n.is_empty())) else { return false };
+    host.strip_suffix(":443").unwrap_or(host).eq_ignore_ascii_case(node)
+}
+
+pub fn node_origin(origin: Option<&str>, node: Option<&str>) -> bool {
+    matches!((origin, node), (Some(origin), Some(node)) if !node.is_empty() && origin.strip_prefix("https://") == Some(node))
 }
 
 pub fn client_address(peer: SocketAddr, forwarded_for: Option<&str>, through_serve: bool) -> String {
@@ -147,6 +161,32 @@ mod tests {
         let lan = "192.168.0.237:7690";
         assert!(!same_origin(Some("https://192.168.0.237:7690"), Some(lan), through_serve(Some(lan), Some(TAILNET))));
         assert!(same_origin(Some("http://192.168.0.237:7690"), Some(lan), through_serve(Some(lan), Some(TAILNET))));
+    }
+
+    const NODE: &str = "devsandbox-mac.tail1.ts.net";
+
+    #[test]
+    fn on_the_node_the_host_is_its_dns_name_on_443_or_no_port_in_any_case() {
+        for host in [NODE, "devsandbox-mac.tail1.ts.net:443", "DevSandbox-Mac.TAIL1.ts.net"] {
+            assert!(node_host(Some(host), Some(NODE)), "{host}");
+        }
+        for host in ["devsandbox-mac.tail1.ts.net:7690", "127.0.0.1", "localhost", "mac.tail1.ts.net", "devsandbox-mac.tail1.ts.net.", ""] {
+            assert!(!node_host(Some(host), Some(NODE)), "{host}");
+        }
+        assert!(!node_host(None, Some(NODE)));
+        assert!(!node_host(Some(NODE), None), "not ready: no name is the node's");
+        assert!(!node_host(Some(""), Some("")));
+    }
+
+    #[test]
+    fn on_the_node_the_origin_is_exactly_https_and_its_dns_name() {
+        assert!(node_origin(Some("https://devsandbox-mac.tail1.ts.net"), Some(NODE)));
+        for origin in ["http://devsandbox-mac.tail1.ts.net", "https://devsandbox-mac.tail1.ts.net:443", "https://evil.example", "https://", "null"] {
+            assert!(!node_origin(Some(origin), Some(NODE)), "{origin}");
+        }
+        assert!(!node_origin(None, Some(NODE)));
+        assert!(!node_origin(Some("https://devsandbox-mac.tail1.ts.net"), None));
+        assert!(!node_origin(Some("https://"), Some("")));
     }
 
     #[test]

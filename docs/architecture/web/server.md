@@ -12,13 +12,15 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `Conn`, `Response`, `EventStream`, `reason`), `src/web_server/ws.rs`
 (`accept`, `accept_key`, `accept_with`, `Timeouts`, `WebSocket`,
 `Reader`, `Writer`, `Message`, `MAX_MESSAGE`), `src/web_server/serve.rs`
-(`run`, `tailnet_name`, `urls`, `DEFAULT_PORT`),
-`src/web_server/app.rs` (`App`, `Whois`, `retry_after`, `parse_action`,
+(`run`, `tailnet_name`, `urls`, `DEFAULT_PORT`, `start_sidecar`,
+`sidecar_listener`, `node_hostname`, `forward_status`, `supervise`,
+`retry_busy`, `lock_sidecar`, `admits`, `SIDECAR_SOCKET`, `SIDECAR_LOCK`),
+`src/web_server/app.rs` (`App`, `Whois`, `Node`, `retry_after`, `parse_action`,
 `parse_end_session`, `MAX_WAITS_PER_ADDRESS`),
 `src/web_server/security.rs` (`through_serve`, `host_allowed`,
-`same_origin`, `client_address`, `cookie`, `device_cookie`, `pair_cookie`,
+`same_origin`, `node_host`, `node_origin`, `client_address`, `cookie`, `device_cookie`, `pair_cookie`,
 `clear_pair_cookie`, `parse_pair_cookie`), `src/web_server/devices.rs`
-(`Devices`, `Tracked`, `device_name`, `node_device_name`,
+(`Devices`, `Tracked`, `device_name`, `node_device_name`, `clean_node_name`,
 `is_device_token`, `MAX_CACHED`,
 `MAX_VERIFIES_PER_ADDRESS`, `RECHECK`), `src/web_server/network.rs`
 (`interfaces`, `own_addresses`, `lan_address`, `Hosts`),
@@ -40,7 +42,7 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `scripts/build-devsbts.sh`, `src/devsbts.rs` (`available`, `binary`),
 `devsbts/` (`main.go`, `status.go` `StatusLine`, `preamble.go`
 `Preamble`, `EscapeField`, `PreambleMax`, `exposure_test.go`),
-`src/serve/endpoint.rs` (`peer_pid`); supervised by
+`src/serve/endpoint.rs` (`peer_pid`, `peer_is_own_user`); supervised by
 `src/serve/web.rs` (`Web`, `Backoff`, `Timing`, `Spawn`, `serve_web`),
 `src/serve/daemon.rs` (`start_web`, `Shared`'s `api::WebServing`),
 `src/daemon_config.rs` (`WebConfig`, `set_web`).
@@ -70,7 +72,13 @@ all-numeric label). It is a client of the daemon's socket, as
 lazily starts a daemon like any command, except under `--in-process`,
 where a missing daemon is only unreachable. `--exit-with-stdin` makes it
 exit when its stdin ends (`exit_at_eof`). `urls` lists the same
-addresses as the line, for `web.status`.
+addresses as the line, for `web.status`. With `tailscale` it also runs
+the Tailscale sidecar once the line is out, when the build embeds one
+(`devsbts::available`; without it, one stderr line and nothing more),
+and serves its node's connections (*The tailnet node*): after the
+address line its stdout carries the sidecar's status lines, and the
+sidecar's exit, or a failure to start it, is `serve-web`'s, non-zero,
+so the daemon's restart starts the node again.
 
 ## Supervision
 
@@ -244,6 +252,43 @@ included, can pose as it (*HTTP*).
 those lines, a login URL only when it is `https://` without whitespace
 or control characters, and `None` for anything else.
 
+**Running it from `serve-web`** (`start_sidecar` in
+`src/web_server/serve.rs`, `--reach tailscale` only):
+
+- **The socket.** `web-tailnet.sock` (`SIDECAR_SOCKET`) in the daemon's
+  socket dir (`endpoint::socket_dir`), created 0700 when missing and
+  otherwise refused unless it is a real dir owned by this uid with mode
+  exactly 0700 (`sidecar_listener`). Before touching the socket it takes
+  an exclusive `flock` on `web-tailnet.lock` (`SIDECAR_LOCK`, created
+  0600) beside it (`lock_sidecar`), held for `serve-web`'s lifetime, so
+  two `serve-web`s overlapping on a daemon handoff never share the
+  socket nor run two nodes on one state dir: the second polls for the
+  lock up to 10 s (`LOCK_WAIT`), then fails and the daemon's backoff
+  tries again. Once it holds the lock, a socket left by a `serve-web`
+  that no longer holds the lock is removed; the new one is 0600.
+  `http::serve_unix_with` serves it on a thread of its own, admitting a
+  connection only when its peer is this user
+  (`endpoint::peer_is_own_user`) and its pid the sidecar's
+  (`endpoint::peer_pid`; `admits`).
+- **The child.** `devsbts::binary` run with `--dir <data dir>/tsnet`
+  (`daemon_config::data_dir_from`), `--hostname <node_hostname>` and
+  `--socket <that socket>`, stdin piped and held for good (so the
+  sidecar ends with `serve-web`, `SIGKILL` included), stdout piped,
+  stderr inherited. A spawn failing with `ETXTBSY` is tried again, up to
+  10 times 20 ms apart (`retry_busy`). `node_hostname` is
+  `devsandbox-` and the first label of the machine's hostname
+  (`serve::machines::link::hostname`) lowercased, kept to `a-z 0-9 -`,
+  trimmed of `-` and cut so the whole is at most 63 bytes, `unknown`
+  when nothing is left.
+- **Its status.** A thread reads the sidecar's stdout
+  (`supervise`, `forward_status`): a line `parse_status` accepts is
+  kept as the latest status and printed unchanged on `serve-web`'s
+  stdout, flushed; any other goes to stderr as `devsbts: <line>`. At its
+  stdout's end it waits for the sidecar and `serve-web` exits 1 with how
+  it ended (`the Tailscale sidecar exited: exit 1`, `… signal 9`). The
+  latest `ready` names the node for the door, lowercased (`ready_name`,
+  *The door*).
+
 **Building and embedding.** `scripts/build-devsbts.sh` builds it with
 `CGO_ENABLED=0` for the host, or `GOOS`/`GOARCH`, into
 `target/devsbts/<goos>-<goarch>/devsbts`, which `.cargo/config.toml`
@@ -280,6 +325,15 @@ Only a browser that is one of the daemon's paired devices gets past it
   (`%2e` spelled too) resolved, as a browser's URL parsing does, and empty
   segments dropped (`normalize_path`): `/x/../api/me` is `/api/me`,
   `/api/../` the page.
+- **By listener.** Each rule below is by the request's `Via`. On the
+  sidecar's unix listener (`Via::Tailnet`) every request came through
+  the node: its `Host` must be the node's DNS name from the latest
+  `ready` status, with no port or `:443`, any case (`node_host`; no
+  `ready` yet, or another name, 421); writes and terminals want `Origin`
+  exactly `https://<that name>` (`node_origin`; 403); cookies are
+  `Secure`; the client address is the preamble's; the pairing name is
+  the preamble's node; and no forwarded header is read, nor `whois`
+  run. The rest of this list is the TCP listener's (`Via::Tcp`).
 - **Through serve.** A request whose `Host` names the tailnet name
   (`--tailnet-name`; port dropped, any case) came through `tailscale
   serve` (`through_serve`), which passes the browser's `Host` on. Its
@@ -338,7 +392,9 @@ Only a browser that is one of the daemon's paired devices gets past it
   `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, a mapped IPv4 unwrapped),
   where `App`'s `Whois` names the node and `node_device_name` adds the
   User-Agent's browser, "Sam’s iPhone · Safari"; no node name, the
-  User-Agent's. `run` sets `Whois` under `--reach tailscale` only:
+  User-Agent's. On the sidecar's listener the node is the preamble's,
+  cleaned and cut as `whois_name` does (`clean_node_name`), with no
+  `whois`. `run` sets `Whois` under `--reach tailscale` only:
   `Tailscale::whois` runs `tailscale whois --json <address>` before the
   daemon call (and its per-address limits), killed after 2 s
   (`WHOIS_TIMEOUT`), one at a time: a pairing that finds one running

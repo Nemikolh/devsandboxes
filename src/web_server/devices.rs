@@ -307,6 +307,13 @@ pub fn device_name(ua: Option<&str>) -> String {
     if parts.is_empty() { "Browser".into() } else { parts.join(" · ") }
 }
 
+pub fn clean_node_name(node: &str) -> Option<String> {
+    let kept: String = node.chars().filter(|c| !crate::web_devices::devices::hidden(*c)).collect();
+    let kept: String = kept.trim().chars().take(crate::serve::tailscale::NODE_NAME_CHARS).collect();
+    let kept = kept.trim_end();
+    (!kept.is_empty()).then(|| kept.to_string())
+}
+
 pub fn node_device_name(node: &str, ua: Option<&str>) -> String {
     format!("{node} · {}", find(BROWSERS, ua).unwrap_or("Browser"))
 }
@@ -350,6 +357,19 @@ mod tests {
             let name = node_device_name(&node, Some(marks[0]));
             assert!(name.ends_with(browser), "{name}");
             assert!(crate::web_devices::devices::device_name(&name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_node_name_from_the_sidecar_is_cleaned_and_capped_as_whois_names_are() {
+        use crate::serve::tailscale::NODE_NAME_CHARS;
+        assert_eq!(clean_node_name("  Sam’s iPhone ").as_deref(), Some("Sam’s iPhone"));
+        assert_eq!(clean_node_name("Sam\u{202e}s\u{7}\u{200b} iPhone").as_deref(), Some("Sams iPhone"));
+        assert_eq!(clean_node_name(&"é".repeat(NODE_NAME_CHARS + 5)), Some("é".repeat(NODE_NAME_CHARS)));
+        let spaced = format!("{} b", "a".repeat(NODE_NAME_CHARS - 1));
+        assert_eq!(clean_node_name(&spaced), Some("a".repeat(NODE_NAME_CHARS - 1)), "no trailing space after the cut");
+        for junk in ["", "   ", "\u{200b}\u{7}"] {
+            assert_eq!(clean_node_name(junk), None, "{junk:?}");
         }
     }
 
