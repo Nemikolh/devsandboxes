@@ -616,9 +616,12 @@ impl Service {
         let mut marked = None;
         let mut json = None;
         let mut pushed = None;
+        let mut token_read = None;
         let own = own.filter(|_| !auth && !placed_claim);
         let path = head.target.path();
-        if route::graphql(&head.method, path) && own.as_ref().is_some_and(|c| c.graphql()) {
+        if own.as_ref().is_some_and(exchanges) {
+            token_read = Some(token_body(&head, conn, "a token endpoint request")?);
+        } else if route::graphql(&head.method, path) && own.as_ref().is_some_and(|c| c.graphql()) {
             let to_api = match header {
                 ProxyHeader::BaseUrl { upstream, .. } => upstream == github::API,
                 ProxyHeader::Intercept { host, .. } => host == github::API,
@@ -657,6 +660,10 @@ impl Service {
                 }
             }
         }
+        let close_after_refusal = match &token_read {
+            Some(Ok(_)) => !head.keep_alive() || self.draining(),
+            _ => close_after_refusal,
+        };
         let call = Call {
             caller,
             header,
@@ -665,6 +672,7 @@ impl Service {
             graphql: gql.as_ref().map(|(_, op)| op),
             body: json.as_ref().map(|(_, v)| v),
             push: pushed.as_ref().map(|p: &Pushed| p.push.commands.as_slice()),
+            revocation: matches!(&token_read, Some(Ok(b)) if exchange::revocation(head::header(&head.headers, "content-type"), b)),
         };
         let token = |credential: &str| {
             let now = Instance::now();
@@ -751,7 +759,7 @@ impl Service {
                 self.forward(&head, header, Via::Stripped(&slot, private), &cx, pre, conn, &mut line)
             }
             Action::Ask(_) => unreachable!("a held call is decided again until it isn't an ask"),
-            Action::Exchange(x) => self.exchange(at, caller, &head, &x, &state, &cx, conn, &mut line),
+            Action::Exchange(x) => self.exchange(at, caller, &head, &x, &state, &cx, conn, &mut line, token_read),
             Action::Register(x) => self.register(at, caller, &head, &x, &cx, conn, &mut line),
             Action::Relay => {
                 let Some(inst) = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id) else {
@@ -860,7 +868,7 @@ impl Service {
         }
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the request, its decision and the state it was decided on, and the connection it answers on")]
+    #[allow(clippy::too_many_arguments, reason = "the request, its decision and the state it was decided on, the connection it answers on and its body if read already")]
     fn exchange(
         &self,
         at: At<'_>,
@@ -871,6 +879,7 @@ impl Service {
         cx: &Context,
         conn: &mut Conn,
         line: &mut Line,
+        read: Option<Result<Vec<u8>, Refusal>>,
     ) -> io::Result<bool> {
         let shape = cx.shape.as_ref();
         let named = |r: Refusal| Refusal { credential: cx.credential.clone(), scope: cx.scope.clone(), ..r };
@@ -895,22 +904,17 @@ impl Service {
             self.refuse(conn.get_mut(), &named(Refusal::new(400, "refused", why)), shape, true, line)?;
             return Ok(false);
         }
-        if head.expect_continue {
-            conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-            conn.get_mut().flush()?;
-        }
-        let mut body = Vec::new();
-        let mut reader = BodyReader::new(&mut *conn, head.framing);
-        if let Err(e) = (&mut reader).take(exchange::MAX_BODY + 1).read_to_end(&mut body) {
-            let Some(why) = super::refusal(&e) else { return Err(e) };
-            self.refuse(conn.get_mut(), &named(Refusal::new(why.status(), "refused", why.to_string())), shape, true, line)?;
-            return Ok(false);
-        }
-        if body.len() as u64 > exchange::MAX_BODY {
-            let r = Refusal::new(400, "refused", format!("{what} body over {} bytes", exchange::MAX_BODY));
-            self.refuse(conn.get_mut(), &named(r), shape, true, line)?;
-            return Ok(false);
-        }
+        let read = match read {
+            Some(read) => read,
+            None => token_body(head, conn, what)?,
+        };
+        let body = match read {
+            Ok(body) => body,
+            Err(r) => {
+                self.refuse(conn.get_mut(), &named(r), shape, true, line)?;
+                return Ok(false);
+            }
+        };
         let encoding = encoding.expect("an unread body was refused above");
         let redeemed = self.redeem(at, caller, head, x, state, cx, encoding, &body, line);
         let keep = head.keep_alive() && !self.draining();
@@ -2641,6 +2645,30 @@ fn push_body(head: &RequestHead, conn: &mut Conn) -> io::Result<PushBody> {
         }
     };
     Ok(Err((r, Some(Pushed { prefix, rest, push }))))
+}
+
+fn token_body(head: &RequestHead, conn: &mut Conn, what: &str) -> io::Result<Result<Vec<u8>, Refusal>> {
+    let too_large = || Refusal::new(400, "refused", format!("{what} body over {} bytes", exchange::MAX_BODY));
+    if head::header(&head.headers, "content-encoding").is_some() {
+        return Ok(Err(Refusal::new(400, "refused", format!("{what} with a `Content-Encoding`"))));
+    }
+    if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
+        return Ok(Err(too_large()));
+    }
+    if head.expect_continue {
+        conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        conn.get_mut().flush()?;
+    }
+    let mut body = Vec::new();
+    let mut reader = BodyReader::new(&mut *conn, head.framing);
+    if let Err(e) = (&mut reader).take(exchange::MAX_BODY + 1).read_to_end(&mut body) {
+        let Some(why) = super::refusal(&e) else { return Err(e) };
+        return Ok(Err(Refusal::new(why.status(), "refused", why.to_string())));
+    }
+    if body.len() as u64 > exchange::MAX_BODY {
+        return Ok(Err(too_large()));
+    }
+    Ok(Ok(body))
 }
 
 type PresenceBody = Result<(Vec<u8>, serde_json::Value), (Refusal, bool)>;

@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::*;
 use crate::broker::policy::tests::{
     FOREIGN, GH, LFS_PORT, MCP_HOST, OWN, caller, git_basic, github, home_with, intercept_home, intercept_state, mcp, mcp_home,
-    mcp_registered, sentry, state_with, with_auth_host, with_lfs,
+    mcp_registered, mcp_revoking, sentry, state_with, with_auth_host, with_lfs,
 };
 use crate::broker::upstream::Timeouts;
 use crate::credentials::oauth::tests::{GITHUB_TOKEN, field, form, json, path};
@@ -1669,13 +1669,12 @@ fn an_agents_mcp_exchange_with_no_flow_another_client_or_redirect_and_a_revocati
     );
     assert_eq!(token_posts(&seen).len(), 1, "sent, then answered");
     let revoke = b"token=dsbx_mcp_example_refresh&token_type_hint=refresh_token";
-    refused(&mcp_token_call(&rig, revoke), "without `grant_type`");
+    refused(&mcp_token_call(&rig, revoke), "an agent's logout doesn't revoke the host's `mcp:example` login");
     assert_eq!(token_posts(&seen).len(), 1, "the revocation never reached the token endpoint");
 
     let none = registered_rig("mcp-login-refused-none", port, Home::default());
     agent_registers(&none);
-    let a = mcp_token_call(&none, revoke);
-    assert!(a.status >= 400, "{a:?}");
+    refused(&mcp_token_call(&none, revoke), "an agent's logout doesn't revoke the host's `mcp:example` login");
     assert_eq!(token_posts(&seen).len(), 1, "with no credential granted, a revocation still never reaches the server");
     for path in ["/token?x=1", "/register?x=1"] {
         let mut c = none.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
@@ -1684,6 +1683,122 @@ fn an_agents_mcp_exchange_with_no_flow_another_client_or_redirect_and_a_revocati
         assert!(a.json()["error_description"].as_str().unwrap().contains("with a query"), "{path}: {a:?}");
     }
     assert_eq!(seen.lock().unwrap().iter().filter(|(head, _)| path(head).contains('?')).count(), 0, "a query never goes upstream");
+}
+
+#[test]
+fn an_agents_logout_is_refused_by_the_broker_whatever_its_token_or_the_grant_and_never_reaches_the_server() {
+    let logout = "devsandbox: an agent's logout doesn't revoke the host's `mcp:example` login: revoke it in the provider's connected apps, \
+                  or remove the credential on the host";
+    let (port, seen) = upstream_server(mcp_auth_server);
+    for (tag, claim, at) in [("token", mcp_registered(), "/token"), ("on-token", mcp_revoking("/token"), "/token"), ("apart", mcp_revoking("/revoke"), "/revoke")] {
+        for (granted, home, todo) in [
+            ("granted", mcp_home(&claim), "devsandbox access revoke mcp-example-work"),
+            ("none", Home::default(), "devsandbox access revoke <credential>"),
+        ] {
+            let rig = mcp_rig_of(&format!("logout-{tag}-{granted}"), port, home, claim.clone(), |_| {}, |s| s);
+            let phantom_client = agent_registers(&rig);
+            let post = |ct: &str, body: &[u8]| rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap().call("POST", at, ct, body);
+            let mut calls = 0;
+            for token in [OWN, "dsbx_mcp_example_refresh", "sandbox-own-token", ""] {
+                let form = oauth::form_encode(&[("token", token), ("token_type_hint", "refresh_token"), ("client_id", &phantom_client)]);
+                let json = serde_json::json!({ "token": token, "token_type_hint": "access_token" }).to_string();
+                for (ct, body) in [(FORM_BODY, form.as_bytes()), (JSON_BODY, json.as_bytes())] {
+                    let a = post(ct, body);
+                    calls += 1;
+                    assert_eq!(a.status, 400, "{tag} {granted} {token:?} {ct:?}: {a:?}");
+                    let v = a.json();
+                    assert_eq!(v["error"], "unsupported_token_type", "{v}");
+                    assert_eq!(v["error_description"], format!("{logout} ({todo})"), "{v}");
+                    assert_eq!(v["devsandbox"]["do"], todo, "{v}");
+                }
+            }
+            if at == "/revoke" {
+                assert_eq!(post(FORM_BODY, b"client_id=c").json()["error"], "unsupported_token_type", "any POST to the revocation endpoint");
+                calls += 1;
+            }
+            let log = rig.log(calls + 1);
+            for l in &log[1..] {
+                assert_eq!((l["verdict"].as_str(), l["status"].as_u64(), l["scope"].as_str()), (Some("refused"), Some(400), Some("login")), "{l}");
+            }
+        }
+    }
+    assert!(seen.lock().unwrap().is_empty(), "no revocation reached the server");
+
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_registered_clients_token_body_the_broker_cant_read_is_refused_naming_the_credential_and_scope_closing() {
+    let (port, seen) = upstream_server(mcp_auth_server);
+    let rig = registered_rig("logout-unread", port, mcp_home(&mcp_registered()));
+    agent_registers(&rig);
+    let client = || rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    #[track_caller]
+    fn named(a: &Answer, wants: &str) {
+        assert_eq!((a.status, a.header("connection")), (400, Some("close")), "{a:?}");
+        let v = a.json();
+        assert_eq!(v["error"], "unauthorized_client", "{v}");
+        assert!(v["error_description"].as_str().unwrap().contains(wants), "{wants:?} not in {v}");
+        assert_eq!((v["devsandbox"]["credential"].as_str(), v["devsandbox"]["scope"].as_str()), (Some("mcp-example-work"), Some("login")), "{v}");
+    }
+    let mut c = client();
+    named(&c.call("POST", "/token", &format!("{FORM_BODY}Content-Encoding: gzip\r\n"), b"token=t"), "a token exchange with a `Content-Encoding`");
+    assert!(c.closed());
+    let big = "x".repeat(exchange::MAX_BODY as usize);
+    let mut c = client();
+    c.write(format!("POST /token HTTP/1.1\r\nHost: {MCP_HOST}\r\n{FORM_BODY}Transfer-Encoding: chunked\r\n\r\n6\r\ntoken=\r\n{:x}\r\n{big}\r\n0\r\n\r\n", big.len()).as_bytes());
+    named(&c.read(), "a token endpoint request body over 65536 bytes");
+    assert!(c.closed());
+    for l in &rig.log(3)[1..] {
+        assert_eq!((l["verdict"].as_str(), l["credential"].as_str(), l["scope"].as_str()), (Some("refused"), Some("mcp-example-work"), Some("login")), "{l}");
+    }
+    assert!(seen.lock().unwrap().iter().all(|(head, _)| path(head) == "/register"), "only devsandbox's own registration, never these");
+}
+
+#[test]
+fn a_chunked_or_expect_continue_revocation_is_refused_keeping_the_connection_as_an_exchanges_refusal_does() {
+    let (port, seen) = upstream_server(mcp_auth_server);
+    let rig = registered_rig("logout-framing", port, mcp_home(&mcp_registered()));
+    agent_registers(&rig);
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let logout = |a: &Answer| {
+        assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("unsupported_token_type")), "{a:?}");
+        assert_eq!(a.header("connection"), None, "kept alive: {a:?}");
+    };
+    let revoke = "token=dsbx_mcp_example_refresh&token_type_hint=refresh_token";
+    c.write(format!("POST /token HTTP/1.1\r\nHost: {MCP_HOST}\r\n{FORM_BODY}Transfer-Encoding: chunked\r\n\r\n4\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n", &revoke[..4], revoke.len() - 4, &revoke[4..]).as_bytes());
+    logout(&c.read());
+    c.write(format!("POST /token HTTP/1.1\r\nHost: {MCP_HOST}\r\n{FORM_BODY}Expect: 100-continue\r\nContent-Length: {}\r\n\r\n", revoke.len()).as_bytes());
+    assert_eq!(c.read().status, 100, "the body is read before policy");
+    c.write(revoke.as_bytes());
+    logout(&c.read());
+    let a = c.call("POST", "/token", FORM_BODY, b"token_type_hint=refresh_token");
+    assert_eq!((a.status, a.header("connection")), (400, None), "an exchange's refusal keeps it too: {a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("without `grant_type`"), "{a:?}");
+    logout(&c.call("POST", "/token", FORM_BODY, revoke.as_bytes()));
+    let a = c.call("POST", "/token", &format!("{FORM_BODY}Connection: close\r\n"), revoke.as_bytes());
+    assert_eq!((a.status, a.header("connection")), (400, Some("close")), "{a:?}");
+    assert!(c.closed());
+    assert!(seen.lock().unwrap().iter().all(|(head, _)| path(head) == "/register"));
+}
+
+#[test]
+fn a_revocation_on_a_claim_without_a_registered_client_is_decided_as_before_its_body_unread() {
+    let revoke = b"token=sandbox-own-token&token_type_hint=refresh_token";
+    let (port, seen) = upstream_server(mcp_server);
+    let rig = mcp_rig("logout-pinned-none", port, Home::default());
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    assert_eq!(c.call("POST", "/token", FORM_BODY, revoke).status, 401, "the upstream's answer");
+    assert_eq!(seen.lock().unwrap().last().unwrap().1, revoke, "forwarded as it came");
+
+    let rig = mcp_rig("logout-pinned", port, mcp_home(&mcp()));
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    c.write(format!("POST /token HTTP/1.1\r\nHost: {MCP_HOST}\r\n{FORM_BODY}Expect: 100-continue\r\nContent-Length: {}\r\n\r\n", revoke.len()).as_bytes());
+    let a = c.read();
+    assert_eq!((a.status, a.json()["error"].as_str()), (400, Some("unauthorized_client")), "refused, no `100 Continue` first: {a:?}");
+    assert!(a.json()["error_description"].as_str().unwrap().contains("is an auth route of the `mcp:example` claim"), "{a:?}");
+    assert_eq!(a.header("connection"), Some("close"), "its body never read: {a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]

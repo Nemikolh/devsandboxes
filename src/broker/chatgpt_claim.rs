@@ -86,7 +86,7 @@ fn setup() -> (State, Src) {
 fn decide_raw(state: &State, src: &Src, host: &str, raw: &str) -> policy::Outcome {
     let head = parse_head(raw.as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.to_string(), port: 443 };
-    policy::decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
+    policy::decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, state, src)
 }
 
 fn decide(state: &State, src: &Src, c: &Captured) -> policy::Outcome {
@@ -119,7 +119,7 @@ fn every_codex_call_is_decided_as_the_claim_means() {
             assert!(head.websocket, "`{}`", c.call);
             assert!(route::upgrades(&claim.pinned, method, target), "`{}` isn't a `websocket` route of the claim", c.call);
             let header = ProxyHeader::Intercept { host: c.host.clone(), port: 443 };
-            let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None };
+            let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false };
             let o = policy::decide(&call, &state, &src);
             if c.want != "scope" || !matches!(o.action, Action::Inject(_)) {
                 wrong.push(format!("`{} {}`'s handshake wants {}, got {:?}", c.host, c.call, c.want, o.action));

@@ -241,7 +241,11 @@ whose client is registered per login, never forwarded ([Brokered
 login](#brokered-login)): a `POST` to the claim's pinned
 `brokered.register`; and a `POST` to its pinned `brokered.token`,
 exchanged or refreshed as on an auth host for the instance's phantom
-client, any other body there (a revocation, another grant) refused.
+client, any other grant there refused. An agent's logout is refused
+too, granted or not, never forwarded: an RFC 7009 revocation body on
+`brokered.token`, and any `POST` to a separate `brokered.revoke`, are a
+`400` `unsupported_token_type` naming where to revoke the host's login
+and `devsandbox access revoke`.
 Either with a query is refused whatever the grant, as on an auth host:
 route matching ignores the query, so without this a `?` would carry
 such a call past the broker to the server while no credential is
@@ -287,9 +291,25 @@ granted.
   granted, and its login there is the second way to log in, replacing
   the credential only once the home confirms it, as on an auth host.
   The code it carries is bound to the host's verifier, so nothing is
-  redeemable from the sandbox either way. A revocation (Linear and
-  Notion serve RFC 7009 on `/token`) carries no grant and is refused:
-  an agent's logout must not revoke the home's login.
+  redeemable from the sandbox either way.
+- Why refuse a logout (Linear and Notion serve RFC 7009 on `/token`):
+  forwarded, a phantom's revocation means nothing upstream and a real
+  token's would revoke the login every sandbox shares; answered `200`
+  (RFC 7009's answer to any token it doesn't know), the agent would
+  believe the host's login gone while it still works for every agent.
+  The refusal says where it is revoked instead; most clients drop their
+  local token on any revocation error. `unsupported_token_type` is RFC
+  7009 §2.2.1's code for a token the server doesn't revoke, a final answer
+  a client doesn't retry (`invalid_request` would say the request is
+  malformed). Refused with none granted too: then the agent's token is a
+  phantom with no grant behind it, or its own from before the claim's
+  brokering, which it still drops locally; a register, authorize and
+  exchange are no revocation, so its own login runs as before. The body
+  on `brokered.token` is read before policy so the refusal is the same
+  whatever the home holds (a credential not granted, no phantom client
+  yet, an unreadable home), never a login's refusal; a separate
+  `brokered.revoke` is refused on its route alone, since nothing but a
+  revocation is sent there.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
   (the sandbox would hold redeemable tokens); refusing in the claim's own
   shape (an Anthropic or JSON error from a token endpoint is one no OAuth

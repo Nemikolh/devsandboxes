@@ -38,6 +38,8 @@ pub const INVALID_GRANT: &str = "invalid_grant";
 
 pub const NO_FLOW: &str = "no_flow";
 
+pub const UNSUPPORTED_TOKEN_TYPE: &str = "unsupported_token_type";
+
 const AUTHORIZATION_CODE: &str = "authorization_code";
 
 const FIELDS: [&str; 7] = ["grant_type", "code", "redirect_uri", "client_id", "code_verifier", "state", "expires_in"];
@@ -179,6 +181,19 @@ fn known(fields: &[(String, Value)], allowed: &[&str]) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+pub fn revocation(content_type: Option<&[u8]>, body: &[u8]) -> bool {
+    let keys: Vec<String> = if typed(content_type, Body::Form) {
+        let Ok(text) = std::str::from_utf8(body) else { return false };
+        oauth::form_decode(text).into_iter().map(|(k, _)| k).collect()
+    } else if typed(content_type, Body::Json) {
+        let Ok(Value::Object(map)) = graphql::strict_json(body) else { return false };
+        map.into_iter().map(|(k, _)| k).collect()
+    } else {
+        return false;
+    };
+    keys.iter().any(|k| k == "token") && !keys.iter().any(|k| k == "grant_type")
 }
 
 pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, client_id: &str, kind: &str) -> Result<Checked, Refusal> {
@@ -574,6 +589,29 @@ mod tests {
         assert!(r.reason.contains("without `grant_type`"), "{r:?}");
         let r = mcp_checked(&mcp_form(&[("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("client_id", PHANTOM_CLIENT)])).unwrap_err();
         assert!(r.reason.contains("grant-type:token-exchange` grant"), "{r:?}");
+    }
+
+    #[test]
+    fn a_revocation_is_a_token_and_no_grant_type_in_a_form_or_json_body() {
+        let (form, json) = (Some(&b"application/x-www-form-urlencoded; charset=utf-8"[..]), Some(&b"application/json"[..]));
+        for body in [&b"token=dsbx_mcp_example_refresh&token_type_hint=refresh_token"[..], b"token=t&client_id=c", b"token="] {
+            assert!(revocation(form, body), "{}", String::from_utf8_lossy(body));
+        }
+        assert!(revocation(json, br#"{"token":"t","token_type_hint":"access_token","client_id":"c"}"#));
+        assert!(revocation(json, br#"{"token":1}"#), "whatever its value: never a grant");
+        for (ct, body) in [
+            (form, "grant_type=refresh_token&token=t"),
+            (form, "token_type_hint=refresh_token"),
+            (form, "grant_type=authorization_code&code=c"),
+            (json, r#"{"grant_type":"refresh_token","token":"t"}"#),
+            (json, r#"{"token":"a","token":"b"}"#),
+            (json, r#"["token"]"#),
+            (Some(&b"text/plain"[..]), "token=t"),
+            (None, "token=t"),
+        ] {
+            assert!(!revocation(ct, body.as_bytes()), "{body}");
+        }
+        assert!(!revocation(form, &[b't', b'o', b'k', b'e', b'n', b'=', 0xff]), "a form that isn't UTF-8");
     }
 
     #[test]

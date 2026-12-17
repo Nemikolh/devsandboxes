@@ -55,7 +55,7 @@ pub(crate) fn mcp() -> claim::Claim {
     claim::parse_test_builtin("mcp:example", &mcp_value()).unwrap()
 }
 
-pub(crate) fn mcp_registered() -> claim::Claim {
+fn mcp_registered_value() -> serde_json::Value {
     let mut v = mcp_value();
     v["brokered"] = serde_json::json!({
         "register": format!("https://{MCP_HOST}/register"),
@@ -66,7 +66,22 @@ pub(crate) fn mcp_registered() -> claim::Claim {
         "body": "form",
         "hold": 120,
     });
-    claim::parse_test_builtin("mcp:example", &v).unwrap()
+    v
+}
+
+pub(crate) fn mcp_registered() -> claim::Claim {
+    claim::parse_test_builtin("mcp:example", &mcp_registered_value()).unwrap()
+}
+
+pub(crate) fn mcp_revoking_value(path: &str) -> serde_json::Value {
+    let mut v = mcp_registered_value();
+    v["upstreams"][0]["authRoutes"].as_array_mut().unwrap().push("POST /revoke".into());
+    v["brokered"]["revoke"] = format!("https://{MCP_HOST}{path}").into();
+    v
+}
+
+pub(crate) fn mcp_revoking(path: &str) -> claim::Claim {
+    claim::parse_test_builtin("mcp:example", &mcp_revoking_value(path)).unwrap()
 }
 
 pub(crate) fn mcp_home(claim: &claim::Claim) -> Home {
@@ -163,7 +178,7 @@ impl Case {
             parse_head(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra}\r\n", self.port).as_bytes())
                 .unwrap();
         let header = ProxyHeader::BaseUrl { upstream: self.upstream.clone(), listener: self.port };
-        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &self.state, &self.src)
+        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, &self.state, &self.src)
     }
 
     fn get(&self, path: &str, extra: &str) -> Outcome {
@@ -645,7 +660,7 @@ fn scopes_never_other_ask_and_defaults() {
     let head = parse_head(format!("GET /api/0/issues/1/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n", c.port, bearer(OWN)).as_bytes())
         .unwrap();
     let header = ProxyHeader::BaseUrl { upstream: "sentry.io".into(), listener: c.port };
-    let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None };
+    let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false };
     injected(&decide(&call, &c.state, &Granted(&c.src, vec![key.clone()])));
     let wrong = AskKey { scope: "org.read".into(), ..key };
     asked(&decide(&call, &c.state, &Granted(&c.src, vec![wrong])), "issues.read", None);
@@ -672,7 +687,7 @@ fn scopes_never_other_ask_and_defaults() {
 fn through(state: &State, src: &dyn Sources, host: &str, port: u16, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, state, src)
 }
 
 #[test]
@@ -716,14 +731,14 @@ fn intercept_leaks_and_mode_mismatches() {
     let head = parse_head(format!("GET /user HTTP/1.1\r\nHost: 127.0.0.1:{listener}\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
     let header = ProxyHeader::BaseUrl { upstream: "api.github.com".into(), listener };
-    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, &src);
+    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, &state, &src);
     refused(&o, &format!("port {listener} is no broker listener for `api.github.com`"));
 }
 
 fn post_to(state: &State, src: &Src, host: &str, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("POST {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, state, src)
 }
 
 pub(crate) fn with_auth_host(mut claim: claim::Claim, host: &str) -> claim::Claim {
@@ -807,7 +822,7 @@ fn an_auth_hosts_pass_routes_go_uninjected_and_only_without_the_phantom() {
     for (method, path) in [("POST", "/v1/oauth/hello"), ("GET", "/v1/oauth/hello/x"), ("GET", "/v1/oauth/token")] {
         let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: github.com\r\n\r\n").as_bytes()).unwrap();
         let header = ProxyHeader::Intercept { host: "github.com".into(), port: 443 };
-        let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, &src);
+        let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, &state, &src);
         refused(&o, "is an auth host");
     }
     let o = through(&state, &src, "github.com", 443, "/v1/oauth/../oauth/hello", "");
@@ -843,7 +858,7 @@ fn claude(profiles: Option<Vec<String>>) -> Entry {
 fn exchange_at(state: &State, src: &dyn Sources, method: &str, host: &str, path: &str, extra: &str) -> Outcome {
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, state, src)
 }
 
 #[track_caller]
@@ -1034,7 +1049,7 @@ fn fenced(src: &Src, method: &str, host: &str, path: &str, extra: &str) -> Outco
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
     let body = pull_body(method, path);
     let push = (method == "POST" && path.ends_with("/git-receive-pack")).then_some(&[][..]);
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push }, &fenced_state(), src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push, revocation: false }, &fenced_state(), src)
 }
 
 fn pull_body(method: &str, path: &str) -> Option<serde_json::Value> {
@@ -1145,7 +1160,7 @@ fn batch(state: &State, src: &Src, path: &str, op: Option<route::LfsOp>) -> Outc
     let head = parse_head(format!("POST {path} HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: 2\r\n\r\n", git_basic(GH)).as_bytes())
         .unwrap();
     let header = ProxyHeader::Intercept { host: "github.com".into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: op, graphql: None, body: None, push: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: op, graphql: None, body: None, push: None, revocation: false }, state, src)
 }
 
 #[test]
@@ -1392,7 +1407,7 @@ fn resolving(state: &State, src: &Resolving, method: &str, host: &str, path: &st
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}\r\n").as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
     let body = pull_body(method, path);
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push: None, revocation: false }, state, src)
 }
 
 #[test]
@@ -1430,6 +1445,7 @@ fn repository_ids_are_placed_by_the_fences_pins() {
             graphql: None,
             body: None,
             push: None,
+            revocation: false,
         },
         &pinned,
         &fenced_src(None),
@@ -1501,7 +1517,7 @@ fn gql_to(state: &State, src: &dyn Sources, host: &str, target: &str, body: serd
     )
     .unwrap();
     let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: Some(&op), body: None, push: None }, state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: Some(&op), body: None, push: None, revocation: false }, state, src)
 }
 
 fn gql_src(access: Option<Access>) -> Resolving {
@@ -1540,7 +1556,7 @@ fn graphql_queries_are_repo_less_reads() {
     let head = parse_head(format!("POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
     let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
-    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, &gql_src(None));
+    let o = decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, &state, &gql_src(None));
     assert_eq!(refused(&o, "its document unread").status, 500);
 }
 
@@ -2055,7 +2071,7 @@ fn org_call(src: &dyn Sources, method: &str, path: &str) -> Outcome {
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}\r\n", bearer(OWN)).as_bytes())
         .unwrap();
     let header = ProxyHeader::BaseUrl { upstream: "us.sentry.io".into(), listener: port };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &state, src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, &state, src)
 }
 
 #[test]
@@ -2185,7 +2201,7 @@ fn rules_and_kept_answers_let_asked_calls_through_and_a_kept_deny_refuses() {
     let call = |src: &dyn Sources| {
         let head = parse_head(format!("GET /repos/O/R HTTP/1.1\r\nHost: api.github.com\r\n{token}\r\n").as_bytes()).unwrap();
         let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
-        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, &fenced_state(), src)
+        decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, &fenced_state(), src)
     };
     let key = asked(&call(&ask()), "repo.read", Some("o/r")).key.clone();
     assert_eq!(asked(&call(&ask()), "repo.read", Some("o/r")).sandbox, "web");
@@ -2246,7 +2262,7 @@ fn rest(src: &dyn Sources, method: &str, path: &str, body: Option<serde_json::Va
     let head = parse_head(format!("{method} {path} HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token {GH}\r\n\r\n").as_bytes())
         .unwrap();
     let header = ProxyHeader::Intercept { host: "api.github.com".into(), port: 443 };
-    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push: None }, &fenced_state(), src)
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: body.as_ref(), push: None, revocation: false }, &fenced_state(), src)
 }
 
 #[track_caller]
@@ -2366,7 +2382,7 @@ fn pushed(src: &dyn Sources, commands: Option<&[receive_pack::Command]>) -> Outc
     let head = format!("POST /o/r.git/git-receive-pack HTTP/1.1\r\nHost: github.com\r\n{}Content-Length: 4\r\n\r\n", git_basic(GH));
     let head = parse_head(head.as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: "github.com".into(), port: 443 };
-    let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: commands };
+    let call = Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: commands, revocation: false };
     decide(&call, &fenced_state(), src)
 }
 
@@ -2855,4 +2871,98 @@ fn a_query_on_a_registered_client_claims_registration_or_token_endpoint_is_refus
     }
     let o = to_mcp(&state_with(mcp()), &none, "POST", "/token?x=1", REGISTRATION);
     assert!(matches!(o.action, Action::Uninjected { private: false }), "a claim without a registered client: as before: {:?}", o.action);
+}
+
+fn revoking_at(state: &State, src: &dyn Sources, host: &str, path: &str, revocation: bool) -> Outcome {
+    let head = parse_head(format!("POST {path} HTTP/1.1\r\nHost: {host}\r\n{REGISTRATION}\r\n").as_bytes()).unwrap();
+    let header = ProxyHeader::Intercept { host: host.into(), port: 443 };
+    decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation }, state, src)
+}
+
+const LOGOUT: &str = "an agent's logout doesn't revoke the host's `mcp:example` login: revoke it in the provider's connected apps, or remove the credential on the host";
+
+#[track_caller]
+fn logout_refused(o: &Outcome, todo: &str) {
+    let r = auth_route_refused(o, LOGOUT);
+    assert_eq!((r.verdict, r.oauth_error, r.todo.as_deref()), ("refused", Some("unsupported_token_type"), Some(todo)), "{r:?}");
+    assert_eq!(o.context.scope.as_deref(), Some("login"));
+}
+
+#[test]
+fn a_revocation_on_a_registered_client_claims_token_endpoint_is_refused_whatever_the_grant_or_client() {
+    use crate::credentials::instance::CLIENT_ID;
+    let mut two = mcp_home(&mcp_registered());
+    two.insert("mcp-example-play".into(), two["mcp-example-work"].clone());
+    let mut not_granted = Entry::new("mcp:example", Some(vec!["play".into()]));
+    not_granted.approve(Version::of(&mcp_registered()));
+    for claim in [mcp_registered(), mcp_revoking("/token"), mcp_revoking("/revoke")] {
+        let granted = Src { home: mcp_home(&claim), access: None };
+        let elsewhere = Src { home: Home::from([("mcp:example".to_string(), not_granted.clone())]), access: None };
+        let unresolved = Src { home: two.clone(), access: None };
+        for minted in [true, false] {
+            let mut state = state_with(claim.clone());
+            if minted {
+                state.instances.get_mut("web-1").unwrap().claims[0].minted.insert(CLIENT_ID.into(), "dsbx_mcp_example_ownclient".into());
+            }
+            let o = revoking_at(&state, &granted, MCP_HOST, "/token", true);
+            logout_refused(&o, "devsandbox access revoke mcp-example-work");
+            assert_eq!(o.context.credential.as_deref(), Some("mcp-example-work"));
+            let none = Src { home: Home::default(), access: None };
+            for src in [&none as &dyn Sources, &elsewhere, &unresolved, &UnreadableHome, &UnreadableConfig(mcp_home(&claim))] {
+                let o = revoking_at(&state, src, MCP_HOST, "/token", true);
+                logout_refused(&o, "devsandbox access revoke <credential>");
+                assert_eq!(o.context.credential, None);
+            }
+        }
+        let mut state = state_with(claim.clone());
+        state.instances.get_mut("web-1").unwrap().claims[0].minted.insert(CLIENT_ID.into(), "dsbx_mcp_example_ownclient".into());
+        let o = revoking_at(&state, &granted, MCP_HOST, "/token", false);
+        let x = exchanged(&o);
+        assert_eq!((x.credential.as_str(), x.client_id.as_str()), ("mcp-example-work", "dsbx_mcp_example_ownclient"), "a code exchange or refresh: as before");
+        assert_eq!(registered(&revoking_at(&state, &Src { home: Home::default(), access: None }, MCP_HOST, "/register", false)).phantom, OWN);
+        let o = revoking_at(&state, &granted, MCP_HOST, "/token?x=1", true);
+        auth_route_refused(&o, "with a query");
+    }
+    let o = revoking_at(&state_with(mcp()), &Src { home: Home::default(), access: None }, MCP_HOST, "/token", true);
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "a claim without a registered client: as before: {:?}", o.action);
+}
+
+#[test]
+fn any_post_to_a_registered_client_claims_own_revocation_endpoint_is_refused_whatever_the_grant() {
+    let claim = mcp_revoking("/revoke");
+    let state = state_with(claim.clone());
+    let granted = Src { home: mcp_home(&claim), access: None };
+    let none = Src { home: Home::default(), access: None };
+    for path in ["/revoke", "/revoke?x=1"] {
+        logout_refused(&revoking_at(&state, &granted, MCP_HOST, path, false), "devsandbox access revoke mcp-example-work");
+        logout_refused(&revoking_at(&state, &none, MCP_HOST, path, false), "devsandbox access revoke <credential>");
+        logout_refused(&revoking_at(&state, &none, MCP_HOST, path, true), "devsandbox access revoke <credential>");
+    }
+    let o = to_mcp(&state, &none, "POST", "/revoke", &format!("{REGISTRATION}{}", bearer(OWN)));
+    assert_eq!(auth_route_refused(&o, "an auth route").verdict, "leak", "the leak checks come first");
+
+    let mut placed = state_with(claim.clone());
+    placed.instances.get_mut("web-1").unwrap().claims.iter_mut().for_each(|c| c.state = Some(crate::credentials::instance::ClaimState::Granted));
+    logout_refused(&revoking_at(&placed, &NoHome, MCP_HOST, "/revoke", false), "devsandbox access revoke <credential> on the member that placed this sandbox");
+
+    let unregistered = {
+        let mut v = mcp_value();
+        v["upstreams"][0]["authRoutes"].as_array_mut().unwrap().push("POST /revoke".into());
+        claim::parse_test_builtin("mcp:example", &v).unwrap()
+    };
+    let o = revoking_at(&state_with(unregistered), &none, MCP_HOST, "/revoke", false);
+    assert!(matches!(o.action, Action::Uninjected { private: false }), "a claim without a registered client: as before: {:?}", o.action);
+}
+
+#[test]
+fn a_revocation_refusal_names_where_the_built_in_revokes_its_login() {
+    let v = mcp_revoking_value("/token").to_string().replace(MCP_HOST, "mcp.linear.app");
+    let claim = claim::parse_test_builtin("mcp:linear", &serde_json::from_str(&v).unwrap()).unwrap();
+    let mut e = Entry::new("mcp:linear", Some(vec!["work".into()]));
+    e.approve(Version::of(&claim));
+    let src = Src { home: Home::from([("mcp-linear-work".to_string(), e)]), access: None };
+    let o = revoking_at(&state_with(claim), &src, "mcp.linear.app", "/token", true);
+    let hint = crate::credentials::builtin::by_kind("mcp:linear").unwrap().pinned.revoke.clone().unwrap();
+    let r = auth_route_refused(&o, &format!("an agent's logout doesn't revoke the host's `mcp:linear` login: revoke it at the provider ({hint}), or remove"));
+    assert_eq!(r.todo.as_deref(), Some("devsandbox access revoke mcp-linear-work"));
 }

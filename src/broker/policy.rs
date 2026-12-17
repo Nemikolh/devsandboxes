@@ -74,6 +74,7 @@ pub struct Call<'a> {
     pub graphql: Option<&'a graphql::Operation>,
     pub body: Option<&'a serde_json::Value>,
     pub push: Option<&'a [receive_pack::Command]>,
+    pub revocation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,7 +347,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     }
     if let Some(matched) = auth_route(&own_claim, call.header, call.head) {
         cx.shape = Some(Shape::Oauth {});
-        return on_auth_route(call.head, matched, upstream, key, inst, own, &own_claim, state, sources, &to, cx);
+        return on_auth_route(call.head, call.revocation, matched, upstream, key, inst, own, &own_claim, state, sources, &to, cx);
     }
 
     let head = call.head;
@@ -733,6 +734,30 @@ pub fn exchanges(claim: &Pinned, host: &str, head: &RequestHead) -> bool {
     head.method == "POST" && claim.brokered.as_ref().is_some_and(|b| b.client_id.is_none() && b.token == url)
 }
 
+fn revokes_apart(claim: &Pinned, host: &str, head: &RequestHead) -> bool {
+    let url = format!("https://{host}{}", route::path_only(head.target.path()));
+    head.method == "POST"
+        && claim.brokered.as_ref().is_some_and(|b| b.client_id.is_none() && b.revoke.as_deref().is_some_and(|r| r == url && r != b.token))
+}
+
+fn revocation_refused(inst: &Instance, own: &InstanceClaim, sources: &dyn Sources, cx: &mut Context) -> Refusal {
+    let kind = own.kind.as_str();
+    let hint = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.revoke.as_deref());
+    let at_provider = hint.map_or("in the provider's connected apps".to_string(), |h| format!("at the provider ({h})"));
+    let todo = match placed(inst, own) {
+        Some(_) => format!("devsandbox access revoke <credential> {ON_PLACER}"),
+        None => {
+            let found = read_sources(sources, inst, own).ok().and_then(|(access, home)| {
+                Some(resolved(&home, kind, &access, inst.profile.as_deref()).ok()??.0.to_string())
+            });
+            cx.credential.clone_from(&found);
+            format!("devsandbox access revoke {}", found.as_deref().unwrap_or("<credential>"))
+        }
+    };
+    let why = format!("an agent's logout doesn't revoke the host's `{kind}` login: revoke it {at_provider}, or remove the credential on the host");
+    Refusal { oauth_error: Some(exchange::UNSUPPORTED_TOKEN_TYPE), ..Refusal::new(400, "refused", why).todo(todo) }
+}
+
 fn auth_route(claim: &Pinned, header: &ProxyHeader, head: &RequestHead) -> Option<route::Match> {
     let ProxyHeader::Intercept { host, .. } = header else { return None };
     let up = claim.upstreams.iter().find(|u| u.host == *host && !u.auth)?;
@@ -745,6 +770,7 @@ fn auth_route(claim: &Pinned, header: &ProxyHeader, head: &RequestHead) -> Optio
 #[allow(clippy::too_many_arguments, reason = "step 2's inputs for a call on a resource host's auth route, decided before the steps after it")]
 fn on_auth_route(
     head: &RequestHead,
+    revocation: bool,
     matched: route::Match,
     upstream: &str,
     key: &str,
@@ -770,6 +796,10 @@ fn on_auth_route(
     }
     if let route::Match::Refused(why) = matched {
         return Err(Refusal::new(400, "refused", why));
+    }
+    if (revocation && exchanges(own_claim, upstream, head)) || revokes_apart(own_claim, upstream, head) {
+        cx.scope = Some(exchange::LOGIN_SCOPE.to_string());
+        return Err(revocation_refused(inst, own, sources, cx));
     }
     if path.contains('?') && brokered_route(own_claim, upstream, route::path_only(path)) {
         return Err(Refusal::new(

@@ -43,10 +43,10 @@ limitation means editing this file in the same commit.
   client, registered from the host, and the agent's code exchange goes
   out with that client, is confirmed on the home and stored as
   `devsandbox login` would, the agent getting phantoms and its
-  refreshes answered by the broker, and a revocation sent to the token
-  endpoint refused. Next: a claim's separate `brokered.revoke` endpoint
-  refused too (step 5.5), then the shipped claims turning it on
-  (step 5.6).
+  refreshes answered by the broker, and an agent's logout (a revocation
+  on the token endpoint or a separate `brokered.revoke`) refused
+  whatever the grant, naming where to revoke the host's login. Next:
+  the shipped claims turning it on (step 5.6).
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned

@@ -67,7 +67,7 @@ fn decide(state: &State, src: &Src, c: &Captured, phantom: bool) -> policy::Outc
     let raw = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\n{auth}\r\n", c.host);
     let head = parse_head(raw.as_bytes()).unwrap();
     let header = ProxyHeader::Intercept { host: c.host.clone(), port: 443 };
-    policy::decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None }, state, src)
+    policy::decide(&Call { caller: &caller(), header: &header, head: &head, lfs: None, graphql: None, body: None, push: None, revocation: false }, state, src)
 }
 
 #[test]

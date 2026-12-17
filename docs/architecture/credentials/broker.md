@@ -121,9 +121,15 @@ Keep-alive holds both ways per request: the connection stays open when
 the request asked for it and its body was read to its end. A refusal
 leaves an unread body behind, so it closes the connection unless the
 request had none, or it was a push refused in `report-status`, its pack
-drained ([Presence](#presence)). `Expect: 100-continue` is answered only
-once policy let the call through, or before a body read for policy; a
-refused one gets the refusal instead, and the body is never read. A WebSocket handshake's connection is never kept: it is
+drained ([Presence](#presence)), or a `POST` to a registered client's
+`brokered.token`, whose body is read whole before policy
+(`serve::token_body`, [Policy](#policy) step 2), so its policy
+refusal, a revocation's included, keeps the connection as the request
+asked. `Expect: 100-continue` is answered only
+once policy let the call through, or before a body read for policy
+(that token route's included: its `100 Continue` is sent and its body
+read whatever policy then decides); any other refused one gets the
+refusal instead, and the body is never read. A WebSocket handshake's connection is never kept: it is
 switched or closed.
 
 A drain (`Broker::drain`, the daemon's lame duck:
@@ -211,6 +217,23 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    is registered per login, a call on its `brokered.register` or
    `brokered.token` path carrying a query (a bare `?` included) is then
    a `400` whatever the grant, no home read (`policy::brokered_route`).
+   An agent's logout on such a claim is refused next, whatever the
+   grant and whether the instance holds a phantom client, never
+   forwarded (`policy::revocation_refused`): a `POST` to its
+   `brokered.token` whose body is an RFC 7009 revocation (a form or
+   JSON body holding `token` and no `grant_type`,
+   `exchange::revocation`; the serve loop reads that body before policy,
+   `serve::token_body`, and passes the verdict as `Call::revocation`),
+   and any `POST` to a `brokered.revoke` other than its `brokered.token`
+   (`policy::revokes_apart`, no body read, a query included). It is a
+   `400` with error `unsupported_token_type`, scope `login`, saying an
+   agent's logout doesn't revoke the host's `<kind>` login: revoke it
+   at the provider (the built-in's `revoke` text, else "in the
+   provider's connected apps") or remove the credential on the host,
+   naming `devsandbox access revoke <credential>`: the credential
+   `home::resolve` finds, the literal `<credential>` when none is found
+   or the home or config can't be read, and on the member that placed
+   it for a placed instance (this host's home never read).
    Two exceptions follow,
    on such a claim: a `POST` whose URL
    is the instance's copy's `brokered.register` (`policy::registers`)
@@ -223,9 +246,9 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    `minted` (`instance::CLIENT_ID`; none held is a `400` naming
    `devsandbox login <kind>`), so a refresh carrying the instance's
    refresh phantom reaches the broker's answer and a new login may
-   replace the credential once confirmed. Any other body there (a
-   revocation, another grant) is refused by `exchange::check`, never
-   forwarded. A placed instance's never
+   replace the credential once confirmed. Any other body there
+   (another grant, or no `grant_type` without being a revocation) is
+   refused by `exchange::check`, never forwarded. A placed instance's never
    reaches policy on its worker (the serve loop relays it first), and
    one that would is a `500`. Otherwise it is refused, a `400` naming the route and
    `devsandbox login <kind>`, while a credential is granted: step 5's
@@ -1328,7 +1351,11 @@ The token exchange is the claim's `brokered.token`, intercepted
 `Service::exchange` and `Service::redeem` over `broker::exchange`:
 
 1. **The body**, read whole after the `100 Continue` it asked for, at
-   most `exchange::MAX_BODY` (64 KiB); over it, a `Content-Encoding`, or
+   most `exchange::MAX_BODY` (64 KiB; for a client registered per login
+   read before policy, `serve::token_body`, so a revocation is told
+   apart, [Policy](#policy) step 2; a body it couldn't read is decided
+   as no revocation and refused here, naming the credential and scope
+   policy resolved, and its `Content-Type` is checked here too); over it, a `Content-Encoding`, or
    a `Content-Type` that is neither the claim's `body` encoding nor its
    refresh encoding (`application/json` for `json`,
    `application/x-www-form-urlencoded` for `form`, parameters allowed;
