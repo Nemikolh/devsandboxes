@@ -1,6 +1,6 @@
 # Web over an embedded Tailscale node: the dashboard joins the tailnet itself
 
-Status: agreed; in progress (step 3). Replaces the `tailscale` reach's
+Status: agreed; steps 1–4 shipped, step 5 (hand checks) open. Replaces the `tailscale` reach's
 `tailscale serve` front
 ([where it is reached](../../architecture/web/decisions.md#where-it-is-reached));
 the unix-socket variant of that front was dropped for it.

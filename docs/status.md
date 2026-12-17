@@ -42,10 +42,10 @@ is frozen: no new work on it.
 - **machines**: peer links over mutual TLS instead of ssh (ssh kept for
   `machine add`'s install and first contact); routed streams on inner
   TLS. → [plan](plans/active/mtls-links.md)
-- **web**: the dashboard on its own embedded Tailscale node
-  (`devsandbox-<machine>`, a tsnet sidecar run by `serve-web`) in place of
-  `tailscale serve`: no root, no serve rule, nothing local can forge its
-  way in, every Mac alike. → [plan](plans/active/web-tsnet.md)
+- **web**: hand checks of the embedded Tailscale node on a real tailnet
+  (macOS beside the App Store app; WSL2 with NAT, then mirrored
+  networking; each paired from a phone, IPv6 included).
+  → [plan](plans/active/web-tsnet.md)
 - **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
   docker/podman, refused where the host can't), Kata after.
   → [plan](plans/active/isolation.md)
