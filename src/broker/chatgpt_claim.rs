@@ -136,7 +136,7 @@ fn every_codex_call_is_decided_as_the_claim_means() {
             ("brokered", Action::Exchange(x)) => {
                 let checked = match (&c.content_type, &c.body) {
                     (Some(ct), Some(body)) => super::exchange::token_encoding(Some(ct.as_bytes()), &x.brokered)
-                        .is_some_and(|e| super::exchange::check(body.as_bytes(), e, &x.brokered, "chatgpt").is_ok()),
+                        .is_some_and(|e| super::exchange::check(body.as_bytes(), e, &x.brokered, &x.client_id, "chatgpt").is_ok()),
                     _ => true,
                 };
                 checked
@@ -206,7 +206,7 @@ fn a_browser_code_exchange_from_the_sandbox_is_refused_by_its_callback() {
     );
     let o = decide_raw(&state, &src, "auth.openai.com", &raw);
     let Action::Exchange(x) = &o.action else { panic!("{:?}", o.action) };
-    let r = super::exchange::check(form.as_bytes(), x.brokered.body, &x.brokered, "chatgpt").unwrap_err();
+    let r = super::exchange::check(form.as_bytes(), x.brokered.body, &x.brokered, &x.client_id, "chatgpt").unwrap_err();
     assert_eq!(r.status, 400);
     assert!(r.reason.contains("isn't the `chatgpt` claim's device callback"), "Codex prints `error_description`: {}", r.reason);
 }

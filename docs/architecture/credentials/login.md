@@ -132,6 +132,19 @@ bytes) and may carry a `client_secret`. The login then runs with that
 client, and the record keeps both for its refreshes
 ([decisions](decisions.md#a-client-registered-per-login)).
 
+An MCP server's credential (an `mcp:<server>` claim) comes from either
+of two logins, stored alike: `devsandbox login mcp:<server>`, this
+browser login on the host; or the agent's own login in a sandbox, on a
+claim whose `brokered.register` is set, captured by the broker
+([broker](broker.md#brokered-login)): the agent's registration gets a
+phantom client, the authorize URL it opens is rewritten to a client
+devsandbox registers from the host for the agent's loopback callback,
+and its code exchange goes out with that client, its secret, the
+host's verifier and the claim's `resource`. Once confirmed on the
+home, that login is stored with devsandbox's client, secret and
+`resource` as this one is, so the home renews it the same way; the
+agent gets phantoms.
+
 A claim whose browser login gives `metadata` (the https URL of its
 server's protected resource metadata, RFC 9728, path-scoped as
 Sentry, GitHub and Atlassian publish it; only with `resource`) has

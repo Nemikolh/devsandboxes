@@ -235,11 +235,17 @@ forwarded uninjected,
 as it came, with none granted. The claim's own phantom there is a
 `leak` whatever the grant, as are other claims' and instances'. The
 protected-resource and authorization-server metadata `GET`s are no
-auth routes and pass as any phantom-less call. One auth route the
-broker answers itself, granted or not, after those leaks: a `POST` to
-the claim's pinned `brokered.register`, on a claim whose client is
-registered per login, never forwarded ([Brokered
-login](#brokered-login)).
+auth routes and pass as any phantom-less call. Two auth routes the
+broker answers itself, granted or not, after those leaks, on a claim
+whose client is registered per login, never forwarded ([Brokered
+login](#brokered-login)): a `POST` to the claim's pinned
+`brokered.register`; and a `POST` to its pinned `brokered.token`,
+exchanged or refreshed as on an auth host for the instance's phantom
+client, any other body there (a revocation, another grant) refused.
+Either with a query is refused whatever the grant, as on an auth host:
+route matching ignores the query, so without this a `?` would carry
+such a call past the broker to the server while no credential is
+granted.
 
 - Why: a token exchange carries no phantom in an inject slot, so before
   this it went upstream uninjected, and a code redeemed there put a real
@@ -276,6 +282,14 @@ login](#brokered-login)).
   phantom client id the broker alone can redeem, so it needs no grant;
   forwarded, it would register the agent's own client at the server,
   whose login then goes around the host.
+- Why the token route whatever the grant: the agent holding phantoms
+  must reach the broker's refresh answer while the credential is
+  granted, and its login there is the second way to log in, replacing
+  the credential only once the home confirms it, as on an auth host.
+  The code it carries is bound to the host's verifier, so nothing is
+  redeemable from the sandbox either way. A revocation (Linear and
+  Notion serve RFC 7009 on `/token`) carries no grant and is refused:
+  an agent's logout must not revoke the home's login.
 - Rejected: forwarding phantom-less auth requests as uninjected ones are
   (the sandbox would hold redeemable tokens); refusing in the claim's own
   shape (an Anthropic or JSON error from a token endpoint is one no OAuth
@@ -300,6 +314,7 @@ login](#brokered-login)).
   `credentials::claim::Upstream::auth_routes`, `broker::policy::steps`,
   `broker::policy::is_auth_host`, `broker::policy::auth_host_refusal`,
   `broker::policy::auth_route`, `broker::policy::on_auth_route`, `broker::policy::registers`,
+  `broker::policy::exchanges`, `broker::policy::brokered_route`,
   `broker::policy::Action::Exchange`, `broker::policy::Action::Register`,
   `broker::serve::Service::request`, `broker::exchange::check`, `credentials::claim::Brokered::endpoint`,
   `broker::refusal::Refusal::body`
@@ -749,7 +764,14 @@ agent's registration there is answered by the broker, never sent, with
 a client id minted for the instance's claim, no secret, only loopback
 `http` redirects and the code and refresh grants taken; it is kept on
 the claim as a minted phantom (a second registration replacing it),
-never injected, and in a slot it is a `leak`.
+never injected, and in a slot it is a `leak`. Its code exchange must
+name that phantom client and the loopback callback the flow recorded:
+the broker sends it with devsandbox's client, its secret and the
+flow's `resource` in, and stores the login with devsandbox's client,
+secret and `resource`, as `devsandbox login` does; its refresh must
+name the phantom client too, and is answered from any login whose
+token URL is the claim's. A claim naming no account field (an MCP
+server's) has its login request name the kind and instance instead.
 
 - Why: opened as is, its localhost callback was forwarded into the
   container, which then held a code and the verifier to redeem it
@@ -818,7 +840,13 @@ never injected, and in a slot it is a `leak`.
   server will match; the callback stays the agent's, since an agent's
   MCP login, unlike Claude Code's, takes no pasted code, and its port is
   forwarded as it is, never remapped (a callback forward binds its own
-  port or fails), so the redirect opened is the one registered.
+  port or fails), so the redirect opened is the one registered. The
+  exchange swaps the real client in, since the code was issued to it;
+  the stored credential is devsandbox's client, never the agent's, so
+  the home renews it alone and an agent's login and `devsandbox login
+  mcp:<server>` leave the same record. The refresh can't match a
+  pinned client id, as each login registers its own: the token URL
+  says the record is a login at this server.
 - Rejected: storing before confirmation (a sandbox could plant its own
   account for the profile); forwarding with the sandbox's verifier when
   no flow matches (that is an attacker's own PKCE pair, redeemable);
@@ -865,7 +893,10 @@ never injected, and in a slot it is a `leak`.
   the authorize URL names); a registered client's paste callback (MCP
   clients take none); opening an authorize URL whose client couldn't
   be registered as is (it names the phantom client, which the server
-  doesn't know, with the sandbox's challenge).
+  doesn't know, with the sandbox's challenge); storing the phantom
+  client id with the login (the home couldn't renew it); keeping the
+  `resource` the agent sent (the flow's is the claim's, the one the
+  code was asked for).
 - Code: `broker::logins::rewrite`, `broker::logins::Logins`,
   `broker::logins::Flow`, `broker::logins::FLOW_TTL`,
   `broker::logins::MAX_FLOWS_PER_INSTANCE`, `open::prepare`,
@@ -1385,7 +1416,8 @@ both `registerUrl` and `clientId`. A login an agent starts in the
 sandbox on a claim whose `brokered.register` is set registers the same
 way, from the host, when its authorize URL is opened: for the agent's
 exact loopback redirect and the URL's `scope`, the issued client and
-secret kept with the login's flow for its exchange.
+secret kept with the login's flow for its exchange, then with the
+credential it stores.
 
 - Why: no client devsandbox ships could be pre-registered with every
   MCP server; servers such as Cloudflare's `workers-oauth-provider`

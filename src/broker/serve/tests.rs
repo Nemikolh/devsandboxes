@@ -1427,6 +1427,318 @@ fn a_placed_instances_registration_goes_to_its_placer_which_mints_its_phantom_cl
     assert!(seen.lock().unwrap().is_empty());
 }
 
+const REAL_CLIENT: &str = "devsandbox-real-client";
+const REAL_CLIENT_SECRET: &str = "REALclientsecret";
+const MCP_ACCESS: &str = "REALmcp-access";
+const MCP_REFRESH: &str = "REALmcp-refresh";
+const MCP_RESOURCE: &str = "https://mcp.example.com/mcp";
+const AGENT_REDIRECT: &str = "http://localhost:33418/callback";
+const FORM_BODY: &str = "Content-Type: application/x-www-form-urlencoded\r\n";
+
+fn mcp_auth_server(head: &str, body: &[u8]) -> Vec<u8> {
+    match path(head) {
+        "/register" => json(201, &format!(r#"{{"client_id":"{REAL_CLIENT}","client_secret":"{REAL_CLIENT_SECRET}"}}"#)),
+        "/token" => {
+            let f = form(body);
+            let echo = format!("{} {}", field(&f, "client_secret").unwrap_or_default(), field(&f, "code_verifier").unwrap_or_default());
+            match field(&f, "code") {
+                Some("echo-error") => json(400, &format!(r#"{{"error":"invalid_request","error_description":"bad client: {echo}"}}"#)),
+                _ => json(
+                    200,
+                    &format!(
+                        r#"{{"access_token":"{MCP_ACCESS}","refresh_token":"{MCP_REFRESH}","expires_in":3600,"token_type":"Bearer","scope":"read","echo":"{echo}"}}"#
+                    ),
+                ),
+            }
+        }
+        _ => mcp_server(head, body),
+    }
+}
+
+fn agent_registers(rig: &Rig) -> String {
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    let a = c.call("POST", "/register", JSON_BODY, REGISTRATION);
+    assert_eq!(a.status, 201, "{a:?}");
+    a.json()["client_id"].as_str().unwrap().to_string()
+}
+
+fn opened_mcp_flow(rig: &Rig, port: u16, phantom_client: &str) {
+    opened_mcp_flow_for(rig, port, phantom_client, "web-1-id");
+}
+
+fn opened_mcp_flow_for(rig: &Rig, port: u16, phantom_client: &str, instance_id: &str) {
+    let claims = [("mcp:example".to_string(), mcp_registered().pinned.brokered.unwrap())];
+    let clients = [("mcp:example".to_string(), phantom_client.to_string())];
+    let url = format!(
+        "https://{MCP_HOST}/authorize?response_type=code&client_id={phantom_client}&code_challenge={}&code_challenge_method=S256\
+         &redirect_uri={}&state=st&scope=read",
+        oauth::pkce_challenge(SANDBOX_VERIFIER),
+        crate::broker::policy::percent_encode(AGENT_REDIRECT)
+    );
+    let http = crate::credentials::oauth::tests::http();
+    let at = format!("https://127.0.0.1:{port}/register");
+    let mut register = |r: &crate::broker::logins::Registration<'_>| {
+        oauth::browser::register(&http, &at, r.redirect_uri, r.scope).map_err(|e| format!("{e:#}"))
+    };
+    let rewritten = crate::broker::logins::rewrite(&url, instance_id, &claims, &clients, HOST_VERIFIER, std::time::Instant::now(), &mut register);
+    let crate::broker::logins::Rewrite::Brokered { url, flow } = rewritten else { panic!("{rewritten:?}") };
+    assert!(url.contains(&format!("client_id={REAL_CLIENT}")) && url.contains("resource="), "{url}");
+    rig.service.logins.record(*flow);
+}
+
+fn mcp_exchange(client: &str, redirect: &str) -> Vec<u8> {
+    mcp_exchange_code("the-code", client, redirect)
+}
+
+fn mcp_exchange_code(code: &str, client: &str, redirect: &str) -> Vec<u8> {
+    oauth::form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect),
+        ("client_id", client),
+        ("code_verifier", SANDBOX_VERIFIER),
+        ("resource", MCP_RESOURCE),
+    ])
+    .into_bytes()
+}
+
+fn mcp_token_call(rig: &Rig, body: &[u8]) -> Answer {
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    c.call("POST", "/token", FORM_BODY, body)
+}
+
+fn token_posts(seen: &Seen) -> Vec<Vec<(String, String)>> {
+    seen.lock().unwrap().iter().filter(|(head, _)| path(head) == "/token").map(|(_, body)| form(body)).collect()
+}
+
+#[track_caller]
+fn confirmed_mcp_login(rig: &Rig, body: &[u8], replaces: &'static str) -> (Answer, String) {
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        let login = r.login.clone().expect("a login request");
+        assert_eq!(login.account, None, "an MCP server names no account");
+        assert!(login.replaces.as_deref().is_some_and(|w| w.starts_with(replaces)), "{:?}", login.replaces);
+        assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("mcp-example-work", "login", "/token"));
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+        r.id
+    });
+    let a = mcp_token_call(rig, body);
+    (a, approver.join().unwrap())
+}
+
+#[test]
+fn an_agents_mcp_login_is_exchanged_with_devsandboxs_client_confirmed_stored_and_answered_with_phantoms() {
+    let (port, seen) = upstream_server(mcp_auth_server);
+    let shown = Shown::default();
+    let sink = shown.clone();
+    let rig = mcp_rig_of("mcp-login", port, mcp_home(&mcp_registered()), mcp_registered(), |_| {}, |s| {
+        s.with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+    });
+    let data = rig.dir.join("data");
+    Store::in_data(&data).remove("mcp-example-work").unwrap();
+    let phantom_client = agent_registers(&rig);
+    opened_mcp_flow(&rig, port, &phantom_client);
+
+    let (a, id) = confirmed_mcp_login(&rig, &mcp_exchange(&phantom_client, AGENT_REDIRECT), "nothing stored");
+    assert_eq!((a.status, a.header("cache-control")), (200, Some("no-store")), "{a:?}");
+    let text = String::from_utf8_lossy(&a.body).to_string();
+    assert!(!text.contains("REAL") && !text.contains(REAL_CLIENT_SECRET) && !text.contains(HOST_VERIFIER), "{text}");
+    let v = a.json();
+    assert_eq!(v["access_token"], OWN, "the instance's phantom");
+    assert_eq!(
+        v["echo"],
+        format!("{} {}", "*".repeat(REAL_CLIENT_SECRET.len()), "*".repeat(HOST_VERIFIER.len())),
+        "the server's echo of devsandbox's secret and the host's verifier, masked"
+    );
+    let refresh = v["refresh_token"].as_str().expect("a refresh phantom").to_string();
+    assert!(refresh.starts_with("dsbx_mcp_example_") && refresh != phantom_client, "{refresh}");
+    assert_eq!(minted(&rig).get("refresh_token"), Some(&refresh));
+    {
+        let posts = token_posts(&seen);
+        assert_eq!(posts.len(), 1);
+        let sent = &posts[0];
+        assert_eq!(
+            [("client_id", REAL_CLIENT), ("client_secret", REAL_CLIENT_SECRET), ("code_verifier", HOST_VERIFIER), ("redirect_uri", AGENT_REDIRECT)]
+                .map(|(k, want)| (field(sent, k), want)),
+            [(Some(REAL_CLIENT), REAL_CLIENT), (Some(REAL_CLIENT_SECRET), REAL_CLIENT_SECRET), (Some(HOST_VERIFIER), HOST_VERIFIER), (Some(AGENT_REDIRECT), AGENT_REDIRECT)],
+            "devsandbox's client, its secret and the host's verifier: {sent:?}"
+        );
+        assert_eq!((field(sent, "resource"), field(sent, "code"), field(sent, "grant_type")), (Some(MCP_RESOURCE), Some("the-code"), Some("authorization_code")));
+        let registered = seen.lock().unwrap().iter().filter(|(head, _)| path(head) == "/register").count();
+        assert_eq!(registered, 1, "devsandbox's client, registered from the host; the agent's never reached the server");
+    }
+    let Some(Record::OAuth(t)) = Store::in_data(&data).get("mcp-example-work").unwrap() else { panic!("an OAuth record") };
+    assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (MCP_ACCESS, Some(MCP_REFRESH)));
+    assert_eq!((t.client_id.as_str(), t.client_secret.as_ref().map(Secret::expose)), (REAL_CLIENT, Some(REAL_CLIENT_SECRET)), "devsandbox's client");
+    assert_eq!((t.token_url.as_str(), t.resource.as_deref(), t.body), ("https://mcp.example.com/token", Some(MCP_RESOURCE), claim::Body::Form));
+    assert_eq!(home::load(&home::path(&data)).unwrap()["mcp-example-work"].profiles, Some(vec!["work".to_string()]));
+    assert_eq!(
+        *shown.lock().unwrap(),
+        [("login request".to_string(), format!("a mcp:example login from web-1 into mcp-example-work (fills an empty credential): devsandbox access approve {id}"))]
+    );
+
+    let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+    for extra in [JSON_BODY.to_string(), format!("{}{JSON_BODY}", bearer(OWN))] {
+        assert_eq!(c.call("POST", "/mcp", &extra, INITIALIZE).status, 200, "{extra}");
+        let seen = seen.lock().unwrap();
+        let head = seen.last().unwrap().0.to_ascii_lowercase();
+        assert!(head.contains(&format!("\r\nauthorization: bearer {}\r\n", MCP_ACCESS.to_ascii_lowercase())), "the stored token injected: {head}");
+    }
+
+    let calls = seen.lock().unwrap().len();
+    let a = mcp_token_call(
+        &rig,
+        oauth::form_encode(&[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("client_id", &phantom_client), ("resource", MCP_RESOURCE)])
+            .as_bytes(),
+    );
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    assert_eq!((v["access_token"].as_str(), v["refresh_token"].as_str(), v["scope"].as_str()), (Some(OWN), Some(refresh.as_str()), Some("read")));
+    assert_eq!(seen.lock().unwrap().len(), calls, "answered by the broker: nothing reached the server");
+
+    let log = rig.log(5);
+    let text = serde_json::to_string(&log).unwrap();
+    for s in [MCP_ACCESS, MCP_REFRESH, REAL_CLIENT_SECRET, HOST_VERIFIER, SANDBOX_VERIFIER, phantom_client.as_str(), refresh.as_str()] {
+        assert!(!text.contains(s), "{s} in {text}");
+    }
+    let login = log.iter().find(|l| l["request"].as_str() == Some(id.as_str())).unwrap();
+    assert_eq!((login["verdict"].as_str(), login["credential"].as_str(), login["scope"].as_str()), (Some("allow"), Some("mcp-example-work"), Some("login")));
+    let refreshed = log.last().unwrap();
+    assert_eq!((refreshed["verdict"].as_str(), refreshed["phantom"].as_str()), (Some("allow"), Some("own")));
+
+    opened_mcp_flow(&rig, port, &phantom_client);
+    let (a, _) = confirmed_mcp_login(&rig, &mcp_exchange(&phantom_client, AGENT_REDIRECT), "a login, renewable");
+    assert_eq!(a.status, 200, "{a:?}");
+    let next = a.json()["refresh_token"].as_str().unwrap().to_string();
+    assert_ne!(next, refresh);
+    assert_eq!(minted(&rig).get("refresh_token"), Some(&next), "a second login replaces the credential and its refresh phantom");
+    assert_eq!(token_posts(&seen).len(), 2);
+
+    let refresh_with = |token: &str| {
+        let body = oauth::form_encode(&[("grant_type", "refresh_token"), ("refresh_token", token), ("client_id", &phantom_client)]);
+        mcp_token_call(&rig, body.as_bytes())
+    };
+    let store = Store::in_data(&data);
+    let Some(Record::OAuth(login)) = store.get("mcp-example-work").unwrap() else { panic!("an OAuth record") };
+    let lost = |a: Answer, what: &str| {
+        assert_eq!(a.status, 400, "{what}: {a:?}");
+        let v = a.json();
+        assert_eq!(v["error"], "invalid_grant", "{what}: {v}");
+        assert!(v["error_description"].as_str().unwrap().contains("no longer holds the `mcp:example` login"), "{what}: {v}");
+    };
+    store.put("mcp-example-work", &Record::token(Secret::new("pasted-mcp-token".into()))).unwrap();
+    lost(refresh_with(&next), "a pasted token");
+    let elsewhere = OAuthToken { token_url: "https://other.example.com/token".into(), ..login.clone() };
+    store.put("mcp-example-work", &Record::OAuth(elsewhere)).unwrap();
+    lost(refresh_with(&next), "a login at another token URL");
+    store.put("mcp-example-work", &Record::OAuth(login)).unwrap();
+    assert_eq!(refresh_with(&next).status, 200, "the login unedited passes");
+    assert_eq!(token_posts(&seen).len(), 2, "no refresh reached the server");
+}
+
+#[test]
+fn an_agents_mcp_exchange_with_no_flow_another_client_or_redirect_and_a_revocation_are_refused_never_forwarded() {
+    let (port, seen) = upstream_server(mcp_auth_server);
+    let rig = registered_rig("mcp-login-refused", port, mcp_home(&mcp_registered()));
+    let phantom_client = agent_registers(&rig);
+    #[track_caller]
+    fn refused(a: &Answer, wants: &str) {
+        assert_eq!(a.status, 400, "{a:?}");
+        let d = a.json()["error_description"].as_str().unwrap().to_string();
+        assert!(d.contains(wants), "{wants:?} not in {d:?}");
+    }
+    refused(&mcp_token_call(&rig, &mcp_exchange(&phantom_client, AGENT_REDIRECT)), "wasn't opened through devsandbox's opener");
+    opened_mcp_flow(&rig, port, &phantom_client);
+    refused(&mcp_token_call(&rig, &mcp_exchange(REAL_CLIENT, AGENT_REDIRECT)), "isn't the client the broker registered");
+    refused(&mcp_token_call(&rig, &mcp_exchange(&phantom_client, "http://127.0.0.1:9999/other")), "isn't the one its `mcp:example` login was opened with");
+    refused(&mcp_token_call(&rig, &mcp_exchange(&phantom_client, AGENT_REDIRECT)), "wasn't opened through devsandbox's opener");
+    assert!(token_posts(&seen).is_empty(), "nothing reached the token endpoint");
+
+    opened_mcp_flow(&rig, port, &phantom_client);
+    let a = mcp_token_call(&rig, &mcp_exchange_code("echo-error", &phantom_client, AGENT_REDIRECT));
+    assert_eq!(a.status, 400, "{a:?}");
+    let text = String::from_utf8_lossy(&a.body).to_string();
+    assert!(!text.contains(REAL_CLIENT_SECRET) && !text.contains(HOST_VERIFIER), "{text}");
+    let v = a.json();
+    assert_eq!(v["error"], "invalid_request");
+    assert_eq!(
+        v["error_description"],
+        format!("bad client: {} {}", "*".repeat(REAL_CLIENT_SECRET.len()), "*".repeat(HOST_VERIFIER.len())),
+        "the provider's error rebuilt, devsandbox's secret and the host's verifier masked"
+    );
+    assert_eq!(token_posts(&seen).len(), 1, "sent, then answered");
+    let revoke = b"token=dsbx_mcp_example_refresh&token_type_hint=refresh_token";
+    refused(&mcp_token_call(&rig, revoke), "without `grant_type`");
+    assert_eq!(token_posts(&seen).len(), 1, "the revocation never reached the token endpoint");
+
+    let none = registered_rig("mcp-login-refused-none", port, Home::default());
+    agent_registers(&none);
+    let a = mcp_token_call(&none, revoke);
+    assert!(a.status >= 400, "{a:?}");
+    assert_eq!(token_posts(&seen).len(), 1, "with no credential granted, a revocation still never reaches the server");
+    for path in ["/token?x=1", "/register?x=1"] {
+        let mut c = none.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
+        let a = c.call("POST", path, FORM_BODY, &mcp_exchange(&phantom_client, AGENT_REDIRECT));
+        assert_eq!(a.status, 400, "{path}: {a:?}");
+        assert!(a.json()["error_description"].as_str().unwrap().contains("with a query"), "{path}: {a:?}");
+    }
+    assert_eq!(seen.lock().unwrap().iter().filter(|(head, _)| path(head).contains('?')).count(), 0, "a query never goes upstream");
+}
+
+#[test]
+fn a_placed_instances_token_exchange_on_a_registered_client_claim_goes_to_its_placer() {
+    let (port, seen) = upstream_server(mcp_server);
+    let sent: Relayed = Arc::default();
+    let relay = recording(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", sent.clone());
+    let placed = |s: &mut State| {
+        let inst = s.instances.get_mut("web-1").unwrap();
+        inst.placement = Some(PLACEMENT.into());
+        inst.claims.iter_mut().for_each(|c| c.state = Some(instance::ClaimState::Granted));
+    };
+    let worker = mcp_rig_of("token-worker", port, Home::new(), mcp_registered(), placed, |s| s.with_relay(relay));
+    let body = b"grant_type=refresh_token&refresh_token=dsbx_mcp_example_refresh&client_id=dsbx_mcp_example_client";
+    assert_eq!(mcp_token_call(&worker, body).status, 400);
+    {
+        let sent = sent.lock().unwrap();
+        let (placement, upstream, bytes) = &sent[0];
+        assert_eq!((placement.as_str(), upstream.as_str()), (PLACEMENT, MCP_HOST));
+        let text = String::from_utf8_lossy(bytes);
+        assert!(text.starts_with("POST /token HTTP/1.1\r\n") && text.ends_with(std::str::from_utf8(body).unwrap()), "{text}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(worker.log(1)[0]["verdict"], "relayed");
+
+    let (port, seen) = upstream_server(mcp_auth_server);
+    let placer = registered_rig("token-placer", port, mcp_home(&mcp_registered()));
+    let placed_phantom = "dsbx_mcp_example_placed";
+    let placing = Placing::of(&placer.dir.join("cfg"), &mcp_registered(), placed_phantom);
+    let phantom_client = "dsbx_mcp_example_placedclient";
+    placing.mint("mcp:example", placed_phantom, &[(instance::CLIENT_ID, phantom_client)]).unwrap();
+    opened_mcp_flow_for(&placer, port, phantom_client, PLACEMENT);
+    let body = mcp_exchange(phantom_client, AGENT_REDIRECT);
+    let head = format!("POST /token HTTP/1.1\r\nHost: {MCP_HOST}\r\n{FORM_BODY}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let service = placer.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        assert_eq!((r.instance.as_str(), r.key.credential.as_str()), ("box/web-2", "mcp-example-work"));
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let a = served_placed(&placer, &placing, MCP_HOST, &[head.as_bytes(), &body].concat());
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    assert_eq!(v["access_token"], placed_phantom);
+    let refresh = v["refresh_token"].as_str().expect("a refresh phantom");
+    assert_eq!(placing.minted().get("refresh_token").map(String::as_str), Some(refresh), "minted on the placement");
+    assert_eq!(placing.minted().get(instance::CLIENT_ID).map(String::as_str), Some(phantom_client), "its phantom client kept");
+    assert!(!minted(&placer).contains_key("refresh_token"), "never in the placer's state.toml");
+    let posts = token_posts(&seen);
+    assert_eq!((posts.len(), field(&posts[0], "client_id")), (1, Some(REAL_CLIENT)), "exchanged by the placer with devsandbox's client");
+    let Some(Record::OAuth(t)) = Store::in_data(&placer.dir.join("data")).get("mcp-example-work").unwrap() else { panic!("stored on the placer") };
+    assert_eq!((t.client_id.as_str(), t.resource.as_deref()), (REAL_CLIENT, Some(MCP_RESOURCE)));
+}
+
 const SCOPE_CHALLENGE: &str = "Bearer error=\"insufficient_scope\", \
                                scope=\"files:read files:write admin:everything admin:everything admin:everything admin:everything admin:everything\", \
                                resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\"";
@@ -1606,7 +1918,7 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let approver = thread::spawn(move || {
         let r = first_pending(service.asks());
         let login = r.login.clone().expect("a login request");
-        assert_eq!((login.account.as_str(), login.new), ("me@example.com, Acme", false));
+        assert_eq!((login.account.as_deref().unwrap_or_default(), login.new), ("me@example.com, Acme", false));
         assert_eq!(login.replaces.as_deref(), Some("a pasted token"), "read from the home's store");
         assert!(login.note.is_some_and(|n| n.contains("only in Claude Code")));
         assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("claude", "login", TOKEN_PATH));
@@ -3122,7 +3434,7 @@ fn a_brokered_device_login_leaves_the_sandbox_only_phantoms_and_stores_the_real_
     let approver = thread::spawn(move || {
         let r = first_pending(service.asks());
         let login = r.login.clone().expect("a login request");
-        assert_eq!((login.account.as_str(), login.new), ("me@example.com, acct-1", false), "read from the id token");
+        assert_eq!((login.account.as_deref().unwrap_or_default(), login.new), ("me@example.com, acct-1", false), "read from the id token");
         assert_eq!(login.replaces.as_deref(), Some("nothing stored"));
         assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("chatgpt", "login", "/oauth/token"));
         service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();

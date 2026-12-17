@@ -52,7 +52,7 @@ use crate::credentials::instance;
 use crate::credentials::oauth::{self, Http};
 use crate::credentials::oauth::refresh::{self, Failure, Fresh, Refreshed, Renewer};
 use crate::credentials::tokens::{self, Notices};
-use crate::credentials::store::{OAuthToken, Record, Store};
+use crate::credentials::store::{OAuthToken, Record, Secret, Store};
 use crate::devsbd::bridge::{Broker, Caller};
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
@@ -569,14 +569,23 @@ impl Service {
             ProxyHeader::Intercept { host, .. } => policy::registers(c, host, &head),
             _ => false,
         };
+        let exchanges = |c: &claim::Pinned| match header {
+            ProxyHeader::Intercept { host, .. } => policy::exchanges(c, host, &head),
+            _ => false,
+        };
         let registration = own.as_ref().is_some_and(registers);
+        let exchange_route = own.as_ref().is_some_and(exchanges);
         let relayed = auth && !own.as_ref().is_some_and(probe);
         match at {
             At::Local => {
                 let placed = state.instances.get(&caller.instance).filter(|i| i.instance_id == caller.instance_id);
-                if let Some(inst) = placed.filter(|_| (relayed || registration) && placed_claim) {
+                if let Some(inst) = placed.filter(|_| (relayed || registration || exchange_route) && placed_claim) {
                     if matches!(head.framing, Framing::Length(n) if n > exchange::MAX_BODY) {
-                        let to = if relayed { "an auth host" } else { "a client registration endpoint" };
+                        let to = match (relayed, registration) {
+                            (true, _) => "an auth host",
+                            (false, true) => "a client registration endpoint",
+                            (false, false) => "a token endpoint",
+                        };
                         let r = Refusal::new(413, "refused", format!("a body over {} bytes to {to}", exchange::MAX_BODY));
                         self.refuse(conn.get_mut(), &r, shape.as_ref(), true, &mut line)?;
                         return Ok(false);
@@ -951,11 +960,12 @@ impl Service {
             Endpoint::DevicePoll => return self.device_poll(caller, x, kind, body, line),
             Endpoint::Token => {}
         }
-        let grant = match exchange::check(body, encoding, b, kind)? {
+        let grant = match exchange::check(body, encoding, b, &x.client_id, kind)? {
             exchange::Checked::Code(grant) => grant,
             exchange::Checked::Refresh(token) => return self.refresh(caller, x, state, kind, &token, line),
         };
         let by_device = b.device.as_ref().is_some_and(|d| grant.redirect_uri() == d.redirect_uri);
+        let mut client = None;
         let (sent, secrets) = match by_device {
             true => {
                 let flow = match self.logins.take_device(&caller.instance_id, kind, grant.code()) {
@@ -980,7 +990,33 @@ impl Service {
                     self.notice_login(caller, exchange::NO_FLOW, &why);
                     return Err(Refusal::new(400, "refused", why));
                 };
-                (grant.swapped(&flow.verifier), vec![flow.verifier])
+                match (b.client_id.is_none(), flow.client) {
+                    (false, _) => (grant.swapped(&flow.verifier), vec![flow.verifier]),
+                    (true, None) => {
+                        return Err(Refusal::new(
+                            400,
+                            "refused",
+                            format!("a `{kind}` login whose flow registered no devsandbox client: log in again from the page the agent opens"),
+                        ));
+                    }
+                    (true, Some(c)) => {
+                        if grant.redirect_uri() != c.redirect_uri {
+                            return Err(Refusal::new(
+                                400,
+                                "refused",
+                                format!(
+                                    "a token exchange whose `redirect_uri` isn't the one its `{kind}` login was opened with (`{}`): log in again",
+                                    crate::open::printable(&c.redirect_uri)
+                                ),
+                            ));
+                        }
+                        let secret = c.client_secret.as_ref().map(Secret::expose);
+                        let sent = grant.swapped_client(&c.client_id, secret, &flow.verifier, c.resource.as_deref());
+                        let secrets = [Some(flow.verifier), secret.map(str::to_string)].into_iter().flatten().collect();
+                        client = Some(c);
+                        (sent, secrets)
+                    }
+                }
             }
         };
         let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -1004,6 +1040,7 @@ impl Service {
         };
         let fields = oauth::fields(content_type.as_deref(), &reply).unwrap_or_default();
         let account = exchange::account(&fields, &b.account, &b.account_claims);
+        let shown = account.as_deref();
         let ask = Ask {
             key: AskKey {
                 instance_id: caller.instance_id.clone(),
@@ -1026,7 +1063,7 @@ impl Service {
         if ticket.opened() {
             let now = std::time::Instant::now();
             if self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, None, now) {
-                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, &account, x.replaces.as_deref(), &id));
+                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.replaces.as_deref(), &id));
             }
         }
         let answer = self.asks.wait_login(ticket);
@@ -1064,9 +1101,14 @@ impl Service {
         let ids = exchange::issues_id_token(&fields);
         let tokens: Vec<String> =
             [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
-        let record = Record::OAuth(OAuthToken {
-            body: b.refresh_encoding(),
-            ..set.into_record(&b.token, &x.client_id, Instance::now())
+        let record = Record::OAuth(match client {
+            Some(c) => OAuthToken {
+                body: b.refresh_encoding(),
+                client_secret: c.client_secret,
+                resource: c.resource,
+                ..set.into_record(&b.token, &c.client_id, Instance::now())
+            },
+            None => OAuthToken { body: b.refresh_encoding(), ..set.into_record(&b.token, &x.client_id, Instance::now()) },
         });
         let login = home::Login {
             kind,
@@ -1232,8 +1274,12 @@ impl Service {
             f => failure_refusal(f, name, None),
         })?;
         line.refreshed = refreshed;
+        let this_login = |t: &OAuthToken| match x.brokered.client_id {
+            Some(_) => t.client_id == x.client_id,
+            None => t.token_url == x.brokered.token,
+        };
         let t = match record {
-            Record::OAuth(t) if t.refresh_token.is_some() && t.client_id == x.client_id => t,
+            Record::OAuth(t) if t.refresh_token.is_some() && this_login(&t) => t,
             _ => {
                 return Err(lost(format!(
                     "credential `{name}` no longer holds the `{kind}` login this refresh phantom was minted for: log in again"

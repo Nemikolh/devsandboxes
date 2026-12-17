@@ -1707,8 +1707,8 @@ export interface AccessRequest {
 
 /** What a login request would store under its `credential`. */
 export interface AccessLogin {
-  /** Whose tokens they are, as the provider's token response names them. Control characters escaped. */
-  account: string;
+  /** Whose tokens they are, as the provider's token response names them; `null` when the claim names no account field (an MCP server's login). Control characters escaped. */
+  account: string | null;
   /** No credential by that name yet: `once` may carry the `name` of the one to create; else it replaces that credential's token. */
   new: boolean;
   /** The claim's terms note. Control characters escaped. */

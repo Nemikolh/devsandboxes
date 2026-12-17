@@ -379,7 +379,8 @@ R-3JX8W1PZ6N2C  api       sentry      issues.read  -     GET /api/0/issues/     
 `CALL` names the account and whether the credential is new or what its
 stored secret is, as the home read it, `login as alice@example.com
 (Acme) (new)` or `(replaces a pasted token, expires
-2027-06-01T00:00:00Z)`. What it replaces is one of `a pasted token`,
+2027-06-01T00:00:00Z)`; a claim naming no account (an MCP server's)
+reads its kind instead, `` `mcp:linear` login (new) ``. What it replaces is one of `a pasted token`,
 `a pasted token, expires|expired <at>`, `a login, renewable`, `a login,
 renewable until <at>`, `a login, its refresh token expired <at>`, `a
 login, expires|expired <at>`, `a login, no expiry` or `unknown (cannot
@@ -428,6 +429,9 @@ credential `claude-work` as alice@example.com (Acme)" (or "replaces
 credential `claude`'s token (a pasted token, expires …), as …": the
 stored record is overwritten and the old token isn't revoked; "fills
 credential `claude`, which held no token, as …" for one with no secret).
+A claim naming no account (an MCP server's) drops "as <account>" from
+the request and reads "from its `<kind>` login" in its place once
+answered.
 A confirmed login whose credential changed while the request was
 pending (a host `login`, a refresh) still prints the confirmed line, but
 the daemon stores nothing and refuses the sandbox's login: "the login

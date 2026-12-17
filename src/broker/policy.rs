@@ -346,7 +346,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     }
     if let Some(matched) = auth_route(&own_claim, call.header, call.head) {
         cx.shape = Some(Shape::Oauth {});
-        return on_auth_route(call.head, matched, upstream, inst, own, &own_claim, state, sources, &to, cx);
+        return on_auth_route(call.head, matched, upstream, key, inst, own, &own_claim, state, sources, &to, cx);
     }
 
     let head = call.head;
@@ -723,6 +723,16 @@ pub fn registers(claim: &Pinned, host: &str, head: &RequestHead) -> bool {
         && claim.brokered.as_ref().is_some_and(|b| b.client_id.is_none() && b.register.as_deref() == Some(url.as_str()))
 }
 
+fn brokered_route(claim: &Pinned, host: &str, path: &str) -> bool {
+    let url = format!("https://{host}{path}");
+    claim.brokered.as_ref().is_some_and(|b| b.client_id.is_none() && (b.register.as_deref() == Some(url.as_str()) || b.token == url))
+}
+
+pub fn exchanges(claim: &Pinned, host: &str, head: &RequestHead) -> bool {
+    let url = format!("https://{host}{}", head.target.path());
+    head.method == "POST" && claim.brokered.as_ref().is_some_and(|b| b.client_id.is_none() && b.token == url)
+}
+
 fn auth_route(claim: &Pinned, header: &ProxyHeader, head: &RequestHead) -> Option<route::Match> {
     let ProxyHeader::Intercept { host, .. } = header else { return None };
     let up = claim.upstreams.iter().find(|u| u.host == *host && !u.auth)?;
@@ -737,6 +747,7 @@ fn on_auth_route(
     head: &RequestHead,
     matched: route::Match,
     upstream: &str,
+    key: &str,
     inst: &Instance,
     own: &InstanceClaim,
     own_claim: &Pinned,
@@ -760,6 +771,13 @@ fn on_auth_route(
     if let route::Match::Refused(why) = matched {
         return Err(Refusal::new(400, "refused", why));
     }
+    if path.contains('?') && brokered_route(own_claim, upstream, route::path_only(path)) {
+        return Err(Refusal::new(
+            400,
+            "refused",
+            format!("`{call_route}` on `{upstream}` with a query: the `{kind}` claim's registration and token endpoints take none"),
+        ));
+    }
     if registers(own_claim, upstream, head) {
         cx.scope = Some(exchange::LOGIN_SCOPE.to_string());
         if placed(inst, own).is_some() {
@@ -768,6 +786,9 @@ fn on_auth_route(
             )));
         }
         return Ok(Action::Register(Box::new(Register { phantom: own.phantom.clone(), prefix: own_claim.prefix.clone() })));
+    }
+    if exchanges(own_claim, upstream, head) {
+        return exchange(inst, key, own, &format!("https://{upstream}{path}"), sources, cx);
     }
     let refused = |why: String| Refusal::new(400, "refused", format!("`{call_route}` on `{upstream}` is an auth route of the `{kind}` claim: {why}"));
     let granted = |todo: String| {
@@ -900,8 +921,20 @@ fn exchange(
     };
     cx.credential = Some(name.clone());
     let approved = approved_copy(own, entry, &name, key)?;
-    let Some((client_id, endpoint, brokered)) = approved.brokered.clone().and_then(|b| Some((b.client_id.clone()?, b.endpoint(url)?, b))) else {
+    let Some((endpoint, brokered)) = approved.brokered.clone().and_then(|b| Some((b.endpoint(url)?, b))) else {
         return Err(Refusal::new(400, "refused", format!("`{url}` is no login endpoint the approved `{kind}` claim brokers")));
+    };
+    let client_id = match (&brokered.client_id, own.minted.get(instance::CLIENT_ID)) {
+        (Some(pinned), _) => pinned.clone(),
+        (None, Some(phantom)) => phantom.clone(),
+        (None, None) => {
+            return Err(Refusal::new(
+                400,
+                "refused",
+                format!("a `{kind}` login or refresh from the sandbox, and the broker registered no client for this instance's claim: log in again from the agent"),
+            )
+            .todo(format!("devsandbox login {kind}")));
+        }
     };
     let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
     let read_at = Instance::now();

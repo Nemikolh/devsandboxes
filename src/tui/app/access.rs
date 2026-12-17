@@ -19,13 +19,13 @@ pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(4
 fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
     if let Some(login) = &r.login {
         let question = format!(
-            "`{}` (sandbox {}) logs in credential `{}` ({}, {}) as {}",
+            "`{}` (sandbox {}) logs in credential `{}` ({}, {}){}",
             r.instance,
             r.sandbox,
             r.credential,
             r.kind,
             crate::commands::access::replacing(login),
-            login.account
+            crate::commands::access::as_account(login)
         );
         let mut body: Vec<String> = login.note.iter().map(|n| format!("  note     {n}")).collect();
         body.push(format!("  request  {}", r.id));
@@ -225,7 +225,7 @@ mod tests {
             scope: "login".into(),
             repo: None,
             login: Some(AccessLogin {
-                account: "alice@example.com (Acme)".into(),
+                account: Some("alice@example.com (Acme)".into()),
                 new,
                 note: note.map(String::from),
                 replaces: (!new).then(|| "a login, renewable".into()),
@@ -251,6 +251,14 @@ mod tests {
         let Modal::Confirm(m) = &app.modal else { unreachable!() };
         assert!(m.question.contains("(anthropic, new)"), "{}", m.question);
         assert_eq!(m.body, ["  request  R-1"]);
+
+        let mut app = new_app();
+        let mut mcp = login(true, None);
+        (mcp.credential, mcp.kind) = ("mcp-linear".into(), "mcp:linear".into());
+        mcp.login.as_mut().unwrap().account = None;
+        app.set_access(vec![mcp]);
+        let Modal::Confirm(m) = &app.modal else { unreachable!() };
+        assert_eq!(m.question, "`web-1` (sandbox web) logs in credential `mcp-linear` (mcp:linear, new)", "an MCP server names no account");
         app.on_key(key(KeyCode::Char('d')));
         assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Deny)));
     }

@@ -1,7 +1,10 @@
 //! A brokered login's token exchange (docs/architecture/credentials/broker.md,
 //! *Brokered login*), the pure parts `serve` drives. The tool's code
 //! exchange is [`check`]ed strictly: one `authorization_code` grant for the
-//! claim's client and its paste or device callback, or one `refresh_token`
+//! claim's client and its paste or device callback (a client registered per
+//! login: the instance's phantom client and a loopback callback, which
+//! [`Grant::swapped_client`] turns into devsandbox's client, secret and
+//! `resource`), or one `refresh_token`
 //! grant for the claim's client in its refresh encoding
 //! ([`Checked::Refresh`], answered by the broker itself with [`refreshed`],
 //! never forwarded), nothing else, since a field the broker doesn't know
@@ -41,6 +44,8 @@ const FIELDS: [&str; 7] = ["grant_type", "code", "redirect_uri", "client_id", "c
 
 const REFRESH_FIELDS: [&str; 5] = ["grant_type", REFRESH_TOKEN, "client_id", "scope", "refresh_reason"];
 
+const RESOURCE: &str = "resource";
+
 const TOKEN_TYPE: &str = "Bearer";
 
 const UNNAMED: &str = "an account the provider didn't name";
@@ -75,18 +80,34 @@ impl Grant {
     }
 
     pub fn swapped(&self, verifier: &str) -> Vec<u8> {
-        self.with(&[("code_verifier", verifier)])
+        self.with(&[("code_verifier", Some(verifier))])
     }
 
     pub fn swapped_code(&self, code: &str, verifier: &str) -> Vec<u8> {
-        self.with(&[("code", code), ("code_verifier", verifier)])
+        self.with(&[("code", Some(code)), ("code_verifier", Some(verifier))])
     }
 
-    fn with(&self, swaps: &[(&str, &str)]) -> Vec<u8> {
-        let fields = self.fields.iter().map(|(k, v)| match swaps.iter().find(|(key, _)| key == k) {
-            Some((_, swapped)) => (k.clone(), Value::String(swapped.to_string())),
-            None => (k.clone(), v.clone()),
+    pub fn swapped_client(&self, client_id: &str, client_secret: Option<&str>, verifier: &str, resource: Option<&str>) -> Vec<u8> {
+        self.with(&[
+            ("client_id", Some(client_id)),
+            ("client_secret", client_secret),
+            ("code_verifier", Some(verifier)),
+            (RESOURCE, resource),
+        ])
+    }
+
+    fn with(&self, swaps: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let swap = |key: &str| swaps.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        let kept = self.fields.iter().filter_map(|(k, v)| match swap(k) {
+            Some(Some(swapped)) => Some((k.clone(), Value::String(swapped.to_string()))),
+            Some(None) => None,
+            None => Some((k.clone(), v.clone())),
         });
+        let added = swaps
+            .iter()
+            .filter(|(k, _)| !self.fields.iter().any(|(f, _)| f == k))
+            .filter_map(|(k, v)| Some((k.to_string(), Value::String((*v)?.to_string()))));
+        let fields = kept.chain(added);
         match self.encoding {
             Body::Json => serde_json::to_vec(&fields.collect::<Map<_, _>>()).expect("a JSON object serializes"),
             Body::Form => {
@@ -160,9 +181,13 @@ fn known(fields: &[(String, Value)], allowed: &[&str]) -> Result<(), Refusal> {
     Ok(())
 }
 
-pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Result<Checked, Refusal> {
-    let not_this_client = || bad(format!("a token exchange whose `client_id` isn't the `{kind}` claim's"));
-    let Some(client_id) = brokered.client_id.as_deref() else { return Err(not_this_client()) };
+pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, client_id: &str, kind: &str) -> Result<Checked, Refusal> {
+    let registered = brokered.client_id.is_none();
+    let not_this_client = || match registered {
+        false => bad(format!("a token exchange whose `client_id` isn't the `{kind}` claim's")),
+        true => bad(format!("a token exchange whose `client_id` isn't the client the broker registered for this sandbox's `{kind}` claim")),
+    };
+    let allowed = |fields: &[&'static str]| -> Vec<&'static str> { fields.iter().copied().chain(registered.then_some(RESOURCE)).collect() };
     let fields: Vec<(String, Value)> = match encoding {
         Body::Json => match graphql::strict_json(body) {
             Ok(Value::Object(map)) => map.into_iter().collect(),
@@ -188,23 +213,34 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
         Some(AUTHORIZATION_CODE) => encoded(encoding, brokered.body, "a code exchange", kind)?,
         Some(REFRESH_TOKEN) => {
             encoded(encoding, brokered.refresh_encoding(), "a refresh", kind)?;
-            known(&fields, &REFRESH_FIELDS)?;
+            known(&fields, &allowed(&REFRESH_FIELDS))?;
             let Some(token) = text(REFRESH_TOKEN)?.filter(|t| !t.is_empty()) else {
                 return Err(bad(format!("a token exchange without a `{REFRESH_TOKEN}`")));
             };
             client(text("client_id")?)?;
             text("scope")?;
             text("refresh_reason")?;
+            text(RESOURCE)?;
             return Ok(Checked::Refresh(token.to_string()));
         }
         Some(other) => return Err(grant_refused(other, kind)),
         None => return Err(bad("a token exchange without `grant_type`")),
     }
-    known(&fields, &FIELDS)?;
+    known(&fields, &allowed(&FIELDS))?;
     for key in ["code", "code_verifier"] {
         if text(key)?.is_none_or(str::is_empty) {
             return Err(bad(format!("a token exchange without a `{key}`")));
         }
+    }
+    let sent = text("redirect_uri")?;
+    if registered {
+        if !sent.is_some_and(super::register::loopback) {
+            return Err(bad(format!("a token exchange whose `redirect_uri` isn't a loopback `http` URL, the `{kind}` claim's callback")));
+        }
+        client(text("client_id")?)?;
+        text("state")?;
+        text(RESOURCE)?;
+        return seconds(get("expires_in"), encoding).map(|()| Checked::Code(Grant { fields, encoding }));
     }
     let callbacks: Vec<(&str, &str)> = [
         brokered.redirect_uri.as_deref().map(|u| ("paste callback", u)),
@@ -213,23 +249,27 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
     .into_iter()
     .flatten()
     .collect();
-    let sent = text("redirect_uri")?;
     if !callbacks.iter().any(|(_, u)| sent == Some(*u)) {
         let named: Vec<String> = callbacks.iter().map(|(what, u)| format!("{what} (`{u}`)")).collect();
         return Err(bad(format!("a token exchange whose `redirect_uri` isn't the `{kind}` claim's {}", named.join(" or "))));
     }
     client(text("client_id")?)?;
     text("state")?;
-    let seconds = match get("expires_in") {
+    seconds(get("expires_in"), encoding)?;
+    Ok(Checked::Code(Grant { fields, encoding }))
+}
+
+fn seconds(expires_in: Option<&Value>, encoding: Body) -> Result<(), Refusal> {
+    let seconds = match expires_in {
         None => true,
         Some(Value::Number(n)) => n.is_u64(),
         Some(Value::String(s)) => encoding == Body::Form && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
         Some(_) => false,
     };
-    if !seconds {
-        return Err(bad("a token exchange whose `expires_in` isn't a number of seconds"));
+    match seconds {
+        true => Ok(()),
+        false => Err(bad("a token exchange whose `expires_in` isn't a number of seconds")),
     }
-    Ok(Checked::Code(Grant { fields, encoding }))
 }
 
 pub fn refreshed(real: &OAuthToken, minted: &Minted<'_>, now: u64) -> Vec<u8> {
@@ -272,14 +312,17 @@ fn id_jwt(reply: &Map<String, Value>) -> Option<jwt::Jwt<'_>> {
     jwt::parse(reply.get(ID_TOKEN)?.as_str()?).ok()
 }
 
-pub fn account(reply: &Map<String, Value>, fields: &[String], claims: &[Vec<String>]) -> String {
+pub fn account(reply: &Map<String, Value>, fields: &[String], claims: &[Vec<String>]) -> Option<String> {
+    if fields.is_empty() && claims.is_empty() {
+        return None;
+    }
     let id = id_jwt(reply);
     let from_id = claims.iter().filter_map(|path| walk(&id.as_ref()?.claims, path.iter().map(String::as_str)));
     let found: Vec<String> = fields.iter().filter_map(|f| walk(reply, f.split('.'))).chain(from_id).collect();
-    match found.is_empty() {
+    Some(match found.is_empty() {
         true => UNNAMED.to_string(),
         false => found.join(", "),
-    }
+    })
 }
 
 pub fn issues_id_token(reply: &Map<String, Value>) -> bool {
@@ -369,9 +412,13 @@ pub fn provider_error(status: u16, e: &OAuthError, kind: &str, secrets: &[&str],
     (status, body)
 }
 
-pub fn login_popup(instance: &str, credential: &str, account: &str, replaces: Option<&str>, id: &str) -> String {
+pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option<&str>, replaces: Option<&str>, id: &str) -> String {
     let what = replaces.map_or("new".to_string(), |r| crate::credentials::tokens::replacing(&printable(r)));
-    format!("{} logs in {} as {account} ({what}): devsandbox access approve {id}", printable(instance), printable(credential))
+    let (instance, credential) = (printable(instance), printable(credential));
+    match account {
+        Some(account) => format!("{instance} logs in {credential} as {account} ({what}): devsandbox access approve {id}"),
+        None => format!("a {kind} login from {instance} into {credential} ({what}): devsandbox access approve {id}"),
+    }
 }
 
 #[cfg(test)]
@@ -406,7 +453,7 @@ mod tests {
     }
 
     fn checked(v: &Value) -> Result<Checked, Refusal> {
-        check(&serde_json::to_vec(v).unwrap(), Body::Json, &brokered(), "anthropic")
+        check(&serde_json::to_vec(v).unwrap(), Body::Json, &brokered(), CLIENT, "anthropic")
     }
 
     #[track_caller]
@@ -447,11 +494,113 @@ mod tests {
         refused(&exchange(&[("scope", "user:inference".into())]), "field `scope`");
         refused(&serde_json::json!(["authorization_code"]), "isn't a JSON object");
         let twice = br#"{"grant_type":"authorization_code","code":"a","code":"b"}"#;
-        let r = check(twice, Body::Json, &brokered(), "anthropic").unwrap_err();
+        let r = check(twice, Body::Json, &brokered(), CLIENT, "anthropic").unwrap_err();
         assert!(r.reason.contains("strict JSON"), "{r:?}");
-        let registered = Brokered { client_id: None, register: Some("https://claude.ai/register".into()), ..brokered() };
-        let r = check(&serde_json::to_vec(&exchange(&[])).unwrap(), Body::Json, &registered, "anthropic").unwrap_err();
-        assert!(r.reason.contains("`client_id` isn't the `anthropic` claim's"), "a client registered per login: {r:?}");
+        refused(&exchange(&[("resource", "https://api.anthropic.com/".into())]), "field `resource`");
+        refused(&refresh(&[("resource", "https://api.anthropic.com/".into())]), "field `resource`");
+    }
+
+    const PHANTOM_CLIENT: &str = "dsbx_mcp_example_client";
+    const AGENT_REDIRECT: &str = "http://localhost:33418/callback";
+
+    fn registered() -> Brokered {
+        crate::broker::policy::tests::mcp_registered().pinned.brokered.unwrap()
+    }
+
+    fn mcp_form(pairs: &[(&str, &str)]) -> Vec<u8> {
+        oauth::form_encode(pairs).into_bytes()
+    }
+
+    fn mcp_exchange(edit: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let mut pairs = vec![
+            ("grant_type", "authorization_code"),
+            ("code", "the-code"),
+            ("redirect_uri", AGENT_REDIRECT),
+            ("client_id", PHANTOM_CLIENT),
+            ("code_verifier", "sandbox-verifier"),
+            ("resource", "https://mcp.example.com/mcp"),
+        ];
+        for (k, v) in edit {
+            pairs.retain(|(key, _)| key != k);
+            pairs.extend(v.map(|v| (*k, v)));
+        }
+        mcp_form(&pairs)
+    }
+
+    fn mcp_checked(body: &[u8]) -> Result<Checked, Refusal> {
+        check(body, Body::Form, &registered(), PHANTOM_CLIENT, "mcp:example")
+    }
+
+    #[test]
+    fn a_registered_clients_exchange_names_the_phantom_client_and_a_loopback_callback() {
+        let g = code(mcp_checked(&mcp_exchange(&[])));
+        assert_eq!((g.verifier(), g.redirect_uri()), ("sandbox-verifier", AGENT_REDIRECT));
+        code(mcp_checked(&mcp_exchange(&[("resource", None)])));
+        code(mcp_checked(&mcp_exchange(&[("redirect_uri", Some("http://127.0.0.1:9/cb")), ("state", Some("s"))])));
+        let refused = |body: Vec<u8>, wants: &str| {
+            let r = mcp_checked(&body).unwrap_err();
+            assert!(r.reason.contains(wants), "{wants:?} not in {:?}", r.reason);
+        };
+        let other = "`client_id` isn't the client the broker registered for this sandbox's `mcp:example` claim";
+        refused(mcp_exchange(&[("client_id", Some("devsandbox-real-client"))]), other);
+        refused(mcp_exchange(&[("client_id", None)]), other);
+        refused(mcp_exchange(&[("redirect_uri", Some("https://evil.example/cb"))]), "`redirect_uri` isn't a loopback `http` URL");
+        refused(mcp_exchange(&[("redirect_uri", Some("loopback"))]), "`redirect_uri` isn't a loopback");
+        refused(mcp_exchange(&[("redirect_uri", None)]), "`redirect_uri` isn't a loopback");
+        refused(mcp_exchange(&[("client_secret", Some("s"))]), "field `client_secret`");
+        refused(mcp_exchange(&[("expires_in", Some("soon"))]), "`expires_in`");
+        refused(mcp_exchange(&[("code_verifier", None)]), "without a `code_verifier`");
+        let json = serde_json::to_vec(&serde_json::json!({"grant_type": "authorization_code"})).unwrap();
+        assert!(check(&json, Body::Json, &registered(), PHANTOM_CLIENT, "mcp:example").unwrap_err().reason.contains("isn't `application/x-www-form-urlencoded`"));
+    }
+
+    #[test]
+    fn a_registered_clients_refresh_names_the_phantom_client_and_may_name_the_resource() {
+        let refresh = |client: &str, extra: &[(&str, &str)]| {
+            let mut pairs = vec![("grant_type", "refresh_token"), ("refresh_token", "dsbx_mcp_example_refresh"), ("client_id", client)];
+            pairs.extend_from_slice(extra);
+            mcp_checked(&mcp_form(&pairs))
+        };
+        let want = Checked::Refresh("dsbx_mcp_example_refresh".into());
+        assert_eq!(refresh(PHANTOM_CLIENT, &[]).unwrap(), want);
+        assert_eq!(refresh(PHANTOM_CLIENT, &[("resource", "https://mcp.example.com/mcp"), ("scope", "read")]).unwrap(), want);
+        assert!(refresh("devsandbox-real-client", &[]).unwrap_err().reason.contains("`client_id` isn't the client the broker registered"));
+    }
+
+    #[test]
+    fn a_registered_clients_revocation_is_refused_as_no_grant() {
+        let r = mcp_checked(&mcp_form(&[("token", "dsbx_mcp_example_refresh"), ("token_type_hint", "refresh_token")])).unwrap_err();
+        assert_eq!(r.status, 400);
+        assert!(r.reason.contains("without `grant_type`"), "{r:?}");
+        let r = mcp_checked(&mcp_form(&[("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("client_id", PHANTOM_CLIENT)])).unwrap_err();
+        assert!(r.reason.contains("grant-type:token-exchange` grant"), "{r:?}");
+    }
+
+    #[test]
+    fn the_client_swap_puts_in_the_real_client_secret_verifier_and_resource() {
+        let g = code(mcp_checked(&mcp_exchange(&[("state", Some("s"))])));
+        let sent = oauth::form_decode(std::str::from_utf8(&g.swapped_client("real-client", Some("real-secret"), "host-v", Some("https://r/"))).unwrap());
+        assert_eq!(
+            sent,
+            [
+                ("grant_type", "authorization_code"),
+                ("code", "the-code"),
+                ("redirect_uri", AGENT_REDIRECT),
+                ("client_id", "real-client"),
+                ("code_verifier", "host-v"),
+                ("resource", "https://r/"),
+                ("state", "s"),
+                ("client_secret", "real-secret"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        let g = code(mcp_checked(&mcp_exchange(&[("resource", None)])));
+        let sent = oauth::form_decode(std::str::from_utf8(&g.swapped_client("real-client", None, "host-v", Some("https://r/"))).unwrap());
+        assert!(sent.iter().any(|(k, v)| k == "resource" && v == "https://r/"), "added: {sent:?}");
+        assert!(!sent.iter().any(|(k, _)| k == "client_secret"), "none issued, none sent: {sent:?}");
+        let g = code(mcp_checked(&mcp_exchange(&[])));
+        let sent = oauth::form_decode(std::str::from_utf8(&g.swapped_client("real-client", None, "host-v", None)).unwrap());
+        assert!(!sent.iter().any(|(k, _)| k == "resource"), "the flow names none: the agent's dropped: {sent:?}");
     }
 
     #[test]
@@ -502,9 +651,9 @@ mod tests {
         let mut b = brokered();
         b.body = Body::Form;
         let form = format!("grant_type=refresh_token&refresh_token=r%2B1&client_id={CLIENT}");
-        assert_eq!(check(form.as_bytes(), Body::Form, &b, "x").unwrap(), Checked::Refresh("r+1".into()));
+        assert_eq!(check(form.as_bytes(), Body::Form, &b, CLIENT, "x").unwrap(), Checked::Refresh("r+1".into()));
         let twice = format!("{form}&refresh_token=r2");
-        assert!(check(twice.as_bytes(), Body::Form, &b, "x").unwrap_err().reason.contains("`refresh_token` given twice"));
+        assert!(check(twice.as_bytes(), Body::Form, &b, CLIENT, "x").unwrap_err().reason.contains("`refresh_token` given twice"));
     }
 
     #[test]
@@ -605,11 +754,11 @@ mod tests {
                 "refresh_reason": reason,
                 "refresh_token": "dsbx_chatgpt_refresh",
             });
-            let got = check(&serde_json::to_vec(&body).unwrap(), Body::Json, &b, "chatgpt").unwrap();
+            let got = check(&serde_json::to_vec(&body).unwrap(), Body::Json, &b, CODEX_CLIENT, "chatgpt").unwrap();
             assert_eq!(got, Checked::Refresh("dsbx_chatgpt_refresh".into()), "{reason}");
         }
         let form = format!("grant_type=refresh_token&refresh_token=dsbx_chatgpt_refresh&client_id={CODEX_CLIENT}");
-        let r = check(form.as_bytes(), Body::Form, &b, "chatgpt").unwrap_err();
+        let r = check(form.as_bytes(), Body::Form, &b, CODEX_CLIENT, "chatgpt").unwrap_err();
         assert!(r.reason.contains("a refresh to the `chatgpt` claim's token endpoint that isn't `application/json`"), "{r:?}");
         let code = serde_json::json!({
             "grant_type": "authorization_code",
@@ -618,7 +767,7 @@ mod tests {
             "redirect_uri": "https://auth.openai.com/deviceauth/callback",
             "code_verifier": "v",
         });
-        let r = check(&serde_json::to_vec(&code).unwrap(), Body::Json, &b, "chatgpt").unwrap_err();
+        let r = check(&serde_json::to_vec(&code).unwrap(), Body::Json, &b, CODEX_CLIENT, "chatgpt").unwrap_err();
         assert!(r.reason.contains("a code exchange to the `chatgpt` claim's token endpoint that isn't `application/x-www-form-urlencoded`"), "{r:?}");
     }
 
@@ -642,15 +791,15 @@ mod tests {
             "grant_type=authorization_code&code=c%2B1&redirect_uri={}&client_id={CLIENT}&code_verifier=v1&state=s",
             crate::broker::policy::percent_encode(PASTE)
         );
-        let g = code(check(form.as_bytes(), Body::Form, &b, "x"));
+        let g = code(check(form.as_bytes(), Body::Form, &b, CLIENT, "x"));
         let sent = oauth::form_decode(std::str::from_utf8(&g.swapped("host-v")).unwrap());
         let keys: Vec<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["grant_type", "code", "redirect_uri", "client_id", "code_verifier", "state"], "order kept");
         assert_eq!(sent[1].1, "c+1");
         assert_eq!(sent[4].1, "host-v");
         let twice = format!("{form}&state=t");
-        assert!(check(twice.as_bytes(), Body::Form, &b, "x").unwrap_err().reason.contains("`state` given twice"));
-        assert!(check(b"grant_type=authorization_code&code=\xff", Body::Form, &b, "x").is_err());
+        assert!(check(twice.as_bytes(), Body::Form, &b, CLIENT, "x").unwrap_err().reason.contains("`state` given twice"));
+        assert!(check(b"grant_type=authorization_code&code=\xff", Body::Form, &b, CLIENT, "x").is_err());
     }
 
     #[test]
@@ -690,14 +839,15 @@ mod tests {
     #[test]
     fn the_account_is_the_named_fields_found_escaped() {
         let fields = brokered().account;
-        assert_eq!(account(&reply(), &fields, &[]), "me@example.com, Acme\\u{1b}[2J");
+        assert_eq!(account(&reply(), &fields, &[]).as_deref(), Some("me@example.com, Acme\\u{1b}[2J"));
         let mut no_org = reply();
         no_org.remove("organization");
-        assert_eq!(account(&no_org, &fields, &[]), "me@example.com");
+        assert_eq!(account(&no_org, &fields, &[]).as_deref(), Some("me@example.com"));
         let mut neither = reply();
         neither.remove("organization");
         neither.insert("account".into(), serde_json::json!({ "email_address": 7 }));
-        assert_eq!(account(&neither, &fields, &[]), UNNAMED);
+        assert_eq!(account(&neither, &fields, &[]).as_deref(), Some(UNNAMED));
+        assert_eq!(account(&reply(), &[], &[]), None, "a claim naming no account field: no account to show");
     }
 
     #[test]
@@ -749,7 +899,7 @@ mod tests {
     #[test]
     fn codexs_device_exchange_passes_on_the_device_callback_and_swaps_code_and_verifier() {
         let form = codex_exchange("https://auth.openai.com/deviceauth/callback");
-        let g = code(check(form.as_bytes(), Body::Form, &chatgpt(), "chatgpt"));
+        let g = code(check(form.as_bytes(), Body::Form, &chatgpt(), CODEX_CLIENT, "chatgpt"));
         assert_eq!((g.code(), g.verifier(), g.redirect_uri()), ("dsbx_chatgpt_code", "dsbx_chatgpt_v", "https://auth.openai.com/deviceauth/callback"));
         let sent = oauth::form_decode(std::str::from_utf8(&g.swapped_code("real-code", "real-v")).unwrap());
         let keys: Vec<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
@@ -757,20 +907,20 @@ mod tests {
         assert_eq!((sent[2].1.as_str(), sent[4].1.as_str()), ("real-code", "real-v"));
 
         let browser = codex_exchange("http://127.0.0.1:1455/auth/callback");
-        let r = check(browser.as_bytes(), Body::Form, &chatgpt(), "chatgpt").unwrap_err();
+        let r = check(browser.as_bytes(), Body::Form, &chatgpt(), CODEX_CLIENT, "chatgpt").unwrap_err();
         assert!(
             r.reason.ends_with("isn't the `chatgpt` claim's device callback (`https://auth.openai.com/deviceauth/callback`)"),
             "a device-only claim names its one callback: {r:?}"
         );
         let mut both = chatgpt();
         both.redirect_uri = Some(PASTE.into());
-        let r = check(browser.as_bytes(), Body::Form, &both, "x").unwrap_err();
+        let r = check(browser.as_bytes(), Body::Form, &both, CODEX_CLIENT, "x").unwrap_err();
         assert!(r.reason.contains("paste callback (`https://platform.claude.com/oauth/code/callback`) or device callback"), "{r:?}");
-        code(check(codex_exchange(PASTE).as_bytes(), Body::Form, &both, "x"));
+        code(check(codex_exchange(PASTE).as_bytes(), Body::Form, &both, CODEX_CLIENT, "x"));
         let api_key = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&client_id={CODEX_CLIENT}&requested_token=openai-api-key"
         );
-        let r = check(api_key.as_bytes(), Body::Form, &chatgpt(), "chatgpt").unwrap_err();
+        let r = check(api_key.as_bytes(), Body::Form, &chatgpt(), CODEX_CLIENT, "chatgpt").unwrap_err();
         assert!(r.reason.contains("a `urn:ietf:params:oauth:grant-type:token-exchange` grant"), "the API-key exchange stays refused: {r:?}");
     }
 
@@ -833,10 +983,10 @@ mod tests {
     #[test]
     fn the_account_and_the_stored_claims_come_from_the_id_token() {
         let b = chatgpt();
-        assert_eq!(account(&codex_reply(), &b.account, &b.account_claims), "me@example.com, acct-1");
+        assert_eq!(account(&codex_reply(), &b.account, &b.account_claims).as_deref(), Some("me@example.com, acct-1"));
         let mut plain = codex_reply();
         plain.insert("id_token".into(), "not-a-jwt".into());
-        assert_eq!(account(&plain, &b.account, &b.account_claims), UNNAMED);
+        assert_eq!(account(&plain, &b.account, &b.account_claims).as_deref(), Some(UNNAMED));
         assert_eq!(oauth::id_claims(&plain), None);
         assert!(!issues_id_token(&plain));
 
@@ -876,16 +1026,21 @@ mod tests {
     #[test]
     fn the_login_popup_escapes() {
         assert_eq!(
-            login_popup("web-1\u{1b}", "claude", "me@example.com", None, "R-1"),
+            login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com"), None, "R-1"),
             "web-1\\u{1b} logs in claude as me@example.com (new): devsandbox access approve R-1"
         );
         assert_eq!(
-            login_popup("web-1", "claude", "me@example.com", Some("a pasted token\u{7}"), "R-1"),
+            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), Some("a pasted token\u{7}"), "R-1"),
             "web-1 logs in claude as me@example.com (replaces a pasted token\\u{7}): devsandbox access approve R-1"
         );
         assert_eq!(
-            login_popup("web-1", "claude", "me@example.com", Some("nothing stored"), "R-1"),
+            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), Some("nothing stored"), "R-1"),
             "web-1 logs in claude as me@example.com (fills an empty credential): devsandbox access approve R-1"
+        );
+        assert_eq!(
+            login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, None, "R-1"),
+            "a mcp:linear login from web-1\\u{1b} into mcp-linear (new): devsandbox access approve R-1",
+            "an MCP server names no account"
         );
     }
 }

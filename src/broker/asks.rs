@@ -62,7 +62,7 @@ pub struct PresenceAt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginAsk {
-    pub account: String,
+    pub account: Option<String>,
     pub new: bool,
     pub note: Option<String>,
     pub replaces: Option<String>,

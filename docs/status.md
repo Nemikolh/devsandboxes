@@ -39,9 +39,14 @@ limitation means editing this file in the same commit.
   Claude Code and `mcp-remote`, then Codex (rollout step 4). In
   progress, a login started in the sandbox captured by the host
   (step 5): the broker answers an agent's registration with a phantom
-  client, and the authorize URL the agent opens gets devsandbox's own
-  client, registered from the host; the code exchange and the refused
-  revocation next, then the shipped claims turning it on.
+  client, the authorize URL the agent opens gets devsandbox's own
+  client, registered from the host, and the agent's code exchange goes
+  out with that client, is confirmed on the home and stored as
+  `devsandbox login` would, the agent getting phantoms and its
+  refreshes answered by the broker, and a revocation sent to the token
+  endpoint refused. Next: a claim's separate `brokered.revoke` endpoint
+  refused too (step 5.5), then the shipped claims turning it on
+  (step 5.6).
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned

@@ -1164,8 +1164,9 @@ pub struct AccessRequest {
 /// note and what it replaces with control characters escaped.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessLogin {
-    /// Whose tokens they are, as the provider's token response names them.
-    pub account: String,
+    /// Whose tokens they are, as the provider's token response names them;
+    /// none when the claim names no account field (an MCP server's login).
+    pub account: Option<String>,
     /// No credential by that name yet: `once` may name the one to create.
     pub new: bool,
     /// The claim's terms note.
@@ -1198,7 +1199,7 @@ impl AccessRequest {
             route: printable(&r.route),
             presence: r.key.presence.as_ref().map(|p| printable(&p.target)),
             login: r.login.as_ref().map(|l| AccessLogin {
-                account: printable(&l.account),
+                account: l.account.as_deref().map(printable),
                 new: l.new,
                 note: l.note.as_deref().map(printable),
                 replaces: l.replaces.as_deref().map(printable),
@@ -3072,7 +3073,7 @@ mod tests {
         let mut login = held_ask("login", "/v1/oauth/token");
         (login.key.repo, login.key.credential, login.kind) = (None, "anthropic".into(), "anthropic".into());
         login.login =
-            Some(asks::LoginAsk { account: "alice@example.com\u{1b}[2J".into(), new: true, note: Some("terms".into()), replaces: None });
+            Some(asks::LoginAsk { account: Some("alice@example.com\u{1b}[2J".into()), new: true, note: Some("terms".into()), replaces: None });
         let id = registry.ask(&login).unwrap().id().to_string();
         let listed = access("access.pending", json!({})).unwrap();
         let row = &listed["requests"][0];
@@ -3093,7 +3094,7 @@ mod tests {
         assert_eq!(decided["request"]["login"]["new"], true);
         login.key.credential = "claude".into();
         login.login = Some(asks::LoginAsk {
-            account: "bob".into(),
+            account: None,
             new: false,
             note: None,
             replaces: Some("a pasted token\u{1b}[2J".into()),
@@ -3102,6 +3103,7 @@ mod tests {
         let listed = access("access.pending", json!({})).unwrap();
         let row = listed["requests"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap().clone();
         assert_eq!(row["login"]["replaces"], "a pasted token\\u{1b}[2J");
+        assert_eq!(row["login"]["account"], Value::Null, "a claim naming no account field");
         crate::serve::dts::assert_matches("AccessLogin", &row["login"]);
         let scope = registry.ask(&held_ask("pr.read", "/")).unwrap().id().to_string();
         let e = access("access.decide", json!({"request": scope, "answer": "once", "name": "x"})).unwrap_err();

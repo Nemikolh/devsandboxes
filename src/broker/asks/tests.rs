@@ -474,7 +474,7 @@ fn login_ask(instance_id: &str, credential: &str, new: bool, hold: Duration) -> 
     a.key.credential = credential.into();
     a.kind = "anthropic".into();
     a.route = "/v1/oauth/token".into();
-    a.login = Some(LoginAsk { account: "alice@example.com (Acme)".into(), new, note: Some("consumer plan".into()), replaces: (!new).then(|| "a pasted token".into()) });
+    a.login = Some(LoginAsk { account: Some("alice@example.com (Acme)".into()), new, note: Some("consumer plan".into()), replaces: (!new).then(|| "a pasted token".into()) });
     a
 }
 
@@ -497,7 +497,7 @@ fn a_login_request_takes_once_or_deny_only_and_keeps_nothing() {
     assert_eq!(changes.load(Ordering::SeqCst), 1, "an open is a change");
     let id = t.id.clone();
     let listed = r.pending();
-    assert_eq!(listed[0].login.as_ref().map(|l| (l.account.as_str(), l.new)), Some(("alice@example.com (Acme)", false)));
+    assert_eq!(listed[0].login.as_ref().map(|l| (l.account.as_deref().unwrap_or_default(), l.new)), Some(("alice@example.com (Acme)", false)));
     for a in [Answer::Instance, Answer::Always] {
         let e = r.decide(&id, a, None).unwrap_err();
         let bad = e.downcast_ref::<BadAnswer>().expect("a BadAnswer");

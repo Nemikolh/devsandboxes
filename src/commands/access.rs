@@ -844,7 +844,10 @@ fn pending_text(style: Style, list: &[AccessRequest], now: u64, utc_offset: i64)
 
 fn call_text(r: &AccessRequest) -> String {
     if let Some(login) = &r.login {
-        return format!("login as {} ({})", login.account, replacing(login));
+        return match &login.account {
+            Some(account) => format!("login as {account} ({})", replacing(login)),
+            None => format!("`{}` login ({})", r.kind, replacing(login)),
+        };
     }
     match &r.presence {
         Some(target) => format!("{} {} (presence: {target})", r.method, r.route),
@@ -899,6 +902,17 @@ fn decide_with(id: &str, answer: Answer, name: Option<&str>, call: &mut Call, sh
     Ok(decided_line(&decided.request, answer, name))
 }
 
+pub(crate) fn as_account(login: &AccessLogin) -> String {
+    login.account.as_ref().map(|a| format!(" as {a}")).unwrap_or_default()
+}
+
+fn whose(r: &AccessRequest, login: &AccessLogin) -> String {
+    match &login.account {
+        Some(account) => format!("as {account}"),
+        None => format!("from its `{}` login", r.kind),
+    }
+}
+
 pub(crate) fn replacing(login: &AccessLogin) -> String {
     match &login.replaces {
         _ if login.new => "new".into(),
@@ -910,13 +924,13 @@ pub(crate) fn replacing(login: &AccessLogin) -> String {
 fn what(r: &AccessRequest) -> String {
     if let Some(login) = &r.login {
         return format!(
-            "`{}` (sandbox {}) logs in credential `{}` ({}, {}) as {}",
+            "`{}` (sandbox {}) logs in credential `{}` ({}, {}){}",
             r.instance,
             r.sandbox,
             r.credential,
             r.kind,
             replacing(login),
-            login.account
+            as_account(login)
         );
     }
     format!(
@@ -933,15 +947,16 @@ pub(crate) fn decided_line(r: &AccessRequest, answer: Answer, name: Option<&str>
     let id = &r.id;
     if let Some(login) = &r.login {
         let credential = name.unwrap_or(&r.credential);
+        let whose = whose(r, login);
         return match answer {
-            Answer::Deny => format!("denied login {id}: `{}` as {}, nothing stored", r.instance, login.account),
-            _ if login.new => format!("confirmed login {id}: `{}` creates credential `{credential}` as {}", r.instance, login.account),
+            Answer::Deny => format!("denied login {id}: `{}` {whose}, nothing stored", r.instance),
+            _ if login.new => format!("confirmed login {id}: `{}` creates credential `{credential}` {whose}", r.instance),
             _ if login.replaces.as_deref() == Some(tokens::NOTHING_STORED) => {
-                format!("confirmed login {id}: `{}` fills credential `{credential}`, which held no token, as {}", r.instance, login.account)
+                format!("confirmed login {id}: `{}` fills credential `{credential}`, which held no token, {whose}", r.instance)
             }
             _ => {
                 let was = login.replaces.as_deref().map(|w| format!(" ({w})")).unwrap_or_default();
-                format!("confirmed login {id}: `{}` replaces credential `{credential}`'s token{was}, as {}", r.instance, login.account)
+                format!("confirmed login {id}: `{}` replaces credential `{credential}`'s token{was}, {whose}", r.instance)
             }
         };
     }
@@ -1675,7 +1690,7 @@ mod tests {
             scope: "login".into(),
             route: "/v1/oauth/token".into(),
             login: Some(AccessLogin {
-                account: "alice@example.com (Acme)".into(),
+                account: Some("alice@example.com (Acme)".into()),
                 new,
                 note: Some("consumer plan".into()),
                 replaces: (!new).then(|| "a pasted token, expires 2027-06-01T00:00:00Z".into()),
@@ -1742,6 +1757,13 @@ mod tests {
             "confirmed login R-7Q2M9XK4TB0D: `web-1` fills credential `claude`, which held no token, as alice@example.com (Acme)"
         );
         assert!(what(&empty).contains("(anthropic, fills an empty credential) as"), "{}", what(&empty));
+        let mut mcp = login_request(true);
+        (mcp.credential, mcp.kind) = ("mcp-linear".into(), "mcp:linear".into());
+        mcp.login.as_mut().unwrap().account = None;
+        assert_eq!(what(&mcp), "`web-1` (sandbox web) logs in credential `mcp-linear` (mcp:linear, new)", "an MCP server names no account");
+        assert_eq!(call_text(&mcp), "`mcp:linear` login (new)");
+        assert_eq!(decided_line(&mcp, Answer::Once, None), "confirmed login R-7Q2M9XK4TB0D: `web-1` creates credential `mcp-linear` from its `mcp:linear` login");
+        assert_eq!(decided_line(&mcp, Answer::Deny, None), "denied login R-7Q2M9XK4TB0D: `web-1` from its `mcp:linear` login, nothing stored");
     }
 
     fn tag_request() -> AccessRequest {

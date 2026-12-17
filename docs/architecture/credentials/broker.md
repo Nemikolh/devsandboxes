@@ -207,12 +207,25 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    is decided here too, in OAuth's shape (`policy::on_auth_route`).
    Another claim's or instance's phantom in a slot is a `leak`, and so
    is the claim's own phantom in any of its slots (a minted one
-   included), credential or not, each a `400`. One exception follows:
-   a `POST` whose URL is the instance's copy's `brokered.register`, on a
-   claim whose client is registered per login (`policy::registers`),
+   included), credential or not, each a `400`. On a claim whose client
+   is registered per login, a call on its `brokered.register` or
+   `brokered.token` path carrying a query (a bare `?` included) is then
+   a `400` whatever the grant, no home read (`policy::brokered_route`).
+   Two exceptions follow,
+   on such a claim: a `POST` whose URL
+   is the instance's copy's `brokered.register` (`policy::registers`)
    is `Action::Register` whatever the grant, scope `login`, no home
    read: the broker answers the registration itself
-   ([Brokered login](#brokered-login)). A placed instance's never
+   ([Brokered login](#brokered-login)); and a `POST` whose URL is its
+   `brokered.token` (`policy::exchanges`) is `Action::Exchange` whatever
+   the grant, resolved by `policy::exchange` as on an auth host (above),
+   its client the phantom client the instance's claim holds under
+   `minted` (`instance::CLIENT_ID`; none held is a `400` naming
+   `devsandbox login <kind>`), so a refresh carrying the instance's
+   refresh phantom reaches the broker's answer and a new login may
+   replace the credential once confirmed. Any other body there (a
+   revocation, another grant) is refused by `exchange::check`, never
+   forwarded. A placed instance's never
    reaches policy on its worker (the serve loop relays it first), and
    one that would is a `500`. Otherwise it is refused, a `400` naming the route and
    `devsandbox login <kind>`, while a credential is granted: step 5's
@@ -225,7 +238,8 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    came, after the strict path (step 3), so a client's own login runs
    as it would without devsandbox. The serve loop treats it as any
    call, never relaying it to a placer as an auth host's login but for
-   a registration ([Placed instances](#placed-instances)); its own
+   a registration or a registered client's token exchange
+   ([Placed instances](#placed-instances)); its own
    refusals there (a malformed head, the browser and `Host` guards, a
    WebSocket) take the claim's shape, not OAuth's.
 3. **Strict path** (`route::check_path`): a dot-segment (`.`, `..`), an
@@ -1333,8 +1347,11 @@ The token exchange is the claim's `brokered.token`, intercepted
    claim's `redirectUri` (the paste callback) or its
    `device.redirectUri` (the device callback: the exchange is then a
    device login's, [below](#device-login)), `client_id` the claim's, `state` a string,
-   `expires_in` a number of seconds. Each failure is a `400` naming the
-   field.
+   `expires_in` a number of seconds. For a client registered per login,
+   `client_id` is the phantom client the instance's claim holds
+   (`policy::Exchange::client_id`), `redirect_uri` a loopback `http` URL
+   (`register::loopback`), and `resource`, a string, is taken too. Each
+   failure is a `400` naming the field.
 3. **The flow**: `Logins::take` with the instance's id, the claim's kind
    and `S256(code_verifier)`. None is a `400` (`exchange::no_flow`: the
    login wasn't opened through devsandbox's opener, a link copied by hand
@@ -1345,10 +1362,16 @@ The token exchange is the claim's `brokered.token`, intercepted
    raises the same desktop notice as `invalid_grant` (step 5), coalesced
    per instance under its own key. A device login's exchange takes its
    flow by its phantom `code` instead ([Device login](#device-login)).
+   A client registered per login needs the flow's `logins::Client`
+   (none is a `400`), and its `redirect_uri` must be the one the flow
+   recorded (else a `400`, the flow used up).
 4. **The swap**: the body is sent to `brokered.token` in the claim's
    encoding with the flow's verifier for `code_verifier` (a device
    login's: the real code and verifier for the phantoms,
-   `Grant::swapped_code`), every other
+   `Grant::swapped_code`; a client registered per login's: the flow's
+   client id for `client_id`, its secret as `client_secret` when the
+   server issued one, and the flow's `resource` in place of the one sent,
+   dropped when it has none, `Grant::swapped_client`), every other
    field as sent (`Grant::swapped`; JSON re-serialized, a form
    re-encoded), over the service's `oauth::Http` (`Http::post_encoded`:
    its reply bound, `Accept`, `User-Agent`, the public-address check),
@@ -1358,8 +1381,8 @@ The token exchange is the claim's `brokered.token`, intercepted
 5. **A provider error** is answered with the provider's status (a `4xx`
    or `5xx`, else `400`) and a rebuilt `{error, error_description}`
    (`exchange::provider_error`), never the provider's body; the host's
-   verifier (a device login's real code, verifier and handle) is masked
-   in it. On a browser login's `invalid_grant` the description says why
+   verifier (a device login's real code, verifier and handle; a
+   registered client's secret) is masked in it. On a browser login's `invalid_grant` the description says why
    it is likely (`exchange::invalid_grant`): the code wasn't from the page
    devsandbox opened (a link copied by hand can't be brokered) or it
    expired; log in again from the page the tool opens, or `devsandbox
@@ -1373,7 +1396,10 @@ The token exchange is the claim's `brokered.token`, intercepted
    (`exchange::account`: dotted paths, or for a claim paths of whole
    keys, the token parsed as `jwt::parse` does, never verified; the
    strings found joined `, `, escaped; none found reads "an account the
-   provider didn't name"),
+   provider didn't name"; a claim naming neither, as an MCP server's,
+   has no account, and the request and its popup name the login's kind
+   and instance instead: `a <kind> login from <instance> into
+   <credential> (…)`),
    whether the credential is new, the built-in's terms note, what it
    replaces, and the claim's `brokered.hold` as its hold. What it
    replaces is read on the home when policy decides the exchange
@@ -1400,7 +1426,9 @@ The token exchange is the claim's `brokered.token`, intercepted
    The exchange waits for the answer (`Registry::wait_login`):
    - `once`: the tokens are stored before anything is answered
      (`home::store_login`: an `oauth` record with the claim's token URL
-     and client id, and an `id_token` that parses as a JWT kept as its
+     and client id (a client registered per login: the flow's client,
+     its secret and `resource`, as `devsandbox login` stores them, so the
+     home renews it with devsandbox's client), and an `id_token` that parses as a JWT kept as its
      header and claims in JSON text (`OAuthToken::id_claims`,
      `oauth::id_claims`; no signature, enough to mint its phantom
      again), its `body` the claim's refresh encoding (the one the home
@@ -1563,8 +1591,10 @@ the client to log in again. Then:
 
 1. **Checked strictly** (`exchange::check`, `Checked::Refresh`): only
    `grant_type`, `refresh_token`, `client_id`, `scope` and
-   `refresh_reason`, each once; `refresh_token` a non-empty string,
-   `client_id` the claim's, `scope` a string (Claude Code sends its
+   `refresh_reason` (a client registered per login: and `resource`, a
+   string, read for nothing), each once; `refresh_token` a non-empty
+   string, `client_id` the claim's (registered per login: the instance's
+   phantom client), `scope` a string (Claude Code sends its
    scopes; the answer's are the record's), `refresh_reason` a string
    (Codex's: `proactive_expiry`, `scheduled`, `unauthorized_recovery`
    or `forced`), read for nothing. Each failure is a `400` naming the
@@ -1588,7 +1618,9 @@ the client to log in again. Then:
    The resolved one is read through the service's `Renewer`
    (`Renewer::current`, [Renewal](#renewal)), which renews the real
    token first when it is due. It must be an `oauth` record with a
-   refresh token and the claim's `clientId`: a pasted token in its place
+   refresh token and the claim's `clientId` (registered per login: the
+   claim's `brokered.token` as its token URL, the client being whichever
+   devsandbox registered for that login): a pasted token in its place
    (or any other record), a removed secret, or a renewal the provider
    refused is `400` `invalid_grant` naming `devsandbox login
    <credential>`; an unreachable provider is the renewal's `503` with
@@ -1640,8 +1672,9 @@ handles and their `access.log`. Its worker's broker keeps none of it
   every request of a placed instance's claim (`policy::placed`: its
   record carries a placement id, `Instance::placement`, or the claim a
   state) to one of its claims' auth upstreams but a
-  `pass` probe (`policy::pass_route`), or a registration on its
-  claim's `brokered.register` (`policy::registers`), whatever the
+  `pass` probe (`policy::pass_route`), a registration on its
+  claim's `brokered.register` (`policy::registers`), or a `POST` to a
+  registered client's `brokered.token` (`policy::exchanges`), whatever the
   claim's state (a body over `exchange::MAX_BODY`, 64 KiB, under
   `Content-Length` is a `413` there and never sent), after the head is read, the WebSocket,
   browser and `Host` guards passed and `state.toml` read; every call
@@ -1980,7 +2013,9 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   devsandbox access approve <id>", escaped by `open::printable`. A
   login request's is titled `devsandbox: login request`: "<instance>
   logs in <credential> as <account> (new|replaces <what>|fills an empty credential): devsandbox
-  access approve <id>" (`exchange::login_popup`). Each instance's popups go
+  access approve <id>" (`exchange::login_popup`), or for a claim naming
+  no account "a <kind> login from <instance> into <credential> (…):
+  devsandbox access approve <id>". Each instance's popups go
   through a `desktop::RateLimit`, as the cap bounds a burst of asks but
   not ones answered one after another.
 - **Who answers**: the API, local clients only: `access.pending` lists
