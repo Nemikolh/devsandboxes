@@ -180,7 +180,7 @@ redirect) covers the flow. It lacks:
   `workers-oauth-provider` match redirect URIs exactly. The registered
   `client_id` (and secret) is stored with the credential and reused for
   refresh. A client metadata document on `devsandboxes.com` waits for a
-  server that needs it (step 6): every first-tier server takes dynamic
+  server that needs it (step 7): every first-tier server takes dynamic
   registration, and the document's loopback redirect rules are unclear;
 - endpoints pinned, not discovered: the login fetches the live metadata
   only to check it still names the pinned endpoints, and fails naming a
@@ -194,6 +194,38 @@ Refresh is the existing `Renewer` (`credentials::oauth::refresh`). Its
 one refresher per credential, under the store's lock, is what Notion's
 rotation needs: replaying an old refresh token there can revoke the
 grant.
+
+## A login started in the sandbox, captured by the host
+
+An agent's own MCP login from the sandbox (zidane's, Claude Code's)
+becomes the host's credential, as Claude Code's `anthropic` login
+already does ([Brokered login](../../architecture/credentials/decisions.md#brokered-login)),
+so it is a second way to log in, beside `devsandbox login mcp:<server>`.
+The broker swaps the agent's client for devsandbox's, so the vendor
+only ever sees devsandbox's:
+
+1. The agent's `POST /register` (an auth route) is answered by the
+   broker: a **phantom client** (`client_id` minted for the instance,
+   no secret), its `redirect_uris` loopback only. Nothing reaches the
+   server.
+2. The authorize URL the agent opens names that phantom client. The
+   opener's rewrite (`broker::logins::rewrite`) registers devsandbox's
+   own client at the server, from the host, for the agent's loopback
+   redirect, then puts that `client_id`, the host's `code_challenge`
+   and the claim's `resource` in the URL. The redirect stays the
+   agent's loopback: the opener forwards it into the container
+   (`open::forward_loopbacks`), and the code it delivers is useless
+   without the host's verifier. Any other `client_id` is refused, as
+   today.
+3. The agent's code exchange goes through the broker, which puts in the
+   real client (and secret), the host's verifier and `resource`, and
+   stores the tokens at home as `devsandbox login` would: devsandbox's
+   client, granted to the instance's profile, confirmed on the host
+   first. The agent gets phantoms; its calls are then phantom calls and
+   its refreshes are answered by the broker.
+4. An agent's revocation (its logout: RFC 7009, which Linear and Notion
+   serve on `/token`) is refused by the broker, never forwarded: an
+   agent's logout never revokes the host's login.
 
 ## The list
 
@@ -288,11 +320,13 @@ here.
    honors `HTTPS_PROXY` and the system store, and if not, the
    `chatgpt` wiring's `CODEX_CA_CERTIFICATE` and a proxy setting in its
    config, set by devsandbox for every sandbox.
-5. The rest of the dynamic-registration servers.
-6. The registered-app servers (Slack, GitHub, Asana, Figma, Vercel),
+5. A login started in the sandbox, captured by the host (above),
+   turned on for `mcp:linear` and `mcp:notion`.
+6. The rest of the dynamic-registration servers.
+7. The registered-app servers (Slack, GitHub, Asana, Figma, Vercel),
    with a user-supplied app or a pasted token, and the client metadata
    document for servers that take only that.
-7. A server off the list, by URL: config-supplied upstreams, the same
+8. A server off the list, by URL: config-supplied upstreams, the same
    change npm-registry's step 11 needs.
 
 On shipping, the rejection in *Claims in feature metadata* is rewritten
