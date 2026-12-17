@@ -1179,7 +1179,10 @@ isn't the opener (`tool_env::unbrokered_login`,
 [identity](../instances/identity.md#tool-environment)). One naming a
 `device` login (`chatgpt`) has the client's device flow brokered
 instead, which opens nothing ([Device login](#device-login)); a claim
-may name both.
+may name both. One whose client is registered per login
+(`brokered.register`) is neither: its authorize URLs pass unchanged
+(`logins::rewrite` matches only a pinned `clientId`'s) and its
+endpoints are auth routes ([Policy](#policy) step 2).
 Without `BROWSER` and a display it opens nothing and only prints the
 URL, whose exchange then has no recorded flow and is refused.
 

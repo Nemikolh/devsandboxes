@@ -313,15 +313,17 @@ pub fn refused_browser(url: &str, claims: &[(String, BrowserRefused)]) -> Option
 
 pub fn on_authorize(url: &str, brokered: &[(String, Brokered)], refused: &[(String, BrowserRefused)]) -> bool {
     let Some(t) = target(url) else { return false };
-    let brokered = brokered.iter().flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
+    let pinned = brokered.iter().filter(|(_, b)| b.client_id.is_some());
+    let brokered = pinned.flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
     let refused = refused.iter().flat_map(|(kind, r)| r.authorize.iter().map(move |a| (kind.as_str(), (), a.as_str())));
     !matches!(on_endpoint(&t, brokered.chain(refused)), Endpoint::Off)
 }
 
 pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], verifier: &str, now: Instant) -> Rewrite {
     let Some(t) = target(url) else { return Rewrite::Unchanged };
-    let endpoints = claims.iter().flat_map(|(kind, b)| b.authorize.iter().map(move |a| (kind.as_str(), b, a.as_str())));
-    let (kind, b) = match on_endpoint(&t, endpoints) {
+    let pinned = claims.iter().filter_map(|(kind, b)| Some((kind, b, b.client_id.as_deref()?)));
+    let endpoints = pinned.flat_map(|(kind, b, client)| b.authorize.iter().map(move |a| (kind.as_str(), (b, client), a.as_str())));
+    let (kind, (b, client_id)) = match on_endpoint(&t, endpoints) {
         Endpoint::Off => return Rewrite::Unchanged,
         Endpoint::At(kind, b) => (kind, b),
         Endpoint::Doubt(_, _, why) => return Rewrite::Refused(why),
@@ -357,7 +359,7 @@ pub fn rewrite(url: &str, instance_id: &str, claims: &[(String, Brokered)], veri
     if let Some(key) = CALLBACK_KEYS.iter().find(|k| **k != "redirect_uri" && value(k).is_some()) {
         return refused(format!("with a `{key}`"));
     }
-    if value("client_id").as_deref() != Some(b.client_id.as_str()) {
+    if value("client_id").as_deref() != Some(client_id) {
         return refused("for another `client_id`".into());
     }
     if value("code_challenge_method").as_deref() != Some("S256") {
@@ -654,6 +656,9 @@ mod tests {
         }
         let url = format!("https://claude.com/cai/oauth/authorize?{}", params());
         assert_eq!(rewrite(&url, "id-1", &[], VERIFIER, Instant::now()), Rewrite::Unchanged);
+        let mut registered = brokered(&anthropic());
+        (registered[0].1.client_id, registered[0].1.register) = (None, Some("https://claude.ai/register".into()));
+        assert_eq!(rewrite(&url, "id-1", &registered, VERIFIER, Instant::now()), Rewrite::Unchanged, "a client registered per login");
         let mut unbrokered = anthropic();
         let (kind, mut pinned) = claim::from_canonical(&unbrokered[0].claim).unwrap();
         pinned.brokered = None;

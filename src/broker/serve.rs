@@ -1058,7 +1058,7 @@ impl Service {
             [Some(&set.access_token), set.refresh_token.as_ref()].into_iter().flatten().map(|t| t.expose().to_string()).collect();
         let record = Record::OAuth(OAuthToken {
             body: b.refresh_encoding(),
-            ..set.into_record(&b.token, &b.client_id, Instance::now())
+            ..set.into_record(&b.token, &x.client_id, Instance::now())
         });
         let login = home::Login {
             kind,
@@ -1118,7 +1118,7 @@ impl Service {
 
     fn device_code(&self, caller: &Caller, x: &policy::Exchange, kind: &str, body: &[u8], line: &mut Line) -> Result<Redeemed, Refusal> {
         let b = &x.brokered;
-        let sent = device::check_code(body, &b.client_id, kind)?;
+        let sent = device::check_code(body, &x.client_id, kind)?;
         if let Some(wait) = self.logins.device_full(&caller.instance_id) {
             return Err(Refusal::new(400, "refused", device::full(kind, wait)));
         }
@@ -1225,7 +1225,7 @@ impl Service {
         })?;
         line.refreshed = refreshed;
         let t = match record {
-            Record::OAuth(t) if t.refresh_token.is_some() && t.client_id == x.brokered.client_id => t,
+            Record::OAuth(t) if t.refresh_token.is_some() && t.client_id == x.client_id => t,
             _ => {
                 return Err(lost(format!(
                     "credential `{name}` no longer holds the `{kind}` login this refresh phantom was minted for: log in again"

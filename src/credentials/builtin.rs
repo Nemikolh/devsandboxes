@@ -172,7 +172,7 @@ pub(crate) mod tests {
         assert_eq!(p.websocket, [claim::Route::parse("GET /backend-api/codex/responses").unwrap()], "Codex's turns go over its WebSocket");
         let b = p.brokered.as_ref().expect("Codex's device login is brokered");
         assert!(b.authorize.is_empty() && b.redirect_uri.is_none(), "its browser login isn't");
-        assert_eq!((b.client_id.as_str(), b.body), ("app_EMoamEEZ73f0CkXaXp7hrann", claim::Body::Form));
+        assert_eq!((b.client_id.as_deref(), b.body), (Some("app_EMoamEEZ73f0CkXaXp7hrann"), claim::Body::Form));
         assert_eq!(b.refresh_encoding(), claim::Body::Json, "Codex refreshes in JSON, renewed the same way");
         assert_eq!(b.token, "https://auth.openai.com/oauth/token");
         let d = b.device.as_ref().unwrap();
@@ -284,14 +284,16 @@ pub(crate) mod tests {
         else {
             panic!("`{kind}` has a browser login checked against its metadata")
         };
-        let probe = std::process::Command::new("curl").args(["-fs", "-o", "/dev/null", "--max-time", "10", url]).status();
-        if !matches!(probe, Ok(s) if s.success() || s.code() == Some(22)) {
-            eprintln!("skipping `{kind}`'s live metadata check: {url} unreachable");
-            return;
-        }
         let http = Http::from_host().unwrap().within(Timeouts { connect: metadata::TIMEOUT, idle: metadata::TIMEOUT });
         let pinned = metadata::Pinned { resource, authorize_url, token_url, register_url: register_url.as_deref() };
-        assert_eq!(metadata::verify(&http, url, &pinned), Ok(None), "the server moved `{kind}`'s endpoints: update its claim");
+        match metadata::verify(&http, url, &pinned) {
+            Ok(None) => {}
+            Ok(Some(unreadable)) => eprintln!("skipping `{kind}`'s live metadata check: {unreadable}"),
+            Err(metadata::Problem::Unreadable(why)) if why.starts_with("cannot read ") => {
+                eprintln!("skipping `{kind}`'s live metadata check: {why}")
+            }
+            Err(problem) => panic!("`{kind}`'s live metadata disagrees with its claim, update it: {problem:?}"),
+        }
     }
 
     #[test]

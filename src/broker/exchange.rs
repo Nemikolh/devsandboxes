@@ -161,6 +161,8 @@ fn known(fields: &[(String, Value)], allowed: &[&str]) -> Result<(), Refusal> {
 }
 
 pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Result<Checked, Refusal> {
+    let not_this_client = || bad(format!("a token exchange whose `client_id` isn't the `{kind}` claim's"));
+    let Some(client_id) = brokered.client_id.as_deref() else { return Err(not_this_client()) };
     let fields: Vec<(String, Value)> = match encoding {
         Body::Json => match graphql::strict_json(body) {
             Ok(Value::Object(map)) => map.into_iter().collect(),
@@ -178,9 +180,9 @@ pub fn check(body: &[u8], encoding: Body, brokered: &Brokered, kind: &str) -> Re
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(bad(format!("a token exchange whose `{key}` isn't a string"))),
     };
-    let client = |text: Option<&str>| match text == Some(brokered.client_id.as_str()) {
+    let client = |text: Option<&str>| match text == Some(client_id) {
         true => Ok(()),
-        false => Err(bad(format!("a token exchange whose `client_id` isn't the `{kind}` claim's"))),
+        false => Err(not_this_client()),
     };
     match text("grant_type")? {
         Some(AUTHORIZATION_CODE) => encoded(encoding, brokered.body, "a code exchange", kind)?,
@@ -447,6 +449,9 @@ mod tests {
         let twice = br#"{"grant_type":"authorization_code","code":"a","code":"b"}"#;
         let r = check(twice, Body::Json, &brokered(), "anthropic").unwrap_err();
         assert!(r.reason.contains("strict JSON"), "{r:?}");
+        let registered = Brokered { client_id: None, register: Some("https://claude.ai/register".into()), ..brokered() };
+        let r = check(&serde_json::to_vec(&exchange(&[])).unwrap(), Body::Json, &registered, "anthropic").unwrap_err();
+        assert!(r.reason.contains("`client_id` isn't the `anthropic` claim's"), "a client registered per login: {r:?}");
     }
 
     #[test]

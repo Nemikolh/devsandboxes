@@ -129,6 +129,7 @@ pub struct Exchange {
     pub new: bool,
     pub profiles: Option<Vec<String>>,
     pub brokered: Brokered,
+    pub client_id: String,
     pub endpoint: claim::Endpoint,
     pub builtin: Option<String>,
     pub note: Option<String>,
@@ -877,7 +878,7 @@ fn exchange(
     };
     cx.credential = Some(name.clone());
     let approved = approved_copy(own, entry, &name, key)?;
-    let Some((brokered, endpoint)) = approved.brokered.clone().and_then(|b| b.endpoint(url).map(|e| (b, e))) else {
+    let Some((client_id, endpoint, brokered)) = approved.brokered.clone().and_then(|b| Some((b.client_id.clone()?, b.endpoint(url)?, b))) else {
         return Err(Refusal::new(400, "refused", format!("`{url}` is no login endpoint the approved `{kind}` claim brokers")));
     };
     let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
@@ -891,6 +892,7 @@ fn exchange(
         new: entry.is_none(),
         profiles: entry.is_none().then(|| profile.map(|p| vec![p.to_string()])).flatten(),
         brokered,
+        client_id,
         endpoint,
         builtin: shipped(own).map(claim::Claim::canonical),
         note,

@@ -88,8 +88,10 @@ routes.
   pinned: every feature wiring the claim shares its one phantom.
 - `brokered` (`Pinned::brokered`, built-ins only, refused on a
   feature's claim): the data the brokered login reads, the client's own
-  OAuth flow: its `clientId`; a browser login's `authorize` URLs and
-  `redirectUri` (the paste callback), both or neither; a `device` login
+  OAuth flow: its client, either pinned (`clientId`) or registered per
+  login (`register`, the server's registration endpoint), exactly one;
+  a browser login's `authorize` URLs and `redirectUri` (the paste
+  callback), both or neither; a `device` login
   (OpenAI's shape: its `usercode` and `poll` endpoints and the
   exchange's `redirectUri`, `claim::Device`); at least one of the two;
   its `token` endpoint and that endpoint's `body` encoding (`json` or
@@ -106,6 +108,22 @@ routes.
   query or fragment, on one of the claim's `auth` upstreams, and the
   token, user-code and poll endpoints are three. A field left out leaves
   the canonical form as it was.
+  A client registered per login (`register`; an MCP server's) is a
+  browser login on a resource host: its `redirectUri` is the literal
+  `loopback` (the tool's own loopback callback, kept as the tool sends
+  it; `loopback` is refused without `register`), no `device`, `revoke`
+  optionally the server's RFC 7009 revocation endpoint and `resource`
+  the RFC 8707 resource its exchange names (both refused without
+  `register`), and `account` and `accountClaims` may name nothing. Each
+  `authorize` URL is a `GET`, and `register`, `token` and `revoke` each
+  a `POST`, of one of the claim's `authRoutes` on that URL's host
+  (`claim::check_auth_route_url`), so the claim needs an upstream with
+  `authRoutes`; `register` is neither `token` nor `revoke`, which may be
+  one endpoint. The broker brokers only a pinned client's login: a
+  registered client's authorize URLs pass unchanged
+  (`broker::logins::rewrite`) and its endpoints are auth routes
+  ([broker](broker.md#policy) step 2), never an exchange
+  (`policy::exchange`, `broker::exchange::check`).
 - `browserRefused` (`Pinned::browser_refused`, built-ins only, refused
   on a feature's claim): the client's browser login that can't be
   brokered from a sandbox, its `authorize` URLs (each as `brokered`'s,

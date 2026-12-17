@@ -124,7 +124,7 @@ pub(super) fn sandbox_browser<'a>(
 }
 
 pub(super) fn opened_logins(brokered: &[(String, crate::credentials::claim::Brokered)]) -> BTreeSet<&str> {
-    brokered.iter().filter(|(_, b)| !b.authorize.is_empty()).map(|(kind, _)| kind.as_str()).collect()
+    brokered.iter().filter(|(_, b)| b.client_id.is_some() && !b.authorize.is_empty()).map(|(kind, _)| kind.as_str()).collect()
 }
 
 pub(super) fn unbrokered_login(brokered: &BTreeSet<&str>, sandbox_browser: Option<&str>) -> Option<String> {

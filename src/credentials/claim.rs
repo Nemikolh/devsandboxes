@@ -61,6 +61,8 @@ const MAX_HINT: usize = 256;
 
 const MAX_CLAIM_KEY: usize = 128;
 
+pub const LOOPBACK: &str = "loopback";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Claim {
     pub kind: String,
@@ -147,12 +149,19 @@ pub struct BrowserRefused {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Brokered {
-    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorize: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     pub body: Body,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_body: Option<Body>,
@@ -1270,24 +1279,48 @@ fn orgs(raw: Option<Orgs>, scopes: &BTreeMap<String, Scope>) -> Result<Option<Or
 
 fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brokered>> {
     let Some(mut raw) = raw else { return Ok(None) };
-    check_client_id(&raw.client_id).context("`brokered`")?;
+    match (&raw.client_id, &raw.register) {
+        (Some(id), None) => check_client_id(id).context("`brokered`")?,
+        (None, Some(_)) => {}
+        (Some(_), Some(_)) => bail!("`brokered`: `clientId` and `register` both: a login registers its client or names one"),
+        (None, None) => bail!("`brokered` names no client: `clientId`, or `register` for a client registered per login"),
+    }
+    let registered = raw.register.is_some();
+    if registered && raw.device.is_some() {
+        bail!("`brokered.device` with `register`: a client registered per login is for a browser login");
+    }
+    if !registered && let Some(f) = [("revoke", &raw.revoke), ("resource", &raw.resource)].iter().find(|(_, v)| v.is_some()) {
+        bail!("`brokered.{}` is only for `register`: a client registered per login", f.0);
+    }
     match (&raw.redirect_uri, raw.authorize.is_empty(), &raw.device) {
         (Some(_), true, _) => bail!("`brokered.authorize` must name at least one URL"),
         (None, false, _) => bail!("`brokered.redirectUri` is required with `authorize`: the browser login's callback"),
         (None, true, None) => bail!("`brokered` names no login: `authorize` with `redirectUri` (a browser login), or `device`"),
         _ => {}
     }
+    if let Some(register) = &raw.register {
+        registered_client(&raw, register, upstreams)?;
+    }
     for (i, url) in raw.authorize.iter().enumerate() {
-        check_auth_url(url, upstreams).with_context(|| format!("`brokered.authorize[{i}]`"))?;
+        let at = || format!("`brokered.authorize[{i}]`");
+        match registered {
+            true => check_auth_route_url(url, Method::Get, upstreams).with_context(at)?,
+            false => check_auth_url(url, upstreams).with_context(at)?,
+        }
         if raw.authorize[..i].contains(url) {
             bail!("`brokered.authorize[{i}]`: `{url}` is listed twice");
         }
     }
     raw.authorize.sort();
-    if let Some(uri) = &raw.redirect_uri {
-        check_auth_url(uri, upstreams).context("`brokered.redirectUri`")?;
+    if !registered {
+        if let Some(uri) = &raw.redirect_uri {
+            if uri == LOOPBACK {
+                bail!("`brokered.redirectUri`: `{LOOPBACK}` is only for `register`: a pinned client's callback is a URL");
+            }
+            check_auth_url(uri, upstreams).context("`brokered.redirectUri`")?;
+        }
+        check_auth_url(&raw.token, upstreams).context("`brokered.token`")?;
     }
-    check_auth_url(&raw.token, upstreams).context("`brokered.token`")?;
     if raw.refresh_body == Some(raw.body) {
         bail!("`brokered.refreshBody` is `body` already: leave it out, a refresh is in `body` by default");
     }
@@ -1304,7 +1337,7 @@ fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brok
         }
     }
     let named = raw.account.len() + raw.account_claims.len();
-    if named == 0 || named > MAX_ACCOUNT {
+    if (named == 0 && !registered) || named > MAX_ACCOUNT {
         bail!("`brokered.account`: 1 to {MAX_ACCOUNT} fields of the token response (with `accountClaims`, of its `id_token`)");
     }
     let key = |k: &String| !k.is_empty() && k.len() <= MAX_CLAIM_KEY && !k.chars().any(char::is_control);
@@ -1338,6 +1371,44 @@ fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brok
         bail!("`brokered.hold`: {} isn't between 1 and {MAX_HOLD_SECS} seconds", raw.hold);
     }
     Ok(Some(raw))
+}
+
+fn registered_client(raw: &Brokered, register: &str, upstreams: &[Upstream]) -> Result<()> {
+    if !upstreams.iter().any(|u| !u.auth_routes.is_empty()) {
+        bail!("`brokered.register` needs an upstream with `authRoutes`: a client registered per login logs in on its resource host");
+    }
+    if raw.redirect_uri.as_deref() != Some(LOOPBACK) {
+        bail!("`brokered.redirectUri` must be `{LOOPBACK}` with `register`: the tool's own callback, registered per login");
+    }
+    check_auth_route_url(register, Method::Post, upstreams).context("`brokered.register`")?;
+    check_auth_route_url(&raw.token, Method::Post, upstreams).context("`brokered.token`")?;
+    if let Some(revoke) = &raw.revoke {
+        check_auth_route_url(revoke, Method::Post, upstreams).context("`brokered.revoke`")?;
+    }
+    if raw.token == register || raw.revoke.as_deref() == Some(register) {
+        bail!("`brokered.register` is the `token` or `revoke` URL too: registering a client is its own endpoint");
+    }
+    if let Some(r) = &raw.resource {
+        check_https_url(r).context("`brokered.resource`")?;
+        if r.contains('#') {
+            bail!("`brokered.resource` `{r}` has a fragment");
+        }
+    }
+    Ok(())
+}
+
+fn check_auth_route_url(url: &str, method: Method, upstreams: &[Upstream]) -> Result<()> {
+    check_https_url(url)?;
+    if url.contains(['?', '#', '{', '}']) {
+        bail!("`{url}` has a query, a fragment or a `{{var}}`: a pinned endpoint is one concrete URL");
+    }
+    let rest = url.trim_start_matches("https://");
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let route = Route::Http { method, path: path.to_string() };
+    if !upstreams.iter().any(|u| u.host == host && u.auth_routes.contains(&route)) {
+        bail!("`{url}`: `{route}` isn't one of `{host}`'s `authRoutes`");
+    }
+    Ok(())
 }
 
 fn browser_refused(
@@ -2905,7 +2976,8 @@ mod tests {
         assert_eq!(
             b,
             Brokered {
-                client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e".into(),
+                client_id: Some("9d1c250a-e61b-44d9-88ed-5944d1962f5e".into()),
+                register: None,
                 authorize: vec![
                     "https://claude.ai/oauth/authorize".into(),
                     "https://claude.com/cai/oauth/authorize".into(),
@@ -2913,6 +2985,8 @@ mod tests {
                 ],
                 redirect_uri: Some("https://platform.claude.com/oauth/code/callback".into()),
                 token: "https://platform.claude.com/v1/oauth/token".into(),
+                revoke: None,
+                resource: None,
                 body: Body::Json,
                 refresh_body: None,
                 account: vec!["account.email_address".into(), "organization.name".into()],
@@ -2935,7 +3009,7 @@ mod tests {
 
         let c = parse_builtin("example", &with_brokered("hold", json!(60))).unwrap();
         let b = c.pinned.brokered.as_ref().unwrap();
-        assert_eq!((b.client_id.as_str(), b.body, b.hold), ("client-1", Body::Form, 60));
+        assert_eq!((b.client_id.as_deref(), b.body, b.hold), (Some("client-1"), Body::Form, 60));
         assert_eq!((b.refresh_body, b.refresh_encoding()), (None, Body::Form), "a refresh is in `body` by default");
         assert!(!c.canonical().contains("refreshBody"), "absent: the canonical form doesn't change");
         let split = parse_builtin("example", &with_brokered("refreshBody", json!("json"))).unwrap();
@@ -2978,7 +3052,11 @@ mod tests {
     fn brokered_fields_are_checked() {
         let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
         for (field, value, want) in [
-            ("clientId", Value::Null, "`brokered`: missing field `clientId`"),
+            ("clientId", Value::Null, "`brokered` names no client: `clientId`, or `register`"),
+            ("register", json!("https://auth.example.com/register"), "`brokered`: `clientId` and `register` both"),
+            ("revoke", json!("https://auth.example.com/revoke"), "`brokered.revoke` is only for `register`"),
+            ("resource", json!("https://api.example.com/"), "`brokered.resource` is only for `register`"),
+            ("redirectUri", json!("loopback"), "`brokered.redirectUri`: `loopback` is only for `register`"),
             ("clientId", json!("a b"), "`brokered`: `clientId` must be non-empty, no whitespace"),
             ("authorize", json!([]), "`brokered.authorize` must name at least one URL"),
             ("authorize", json!(["http://auth.example.com/a"]), "`brokered.authorize[0]`: `http://auth.example.com/a` isn't an https URL"),
@@ -3015,6 +3093,91 @@ mod tests {
         unmarked["upstreams"][1] = json!("auth.example.com");
         let e = err(unmarked);
         assert!(e.contains("`auth.example.com` isn't one of the claim's `auth` upstreams (an `intercept` claim's)"), "{e}");
+    }
+
+    fn registered(edit: impl FnOnce(&mut Map<String, Value>)) -> Value {
+        let mut v = with_auth_routes(json!(["GET /authorize", "POST /token", "POST /register", "POST /revoke"]));
+        let mut b = json!({
+            "register": "https://api.example.com/register",
+            "authorize": ["https://api.example.com/authorize"],
+            "redirectUri": "loopback",
+            "token": "https://api.example.com/token",
+            "revoke": "https://api.example.com/revoke",
+            "resource": "https://api.example.com/mcp",
+            "body": "form",
+            "hold": 120,
+        });
+        edit(b.as_object_mut().unwrap());
+        v["brokered"] = b;
+        v
+    }
+
+    #[test]
+    fn a_registered_client_login_is_pinned_on_a_resource_hosts_auth_routes() {
+        let c = parse_builtin("example", &registered(|_| {})).unwrap();
+        let b = c.pinned.brokered.as_ref().unwrap();
+        assert_eq!((b.client_id.as_deref(), b.register.as_deref()), (None, Some("https://api.example.com/register")));
+        assert_eq!((b.redirect_uri.as_deref(), b.revoke.as_deref()), (Some(LOOPBACK), Some("https://api.example.com/revoke")));
+        assert_eq!(b.resource.as_deref(), Some("https://api.example.com/mcp"));
+        assert!(b.account.is_empty() && b.account_claims.is_empty(), "an MCP server names no account");
+        assert_eq!(b.endpoint("https://api.example.com/token"), Some(Endpoint::Token));
+        let canonical = c.canonical();
+        assert!(canonical.contains(r#""brokered":{"register":"https://api.example.com/register","#), "{canonical}");
+        assert!(canonical.contains(r#""redirectUri":"loopback""#) && !canonical.contains("clientId"), "{canonical}");
+        assert_eq!(from_canonical(&canonical).unwrap().1, c.pinned);
+
+        let bare = parse_builtin("example", &registered(|b| {
+            b.remove("revoke");
+            b.remove("resource");
+        }))
+        .unwrap();
+        assert!(!bare.canonical().contains(r#""revoke":"#) && !bare.canonical().contains(r#""resource":"#), "absent: the canonical form doesn't change");
+        let on_token = parse_builtin("example", &registered(|b| b["revoke"] = json!("https://api.example.com/token"))).unwrap();
+        assert_eq!(on_token.pinned.brokered.unwrap().revoke.as_deref(), Some("https://api.example.com/token"), "Linear and Notion revoke on `/token`");
+
+        let mut seen = BTreeSet::from([c.version(), bare.version()]);
+        for (field, value) in [
+            ("revoke", json!("https://api.example.com/token")),
+            ("resource", json!("https://api.example.com/other")),
+            ("token", json!("https://api.example.com/revoke")),
+        ] {
+            let v = parse_builtin("example", &registered(|b| b[field] = value)).unwrap().version();
+            assert!(seen.insert(v), "{field}: version unchanged or same as another change");
+        }
+    }
+
+    #[test]
+    fn a_registered_client_login_is_checked() {
+        let err = |v: Value| format!("{:#}", parse_builtin("example", &v).unwrap_err());
+        let cases: Vec<(Value, &str)> = vec![
+            (registered(|b| _ = b.insert("clientId".into(), json!("client-1"))), "`brokered`: `clientId` and `register` both"),
+            (registered(|b| _ = b.remove("register")), "`brokered` names no client: `clientId`, or `register`"),
+            (registered(|b| b["redirectUri"] = json!("https://api.example.com/cb")), "`brokered.redirectUri` must be `loopback` with `register`"),
+            (registered(|b| _ = b.remove("redirectUri")), "`brokered.redirectUri` is required with `authorize`"),
+            (registered(|b| _ = b.insert("device".into(), device_value())), "`brokered.device` with `register`"),
+            (
+                registered(|b| b["register"] = json!("https://api.example.com/oauth/register")),
+                "`brokered.register`: `https://api.example.com/oauth/register`: `POST /oauth/register` isn't one of `api.example.com`'s `authRoutes`",
+            ),
+            (registered(|b| b["register"] = json!("https://auth.example.com/register")), "`POST /register` isn't one of `auth.example.com`'s `authRoutes`"),
+            (registered(|b| b["token"] = json!("https://api.example.com/oauth/token")), "`brokered.token`: `https://api.example.com/oauth/token`: `POST /oauth/token` isn't one of"),
+            (registered(|b| b["revoke"] = json!("https://api.example.com/oauth/revoke")), "`brokered.revoke`: `https://api.example.com/oauth/revoke`: `POST /oauth/revoke` isn't one of"),
+            (registered(|b| b["authorize"] = json!(["https://api.example.com/token"])), "`brokered.authorize[0]`: `https://api.example.com/token`: `GET /token` isn't one of"),
+            (registered(|b| b["token"] = json!("https://api.example.com/register")), "`brokered.register` is the `token` or `revoke` URL too"),
+            (registered(|b| b["revoke"] = json!("https://api.example.com/register")), "`brokered.register` is the `token` or `revoke` URL too"),
+            (registered(|b| b["register"] = json!("https://api.example.com/register?x=1")), "`brokered.register`: `https://api.example.com/register?x=1` has a query, a fragment or a `{var}`"),
+            (registered(|b| b["register"] = json!("https://api.example.com/register/{client}")), "has a query, a fragment or a `{var}`"),
+            (registered(|b| b["resource"] = json!("http://api.example.com/mcp")), "`brokered.resource`: `http://api.example.com/mcp` isn't an https URL"),
+            (registered(|b| b["resource"] = json!("https://api.example.com/mcp#x")), "`brokered.resource` `https://api.example.com/mcp#x` has a fragment"),
+        ];
+        for (v, want) in cases {
+            let e = err(v);
+            assert!(e.contains(want), "{want:?} not in {e:?}");
+        }
+        let mut no_routes = registered(|_| {});
+        no_routes["upstreams"][0] = json!("api.example.com");
+        let e = err(no_routes);
+        assert!(e.contains("`brokered.register` needs an upstream with `authRoutes`"), "{e}");
     }
 
     fn device_value() -> Value {
