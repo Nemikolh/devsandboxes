@@ -42,6 +42,9 @@ is frozen: no new work on it.
 - **machines**: peer links over mutual TLS instead of ssh (ssh kept for
   `machine add`'s install and first contact); routed streams on inner
   TLS. → [plan](plans/active/mtls-links.md)
+- **web**: each reach (`local`, `network`, `tailscale`) its own toggle,
+  any combination; `network` on the LAN address only.
+  → [plan](plans/active/web-reaches.md)
 - **web**: hand checks of the embedded Tailscale node on a real tailnet
   (macOS beside the App Store app; WSL2 with NAT, then mirrored
   networking; each paired from a phone, IPv6 included).
