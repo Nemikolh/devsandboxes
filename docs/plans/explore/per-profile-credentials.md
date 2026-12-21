@@ -99,9 +99,10 @@ resolved.
 ## CLI
 
 - `devsandbox login N@P`: a login for P, by the rules above.
-  `login --profile` goes: on a new credential it set `profiles`, which
-  `login N@P` now does for one profile; several profiles sharing one
-  secret are an edit of `profiles`.
+  `login --profile` goes once the transition ends (*Migration* 1): on a
+  new credential it set `profiles`, which `login N@P` does for one
+  profile; several profiles sharing one secret are then an edit of
+  `profiles`.
 - `devsandbox access ls [N]`: each credential lists its secrets (the
   shared one with its reach, then each `@P`), each with its own state
   and the instances using it (`access::uses` resolves per instance).
@@ -156,6 +157,57 @@ secret, a phantom file shows the old account's id claims until a
 rebuild, while its calls use the new secret at once. A profile renamed
 or dropped from the config leaves its `@P` secrets unused until revoked.
 
+## Migration
+
+The small user base must not break on upgrade. Each item below is
+short-lived: `docs/status.md` lists it under in progress with the
+release that drops it, and the code lives in named places
+(`commands::login::legacy_profile`, `access::ls_json_legacy`) so the
+removal is a deletion.
+
+Compatible by design, nothing to migrate:
+
+- An existing `credentials.toml` and store mean the same: every entry
+  is a shared secret under its bare name, reaching its `profiles`. No
+  `for` table, no `@` key until a login needs one.
+- A hand-made pair per profile (`[anthropic] profiles = ["work"]`,
+  `[claude-personal] profiles = ["personal"]`, the workaround suggested
+  before this plan) keeps resolving as it does: each shared secret
+  reaches only its profile, so rule 1 of a login replaces it in place.
+  Folding such a pair into one credential isn't done: it would rename
+  a credential that configs' `access.<kind>.credential` may name.
+- `access.log` lines, open asks (`AskKey`) and `CRED` keep the bare
+  name for every existing secret; only new profile secrets read `N@P`.
+
+What would break, and the bridge:
+
+1. **`login --profile`** stays for the transition, with a `warning:`
+   naming the new spelling. On a new credential it keeps its meaning
+   (`profiles` set, shared secret: the same as `login N@P` for one
+   profile, and still the only CLI way to share one secret across
+   several). On an existing credential, refused today, one `--profile P`
+   is read as `N@P`.
+2. **`access ls --json`** only gains fields: each credential's existing
+   ones stay, describing its shared secret, and a `secrets` array is
+   added. The reshaped document waits for the removal release.
+3. **A sandbox re-login that now adds `N@P`** instead of replacing a
+   shared secret reaching several profiles: the login request says
+   it plainly ("adds profile `personal`'s secret: `anthropic` keeps its
+   token for profile `work`"), and the first `run` after the upgrade
+   on a host where some credential's shared secret reaches more than
+   one declared profile prints one `note:` per credential explaining the
+   new rule, recorded in `state.toml` so it shows once. `CHANGELOG.md`
+   gets a note (asked for here, against the usual pre-1.0 rule).
+4. **Downgrades**: an older binary refuses a `credentials.toml` with a
+   `for` table (`deny_unknown_fields`). Not bridged (old binaries
+   can't learn); `for` is written only when a login needs it, and the
+   changelog note says a downgrade after one needs
+   `devsandbox access revoke N@P` first.
+
+Removal, one release later: the `--profile` alias (or keep the flag for
+several profiles only, a decision then), the legacy JSON fields, the
+upgrade note and its `state.toml` marker, and the status line.
+
 ## Rollout
 
 1. Data model: the key type, `home` (`for`, resolution, login target,
@@ -165,14 +217,21 @@ or dropped from the config leaves its `@P` secrets unused until revoked.
    d.ts, TUI and web views; tests of a personal login next to a shared
    work secret, a refresh after it, two profiles' logins pending at once.
 3. Host side: `login N@P`, `access ls`/`revoke`, `run`, git guard, fleet.
-4. Docs, skills, site.
+4. Migration bridges (*Migration* 1 to 3), with tests that an
+   untouched pre-upgrade `credentials.toml` and store resolve, refresh
+   and re-login as before for single-profile credentials, and that
+   `access ls --json` keeps its old fields.
+5. Docs, skills, site, `CHANGELOG.md`, the `docs/status.md` line.
+6. Later release: remove the bridges.
 
 ## Decisions to confirm
 
-- **Spelling**: `N@P` on the CLI and in every hint, `login --profile`
-  removed (recommended: one spelling, copied from a log line into a
-  command). Alternative: keep `login --profile P` and add
-  `access revoke --profile`, showing `N@P` only in logs.
+- **Spelling**: `N@P` on the CLI and in every hint (recommended: one
+  spelling, copied from a log line into a command), `login --profile`
+  kept only as the transition alias (*Migration* 1). Alternative: keep
+  `login --profile P` for good and add `access revoke --profile`,
+  showing `N@P` only in logs.
+- **Bridge lifetime**: one release (recommended), or until 1.0.
 - **Precedence**: a profile secret of one credential beats another
   credential's shared grant (recommended), rather than refusing both as
   ambiguous.
