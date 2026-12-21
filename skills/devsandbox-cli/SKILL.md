@@ -276,7 +276,7 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      `https://auth.openai.com/codex/device`; `devsandbox login mcp:linear`
      (or `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`,
      `mcp:intercom-eu` for an EU-hosted Intercom workspace, `mcp:paypal`,
-     `mcp:stripe`), a browser
+     `mcp:stripe`, `mcp:atlassian`), a browser
      login to that MCP server (Linear's, Cloudflare's, Intercom's and
      Stripe's also take a pasted API key or token), which every sandbox's agents then use with no MCP auth
      config) logs in with no

@@ -54,7 +54,8 @@ a config's `access.<kind>` name the kind; `credentials.toml` and
 credential per Sentry org, each granted to its own profiles. A built-in
 claim's kind (`anthropic`, `chatgpt`, `mcp:linear`, `mcp:notion`,
 `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`,
-`mcp:paypal`, `mcp:stripe`, [providers](../architecture/credentials/providers.md))
+`mcp:paypal`, `mcp:stripe`, `mcp:atlassian`,
+[providers](../architecture/credentials/providers.md))
 may be the credential's name too: `devsandbox login anthropic` logs in to
 that claim, `devsandbox login anthropic-work --kind anthropic` to the
 same claim under another name.

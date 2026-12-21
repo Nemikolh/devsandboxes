@@ -390,14 +390,14 @@ mod tests {
     fn every_shipped_native_kind_is_wired_and_each_opts_out_alone() {
         let kinds = |got: &[&Claim]| got.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
         let (got, lines) = capture(|| wired(&clear(), None));
-        assert_eq!((kinds(&got), lines), (vec!["mcp:linear".to_string(), "mcp:notion".into(), "mcp:sentry".into(), "mcp:cloudflare".into(), "mcp:intercom".into(), "mcp:intercom-eu".into(), "mcp:paypal".into(), "mcp:stripe".into(), "native-test".into()], vec![]));
+        assert_eq!((kinds(&got), lines), (vec!["mcp:linear".to_string(), "mcp:notion".into(), "mcp:sentry".into(), "mcp:cloudflare".into(), "mcp:intercom".into(), "mcp:intercom-eu".into(), "mcp:paypal".into(), "mcp:stripe".into(), "mcp:atlassian".into(), "native-test".into()], vec![]));
         let off = access("[\"mcp:linear\"]\nenabled = false\n");
         let (got, lines) = capture(|| wired(&clear(), Some(&off)));
-        assert_eq!((kinds(&got), lines), (vec!["mcp:notion".to_string(), "mcp:sentry".into(), "mcp:cloudflare".into(), "mcp:intercom".into(), "mcp:intercom-eu".into(), "mcp:paypal".into(), "mcp:stripe".into(), "native-test".into()], vec![]));
+        assert_eq!((kinds(&got), lines), (vec!["mcp:notion".to_string(), "mcp:sentry".into(), "mcp:cloudflare".into(), "mcp:intercom".into(), "mcp:intercom-eu".into(), "mcp:paypal".into(), "mcp:stripe".into(), "mcp:atlassian".into(), "native-test".into()], vec![]));
         let (got, lines) = capture(|| wired(&with_layer("`containerEnv`", &[("HTTPS_PROXY", "x")]), Some(&off)));
         assert!(got.is_empty());
         let [line] = &lines[..] else { panic!("{lines:?}") };
-        assert!(line.starts_with("note: devsandbox's `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal`, `mcp:stripe`, `native-test` wirings are skipped"), "{line}");
+        assert!(line.starts_with("note: devsandbox's `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal`, `mcp:stripe`, `mcp:atlassian`, `native-test` wirings are skipped"), "{line}");
     }
 
     #[test]

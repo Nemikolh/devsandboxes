@@ -13,7 +13,8 @@ permission requests outlive their daemon, where a secret is stored,
 which WebSockets the broker switches, how a push's refs are asked
 and refused, which calls carrying no phantom are injected, which
 names are devsandbox's own, how a vendor's several OAuth servers map
-to kinds, how a login with no client registers one, and why a login
+to kinds, why an OAuth server shared beyond one MCP server is left
+alone, how a login with no client registers one, and why a login
 checks its pinned endpoints rather than discovering them, each with
 why and what was rejected.
 
@@ -407,15 +408,18 @@ takes (`claim::parse_builtin`) but with no wiring: one per model
 provider (`anthropic`, `chatgpt`), which agent features wire, and one
 per hosted MCP server and region (`mcp:linear`, `mcp:notion`,
 `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`,
-`mcp:paypal`, `mcp:stripe`), which `run` wires itself
-([Native claims](#native-claims)). Each is an intercept claim on the
+`mcp:paypal`, `mcp:stripe`, `mcp:atlassian`), which `run` wires
+itself ([Native claims](#native-claims)). Each is an intercept claim on the
 provider's own hosts, every route its scope table doesn't name denied. A model provider's is OAuth only, its auth hosts refused but a
 brokered login's code exchange; an MCP server's injects calls carrying
 no token on its resource routes
 ([Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes)),
 its OAuth endpoints auth routes on that host (or on its authorization
 server's own host, Stripe's), refused only while a credential is
-granted. Features
+granted. An OAuth server shared beyond the MCP server is no upstream,
+so its claim holds no auth routes at all ([A shared OAuth server is
+never intercepted](#a-shared-oauth-server-is-never-intercepted)).
+Features
 wire a built-in: `credentials.<builtin-kind>` with wiring fields only
 (`phantom.env`, `phantom.files`, `ca`, each optional: a tool writing its
 own token file after a brokered login needs no phantom wiring); any other field there is
@@ -497,6 +501,7 @@ endpoints from one copy.
   `src/credentials/builtin/mcp-intercom-eu.json`,
   `src/credentials/builtin/mcp-paypal.json`,
   `src/credentials/builtin/mcp-stripe.json`,
+  `src/credentials/builtin/mcp-atlassian.json`,
   `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
@@ -1499,6 +1504,41 @@ built-in claim per server, its kind named after the region
   keyed by host, and one credential would hold two unrelated grants).
 - Code: `src/credentials/builtin/mcp-intercom.json`,
   `src/credentials/builtin/mcp-intercom-eu.json`
+
+## A shared OAuth server is never intercepted
+
+An MCP server whose OAuth server also serves apps beyond that MCP
+server (Atlassian's `auth.atlassian.com`, whose `/authorize`,
+`/oauth/token` and `/oauth/revoke` serve every Atlassian OAuth app)
+keeps that host off its claim: the claim's one upstream is the MCP
+host, with no `authRoutes` and no `brokered`, so its only login is the
+host's, `devsandbox login mcp:<server>`. The login's endpoints are
+still pinned and checked against the server's metadata
+([Endpoints pinned, checked against the
+server](#endpoints-pinned-checked-against-the-server)); the host makes
+those calls itself, never through the broker. An agent's own login in
+the sandbox goes to the vendor as it would without devsandbox, and its
+token is replaced on the resource routes while a host login is granted
+([Bare calls on a claim's resource
+routes](#bare-calls-on-a-claims-resource-routes)).
+
+- Why: a claim's upstream is intercepted in every sandbox that wires
+  the claim, and a native one is wired in every sandbox. Auth routes
+  there would refuse every other Atlassian OAuth app's login (`acli`'s
+  web login among them) while a credential is granted, and the
+  captured login's token route would take their code exchanges as the
+  MCP server's: a shared token endpoint can't be captured for one
+  client without taking every other client's.
+- Cost, accepted for that: elsewhere the captured login also keeps a
+  real token out of the sandbox when the host has no login. Here an
+  Atlassian login made in a sandbox leaves a real, refreshable token
+  there, as it would without devsandbox, valid until revoked even once
+  a host login replaces it on the resource routes.
+- Rejected: intercepting `auth.atlassian.com` (it refuses or captures
+  every Atlassian app's login in every sandbox); telling the MCP
+  client's calls apart by the token body's `client_id` (a claim-contract
+  change for one server).
+- Code: `src/credentials/builtin/mcp-atlassian.json`
 
 ## A client registered per login
 

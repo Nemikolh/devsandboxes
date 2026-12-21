@@ -18,10 +18,10 @@ route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
 
 ## The registry
 
-Ten ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
+Eleven ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
 model access, `mcp:linear`, `mcp:notion`, `mcp:sentry`,
-`mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal` and
-`mcp:stripe` for those
+`mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal`,
+`mcp:stripe` and `mcp:atlassian` for those
 hosted MCP servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
@@ -38,9 +38,10 @@ never ships. `is_builtin` answers from the file list, parsed or not.
 sandbox it can, with no feature (`builtin::native`; *How a claim reaches an
 instance* in [claims](claims.md#how-a-claim-reaches-an-instance)):
 `mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`,
-`mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal` and `mcp:stripe`. A
-test build adds one test-only kind to both lists (`TEST_SOURCES`, `TEST_NATIVE`), `native-test`, an
-intercept claim on `native.example.com` with `bare` routes.
+`mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal`, `mcp:stripe` and
+`mcp:atlassian`. A test build adds one test-only kind to both lists
+(`TEST_SOURCES`, `TEST_NATIVE`), `native-test`, an intercept claim on
+`native.example.com` with `bare` routes.
 
 ## The fields a built-in uses
 
@@ -55,7 +56,8 @@ intercept claim on `native.example.com` with `bare` routes.
   itself or the authorization server's own host (Stripe's), neither
   marked `auth`: the routes refused while a credential is granted and
   passed as they came with none ([broker](broker.md#policy)), none of
-  them a scoped, `never` or `bare` route.
+  them a scoped, `never` or `bare` route. An authorization server
+  shared beyond the MCP server (Atlassian's) is no upstream at all.
 - `inject`: the one slot the provider's OAuth access token goes in.
 - `tokens.accept`: the prefixes a pasted token must have (every
   login's token is held to them, an OAuth one included).
@@ -242,8 +244,9 @@ a warning), so the feature mounting it keys that mount per instance
 `mcp:cloudflare` (`src/credentials/builtin/mcp-cloudflare.json`),
 `mcp:intercom` (`src/credentials/builtin/mcp-intercom.json`),
 `mcp:intercom-eu` (`src/credentials/builtin/mcp-intercom-eu.json`),
-`mcp:paypal` (`src/credentials/builtin/mcp-paypal.json`) and
-`mcp:stripe` (`src/credentials/builtin/mcp-stripe.json`),
+`mcp:paypal` (`src/credentials/builtin/mcp-paypal.json`),
+`mcp:stripe` (`src/credentials/builtin/mcp-stripe.json`) and
+`mcp:atlassian` (`src/credentials/builtin/mcp-atlassian.json`),
 native: `run`
 wires each in every sandbox it can, credential or not
 ([decisions](decisions.md#native-claims)), so a host login reaches
@@ -251,8 +254,9 @@ every agent in every sandbox the credential's profiles grant, with no
 rebuild and no MCP config in the agent. Each pins the same shape on its
 MCP host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
 `mcp.cloudflare.com`, `mcp.intercom.com`, `mcp.eu.intercom.com`,
-`mcp.paypal.com` or `mcp.stripe.com`, every one but Stripe's serving
-its OAuth endpoints on that host too. Stripe's authorization server is
+`mcp.paypal.com`, `mcp.stripe.com` or `mcp.atlassian.com`, each but
+Stripe's and Atlassian's serving the OAuth endpoints its metadata
+names on that host too. Stripe's authorization server is
 `access.stripe.com` (its metadata's issuer
 `https://access.stripe.com/mcp`), so `mcp:stripe` has two upstreams:
 `mcp.stripe.com` and `access.stripe.com`, its auth routes (under
@@ -273,6 +277,23 @@ its own authorization server and resource, and a claim pins one
 resource and one login, so each region is its own kind
 ([decisions](decisions.md#one-kind-per-oauth-server)); a user of both
 logs in to each.
+Atlassian's authorization server, `auth.atlassian.com` (its metadata's
+issuer `https://auth.atlassian.com/VCeDsk8ZHncYF1g234fKtc4lNipbBhu3`),
+serves its `/authorize`, `/oauth/token` and `/oauth/revoke` to every
+Atlassian OAuth app, `acli`'s web login among them, so it is no
+upstream of `mcp:atlassian`
+([decisions](decisions.md#a-shared-oauth-server-is-never-intercepted)):
+the claim's one upstream is `mcp.atlassian.com`, with no `authRoutes`
+and no `brokered`, and its one login is the host's, `devsandbox login
+mcp:atlassian`. `mcp.atlassian.com` also serves a legacy OAuth server
+of its own for its `/v1` paths (its RFC 8414 metadata names
+`/v1/authorize`, `/v1/token` and `/v1/register`), which the claim
+doesn't pin either. An agent's own login from the sandbox, on either
+server, goes to Atlassian as it came and its token stays in the
+sandbox, replaced on `/v2/mcp` once a host login is granted (`bare`,
+below). With a host login granted an agent calling `/v2/mcp` never
+gets the `401` that starts one; one configured with `/v1/mcp` or
+`/v1/sse` still does, and logs in itself.
 
 - **Resource routes**, the scope `mcp`, each path the server serves an
   MCP transport on:
@@ -307,17 +328,21 @@ logs in to each.
     closing its session) is refused by `other: deny` instead of
     reaching Stripe's `404`, and one carrying none goes as it came. A
     claim's routes hold on each of its upstreams, so `/` on
-    `access.stripe.com` is a resource route too, a `404` there.
+    `access.stripe.com` is a resource route too, a `404` there;
+  - Atlassian: the three on `/v2/mcp` in place of `/mcp` (a `404`).
+    Its `/v1/mcp` and `/v1/sse`, which Atlassian retires on
+    2027-03-01, aren't pinned, and it serves no `/v2/sse`.
 
   `other: deny` refuses any other route called with the phantom. A path
   off the list goes uninjected as it came, so the server's `401` reaches
-  the agent, whose own login there is captured by the host (below).
+  the agent, whose own login there is captured by the host (below;
+  Atlassian's isn't).
 - **`bare`**: the same routes. An MCP client starts its own OAuth
   only on the server's `401`, so the broker puts the host's token on a
   call carrying none and the agent takes the server as one needing no
   login; with no credential granted the call goes as it came, the
   `401` included, and the agent's own login runs, captured by the
-  host (below). A call
+  host (below; Atlassian's isn't). A call
   carrying another bearer (an agent's earlier login in the sandbox) gets
   the host's in its place while a credential is granted
   ([decisions](decisions.md#bare-calls-on-a-claims-resource-routes)).
@@ -335,20 +360,23 @@ logs in to each.
   Store, then Uninstall the Intercom MCP app` (both regions); `PayPal:
   Settings → Data & Privacy → Permissions you've given, then Remove
   the MCP server's access`; `Stripe: Settings → User settings → OAuth
-  sessions, then the client's ⋯ menu → Revoke access`.
+  sessions, then the client's ⋯ menu → Revoke access`; `Atlassian:
+  Account settings → Connected apps, then Remove access for the MCP
+  client`.
 - **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
   (Sentry's under `/oauth`: `GET /oauth/authorize`, `POST /oauth/token`,
   `POST /oauth/register`) on the resource host itself, where every
   server but Stripe's serves its OAuth endpoints; Stripe's on
   `access.stripe.com`, `GET /mcp/oauth2/authorize`, `POST
   /mcp/oauth2/token`, `POST /mcp/oauth2/register` and `POST
-  /mcp/oauth2/revoke`, its revocation endpoint. The registration and token routes
-  are the captured login's (below) whatever the grant; the authorize
-  route is refused while
-  a credential is granted and passed with none; the `/.well-known/`
+  /mcp/oauth2/revoke`, its revocation endpoint; Atlassian's none. The
+  registration and token routes are the captured login's (below)
+  whatever the grant; the authorize route is refused while a
+  credential is granted and passed with none; the `/.well-known/`
   metadata `GET`s always pass ([broker](broker.md#policy)).
-- **Brokered**: an agent's own login from the sandbox (zidane's, Claude
-  Code's, Codex's: *Codex*) is captured by the host, a second way to
+- **Brokered** (all but Atlassian's): an agent's own login from the
+  sandbox (zidane's, Claude Code's, Codex's: *Codex*) is captured by
+  the host, a second way to
   log in beside `devsandbox login`: `register` `https://<host>/register`,
   `authorize` `https://<host>/authorize`, `redirectUri` `loopback`,
   `token` `https://<host>/token` (all three under `/oauth` for Sentry),
@@ -378,21 +406,28 @@ logs in to each.
 - **Slot**: `Authorization: Bearer {token}`; the phantom's prefix is
   `dsbx_mcp_linear_`, `dsbx_mcp_notion_`, `dsbx_mcp_sentry_`,
   `dsbx_mcp_cloudflare_`, `dsbx_mcp_intercom_`,
-  `dsbx_mcp_intercom-eu_`, `dsbx_mcp_paypal_` or `dsbx_mcp_stripe_`,
+  `dsbx_mcp_intercom-eu_`, `dsbx_mcp_paypal_`, `dsbx_mcp_stripe_` or
+  `dsbx_mcp_atlassian_`,
   the default start with the `:` as `_` and the
   kind's `-` kept. No
   feature needs the phantom: a bare call stands for it.
 - **Login**: `devsandbox login mcp:linear` (or `mcp:notion`,
   `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`,
-  `mcp:paypal`, `mcp:stripe`) on the host, a `browser` login with
+  `mcp:paypal`, `mcp:stripe`, `mcp:atlassian`) on the host, a
+  `browser` login with
   no client of devsandbox's: it registers one per login at the registration
-  endpoint, sends `resource` (`https://<host>/mcp`, Stripe's
-  `https://mcp.stripe.com`)
+  endpoint (Atlassian's
+  `https://auth.atlassian.com/VCeDsk8ZHncYF1g234fKtc4lNipbBhu3/dcr/register`),
+  sends `resource` (`https://<host>/mcp`, Stripe's
+  `https://mcp.stripe.com`, Atlassian's
+  `https://mcp.atlassian.com/v2/mcp`)
   on the authorize, token and refresh requests, and first checks the
   pinned endpoints against the server's metadata at
   `/.well-known/oauth-protected-resource/mcp` (Stripe's at
   `/.well-known/oauth-protected-resource`, its authorization server's
-  on `access.stripe.com`)
+  on `access.stripe.com`; Atlassian's at
+  `/.well-known/oauth-protected-resource/v2/mcp`, its authorization
+  server's on `auth.atlassian.com`)
   ([login](login.md#browser), [decisions](decisions.md#endpoints-pinned-checked-against-the-server)).
   Its `scope` is what the server's `401` challenge asks: `read write`
   for Linear, `default` for Notion, `mcp operator` for Intercom,
@@ -412,9 +447,16 @@ logs in to each.
   its `scope` is the metadata's `scopes_supported`, space-separated, as
   the MCP authorization spec falls back to (`org:read project:write
   team:write event:write alerts:write dashboard:read dashboard:write
-  saved_query:read saved_query:write`), and Stripe's names none either,
-  so its `scope` is `mcp`, its metadata's one. Sentry's remote server takes
-  OAuth only, so its claim has no `paste`. PayPal's remote server takes
+  saved_query:read saved_query:write`), Stripe's names none either,
+  so its `scope` is `mcp`, its metadata's one, and Atlassian's names
+  none, so its `scope` is its metadata's 42, `offline_access` (its
+  refresh token) among them. Sentry's remote server takes
+  OAuth only, so its claim has no `paste`. Atlassian's takes a
+  personal API token only as Basic auth (`email:token`), which the
+  claim's bearer slot doesn't send, and a service account API key as
+  a bearer, which would fit but needs an org admin to enable API-token
+  auth, so its claim has no `paste` either
+  ([status](../../status.md#parked)). PayPal's remote server takes
   an app's client-credentials access token, which lasts hours and has
   no refresh, so its claim has no `paste` either. Linear also takes a
   `paste` of a

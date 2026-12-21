@@ -24,8 +24,8 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials**: hosted MCP servers on a list devsandbox ships
-  (Linear, Notion, Sentry, Cloudflare, Intercom, PayPal, Stripe so
-  far), their tokens on the host and spent by the broker for every
+  (Linear, Notion, Sentry, Cloudflare, Intercom, PayPal, Stripe,
+  Atlassian), their tokens on the host and spent by the broker for every
   agent, with no agent config. Built:
   the claim contract (`bare` routes, replaced tokens, `authRoutes`,
   `insufficient_scope` refusals) and the host login (`mcp:` names,
@@ -47,21 +47,17 @@ limitation means editing this file in the same commit.
   on `/token`) refused whatever the grant, naming where to revoke the
   host's login, Codex's client metadata document client id accepted as
   the agent's, all checked live with zidane, Claude Code, `mcp-remote`
-  and Codex. Step 6, the rest of the dynamic-registration servers:
-  `mcp:sentry` built, native and captured as the other two, its pinned
-  endpoints checked against Sentry's live metadata, not yet checked
-  live with an agent; `mcp:cloudflare` built the same way (with a
-  pasted Cloudflare API token too), checked against Cloudflare's live
-  metadata, not yet live with an agent; `mcp:intercom` and
-  `mcp:intercom-eu`, one per region, built the same way (with a
-  pasted Intercom access token too), checked against each region's
-  live metadata, not yet live with an agent; `mcp:paypal` built the
-  same way (a browser login only), checked against PayPal's live
-  metadata, not yet live with an agent; `mcp:stripe` built the same
-  way (with a pasted Stripe agent API key too), the first whose OAuth
-  server is another host (`access.stripe.com`, auth routes there),
-  checked against Stripe's live metadata on both hosts, not yet live
-  with an agent; next, Atlassian.
+  and Codex. Step 6, the rest of the dynamic-registration servers, built:
+  `mcp:sentry`, `mcp:cloudflare` (with a pasted Cloudflare API token
+  too), `mcp:intercom` and `mcp:intercom-eu` (one per region, with a
+  pasted Intercom access token too), `mcp:paypal` (a browser login
+  only) and `mcp:stripe` (with a pasted Stripe agent API key too, its
+  OAuth server another host, `access.stripe.com`, auth routes there),
+  native and captured as the other two, and `mcp:atlassian`, native
+  with a host login only (its OAuth server, `auth.atlassian.com`,
+  serves every Atlassian app, so it isn't intercepted); each one's
+  pinned endpoints checked against its live metadata, none yet
+  checked live with an agent.
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
@@ -147,6 +143,17 @@ is frozen: no new work on it.
   config-supplied upstreams ([npm-registry](plans/active/npm-registry.md)
   step 11).
   → [Claims in feature metadata](architecture/credentials/decisions.md#claims-in-feature-metadata)
+- **credentials** (MCP): a pasted Atlassian token for
+  `mcp:atlassian`: Atlassian's MCP server takes a personal API token
+  only as Basic auth (`email:token`), and the claim's one slot sends
+  every login's token as a bearer, the browser login's included; a
+  service account API key is a bearer and would fit, but needs an org
+  admin to enable API-token auth; waits on demand.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- **credentials** (MCP): PayPal's sandbox-environment MCP server
+  (`mcp.sandbox.paypal.com`): it runs its own OAuth server, so it is
+  its own kind; waits on demand.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - **credentials** (MCP): Cloudflare's per-product MCP servers
   (`*.mcp.cloudflare.com`: observability, bindings, …): each
   authenticated one runs its own OAuth server, so each is one login
@@ -616,21 +623,32 @@ is frozen: no new work on it.
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
 - MCP servers off devsandbox's list (any but the hosted Linear,
-  Notion, Sentry, Cloudflare API, Intercom, PayPal and Stripe servers)
+  Notion, Sentry, Cloudflare API, Intercom, PayPal, Stripe and
+  Atlassian servers)
   keep an agent's own login
   in the sandbox, and so do those on the list with no host login.
   → [plan](plans/active/mcp-servers.md)
 - On `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
   `mcp.cloudflare.com`, `mcp.intercom.com`, `mcp.eu.intercom.com`,
-  `mcp.paypal.com` and `mcp.stripe.com`, a path off the claim's
-  resource routes (Linear's
+  `mcp.paypal.com`, `mcp.stripe.com` and `mcp.atlassian.com`, a path
+  off the claim's resource routes (Linear's
   `/mcp` and `/mcp/readonly`, Notion's, Intercom's and PayPal's `/mcp`,
   `GET /sse` and
   `POST /sse/message`, Sentry's `/mcp`, `/mcp/{org}` and
   `/mcp/{org}/{project}`, Cloudflare's `/mcp`, Stripe's `POST /` and
-  `GET /`) goes uninjected: the
+  `GET /`, Atlassian's `/v2/mcp`) goes uninjected: the
   server's `401` reaches the agent, and while a host login exists the agent
-  can't log in itself there, the auth routes refused.
+  can't log in itself there, the auth routes refused (but on
+  Atlassian's, whose claim holds no auth routes).
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- No `mcp:atlassian` login started in a sandbox is captured: an
+  agent's own login there goes to `auth.atlassian.com` as it came and
+  keeps its token in the sandbox, used until a host login is granted,
+  then replaced on `/v2/mcp`. Atlassian's `/v1/mcp` and `/v1/sse`
+  (retired on 2027-03-01) aren't injected: an agent configured with
+  them gets Atlassian's `401` and logs in itself at the legacy OAuth
+  server on `mcp.atlassian.com/v1/`, even while a host login is
+  granted.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - Sentry serves each of its MCP paths as its own protected resource,
   while `devsandbox login mcp:sentry` and a captured login both ask for
@@ -720,12 +738,20 @@ is frozen: no new work on it.
   consent page then offers broader permissions while the earlier grant
   stands is unconfirmed (revoking it first may be needed).
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- A personal Atlassian API token (Basic auth) or service account key
+  set in an agent's own MCP config is replaced by the host's
+  `mcp:atlassian` OAuth credential while one is granted, so a tool
+  Atlassian serves only to API-token auth, if any, stops working
+  there, and `run`'s warning about it names Connected apps, not the
+  API tokens page where a token is revoked.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - `codex mcp list` shows Linear and Notion `Not logged in` in a sandbox
   whose host login Codex uses: Codex reads the status from its own
   store and the server's metadata, whatever its `GET /mcp` answers.
   → [providers](architecture/credentials/providers.md#codex)
 - An MCP listening stream (`GET /mcp`, Notion's, Intercom's and
-  PayPal's `GET /sse`, Stripe's `GET /`) silent for
+  PayPal's `GET /sse`, Stripe's `GET /`, Atlassian's `GET /v2/mcp`)
+  silent for
   5 minutes is cut by the broker (`broker::upstream::IDLE`), in every
   sandbox wired for the MCP claims, logged in or not; whether each
   client reconnects is to be checked per client.

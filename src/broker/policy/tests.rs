@@ -150,7 +150,7 @@ impl Sources for Src {
         Ok(self.home.clone())
     }
     fn access(&self, _: &Instance, kind: &str) -> Result<Option<Access>> {
-        assert!(["sentry", "github", "mcp:example", "mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe"].contains(&kind), "{kind}");
+        assert!(["sentry", "github", "mcp:example", "mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe", "mcp:atlassian"].contains(&kind), "{kind}");
         Ok(self.access.clone())
     }
 }
@@ -2829,6 +2829,49 @@ fn mcp_stripes_auth_server_holds_its_auth_routes_and_like_every_upstream_the_cla
         ("mcp-stripe-work", Some(Phantom::Bare)),
         "a claim's routes hold on each of its upstreams, so `/` on the auth server is a resource route too"
     );
+}
+
+#[test]
+fn mcp_atlassian_injects_bare_calls_on_its_v2_path_and_holds_no_auth_route_to_refuse_or_capture() {
+    const HOST: &str = "mcp.atlassian.com";
+    let claim = crate::credentials::builtin::by_kind("mcp:atlassian").unwrap().clone();
+    let mut e = Entry::new("mcp:atlassian", Some(vec!["work".into()]));
+    e.approve(Version::of(&claim));
+    let granted = Src { home: Home::from([("mcp-atlassian-work".to_string(), e)]), access: None };
+    let none = Src { home: Home::default(), access: None };
+    let state = state_with(claim.clone());
+    let uninjected = |o: &Outcome, what: &str| assert!(matches!(o.action, Action::Uninjected { private: false }), "{what}: {:?}", o.action);
+    for method in ["POST", "GET", "DELETE"] {
+        let o = exchange_at(&state, &granted, method, HOST, "/v2/mcp", "");
+        assert_eq!((injected(&o).credential.as_str(), o.context.phantom), ("mcp-atlassian-work", Some(Phantom::Bare)), "{method}");
+        assert_eq!(o.context.scope.as_deref(), Some("mcp"));
+        uninjected(&exchange_at(&state, &none, method, HOST, "/v2/mcp", ""), method);
+        let o = exchange_at(&state, &granted, method, HOST, "/v2/mcp", &bearer("sandbox-own-token"));
+        assert_eq!((injected(&o).credential.as_str(), o.context.phantom), ("mcp-atlassian-work", Some(Phantom::Replaced)), "{method}");
+        let o = exchange_at(&state, &none, method, HOST, "/v2/mcp", &bearer("sandbox-own-token"));
+        uninjected(&o, &format!("none granted: {method}: a sandbox's own token goes as it came"));
+    }
+    let off_route = [
+        ("GET", "/v1/authorize?client_id=c"),
+        ("POST", "/v1/register"),
+        ("POST", "/v1/token"),
+        ("POST", "/v1/mcp"),
+        ("GET", "/v1/sse"),
+        ("GET", "/.well-known/oauth-protected-resource/v2/mcp"),
+        ("GET", "/.well-known/oauth-authorization-server"),
+    ];
+    for (method, path) in off_route {
+        for (src, what) in [(&granted, "granted"), (&none, "none granted")] {
+            uninjected(&exchange_at(&state, src, method, HOST, path, ""), &format!("{what}: {method} {path}"));
+        }
+        let o = exchange_at(&state, &granted, method, HOST, path, &bearer(OWN));
+        refused(&o, "and the claim denies");
+        assert_eq!(o.context.shape, claim.pinned.refusal, "{method} {path}: the claim's shape, never an auth route's");
+    }
+    for (src, what) in [(&granted, "granted"), (&none, "none granted")] {
+        let o = revoking_at(&state, src, HOST, "/v1/token", true);
+        uninjected(&o, &format!("{what}: a logout at the legacy OAuth server is no auth route's"));
+    }
 }
 
 #[track_caller]

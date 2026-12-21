@@ -984,10 +984,11 @@ pub(crate) mod tests {
                 (NATIVE_WIRING, "mcp:intercom-eu"),
                 (NATIVE_WIRING, "mcp:paypal"),
                 (NATIVE_WIRING, "mcp:stripe"),
+                (NATIVE_WIRING, "mcp:atlassian"),
                 (NATIVE_WIRING, "native-test")
             ]
         );
-        assert_eq!(added[9].1, crate::credentials::builtin::tests::native_claim());
+        assert_eq!(added[10].1, crate::credentials::builtin::tests::native_claim());
 
         let input = |helper, enabled: &str| {
             let props = props_of(enabled);
@@ -1002,9 +1003,9 @@ pub(crate) mod tests {
             };
             with_native(Vec::new(), &props, &input).len()
         };
-        assert_eq!(input(true, ""), 9);
+        assert_eq!(input(true, ""), 10);
         assert_eq!(input(false, ""), 0);
-        assert_eq!(input(true, "[sandbox.s.access.native-test]\nenabled = false\n"), 8, "opted out");
+        assert_eq!(input(true, "[sandbox.s.access.native-test]\nenabled = false\n"), 9, "opted out");
         #[cfg(unix)]
         {
             let found = found_at(&props_of(""), Path::new("/nonexistent")).unwrap();
@@ -1088,9 +1089,20 @@ pub(crate) mod tests {
     #[test]
     fn wire_warns_for_the_kinds_its_credential_check_granted() {
         let kept = instance::select(add_native(Vec::new(), all_natives())).unwrap();
-        let credentials = [Some("lin".to_string()), None, None, None, None, None, None, None, Some("n".to_string())];
+        let credentials = [Some("lin".to_string()), None, None, None, None, None, None, None, None, Some("n".to_string())];
         assert_eq!(granted_of(&kept, &credentials), ["mcp:linear", "native-test"]);
         assert!(granted_of(&kept, &[]).is_empty(), "a placer's claims: no check here");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_native_claims_intercept_atlassians_mcp_host_and_never_its_shared_oauth_host() {
+        let kept = instance::select(add_native(Vec::new(), all_natives())).unwrap();
+        let planned = instance::plan(&kept, &[], None, None, None, &[], instance::mint_phantom).unwrap();
+        let hosts = planned.proxy.expect("intercept claims take the shared port").hosts;
+        let atlassian: Vec<&str> = hosts.iter().map(String::as_str).filter(|h| h.ends_with("atlassian.com")).collect();
+        assert_eq!(atlassian, ["mcp.atlassian.com"], "auth.atlassian.com serves every Atlassian app's login");
+        assert!(hosts.iter().any(|h| h == "access.stripe.com"), "an auth server serving one MCP server is wired: {hosts:?}");
     }
 
     #[cfg(unix)]

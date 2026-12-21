@@ -1,7 +1,8 @@
 # MCP servers
 
-Status: in progress, rollout steps 1-5 built and checked live; next,
-step 6 (*Rollout*). Native claims for hosted MCP servers from a
+Status: in progress, rollout steps 1-6 built, steps 1-5 checked live;
+step 6's servers await live checks with an agent, then step 7
+(*Rollout*). Native claims for hosted MCP servers from a
 list devsandbox ships (Linear, Notion, Slack, Sentry, …), so an agent's
 MCP OAuth token lives on the host and the broker spends it. Reverses the
 rejection of MCP tokens at home in
@@ -184,10 +185,11 @@ redirect) covers the flow. It lacks:
 - endpoints pinned, not discovered: the login fetches the live metadata
   only to check it still names the pinned endpoints, and fails naming a
   devsandbox upgrade when a server has moved;
-Servers that take a static bearer (Linear API key, GitHub PAT, Stripe
-and Cloudflare keys, Atlassian service key) list `paste` in their
+Servers that take a static bearer (Linear API key, Cloudflare and
+Intercom tokens, Stripe agent key, GitHub PAT) list `paste` in their
 claim's `login`, as `anthropic` does, for users who want a narrower key
-than an OAuth grant: nothing to build.
+than an OAuth grant: nothing to build. A token the server takes only
+as Basic auth (Atlassian's personal API token) isn't one (*Parked*).
 
 Refresh is the existing `Renewer` (`credentials::oauth::refresh`). Its
 one refresher per credential, under the store's lock, is what Notion's
@@ -238,8 +240,8 @@ unconfirmed.
 |---|---|---|---|---|
 | `mcp:linear` | `mcp.linear.app` `/mcp` (`/mcp/readonly`) | same host | DCR, CIMD | API key |
 | `mcp:notion` | `mcp.notion.com` `/mcp` | same host | DCR, CIMD | ? |
-| `mcp:sentry` | `mcp.sentry.dev` `/mcp`, `/mcp/{org}[/{project}]` | same host | DCR, CIMD | ? |
-| `mcp:atlassian` | `mcp.atlassian.com` `/v2/mcp` | `auth.atlassian.com` | DCR | service key, API token (Basic) |
+| `mcp:sentry` | `mcp.sentry.dev` `/mcp`, `/mcp/{org}[/{project}]` (each path its own protected resource) | same host | DCR, CIMD | none (OAuth only) |
+| `mcp:atlassian` | `mcp.atlassian.com` `/v2/mcp` (`/v1` retired 2027-03-01, not pinned; no `/v2/sse`) | `auth.atlassian.com` (serves every Atlassian app: not intercepted, host login only) | DCR, CIMD | service account key (Bearer, admin-enabled), API token (Basic) |
 | `mcp:cloudflare` | `mcp.cloudflare.com` `/mcp` (the per-product `*.mcp.cloudflare.com` servers parked) | same host | DCR, CIMD | API token |
 | `mcp:stripe` | `mcp.stripe.com` `/` (`POST`, `GET`; `/mcp` a `404`) | `access.stripe.com` `/mcp/oauth2/` (auth routes, not `auth`; its own revocation endpoint) | DCR | agent API key (secret and non-agent restricted keys refused from 2027-01-11) |
 | `mcp:intercom`, `mcp:intercom-eu` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp`, `/sse` (each its own OAuth server, so one kind per region; no AU server) | same host | DCR | access token |
@@ -262,8 +264,17 @@ What shapes the claims:
   isn't one, so there the user brings an app (`--client-id`,
   `--client-secret`, as for `github`), or pastes a token where the
   server takes one.
-- Atlassian's `/v1` endpoints move to v2 tools on 2027-03-01; only `/v2`
+- Atlassian's `/v1` endpoints are retired on 2027-03-01; only `/v2`
   is pinned.
+- An auth server serving only its MCP server's logins (Stripe's
+  `access.stripe.com`) is a claim upstream holding the auth routes, so
+  its login is captured across hosts. One serving other apps' logins
+  too (Atlassian's `auth.atlassian.com`: any Atlassian OAuth app,
+  `acli`'s web login among them) is never intercepted: auth routes
+  there would refuse or capture those apps' logins in every sandbox,
+  so that claim has the host login only.
+- A vendor running one OAuth server per region (Intercom's US and EU)
+  gets one kind per server: a claim pins one `resource` and one login.
 - `mcp:github` is its own kind, not the `github` claim, whose repo
   fences can't read a JSON-RPC body.
 
@@ -324,7 +335,30 @@ here.
    captured as the host's and `codex mcp logout` leaves it.
 5. A login started in the sandbox, captured by the host (above),
    turned on for `mcp:linear` and `mcp:notion`.
-6. The rest of the dynamic-registration servers.
+6. The rest of the dynamic-registration servers: `mcp:sentry`,
+   `mcp:cloudflare`, `mcp:intercom` and `mcp:intercom-eu`,
+   `mcp:paypal`, `mcp:stripe` and `mcp:atlassian`, each pinned from
+   the server's live metadata and checked against it by a test. The
+   decisions:
+   - one kind per OAuth server: Intercom's regions are
+     `mcp:intercom` and `mcp:intercom-eu`, since a claim pins one
+     `resource` and one login, and a list keyed by host would rework
+     the contract for one vendor;
+   - Cloudflare's API server only: its per-product servers each run
+     their own OAuth server (*Parked*);
+   - Stripe's login captured across hosts: its auth routes on
+     `access.stripe.com`, a second upstream holding them, not an
+     `auth` host, which would refuse the agent's registration;
+   - Atlassian's host login only: `auth.atlassian.com` serves every
+     Atlassian app, so it is no upstream, there is no `brokered`, and
+     an agent's own login there goes as it came, its token replaced on
+     `/v2/mcp` once a host login is granted. Rejected: reading the
+     token body's `client_id` to tell the MCP client apart, a contract
+     change for one server;
+   - legacy `/sse` pinned where a server still serves it (Notion,
+     Intercom, PayPal), never where it is gone or retiring (Atlassian's
+     `/v1`).
+   Left: each server checked live with an agent.
 7. The registered-app servers (Slack, GitHub, Asana, Figma, Vercel),
    with a user-supplied app or a pasted token, and the client metadata
    document for servers that take only that.
@@ -336,6 +370,18 @@ and the status limitation on MCP logins goes.
 
 ## Parked
 
+- Cloudflare's per-product MCP servers (`*.mcp.cloudflare.com`), each
+  its own OAuth server and so its own kind: wait on demand or on
+  servers off the list (step 8).
+- A pasted Atlassian token: a personal API token is Basic auth
+  (`email:token`), and a claim's one slot sends every login's token as
+  a bearer; a service account key is a bearer but needs an org admin
+  to enable API-token auth. Waits on demand.
+- PayPal's sandbox-environment server (`mcp.sandbox.paypal.com`), its
+  own OAuth server: waits on demand, as a kind of its own.
+- Host-qualified resource routes, so Stripe's `/` holds on
+  `mcp.stripe.com` alone, not on `access.stripe.com` too: a contract
+  change for a `404` on Stripe's own host.
 - A devsandbox-registered app for the registered-app servers, its code
   exchange behind a devsandbox service: spares users their own app, but
   puts a service in the path.

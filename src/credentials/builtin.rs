@@ -30,10 +30,20 @@ const SOURCES: &[(&str, &str)] = &[
     ("mcp:intercom-eu", include_str!("builtin/mcp-intercom-eu.json")),
     ("mcp:paypal", include_str!("builtin/mcp-paypal.json")),
     ("mcp:stripe", include_str!("builtin/mcp-stripe.json")),
+    ("mcp:atlassian", include_str!("builtin/mcp-atlassian.json")),
 ];
 
-const NATIVE: &[&str] =
-    &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe"];
+const NATIVE: &[&str] = &[
+    "mcp:linear",
+    "mcp:notion",
+    "mcp:sentry",
+    "mcp:cloudflare",
+    "mcp:intercom",
+    "mcp:intercom-eu",
+    "mcp:paypal",
+    "mcp:stripe",
+    "mcp:atlassian",
+];
 
 #[cfg(not(test))]
 const TEST_SOURCES: &[(&str, &str)] = &[];
@@ -120,7 +130,7 @@ pub(crate) mod tests {
         }
         assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
         let n = native_claim();
-        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe", NATIVE_KIND]);
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe", "mcp:atlassian", NATIVE_KIND]);
         assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
         assert_eq!(n.pinned.bare.len(), 3);
         assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -232,22 +242,11 @@ pub(crate) mod tests {
 
     #[track_caller]
     fn mcp_claim_with(kind: &str, l: &McpLogin<'_>, scope: &str, resource: &[&str]) -> &'static Claim {
-        let c = by_kind(kind).unwrap();
+        let c = mcp_resource_claim(kind, l.upstreams[0].0, resource);
         let p = &c.pinned;
-        assert_eq!(p.mode, claim::Mode::Intercept);
         let hosts: Vec<(&str, Vec<String>)> = p.upstreams.iter().map(|u| (u.host.as_str(), sorted(&u.auth_routes))).collect();
         let want: Vec<(&str, Vec<String>)> = l.upstreams.iter().map(|(h, r)| (*h, r.iter().map(ToString::to_string).collect())).collect();
         assert_eq!(hosts, want, "the resource host, then the auth endpoints' host when it is another");
-        assert!(p.upstreams.iter().all(|u| !u.auth && !u.private && u.pass.is_empty()), "no host refuses every request: {:?}", p.upstreams);
-        let host = l.upstreams[0].0;
-        assert_eq!(p.inject, [claim::Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }]);
-        assert_eq!(sorted(&p.bare), resource, "a call with no token is injected on every resource route the server serves");
-        assert_eq!(p.scopes.keys().collect::<Vec<_>>(), ["mcp"]);
-        assert_eq!(sorted(&p.scopes["mcp"].routes), resource);
-        assert_eq!(p.other, claim::Other::Deny);
-        assert!(p.never.is_empty() && p.websocket.is_empty() && p.check.is_none());
-        assert_eq!(p.refusal, Some(claim::Refusal::Mcp {}));
-        assert_eq!(p.prefix.as_deref(), Some(format!("dsbx_{}_", kind.replace(':', "_")).as_str()));
         let at = l.at;
         let browser = claim::Login::Browser {
             client_id: None,
@@ -269,6 +268,24 @@ pub(crate) mod tests {
         assert!(b.account.is_empty() && b.account_claims.is_empty() && b.account_id.is_none() && b.device.is_none(), "an MCP server names no account");
         assert_eq!(b.hold, 300, "as `anthropic`'s: the agent's exchange waits on the home's confirmation");
         assert_eq!(b.endpoint(&format!("{at}/token")), Some(claim::Endpoint::Token));
+        c
+    }
+
+    #[track_caller]
+    fn mcp_resource_claim(kind: &str, host: &str, resource: &[&str]) -> &'static Claim {
+        let c = by_kind(kind).unwrap();
+        let p = &c.pinned;
+        assert_eq!(p.mode, claim::Mode::Intercept);
+        assert_eq!(p.upstreams[0].host, host, "the resource host first");
+        assert!(p.upstreams.iter().all(|u| !u.auth && !u.private && u.pass.is_empty()), "no host refuses every request: {:?}", p.upstreams);
+        assert_eq!(p.inject, [claim::Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }]);
+        assert_eq!(sorted(&p.bare), resource, "a call with no token is injected on every resource route the server serves");
+        assert_eq!(p.scopes.keys().collect::<Vec<_>>(), ["mcp"]);
+        assert_eq!(sorted(&p.scopes["mcp"].routes), resource);
+        assert_eq!(p.other, claim::Other::Deny);
+        assert!(p.never.is_empty() && p.websocket.is_empty() && p.check.is_none());
+        assert_eq!(p.refusal, Some(claim::Refusal::Mcp {}));
+        assert_eq!(p.prefix.as_deref(), Some(format!("dsbx_{}_", kind.replace(':', "_")).as_str()));
         assert!(p.note.as_deref().is_some_and(|n| n.contains("every agent in every sandbox") && n.contains(host)), "{:?}", p.note);
         assert!(
             p.revoke.as_deref().and_then(|r| r.split_once(": ")).is_some_and(|(_, path)| path.contains(" → ")),
@@ -400,6 +417,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mcp_atlassian_injects_on_its_v2_path_and_logs_in_on_the_host_only_leaving_atlassians_shared_auth_server_alone() {
+        let resource = ["DELETE /v2/mcp", "GET /v2/mcp", "POST /v2/mcp"];
+        let p = &mcp_resource_claim("mcp:atlassian", "mcp.atlassian.com", &resource).pinned;
+        let hosts: Vec<(&str, usize)> = p.upstreams.iter().map(|u| (u.host.as_str(), u.auth_routes.len())).collect();
+        assert_eq!(hosts, [("mcp.atlassian.com", 0)], "auth.atlassian.com serves every Atlassian OAuth app's login: never an upstream");
+        assert!(p.brokered.is_none(), "no login started in the sandbox is captured");
+        let [claim::Login::Browser { client_id: None, authorize_url, token_url, register_url, scope: Some(scope), resource, metadata, broad: false }] =
+            &p.login[..]
+        else {
+            panic!("a browser login only, no paste: a personal API token is Basic, a service account key needs an org admin: {:?}", p.login)
+        };
+        assert_eq!(
+            (authorize_url.as_str(), token_url.as_str(), register_url.as_deref()),
+            (
+                "https://auth.atlassian.com/authorize",
+                "https://auth.atlassian.com/oauth/token",
+                Some("https://auth.atlassian.com/VCeDsk8ZHncYF1g234fKtc4lNipbBhu3/dcr/register")
+            )
+        );
+        assert_eq!(
+            (resource.as_deref(), metadata.as_deref()),
+            (Some("https://mcp.atlassian.com/v2/mcp"), Some("https://mcp.atlassian.com/.well-known/oauth-protected-resource/v2/mcp"))
+        );
+        assert_eq!(scope, ATLASSIAN_SCOPES, "the metadata's `scopes_supported`, in order");
+        assert_eq!(scope.split(' ').count(), 42);
+        assert_eq!(p.tokens, None);
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Atlassian: ")), "{:?}", p.revoke);
+    }
+
+    #[test]
     fn the_mcp_claims_versions_are_pinned() {
         for (kind, version) in [
             ("mcp:linear", "bdaac9d4458fab4df2c26e72f835355827966eca8987f756ebaa80f0533a6d64"),
@@ -410,6 +457,7 @@ pub(crate) mod tests {
             ("mcp:intercom-eu", "a8c0ad45b216e30ef936039493c62794494f18fb6060a0aa81f0bd7650479c70"),
             ("mcp:paypal", "3d79d246d105dc95055d80082f39411dc413e8bdf470c1ca5112d2489e58fea1"),
             ("mcp:stripe", "b43f12b585d43cedfeb5f26fa0f4dff21a3d9eb4ec1e0e66ee5cb6e51c6936cd"),
+            ("mcp:atlassian", "1e6e6e64509c3a49158d0777ef83f60621fff02aa7423a45a199a7782027cca3"),
         ] {
             assert_eq!(
                 by_kind(kind).unwrap().version(),
@@ -420,7 +468,19 @@ pub(crate) mod tests {
         }
     }
 
-    fn live_metadata_names_the_pinned_endpoints(kind: &str) {
+    const ATLASSIAN_SCOPES: &str = "read:me read:account offline_access email read:jira:agent-interface write:jira:agent-interface \
+        search:jira:agent-interface delete:jira:agent-interface manage:jira:agent-interface read:confluence:agent-interface \
+        write:confluence:agent-interface search:confluence:agent-interface search:rovo:agent-interface search:code:agent-interface \
+        read:jsm:agent-interface write:jsm:agent-interface read:all:twg write:all:twg read:goals:agent-interface \
+        write:goals:agent-interface read:projects:agent-interface write:projects:agent-interface read:bitbucket:agent-interface \
+        write:bitbucket:agent-interface read:loom:agent-interface write:loom:agent-interface read:talent:agent-interface \
+        write:talent:agent-interface read:jira-align:agent-interface write:jira-align:agent-interface read:teams:agent-interface \
+        write:teams:agent-interface read:artifacts:agent-interface write:artifacts:agent-interface \
+        read:capacity-planning:agent-interface write:capacity-planning:agent-interface read:focus:agent-interface \
+        write:focus:agent-interface read:assets:agent-interface write:assets:agent-interface read:trello:agent-interface \
+        write:trello:agent-interface";
+
+    fn live_metadata_names_the_pinned_endpoints(kind: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
         use crate::broker::upstream::Timeouts;
         use crate::credentials::oauth::{Http, metadata};
         let browser = by_kind(kind).unwrap().pinned.login.iter().find(|l| matches!(l, claim::Login::Browser { .. }));
@@ -435,11 +495,11 @@ pub(crate) mod tests {
             Ok(None) => {}
             Ok(Some(unreadable)) => {
                 eprintln!("skipping `{kind}`'s live metadata check: {unreadable}");
-                return;
+                return None;
             }
             Err(metadata::Problem::Unreadable(why)) if why.starts_with("cannot read ") => {
                 eprintln!("skipping `{kind}`'s live metadata check: {why}");
-                return;
+                return None;
             }
             Err(problem) => panic!("`{kind}`'s live metadata disagrees with its claim, update it: {problem:?}"),
         }
@@ -447,13 +507,15 @@ pub(crate) mod tests {
             let (status, _, body) = http.fetch("GET", url, &[], false).unwrap();
             (status == 200).then(|| serde_json::from_slice(&body).unwrap())
         };
-        let issuer = metadata::issuer(&json(url).unwrap(), resource).unwrap();
+        let protected = json(url).unwrap();
+        let issuer = metadata::issuer(&protected, resource).unwrap();
         let (rfc8414, openid) = metadata::lookup_urls(&issuer).unwrap();
         let server = json(&rfc8414).or_else(|| json(&openid)).unwrap();
-        let revoke = by_kind(kind).unwrap().pinned.brokered.as_ref().and_then(|b| b.revoke.as_deref());
-        if let Some(there) = server.get("revocation_endpoint") {
-            assert_eq!(there.as_str(), revoke, "`{kind}`'s `brokered.revoke` is the live `revocation_endpoint` ({rfc8414})");
+        let brokered = by_kind(kind).unwrap().pinned.brokered.as_ref();
+        if let (Some(b), Some(there)) = (brokered, server.get("revocation_endpoint")) {
+            assert_eq!(there.as_str(), b.revoke.as_deref(), "`{kind}`'s `brokered.revoke` is the live `revocation_endpoint` ({rfc8414})");
         }
+        Some(protected)
     }
 
     #[test]
@@ -494,5 +556,12 @@ pub(crate) mod tests {
     #[test]
     fn mcp_stripes_endpoints_match_the_live_server_and_its_auth_server_on_another_host_when_reachable() {
         live_metadata_names_the_pinned_endpoints("mcp:stripe");
+    }
+
+    #[test]
+    fn mcp_atlassians_endpoints_match_the_live_server_and_its_auth_server_on_another_host_when_reachable() {
+        let Some(protected) = live_metadata_names_the_pinned_endpoints("mcp:atlassian") else { return };
+        let live: Vec<&str> = protected["scopes_supported"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+        assert_eq!(live.join(" "), ATLASSIAN_SCOPES, "`mcp:atlassian`'s `scope` is the live `scopes_supported`, in order");
     }
 }
