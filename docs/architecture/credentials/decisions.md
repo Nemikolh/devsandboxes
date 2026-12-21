@@ -691,8 +691,8 @@ its login request says so as a replace, as any replace does. A
 profile-less login replaces the resolved shared secret. A refresh keeps
 renewing what P resolves to: the exchange carries both targets, decided
 before the body says which grant it is. On the CLI, `N@P` is the one
-spelling of a profile's secret, in `login` and in every hint naming a
-secret (a hint naming only a kind stays `devsandbox login <kind>`),
+spelling of a profile's secret, in `login`, `access revoke` and every
+hint naming a secret (a hint naming only a kind stays `devsandbox login <kind>`),
 and `devsandbox login N@P` is a login for P by the same rules;
 `--shared` names the shared secret at login, as `--broad` names a
 broad token. A bare `login N` with one known profile P logs in `N@P`
@@ -735,17 +735,44 @@ asks the profile on a terminal and is refused off one.
 
 ## Revoking
 
-`devsandbox access revoke <credential>` removes its secrets (the shared one
-and every profile's) from the store before its entry in `credentials.toml`,
-so a failure in between leaves an entry that serves nothing, never a secret
-nobody lists. An OAuth credential's
-token stays valid at the provider until it expires: no claim declares a
-revocation endpoint to call. `access revoke <request id>` drops a kept answer
-or rule without asking: the calls it covered are asked again, nothing is lost.
+Revoking goes per secret or per credential, the store first:
+`devsandbox access revoke <credential>` removes its secrets (the shared
+one and every profile's) from the store before its entry in
+`credentials.toml`; `<credential>@<profile>` removes that secret's
+record before its `for.<profile>` table, with what an answer on it
+approved: the rules on the credential limited to that profile that a
+request left (an *always* answer; a rule written by hand, with no
+request id, stays) and the answers `access.json` keeps on that secret;
+`<credential> --shared` removes the shared secret's record before
+its expiry and broken marks, keeping the entry, its approvals, rules and
+profile secrets. Each removes the store's records inside the update of
+`credentials.toml`, under its lock, as `home::store_login` writes them,
+so a login landing meanwhile can't leave a record without its table or
+entry; a failed write of the file leaves an entry or table that serves
+nothing, never a secret nobody lists. Claim versions are the
+credential's, so `--version` takes the bare name only and `access
+approve` refuses an `@`. A bare name on a credential holding several
+secrets asks on a terminal, Cancel preselected, the whole credential or
+one secret; off one, `--yes` revokes the whole credential and without
+it the refusal names each secret's spelling. An OAuth token stays valid
+at the provider until it expires: no claim declares a revocation
+endpoint to call, so the revoke says so for every OAuth record it
+removes. `access revoke <request id>` drops a kept answer or rule
+without asking: the calls it covered are asked again, nothing is lost.
 
+- Why: a bare name keeps naming the whole credential, so a scripted
+  `revoke N --yes` drops what it dropped before profile secrets; on a
+  terminal the person most often means one account of two, and a pick
+  with Cancel preselected keeps a reflex Enter from dropping both. A
+  profile secret's approvals go with it: once it is revoked the profile
+  falls back to the credential's shared secret, another account, which
+  the person never approved those calls for.
 - Rejected: a logout revoking the instance's phantoms locally (`rm`
-  drops them).
-- Code: `commands::access::revoke_credential`
+  drops them); a bare name meaning the shared secret once profile
+  secrets exist (a script's `revoke N --yes` would leave them behind);
+  claim versions per secret (approvals are the credential's).
+- Code: `commands::access::revoke_at`, `commands::access::pick_revoke`,
+  `commands::access::drop_secret`, `commands::access::revoke_credential`
 
 ## Login order
 

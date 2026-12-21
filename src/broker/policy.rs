@@ -758,11 +758,10 @@ fn revocation_refused(inst: &Instance, own: &InstanceClaim, sources: &dyn Source
         Some(_) => format!("devsandbox access revoke <credential> {ON_PLACER}"),
         None => {
             let found = read_sources(sources, inst, own).ok().and_then(|(access, home)| {
-                let r = resolved(&home, kind, &access, inst.profile.as_deref()).ok()??;
-                Some((r.name.to_string(), r.key.to_string()))
+                Some(resolved(&home, kind, &access, inst.profile.as_deref()).ok()??.key.to_string())
             });
-            cx.credential = found.as_ref().map(|(_, secret)| secret.clone());
-            format!("devsandbox access revoke {}", found.as_ref().map_or("<credential>", |(name, _)| name.as_str()))
+            cx.credential.clone_from(&found);
+            format!("devsandbox access revoke {}", found.as_deref().unwrap_or("<credential>"))
         }
     };
     let why = format!("an agent's logout doesn't revoke the host's `{kind}` login: revoke it {at_provider}, or remove the credential on the host");

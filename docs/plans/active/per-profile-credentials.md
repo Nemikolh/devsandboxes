@@ -196,7 +196,8 @@ short-lived: `docs/status.md` lists it under in progress with the
 release that drops it, and the code lives in named places
 (`commands::login::legacy_profile` for item 1,
 `commands::login::unpicked_shared` for item 2,
-`access::ls_json_legacy`) so the removal is a deletion.
+`commands::access::ls_json_legacy` for item 3) so the removal is a
+deletion.
 
 Compatible by design, nothing to migrate:
 
@@ -227,8 +228,9 @@ What would break, and the bridge:
    once the bridges end. Scripts piping a token in keep working until
    then.
 3. **`access ls --json`** only gains fields: each credential's existing
-   ones stay, describing its shared secret, and a `secrets` array is
-   added. The reshaped document waits for the removal release.
+   ones stay, `token`, `broken` and `expires` describing its shared
+   secret and `instances` and `answers` covering all its secrets, and
+   a `secrets` array is added. The reshaped document waits for the removal release.
 4. **A sandbox re-login that now adds `N@P`** instead of replacing a
    shared secret reaching several profiles: the login request says
    it plainly ("adds profile `personal`'s secret: `anthropic` keeps its

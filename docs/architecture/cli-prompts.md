@@ -52,6 +52,11 @@ records a review's tree as `Fold::plain_lines` prints it):
   broad-credential question) a plain select.
 - `access::confirm_revoke`: Revoke (or Drop, for a version) / Keep, Keep
   preselected.
+- `access::pick_revoke`: ``Revoke what of `<credential>`?``, Cancel
+  (preselected), Whole credential, then one choice per secret held
+  (its key as label, `the shared secret` or `profile <p>'s secret`
+  as hint); asked instead of `confirm_revoke` for a bare credential
+  name holding more than one secret.
 - `login::pick_method`: one choice per method `offered` (`device`,
   `browser`, `paste`, each with a hint and its first letter as hotkey),
   the method `choose` picks preselected; asked only when there are

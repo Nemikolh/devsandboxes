@@ -642,15 +642,20 @@ enum AccessCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Delete a credential's secret and entry, drop one claim version of
-    /// it, or drop the rule or kept answer a permission request left
+    /// Delete a credential (its secrets and entry) or one of its secrets,
+    /// drop one claim version of it, or drop the rule or kept answer a
+    /// permission request left
     Revoke {
-        /// The credential's name in credentials.toml, or a request id
-        /// (`R-…`)
+        /// The credential's name in credentials.toml, one of its profile
+        /// secrets (`<credential>@<profile>`), or a request id (`R-…`)
         credential: String,
         /// Drop only this approved or pending version (a prefix of it)
         #[arg(long)]
         version: Option<String>,
+        /// Drop only the credential's shared secret, keeping its entry,
+        /// approvals and profile secrets
+        #[arg(long = "shared")]
+        shared_secret: bool,
         /// Revoke without asking (required off a terminal)
         #[arg(long)]
         yes: bool,
@@ -1520,14 +1525,11 @@ fn dispatch(
         Command::Guard { cmd: GuardCommand::Keep { id } } => commands::guard::keep(&id),
         Command::Guard { cmd: GuardCommand::Dismiss { id } } => commands::guard::dismiss(&id),
         #[cfg(unix)]
-        Command::Access { cmd: AccessCommand::Revoke { credential, version, yes } } => {
-            if broker::asks::is_request_id(&credential) {
-                if version.is_some() {
-                    anyhow::bail!("`--version` names a claim version of a credential, not of a request");
-                }
+        Command::Access { cmd: AccessCommand::Revoke { credential, version, shared_secret, yes } } => {
+            if commands::access::revoke_route(&credential, version.as_deref(), shared_secret)? {
                 commands::access::revoke_answer(&credential)
             } else {
-                commands::access::revoke(&credential, version.as_deref(), yes)
+                commands::access::revoke(&credential, version.as_deref(), shared_secret, yes)
             }
         }
     }

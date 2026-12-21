@@ -3152,6 +3152,11 @@ fn any_post_to_a_registered_client_claims_own_revocation_endpoint_is_refused_wha
         logout_refused(&revoking_at(&state, &none, MCP_HOST, path, false), "devsandbox access revoke <credential>");
         logout_refused(&revoking_at(&state, &none, MCP_HOST, path, true), "devsandbox access revoke <credential>");
     }
+    let mut own = mcp_home(&claim);
+    own.get_mut("mcp-example-work").unwrap().for_.insert("work".into(), crate::credentials::home::ProfileSecret::default());
+    let o = revoking_at(&state, &Src { home: own, access: None }, MCP_HOST, "/revoke", false);
+    logout_refused(&o, "devsandbox access revoke mcp-example-work@work");
+    assert_eq!(o.context.credential.as_deref(), Some("mcp-example-work@work"), "the profile's own secret");
     let o = to_mcp(&state, &none, "POST", "/revoke", &format!("{REGISTRATION}{}", bearer(OWN)));
     assert_eq!(auth_route_refused(&o, "an auth route").verdict, "leak", "the leak checks come first");
 

@@ -67,16 +67,20 @@ limitation means editing this file in the same commit.
   secret first, every call, refresh and mark by secret key); the
   broker's login target (a sandbox's login lands on the secret only its
   profile uses, adding one when needed), login requests per secret;
-  `devsandbox login N@P`, `--shared` and the profile pick. Next:
-  `access ls` and `access revoke` per secret (step 4).
+  `devsandbox login N@P`, `--shared` and the profile pick;
+  `access ls` and `access revoke` per secret. Next: the upgrade note,
+  `CHANGELOG.md` and the remaining docs, skills and site (step 5).
   → [plan](plans/active/per-profile-credentials.md)
 - **credentials** (per profile, transition bridges, removed in a future
   release): `devsandbox login --profile` still works, with a warning
   naming `N@P` (on an existing credential one `--profile P` is read as
   `N@P`), and a bare `devsandbox login N` off a terminal with several
   known profiles writes N's shared secret with a warning instead of
-  being refused. `commands::login::legacy_profile`,
-  `commands::login::unpicked_shared`
+  being refused; `access ls --json` keeps each credential's `token`,
+  `broken` and `expires` (its shared secret's) and `instances` and
+  `answers` (all its secrets') beside the per-secret `secrets`.
+  `commands::login::legacy_profile`,
+  `commands::login::unpicked_shared`, `commands::access::ls_json_legacy`
   → [plan](plans/active/per-profile-credentials.md#migration)
 
 ## Planned

@@ -247,10 +247,11 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    agent's logout doesn't revoke the host's `<kind>` login: revoke it
    at the provider (the built-in's `revoke` text, else "in the
    provider's connected apps") or remove the credential on the host,
-   naming `devsandbox access revoke <credential>`: the credential
-   `home::resolve` finds, the literal `<credential>` when none is found
-   or the home or config can't be read, and on the member that placed
-   it for a placed instance (this host's home never read).
+   naming `devsandbox access revoke <credential>`: the secret
+   `home::resolve` finds (`<name>@<profile>` for a profile's), the
+   literal `<credential>` when none is found or the home or config
+   can't be read, and on the member that placed it for a placed
+   instance (this host's home never read).
    Two exceptions follow,
    on such a claim: a `POST` whose URL
    is the instance's copy's `brokered.register` (`policy::registers`)

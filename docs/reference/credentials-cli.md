@@ -32,7 +32,7 @@ devsandbox access approve <request> [--for once|instance|always]
 devsandbox access deny <request>
 devsandbox access pending [--json]
 devsandbox access ls [<credential>] [--json]
-devsandbox access revoke <credential> [--version <v>] [--yes]
+devsandbox access revoke <credential>[@<profile>] [--shared] [--version <v>] [--yes]
 devsandbox access revoke <request>
 devsandbox access forget <folder> <repo>
 ```
@@ -397,7 +397,9 @@ sandbox left pending says so first (`show_origin`: "claim version
 <short> was asked by `<instance>` on `<member>` (placement <id>)").
 Approval moves the version from `pending` to the end of `approved`,
 without its origin; older approved versions stay (instances pinned to
-them keep working). The secret is untouched.
+them keep working). The secret is untouched. Claim versions are the
+credential's, shared by its secrets: a `<credential>@<profile>` is
+refused, naming `devsandbox access approve <credential>`.
 
 ### At `run`
 
@@ -522,7 +524,12 @@ expired)".
 ## `access ls`
 
 `list_at`: every credential in `credentials.toml` (or the one named),
-by name, never a secret:
+by name, never a secret. Each lists its secrets (`credential`,
+`secret_row`): the shared one under the bare name, then each
+profile's (`<credential>@<profile>`), those with a `for` table and
+those the store holds a record for (`listed_profiles`,
+`Store::profiles_of`). A credential holding no profile secret shows
+its shared secret's lines among its own:
 
 ```
 sentry-work: sentry, source file
@@ -544,11 +551,26 @@ sentry-work: sentry, source file
     api    other  deny  R-K5D0V9HQ2M7S  2026-11-23T10:05:00Z
 ```
 
-- `token`: the store's record kind (`token`): `static`; `oauth` with
-  the access token's expiry (`expires` / `expired`, or `no expiry`),
-  whether it has a refresh token and until when, and the granted
-  `scope`; `none stored` (no record: `devsandbox login`); `unreadable`
-  with the store's error, which never holds its content.
+One holding profile secrets shows its own lines, then a `secret` block
+per secret with that secret's lines:
+
+```
+anthropic: anthropic, source file
+  profiles  every profile
+  max       every scope
+  approved  3f2a1b4c5d6e (latest)
+  secret    anthropic: reaches every profile but personal
+    token     static
+    instances
+      work-1  3f2a1b4c5d6e  approved
+  secret    anthropic@personal
+    token     none stored: `devsandbox login anthropic@personal`
+    instances
+      home-1  3f2a1b4c5d6e  approved
+```
+
+The credential's lines:
+
 - `profiles`, `max` (unset: every profile, every scope), then
   `members`, `approvers`, `delegate`, `as` when set, and `broad` for a
   broad credential.
@@ -556,29 +578,49 @@ sentry-work: sentry, source file
   when unset and its latest approved claim has an org fence.
 - `approved` (in approval order) and `pending` claim versions, by
   `Version::short`. The last approved is `latest`; a version that isn't
-  and that no instance here pins is `unused` (`access revoke --version`
-  drops it).
-- `broken`: why the credential is marked broken, when it is (`broken`).
+  and that no instance here pins, through any of its secrets, is
+  `unused` (`access revoke --version` drops it).
+- `rules`: the credential's `rules`, each its scope (`on <repo>` when
+  set), the fields it sets and the request that wrote it, or `by hand`.
+
+A `secret` block's head: the shared secret's reach (`reach`,
+`reach_text`), the profiles its `profiles` grants (unset: every
+profile) less those holding their own secret (`every profile but
+personal`, `work; personal holds its own`); a record with no `for`
+table, which resolution never reaches, says so. Each secret's lines:
+
+- `token`: the store's record kind (`token`): `static`; `oauth` with
+  the access token's expiry (`expires` / `expired`, or `no expiry`),
+  whether it has a refresh token and until when, and the granted
+  `scope`; `none stored` (no record: `devsandbox login`); `unreadable`
+  with the store's error, which never holds its content.
+- `broken`: why the secret is marked broken, when it is (the entry's
+  `broken` for the shared secret, its `for` table's for a profile's).
 - `expires`: when the secret stops working, when known
   (`tokens::ends_at`): an OAuth record's refresh token's expiry (its
   access token renews until then; a record without a refresh token has
-  none here), else a pasted secret's `expires_at`. `in N days` and the
-  date, prefixed `warning:` with a pointer to `devsandbox login` within
-  14 days (`tokens::WARN_DAYS`) or once past.
-- `instances`: those in `state.toml` with a claim that resolves to it
-  (`uses`): the claim's kind, the instance's config's
+  none here), else a pasted secret's `expires_at`
+  (`Entry::expires_of`). `in N days` and the date, prefixed
+  `warning:` with a pointer to `devsandbox login` within 14 days
+  (`tokens::WARN_DAYS`) or once past.
+- `instances`: those in `state.toml` with a claim that resolves to the
+  secret (`uses`): the claim's kind, the instance's config's
   `access.<kind>.credential` (its config root and sandbox loaded now) and
   its profile through `home::resolve`, as the broker does per call. Each
   shows the claim version it pinned at `run` and whether that version is
   approved for this credential. An instance whose config doesn't load, or
   whose claim `home::resolve` refuses (two credentials granted), is shown
-  under every credential of its kind with the reason, and counts as
-  pinning its version.
-- `rules`: the credential's `rules`, each its scope (`on <repo>` when
-  set), the fields it sets and the request that wrote it, or `by hand`.
-- `answers`: the answers `access.json` keeps on it: instance (its name
-  when answered), scope (`on <repo>`, `for <target>` for a presence
-  answer, escaped), `this instance` or `deny`, the request id and when.
+  under every credential of its kind, on the secret its profile would
+  take there (`secret_of`), with the reason, and counts as pinning its
+  version.
+- `answers`: the answers `access.json` keeps on the secret: instance
+  (its name when answered), scope (`on <repo>`, `for <target>` for a
+  presence answer, escaped), `this instance` or `deny`, the request id
+  and when.
+
+A pointer to `devsandbox login` names the secret (`login_spelling`):
+`<credential>@<profile>` for a profile's, `<credential> --shared`
+for a shared secret beside profile secrets, else the bare name.
 
 Without a credential named, the GitHub repo fences follow (`fences`,
 [fence](../architecture/credentials/fence.md)): each folder in
@@ -596,15 +638,23 @@ GitHub repo fences (each folder's remotes at its first run):
 `--json` prints the same as `{"schema", "data": {"credentials":
 [credential…], "fences": [{"folder", "repos", "unread"?, "instances":
 [{"instance", "stale"}]}]}}`, each credential
-`{"name", "kind", "source", "token": {"type": "static" | "oauth" |
-"missing" | "unreadable", …}, "profiles", "max", "members"?,
+`{"name", "kind", "source", "profiles", "max", "members"?,
 "approvers"?, "delegate"?, "as"?, "broad", "orgs", "org_fence", "approved": [{"version", "latest",
-"unused"}], "pending": […], "broken", "expires"?: {"at", "days",
-"expired", "warn"}, "instances": [{"instance", "version", "approved",
-"unknown"?}], "rules": [{"scope", "repo"?, "sandbox"?, "profile"?,
-"id"?}], "answers": [<an `access.json` entry>]}` (full version hashes; `oauth` carries `expires_at`,
+"unused"}], "pending": […], "rules": [{"scope", "repo"?, "sandbox"?, "profile"?,
+"id"?}], "secrets": [secret…], "token", "broken", "expires"?,
+"instances", "answers"}`, each secret `{"key", "profile", "reach"?:
+{"profiles", "except"}, "untracked"?, "token": {"type": "static" |
+"oauth" | "missing" | "unreadable", …}, "broken", "expires"?: {"at",
+"days", "expired", "warn"}, "instances": [{"instance", "version",
+"approved", "unknown"?}], "answers": [<an `access.json` entry>]}`
+(`profile` `null` and `reach` for the shared secret: `profiles` the
+profiles it reaches, `null` for every one, `except` those holding
+their own; `untracked`: a record with no `for` table). A
+credential's `token`, `broken` and `expires` are its shared secret's,
+its `instances` and `answers` those of all its secrets
+(`ls_json_legacy`). Full version hashes; `oauth` carries `expires_at`,
 `refresh_expires_at`, `refreshable`, `scope`; `expires.at` is unix
-seconds; `org_fence`: the latest approved claim has an `orgs` field).
+seconds; `org_fence`: the latest approved claim has an `orgs` field.
 
 ## `access revoke`
 
@@ -612,18 +662,50 @@ seconds; `org_fence`: the latest approved claim has an `orgs` field).
 (`r`), or Drop (`d`) for a version, against Keep (`k`), preselected; a
 cancel keeps; `--yes` revokes; off a terminal without `--yes`, refused):
 
-- Without `--version`: the credential's records (its shared secret and
+- `<credential>` alone: the credential's records (its shared secret and
   each profile's, `Store::remove_credential`) leave the store, then its
   entry leaves `credentials.toml` (the secrets first: a failure in
   between leaves an entry that serves nothing). Shown first: the
-  instances that lose it (`access ls`'s, unknown ones as perhaps). For
-  an OAuth record the token stays valid at the provider until it
-  expires: no claim declares a revocation endpoint, so it says so.
+  instances that lose it (`access ls`'s, unknown ones as perhaps). On a
+  credential holding more than one secret (`held`: its shared record,
+  its `for` tables and its `@` records), each secret is shown with the
+  instances taking it (the shared secret too when instances take it
+  with no record) and what dropping it alone drops, and the question
+  is a pick instead (`pick_revoke`): Cancel (preselected), Whole
+  credential (every secret, its approvals and rules), or one secret
+  held, by its key, revoked as below without asking again. Off a terminal `--yes` revokes the
+  whole credential; without it the refusal names each secret's
+  spelling (`devsandbox access revoke <credential>@<profile>`,
+  `devsandbox access revoke <credential> --shared`) and `--yes`.
+- `<credential>@<profile>`: that secret's record leaves the store, then
+  its `for.<profile>` table leaves the entry (`drop_secret`), with
+  what was approved for that account (`approvals_of`): the rules on
+  the credential with that `profile` and a request `id` (an *always*
+  answer's; hand-written ones stay) and the answers `access.json`
+  keeps on that secret. The rest of the credential stays. Refused when
+  the credential holds no such secret, naming those it holds. Shown
+  first: those approvals and the instances that lose it, each with
+  what it falls back to (`taking`: its claim resolved again without
+  that secret, so the credential's shared secret when it reaches the
+  profile, another credential, or nothing; a secret with no record is
+  said to hold none).
+- Records leave the store inside the update of `credentials.toml`,
+  under its lock, as a login writes them.
+- `<credential> --shared`: the shared secret's record leaves the
+  store, then the entry's `expires_at` and `broken`; the entry, its
+  approvals, rules and profile secrets stay. Refused when the store
+  holds no shared record. Its instances keep resolving to the
+  credential, with no token, and are shown as such.
+- Every OAuth record removed counts: its token stays valid at the
+  provider until it expires, since no claim declares a revocation
+  endpoint (`oauth_note`: "its OAuth token stays valid …" for one,
+  naming each when several).
 - With `--version` (`pick_any`: a unique prefix of an approved or pending
   version): that version leaves the entry. For an approved one it names
   the instances pinning it, which get the not-approved refusal on their
   next call, and which version becomes the latest approved (or that none
-  is left).
+  is left). Claim versions are the credential's: `--version` with
+  `@<profile>` or `--shared` is refused.
 - A request id (`R-` and 12 Crockford base32 characters,
   `asks::is_request_id`; never a credential name, which has no
   uppercase letter), `revoke_answer_at`: drops the answer that request
@@ -633,7 +715,7 @@ cancel keeps; `--yes` revokes; off a terminal without `--yes`, refused):
   instance `web-1`): its calls are asked again", "dropped the rule of
   request R-… on `gh` (pr.write on o/r, sandbox web): its calls are
   asked again". None left: "no rule or kept answer from request R-… on
-  this host". `--version` with a request id is refused.
+  this host". `--version` or `--shared` with a request id is refused.
 
 ## `access forget`
 

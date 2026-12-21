@@ -2,7 +2,7 @@
 //! this home's credentials as `credentials.toml`, the store and `state.toml`
 //! hold them; approving a pending claim version after its diff against the
 //! latest approved one (docs/architecture/credentials/claims.md, *Versions*);
-//! dropping a credential or one of its versions, or the rule or kept
+//! dropping a credential, one of its secrets or versions, or the rule or kept
 //! answer a permission request left (`access.json`); the folders' GitHub repo
 //! fences, and `forget` narrowing one (docs/architecture/credentials/fence.md).
 //! Local only: the files directly, but for permission requests (`pending`,
@@ -29,6 +29,7 @@ use crate::broker::asks::{self, Answer};
 use crate::config::{Access, Config};
 use crate::credentials::answers::{self, Answers, Kind, Remembered};
 use crate::credentials::fence;
+use crate::credentials::SecretKey;
 use crate::credentials::home::{self, Broken, Entry, Home, Rule, Version};
 use crate::credentials::review;
 use crate::credentials::tokens;
@@ -169,7 +170,6 @@ struct Credential {
     name: String,
     kind: String,
     source: String,
-    token: Token,
     profiles: Option<Vec<String>>,
     max: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -185,15 +185,62 @@ struct Credential {
     org_fence: bool,
     approved: Vec<VersionRow>,
     pending: Vec<VersionRow>,
+    rules: Vec<Rule>,
+    secrets: Vec<SecretRow>,
+    #[serde(flatten)]
+    legacy: LsJsonLegacy,
+}
+
+#[derive(Debug, Serialize)]
+struct SecretRow {
+    key: String,
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reach: Option<Reach>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    untracked: bool,
+    token: Token,
     broken: Option<Broken>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires: Option<Expires>,
     instances: Vec<Use>,
-    rules: Vec<Rule>,
     answers: Vec<Remembered>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
+struct Reach {
+    profiles: Option<Vec<String>>,
+    except: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct LsJsonLegacy {
+    token: Token,
+    broken: Option<Broken>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires: Option<Expires>,
+    instances: Vec<Use>,
+    answers: Vec<Remembered>,
+}
+
+fn ls_json_legacy(name: &str, secrets: &[SecretRow], kept: &Answers) -> LsJsonLegacy {
+    let shared = secrets.iter().find(|s| s.profile.is_none());
+    let mut instances: Vec<Use> = secrets.iter().flat_map(|s| s.instances.iter().cloned()).collect();
+    instances.sort_by(|a, b| a.instance.cmp(&b.instance));
+    LsJsonLegacy {
+        token: shared.map_or(Token::Missing, |s| s.token.clone()),
+        broken: shared.and_then(|s| s.broken.clone()),
+        expires: shared.and_then(|s| s.expires.clone()),
+        instances,
+        answers: kept.answers.iter().filter(|a| of_credential(&a.credential, name)).cloned().collect(),
+    }
+}
+
+fn of_credential(key: &str, name: &str) -> bool {
+    key.split_once('@').map_or(key, |(n, _)| n) == name
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 struct Expires {
     at: u64,
     days: u64,
@@ -208,7 +255,7 @@ struct VersionRow {
     unused: bool,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum Token {
     Static,
@@ -246,17 +293,17 @@ fn uses(home: &Home, state: &State, access_of: &mut AccessOf) -> BTreeMap<String
                 let named = a.get(kind).and_then(|a| a.credential.as_deref());
                 home::resolve(home, kind, named, inst.profile.as_deref()).map_err(|e| format!("{e:#}"))
             });
-            let entries: Vec<(&str, &Entry, Option<String>)> = match found {
+            let entries: Vec<(SecretKey, &Entry, Option<String>)> = match found {
                 Ok(None) => Vec::new(),
-                Ok(Some(r)) => vec![(r.name, r.entry, None)],
+                Ok(Some(r)) => vec![(r.key, r.entry, None)],
                 Err(why) => home
                     .iter()
                     .filter(|(_, e)| e.kind == kind)
-                    .map(|(n, e)| (n.as_str(), e, Some(why.clone())))
+                    .map(|(n, e)| (secret_of(n, e, inst.profile.as_deref()), e, Some(why.clone())))
                     .collect(),
             };
-            for (name, entry, unknown) in entries {
-                out.entry(name.to_string()).or_default().push(Use {
+            for (secret, entry, unknown) in entries {
+                out.entry(secret.to_string()).or_default().push(Use {
                     instance: key.clone(),
                     version: claim.version.clone(),
                     approved: entry.approved_claim(&claim.version).is_some(),
@@ -266,6 +313,36 @@ fn uses(home: &Home, state: &State, access_of: &mut AccessOf) -> BTreeMap<String
         }
     }
     out
+}
+
+fn secret_of(name: &str, entry: &Entry, profile: Option<&str>) -> SecretKey {
+    match profile.filter(|p| entry.for_.contains_key(*p)) {
+        Some(p) => SecretKey::of_profile(name, p),
+        None => SecretKey::shared(name),
+    }
+}
+
+fn uses_of(uses: &BTreeMap<String, Vec<Use>>, name: &str) -> Vec<Use> {
+    let mut out: Vec<Use> = uses.iter().filter(|(k, _)| of_credential(k, name)).flat_map(|(_, u)| u.iter().cloned()).collect();
+    out.sort_by(|a, b| a.instance.cmp(&b.instance));
+    out
+}
+
+fn listed_profiles(store: &Store, name: &str, entry: &Entry) -> Vec<String> {
+    let mut all: std::collections::BTreeSet<String> = entry.for_.keys().cloned().collect();
+    all.extend(store.profiles_of(name).unwrap_or_default());
+    all.into_iter().collect()
+}
+
+fn reach(entry: &Entry) -> Reach {
+    let own = |p: &&String| entry.for_.contains_key(p.as_str());
+    match &entry.profiles {
+        None => Reach { profiles: None, except: entry.for_.keys().cloned().collect() },
+        Some(list) => Reach {
+            profiles: Some(list.iter().filter(|p| !own(p)).cloned().collect()),
+            except: list.iter().filter(own).cloned().collect(),
+        },
+    }
 }
 
 fn token(record: &Result<Option<Record>>) -> Token {
@@ -282,19 +359,53 @@ fn token(record: &Result<Option<Record>>) -> Token {
     }
 }
 
-fn credential(
-    name: &str,
+fn secret_row(
     entry: &Entry,
+    key: &SecretKey,
     record: Result<Option<Record>>,
     uses: Vec<Use>,
     kept: &Answers,
     now: u64,
-) -> Credential {
-    let expires = tokens::ends_at(record.as_ref().ok().and_then(Option::as_ref), entry.expires()).map(|at| {
+) -> SecretRow {
+    let profile = key.profile.as_deref();
+    let expires = tokens::ends_at(record.as_ref().ok().and_then(Option::as_ref), entry.expires_of(profile)).map(|at| {
         let l = tokens::left(at, now);
         Expires { at, days: l.days, expired: l.expired, warn: l.warn }
     });
-    let pinned = |v: &Version| uses.iter().any(|u| u.version == v.version);
+    let key_text = key.to_string();
+    SecretRow {
+        profile: key.profile.clone(),
+        reach: profile.is_none().then(|| reach(entry)),
+        untracked: profile.is_some_and(|p| !entry.for_.contains_key(p)),
+        token: token(&record),
+        broken: match profile {
+            None => entry.broken.clone(),
+            Some(p) => entry.for_.get(p).and_then(|s| s.broken.clone()),
+        },
+        expires,
+        instances: uses,
+        answers: kept.answers.iter().filter(|a| a.credential == key_text).cloned().collect(),
+        key: key_text,
+    }
+}
+
+fn credential(
+    name: &str,
+    entry: &Entry,
+    store: &Store,
+    uses: &mut BTreeMap<String, Vec<Use>>,
+    kept: &Answers,
+    now: u64,
+) -> Credential {
+    let keys = std::iter::once(SecretKey::shared(name))
+        .chain(listed_profiles(store, name, entry).into_iter().map(|p| SecretKey::of_profile(name, &p)));
+    let secrets: Vec<SecretRow> = keys
+        .map(|k| {
+            let text = k.to_string();
+            secret_row(entry, &k, store.get(&text), uses.remove(&text).unwrap_or_default(), kept, now)
+        })
+        .collect();
+    let pinned = |v: &Version| secrets.iter().flat_map(|s| &s.instances).any(|u| u.version == v.version);
     let latest = entry.latest_approved().map(|v| v.version.as_str());
     let row = |v: &Version| {
         let latest = latest == Some(v.version.as_str());
@@ -304,7 +415,6 @@ fn credential(
         name: name.to_string(),
         kind: entry.kind.clone(),
         source: entry.source.into(),
-        token: token(&record),
         profiles: entry.profiles.clone(),
         max: entry.max.clone(),
         members: entry.members.clone(),
@@ -319,11 +429,9 @@ fn credential(
             .is_some_and(|(_, pinned)| pinned.orgs.is_some()),
         approved: entry.approved.iter().map(row).collect(),
         pending: entry.pending.iter().map(row).collect(),
-        broken: entry.broken.clone(),
-        expires,
-        instances: uses,
         rules: entry.rules.clone(),
-        answers: kept.answers.iter().filter(|a| a.credential == name).cloned().collect(),
+        legacy: ls_json_legacy(name, &secrets, kept),
+        secrets,
     }
 }
 
@@ -345,18 +453,18 @@ fn list_at(
     Ok(home
         .iter()
         .filter(|(n, _)| only.is_none_or(|o| o == n.as_str()))
-        .map(|(n, e)| credential(n, e, store.get(n), uses.remove(n).unwrap_or_default(), &kept, now))
+        .map(|(n, e)| credential(n, e, &store, &mut uses, &kept, now))
         .collect())
 }
 
-fn render_token(token: &Token, name: &str, now: u64) -> String {
+fn render_token(token: &Token, login: &str, now: u64) -> String {
     let at = |what: &str, past: &str, t: u64| {
         let verb = if t <= now { past } else { what };
         format!("{verb} {}", crate::inbox::rfc3339(t))
     };
     match token {
         Token::Static => "static".into(),
-        Token::Missing => format!("none stored: `devsandbox login {name}`"),
+        Token::Missing => format!("none stored: `devsandbox login {login}`"),
         Token::Unreadable { error } => format!("unreadable: {error}"),
         Token::OAuth { expires_at, refresh_expires_at, refreshable, scope } => {
             let mut out = vec!["oauth".to_string()];
@@ -386,6 +494,92 @@ fn render_versions(rows: &[VersionRow]) -> String {
     if rows.is_empty() { "none".into() } else { rows.iter().map(one).collect::<Vec<_>>().join(", ") }
 }
 
+fn field(out: &mut String, style: Style, indent: &str, label: &str, role: Role, value: &str) {
+    let value = if role == Role::Plain { style.code(value) } else { style.paint(role, value) };
+    out.push_str(&format!("{indent}{}{value}\n", style.dim(&format!("{label:<10}"))));
+}
+
+fn login_spelling(c: &Credential, s: &SecretRow) -> String {
+    match (&s.profile, c.secrets.len()) {
+        (Some(_), _) | (None, 1) => s.key.clone(),
+        (None, _) => format!("{} --shared", s.key),
+    }
+}
+
+fn reach_text(r: &Reach) -> String {
+    let own = r.except.join(", ");
+    let hold = if r.except.len() == 1 { "holds its own" } else { "hold their own" };
+    match (&r.profiles, own.is_empty()) {
+        (None, true) => "every profile".into(),
+        (None, false) => format!("every profile but {own}"),
+        (Some(l), true) => or_none(&l.join(", ")).to_string(),
+        (Some(l), false) => format!("{}; {own} {hold}", or_none(&l.join(", "))),
+    }
+}
+
+fn render_secret_token(out: &mut String, style: Style, indent: &str, c: &Credential, s: &SecretRow, now: u64) {
+    let role = match s.token {
+        Token::Missing => Role::Warn,
+        Token::Unreadable { .. } => Role::Danger,
+        _ => Role::Plain,
+    };
+    field(out, style, indent, "token", role, &render_token(&s.token, &login_spelling(c, s), now));
+}
+
+fn render_secret_state(out: &mut String, style: Style, indent: &str, c: &Credential, s: &SecretRow) {
+    let login = login_spelling(c, s);
+    if let Some(b) = &s.broken {
+        field(out, style, indent, "broken", Role::Danger, &format!("{} (since {}): `devsandbox login {login}`", b.reason, b.at));
+    }
+    if let Some(e) = &s.expires {
+        let left = tokens::Left { days: e.days, expired: e.expired, warn: e.warn };
+        let mut text = format!("{} ({})", tokens::in_days(left), crate::inbox::rfc3339(e.at));
+        if e.warn || e.expired {
+            text = format!("warning: {text}: `devsandbox login {login}` replaces it");
+        }
+        let role = if e.expired { Role::Danger } else if e.warn { Role::Warn } else { Role::Plain };
+        field(out, style, indent, "expires", role, &text);
+    }
+    if s.instances.is_empty() {
+        field(out, style, indent, "instances", Role::Plain, "none here");
+        return;
+    }
+    out.push_str(&format!("{indent}{}\n", style.dim("instances")));
+    let width = s.instances.iter().map(|u| u.instance.len()).max().unwrap_or(0);
+    for u in &s.instances {
+        let approved = match u.approved {
+            true => style.ok("approved"),
+            false => style.warn("not approved"),
+        };
+        let name = style.paint(Role::Name, &format!("{:<width$}", u.instance));
+        out.push_str(&format!("{indent}  {name}  {}  {approved}", style.dim(short(&u.version))));
+        if let Some(why) = &u.unknown {
+            out.push_str(&format!("  (may take another credential: {why})"));
+        }
+        out.push('\n');
+    }
+}
+
+fn render_secret_answers(out: &mut String, style: Style, indent: &str, s: &SecretRow) {
+    if s.answers.is_empty() {
+        return;
+    }
+    out.push_str(&format!("{indent}{}\n", style.dim("answers")));
+    let width = s.answers.iter().map(|a| a.instance.len()).max().unwrap_or(0);
+    for a in &s.answers {
+        let answer = match a.answer {
+            Kind::Instance => style.ok("this instance"),
+            Kind::Deny => style.paint(Role::Danger, "deny"),
+        };
+        let mut scope = on_repo(&a.scope, a.repo.as_deref());
+        if let Some(p) = &a.presence {
+            scope.push_str(&format!(" for {}", crate::open::printable(&p.target)));
+        }
+        let name = style.paint(Role::Name, &format!("{:<width$}", a.instance));
+        out.push_str(&format!("{indent}  {name}  {scope}  {answer}  {}  {}\n", a.id, style.dim(&a.at.to_string())));
+    }
+}
+
 fn render(style: Style, list: &[Credential], now: u64) -> String {
     if list.is_empty() {
         return style.code("no credentials on this host: `devsandbox login <credential>` adds one\n");
@@ -393,16 +587,15 @@ fn render(style: Style, list: &[Credential], now: u64) -> String {
     let mut blocks = Vec::new();
     for c in list {
         let mut out = format!("{}: {}, source {}\n", style.paint(Role::Name, &c.name), c.kind, c.source);
-        let line = |out: &mut String, label: &str, role: Role, value: &str| {
-            out.push_str(&format!("  {}{}\n", style.dim(&format!("{label:<10}")), if role == Role::Plain { style.code(value) } else { style.paint(role, value) }));
-        };
+        let line = |out: &mut String, label: &str, role: Role, value: &str| field(out, style, "  ", label, role, value);
         let all = |l: &Option<Vec<String>>, every: &str| l.as_ref().map_or(every.to_string(), |l| l.join(", "));
-        let token_role = match c.token {
-            Token::Missing => Role::Warn,
-            Token::Unreadable { .. } => Role::Danger,
-            _ => Role::Plain,
+        let only = match c.secrets.as_slice() {
+            [s] if s.profile.is_none() => Some(s),
+            _ => None,
         };
-        line(&mut out, "token", token_role, &render_token(&c.token, &c.name, now));
+        if let Some(s) = only {
+            render_secret_token(&mut out, style, "  ", c, s, now);
+        }
         line(&mut out, "profiles", Role::Plain, &all(&c.profiles, "every profile"));
         line(&mut out, "max", Role::Plain, &all(&c.max, "every scope"));
         for (label, list) in [("members", &c.members), ("approvers", &c.approvers), ("delegate", &c.delegate), ("as", &c.as_)] {
@@ -422,35 +615,8 @@ fn render(style: Style, list: &[Credential], now: u64) -> String {
         if !c.pending.is_empty() {
             line(&mut out, "pending", Role::Warn, &render_versions(&c.pending));
         }
-        if let Some(b) = &c.broken {
-            line(&mut out, "broken", Role::Danger, &format!("{} (since {}): `devsandbox login {}`", b.reason, b.at, c.name));
-        }
-        if let Some(e) = &c.expires {
-            let left = tokens::Left { days: e.days, expired: e.expired, warn: e.warn };
-            let mut text = format!("{} ({})", tokens::in_days(left), crate::inbox::rfc3339(e.at));
-            if e.warn || e.expired {
-                text = format!("warning: {text}: `devsandbox login {}` replaces it", c.name);
-            }
-            let role = if e.expired { Role::Danger } else if e.warn { Role::Warn } else { Role::Plain };
-            line(&mut out, "expires", role, &text);
-        }
-        if c.instances.is_empty() {
-            line(&mut out, "instances", Role::Plain, "none here");
-        } else {
-            out.push_str(&format!("  {}\n", style.dim("instances")));
-            let width = c.instances.iter().map(|u| u.instance.len()).max().unwrap_or(0);
-            for u in &c.instances {
-                let approved = match u.approved {
-                    true => style.ok("approved"),
-                    false => style.warn("not approved"),
-                };
-                let name = style.paint(Role::Name, &format!("{:<width$}", u.instance));
-                out.push_str(&format!("    {name}  {}  {approved}", style.dim(short(&u.version))));
-                if let Some(why) = &u.unknown {
-                    out.push_str(&format!("  (may take another credential: {why})"));
-                }
-                out.push('\n');
-            }
+        if let Some(s) = only {
+            render_secret_state(&mut out, style, "  ", c, s);
         }
         if !c.rules.is_empty() {
             out.push_str(&format!("  {}\n", style.dim("rules")));
@@ -458,20 +624,23 @@ fn render(style: Style, list: &[Credential], now: u64) -> String {
                 out.push_str(&format!("    {}  {}\n", rule_fields(r), style.dim(&format!("({})", r.id.as_deref().unwrap_or("by hand")))));
             }
         }
-        if !c.answers.is_empty() {
-            out.push_str(&format!("  {}\n", style.dim("answers")));
-            let width = c.answers.iter().map(|a| a.instance.len()).max().unwrap_or(0);
-            for a in &c.answers {
-                let answer = match a.answer {
-                    Kind::Instance => style.ok("this instance"),
-                    Kind::Deny => style.paint(Role::Danger, "deny"),
-                };
-                let mut scope = on_repo(&a.scope, a.repo.as_deref());
-                if let Some(p) = &a.presence {
-                    scope.push_str(&format!(" for {}", crate::open::printable(&p.target)));
+        match only {
+            Some(s) => render_secret_answers(&mut out, style, "  ", s),
+            None => {
+                for s in &c.secrets {
+                    let about = match (&s.reach, s.untracked) {
+                        (Some(r), _) => format!(": reaches {}", reach_text(r)),
+                        (None, true) => format!(
+                            " (no `for.{}` table in credentials.toml: never used)",
+                            s.profile.as_deref().unwrap_or_default()
+                        ),
+                        (None, false) => String::new(),
+                    };
+                    out.push_str(&format!("  {}{}{about}\n", style.dim(&format!("{:<10}", "secret")), style.paint(Role::Name, &s.key)));
+                    render_secret_token(&mut out, style, "    ", c, s, now);
+                    render_secret_state(&mut out, style, "    ", c, s);
+                    render_secret_answers(&mut out, style, "    ", s);
                 }
-                let name = style.paint(Role::Name, &format!("{:<width$}", a.instance));
-                out.push_str(&format!("    {name}  {scope}  {answer}  {}  {}\n", a.id, style.dim(&a.at.to_string())));
             }
         }
         blocks.push(out);
@@ -496,8 +665,8 @@ fn rule_fields(r: &Rule) -> String {
     out
 }
 
-pub fn revoke(credential: &str, version: Option<&str>, yes: bool) -> Result<()> {
-    let done = revoke_at(&data_dir()?, &State::load()?, credential, version, yes, &mut Stdio, &mut config_access)?;
+pub fn revoke(credential: &str, version: Option<&str>, shared_secret: bool, yes: bool) -> Result<()> {
+    let done = revoke_at(&data_dir()?, &State::load()?, credential, version, shared_secret, yes, &mut Stdio, &mut config_access)?;
     println!("{}", Style::stdout().ok(&done));
     Ok(())
 }
@@ -558,44 +727,284 @@ fn instance_list(uses: &[&Use]) -> String {
     uses.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
+#[allow(clippy::too_many_arguments, reason = "the CLI's arguments plus the seams tests drive")]
 pub(crate) fn revoke_at(
     data: &Path,
     state: &State,
-    name: &str,
+    arg: &str,
     version: Option<&str>,
+    shared_secret: bool,
     yes: bool,
     term: &mut dyn Term,
     access_of: &mut AccessOf,
 ) -> Result<String> {
+    let key = if arg.contains('@') { SecretKey::parse(arg)? } else { SecretKey::shared(arg) };
+    let name = key.name.as_str();
+    if version.is_some() && (key.profile.is_some() || shared_secret) {
+        bail!("`--version` names a claim version of credential `{name}`, which all its secrets share: `devsandbox access revoke {name} --version <v>`");
+    }
+    if let (Some(p), true) = (&key.profile, shared_secret) {
+        bail!("`{arg}` names profile `{p}`'s secret, --shared the shared one: pass one");
+    }
     let path = home::path(data);
     let home = home::load(&path)?;
     let entry = home.get(name).with_context(|| format!("no credential `{name}` in {}", path.display()))?;
-    let uses = uses(&home, state, access_of).remove(name).unwrap_or_default();
-    match version {
-        None => revoke_credential(data, name, entry, &uses, yes, term),
-        Some(v) => revoke_version(&path, name, entry, &uses, v, yes, term),
+    let all = uses(&home, state, access_of);
+    if let Some(v) = version {
+        return revoke_version(&path, name, entry, &uses_of(&all, name), v, yes, term);
+    }
+    let store = Store::in_data(data);
+    let kept = answers::load(&answers::path(data))?;
+    let held = held(&store, name, entry)?;
+    if key.profile.is_none() && !shared_secret {
+        let losing = uses_of(&all, name);
+        let mut text = format!("credential `{name}` (`{}`)", entry.kind);
+        if held.len() <= 1 {
+            text.push_str(": its secret and its entry in credentials.toml go\n");
+            text.push_str(&match instance_list(&losing.iter().collect::<Vec<_>>()) {
+                list if list.is_empty() => "no instance here takes it\n".into(),
+                list => format!("instances that lose it: {list}\n"),
+            });
+        } else {
+            text.push_str(" holds several secrets:\n");
+            let shared = SecretKey::shared(name);
+            let unheld = (!held.contains(&shared) && all.get(name).is_some_and(|u| !u.is_empty())).then_some(&shared);
+            for k in unheld.into_iter().chain(&held) {
+                let empty = if held.contains(k) { "" } else { " (holds no secret)" };
+                text.push_str(&match taking(&home, &store, state, access_of, &all, k) {
+                    list if list.is_empty() => format!("secret `{k}`{empty}: no instance here takes it"),
+                    list => format!("secret `{k}`{empty}: instances {list}"),
+                });
+                let goes = approvals_of(entry, &kept, k);
+                if !goes.is_empty() {
+                    text.push_str(&format!("; dropping it drops {}", goes.join(", ")));
+                }
+                text.push('\n');
+            }
+            text.push_str(
+                "the whole credential drops every secret, its approvals and rules, and its entry in credentials.toml; \
+                 one secret drops only that secret\n",
+            );
+        }
+        term.show(&text);
+        return match pick_revoke(term, yes, name, &held)? {
+            None => revoke_credential(data, name),
+            Some(k) => drop_secret(data, &k),
+        };
+    }
+    if !held.contains(&key) {
+        let what = match &key.profile {
+            Some(p) => format!("no secret for profile `{p}`"),
+            None => "no shared secret".into(),
+        };
+        let list: Vec<String> = held.iter().map(|k| format!("`{k}`")).collect();
+        bail!("credential `{name}` holds {what} (its secrets: {})", or_none(&list.join(", ")));
+    }
+    let losing = taking(&home, &store, state, access_of, &all, &key);
+    let mut text = match &key.profile {
+        Some(p) => format!("secret `{key}` of credential `{name}`: its record and its `for.{p}` table in credentials.toml go\n"),
+        None => {
+            let own: Vec<String> = held.iter().filter(|k| k.profile.is_some()).map(|k| format!("`{k}`")).collect();
+            let kept = if own.is_empty() { String::new() } else { format!(", and its profile secrets ({})", own.join(", ")) };
+            format!("`{name}`'s shared secret goes, with its expiry and broken marks; its entry, approvals and rules stay{kept}\n")
+        }
+    };
+    let goes = approvals_of(entry, &kept, &key);
+    if !goes.is_empty() {
+        text.push_str(&format!("what was approved for it goes too: {}\n", goes.join(", ")));
+    }
+    text.push_str(&match (losing.is_empty(), &key.profile) {
+        (true, _) => "no instance here takes it\n".into(),
+        (false, Some(_)) => format!("instances that lose it: {losing}\n"),
+        (false, None) => format!("instances that lose it, still taking `{name}` with no token: {losing}\n"),
+    });
+    term.show(&text);
+    let question = match &key.profile {
+        Some(_) => format!("Revoke `{key}`?"),
+        None => format!("Revoke `{name}`'s shared secret?"),
+    };
+    confirm_revoke(term, yes, &question, Choice::new("Revoke").hotkey('r'))?;
+    drop_secret(data, &key)
+}
+
+pub(crate) fn revoke_route(arg: &str, version: Option<&str>, shared_secret: bool) -> Result<bool> {
+    if !asks::is_request_id(arg) {
+        return Ok(false);
+    }
+    if version.is_some() {
+        bail!("`--version` names a claim version of a credential, not of a request");
+    }
+    if shared_secret {
+        bail!("`--shared` names a credential's shared secret, not a request");
+    }
+    Ok(true)
+}
+
+fn held(store: &Store, name: &str, entry: &Entry) -> Result<Vec<SecretKey>> {
+    let mut out = Vec::new();
+    if store.get(name)?.is_some() {
+        out.push(SecretKey::shared(name));
+    }
+    let mut profiles: std::collections::BTreeSet<String> = entry.for_.keys().cloned().collect();
+    profiles.extend(store.profiles_of(name)?);
+    out.extend(profiles.iter().map(|p| SecretKey::of_profile(name, p)));
+    Ok(out)
+}
+
+fn approved_rule(rule: &Rule, profile: &str) -> bool {
+    rule.id.is_some() && rule.profile.as_deref() == Some(profile)
+}
+
+fn approvals_of(entry: &Entry, kept: &Answers, key: &SecretKey) -> Vec<String> {
+    let Some(p) = key.profile.as_deref() else { return Vec::new() };
+    let rules = entry.rules.iter().filter(|r| approved_rule(r, p)).map(|r| {
+        format!("the rule of request {} ({})", r.id.as_deref().unwrap_or_default(), rule_fields(r))
+    });
+    let key = key.to_string();
+    let answers = kept.answers.iter().filter(|a| a.credential == key).map(|a| {
+        let answer = match a.answer {
+            Kind::Instance => "this-instance",
+            Kind::Deny => "deny",
+        };
+        format!("the {answer} answer of request {} ({} for instance `{}`)", a.id, on_repo(&a.scope, a.repo.as_deref()), a.instance)
+    });
+    rules.chain(answers).collect()
+}
+
+fn taking(
+    home: &Home,
+    store: &Store,
+    state: &State,
+    access_of: &mut AccessOf,
+    all: &BTreeMap<String, Vec<Use>>,
+    key: &SecretKey,
+) -> String {
+    let losing = all.get(&key.to_string()).cloned().unwrap_or_default();
+    let Some(p) = key.profile.as_deref().filter(|_| !losing.is_empty()) else {
+        return instance_list(&losing.iter().collect::<Vec<_>>());
+    };
+    let mut after = home.clone();
+    if let Some(e) = after.get_mut(&key.name) {
+        e.for_.remove(p);
+    }
+    let next = uses(&after, state, access_of);
+    let empty = |k: &str| matches!(store.get(k), Ok(None));
+    let one = |u: &Use| {
+        if u.unknown.is_some() {
+            return format!("{} (perhaps: its credential can't be told)", u.instance);
+        }
+        let found: Vec<(&String, &Use)> = next
+            .iter()
+            .filter_map(|(k, l)| Some((k, l.iter().find(|n| n.instance == u.instance && n.version == u.version)?)))
+            .collect();
+        let to: Vec<String> = found.iter().map(|(k, _)| format!("`{k}`")).collect();
+        match (found.as_slice(), found.iter().any(|(_, n)| n.unknown.is_some())) {
+            ([], _) => format!("{} (falls back to nothing)", u.instance),
+            (_, true) => format!("{} (may fall back to {})", u.instance, to.join(" or ")),
+            ([(k, _)], false) if empty(k) => format!("{} (falls back to `{k}`, which holds no secret)", u.instance),
+            (_, false) => format!("{} (falls back to {})", u.instance, to.join(", ")),
+        }
+    };
+    losing.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+fn spelling(key: &SecretKey) -> String {
+    match &key.profile {
+        Some(_) => format!("`devsandbox access revoke {key}`"),
+        None => format!("`devsandbox access revoke {key} --shared`"),
     }
 }
 
-fn revoke_credential(data: &Path, name: &str, entry: &Entry, uses: &[Use], yes: bool, term: &mut dyn Term) -> Result<String> {
+fn pick_revoke(term: &mut dyn Term, yes: bool, name: &str, held: &[SecretKey]) -> Result<Option<SecretKey>> {
+    if held.len() <= 1 {
+        confirm_revoke(term, yes, &format!("Revoke `{name}`?"), Choice::new("Revoke").hotkey('r'))?;
+        return Ok(None);
+    }
+    if yes {
+        return Ok(None);
+    }
+    if !term.tty() {
+        let each: Vec<String> = held.iter().map(spelling).collect();
+        bail!(
+            "credential `{name}` holds several secrets and there is no terminal to pick on: {} drops one; \
+             pass --yes to revoke the whole credential",
+            each.join(", ")
+        );
+    }
+    let mut choices = vec![
+        Choice::new("Cancel").hint("nothing changes"),
+        Choice::new("Whole credential").hint("every secret, its approvals and rules"),
+    ];
+    for k in held {
+        choices.push(Choice::new(k.to_string()).hint(match &k.profile {
+            Some(p) => format!("profile {p}'s secret"),
+            None => "the shared secret".into(),
+        }));
+    }
+    match term.choose(&format!("Revoke what of `{name}`?"), &choices, 0)? {
+        ask::Answer::Picked(1) => Ok(None),
+        ask::Answer::Picked(i) if i >= 2 => Ok(Some(held[i - 2].clone())),
+        _ => bail!("not revoked: nothing changed"),
+    }
+}
+
+fn oauth_note(keys: &[String]) -> String {
+    match keys {
+        [] => String::new(),
+        [_] => ": its OAuth token stays valid at the provider until it expires (revoke the app's access there)".into(),
+        many => {
+            let list: Vec<String> = many.iter().map(|k| format!("`{k}`")).collect();
+            format!(": the OAuth tokens of {} stay valid at the provider until they expire (revoke the app's access there)", list.join(", "))
+        }
+    }
+}
+
+fn is_oauth(store: &Store, key: &str) -> Result<bool> {
+    Ok(matches!(store.get(key)?, Some(Record::OAuth(_))))
+}
+
+fn revoke_credential(data: &Path, name: &str) -> Result<String> {
     let store = Store::in_data(data);
-    let oauth = matches!(store.get(name), Ok(Some(Record::OAuth(_))));
-    let mut text = format!("credential `{name}` (`{}`): its secret and its entry in credentials.toml go\n", entry.kind);
-    let losing: Vec<&Use> = uses.iter().collect();
-    if losing.is_empty() {
-        text.push_str("no instance here takes it\n");
-    } else {
-        text.push_str(&format!("instances that lose it: {}\n", instance_list(&losing)));
+    let oauth = home::update(&home::path(data), |h| {
+        let mut oauth = Vec::new();
+        for k in std::iter::once(name.to_string()).chain(store.profiles_of(name)?.iter().map(|p| format!("{name}@{p}"))) {
+            if is_oauth(&store, &k)? {
+                oauth.push(k);
+            }
+        }
+        store.remove_credential(name)?;
+        h.remove(name);
+        Ok(oauth)
+    })?;
+    Ok(format!("revoked `{name}`{}", oauth_note(&oauth)))
+}
+
+fn drop_secret(data: &Path, key: &SecretKey) -> Result<String> {
+    let text = key.to_string();
+    if key.profile.is_some() {
+        answers::update(&answers::path(data), |a| a.answers.retain(|r| r.credential != text))?;
     }
-    term.show(&text);
-    confirm_revoke(term, yes, &format!("Revoke `{name}`?"), Choice::new("Revoke").hotkey('r'))?;
-    store.remove_credential(name)?;
-    home::update(&home::path(data), |h| Ok(h.remove(name).is_some()))?;
-    let mut done = format!("revoked `{name}`");
-    if oauth {
-        done.push_str(": its OAuth token stays valid at the provider until it expires (revoke the app's access there)");
-    }
-    Ok(done)
+    let store = Store::in_data(data);
+    let oauth = home::update(&home::path(data), |h| {
+        let oauth = is_oauth(&store, &text)?;
+        store.remove(&text)?;
+        if let Some(e) = h.get_mut(&key.name) {
+            match &key.profile {
+                Some(p) => {
+                    e.for_.remove(p);
+                    e.rules.retain(|r| !approved_rule(r, p));
+                }
+                None => (e.expires_at, e.broken) = (None, None),
+            }
+        }
+        Ok(oauth)
+    })?;
+    let what = match &key.profile {
+        Some(_) => format!("revoked `{text}`"),
+        None => format!("revoked `{}`'s shared secret", key.name),
+    };
+    let oauth: Vec<String> = oauth.then_some(text).into_iter().collect();
+    Ok(format!("{what}{}", oauth_note(&oauth)))
 }
 
 fn revoke_version(
@@ -665,6 +1074,9 @@ pub fn approve(credential: &str, version: Option<&str>, yes: bool) -> Result<()>
 }
 
 pub(crate) fn approve_at(data: &Path, name: &str, version: Option<&str>, yes: bool, term: &mut dyn Term) -> Result<String> {
+    if let Some((credential, _)) = name.split_once('@') {
+        bail!("claim versions are approved for the whole credential, shared by its secrets: `devsandbox access approve {credential}`");
+    }
     let path = home::path(data);
     let (pending, tree) = review_pending(&path, name, version)?;
     show_origin(term, &pending);
@@ -1300,7 +1712,7 @@ mod tests {
         let data = answers_fixture("ls-answers");
         let list = list_at(&data, &state_fixture(), None, &mut access_fixture, 0).unwrap();
         let gh = list.iter().find(|c| c.name == "gh").unwrap();
-        assert_eq!(gh.answers.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [KEPT]);
+        assert_eq!(gh.secrets[0].answers.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [KEPT]);
         let json = serde_json::to_value(gh).unwrap();
         assert_eq!(
             json["rules"],
@@ -1368,6 +1780,14 @@ mod tests {
                 "approved": [], "pending": [], "broken": null,
                 "expires": {"at": 1_900_000_000u64, "days": 21990, "expired": false, "warn": false},
                 "instances": [], "rules": [], "answers": [],
+                "secrets": [{
+                    "key": "gh", "profile": null, "reach": {"profiles": null, "except": []},
+                    "token": {"type": "oauth", "expires_at": 1_800_000_000u64, "refresh_expires_at": 1_900_000_000u64,
+                              "refreshable": true, "scope": null},
+                    "broken": null,
+                    "expires": {"at": 1_900_000_000u64, "days": 21990, "expired": false, "warn": false},
+                    "instances": [], "answers": [],
+                }],
             })
         );
         let text = serde_json::to_string(&json).unwrap() + &render(Style::plain(), &list, 0);
@@ -1495,7 +1915,7 @@ mod tests {
         store.put("sentry-work", &Record::token(Secret::new(STATIC.into()))).unwrap();
         store.put("gh", &oauth_record()).unwrap();
         let state = state_fixture();
-        let revoke = |name, yes, term: &mut Script| revoke_at(&data, &state, name, None, yes, term, &mut access_fixture);
+        let revoke = |name, yes, term: &mut Script| revoke_at(&data, &state, name, None, false, yes, term, &mut access_fixture);
 
         let err = revoke("sentry-work", false, &mut Script::new(false, &[], None)).unwrap_err().to_string();
         assert!(err.contains("pass --yes to revoke"), "{err}");
@@ -1534,7 +1954,7 @@ mod tests {
         let path = home::path(&data);
         let (v0, v1, v2) = (trimmed(0).version(), trimmed(1).version(), trimmed(2).version());
         let revoke = |v: &str, yes, term: &mut Script| {
-            revoke_at(&data, &state, "sentry-work", Some(v), yes, term, &mut access_fixture)
+            revoke_at(&data, &state, "sentry-work", Some(v), false, yes, term, &mut access_fixture)
         };
 
         assert!(revoke("", true, &mut Script::new(false, &[], None)).unwrap_err().to_string().contains("no claim version"));
@@ -1618,8 +2038,357 @@ mod tests {
 
         let data = data_fixture("revoke-latest");
         let mut term = Script::new(false, &[], None);
-        revoke_at(&data, &State::default(), "sentry-work", Some(&v1), true, &mut term, &mut access_fixture).unwrap();
+        revoke_at(&data, &State::default(), "sentry-work", Some(&v1), false, true, &mut term, &mut access_fixture).unwrap();
         assert!(term.shown.contains(&format!("the latest approved version becomes {}\n", &v0[..12])), "{}", term.shown);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    const PERSONAL_KEPT: &str = "R-DDDDDDDDDDDD";
+
+    fn profiles_fixture(tag: &str) -> std::path::PathBuf {
+        let data = temp(tag);
+        home::update(&home::path(&data), |h| {
+            let mut s = Entry::new("sentry", None);
+            s.approve(Version::of(&trimmed(0)));
+            s.rules = vec![Rule { scope: "other".into(), repo: None, sandbox: None, profile: Some("personal".into()), id: Some(ALWAYS.into()) }];
+            let broken = Broken { at: "2026-11-21T10:00:00Z".into(), reason: "its refresh was refused".into() };
+            s.for_.insert("personal".into(), home::ProfileSecret { expires_at: None, broken: Some(broken) });
+            h.insert("s".into(), s);
+            Ok(())
+        })
+        .unwrap();
+        let store = Store::in_data(&data);
+        store.put("s", &Record::token(Secret::new(STATIC.into()))).unwrap();
+        store.put("s@personal", &oauth_record()).unwrap();
+        let kept = |id: &str, instance: &str, credential: &str| Remembered {
+            id: id.into(),
+            instance_id: format!("{instance}-id"),
+            instance: instance.into(),
+            credential: credential.into(),
+            scope: "other".into(),
+            repo: None,
+            presence: None,
+            answer: Kind::Instance,
+            at: "2026-11-23T10:00:00Z".into(),
+        };
+        answers::update(&answers::path(&data), |a| {
+            answers::record(a, kept(KEPT, "w0", "s"));
+            answers::record(a, kept(PERSONAL_KEPT, "p0", "s@personal"));
+        })
+        .unwrap();
+        data
+    }
+
+    fn profiles_state() -> State {
+        let mut state = State::default();
+        for (key, profile) in [("w0", "work"), ("p0", "personal"), ("p1", "personal")] {
+            state.instances.insert(key.into(), with_claim(key, &trimmed(0), Some(profile)));
+        }
+        state
+    }
+
+    #[test]
+    fn ls_lists_each_secret_and_keeps_the_legacy_fields() {
+        let data = profiles_fixture("ls-secrets");
+        Store::in_data(&data).put("s@oss", &Record::token(Secret::new(STATIC.into()))).unwrap();
+        let now = 1_900_000_000 - 3 * 86_400;
+        let list = list_at(&data, &profiles_state(), Some("s"), &mut access_fixture, now).unwrap();
+        let json = serde_json::to_value(&list[0]).unwrap();
+        let ids = |v: &serde_json::Value, field: &str, key: &str| -> Vec<String> {
+            v[field].as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(json["token"], serde_json::json!({"type": "static"}), "the legacy fields describe the shared secret");
+        assert_eq!((json["broken"].clone(), json.get("expires")), (serde_json::Value::Null, None));
+        assert_eq!(ids(&json, "instances", "instance"), ["p0", "p1", "w0"], "every use of the credential");
+        assert_eq!(ids(&json, "answers", "id"), [KEPT, PERSONAL_KEPT], "every kept answer of the credential");
+
+        let secrets = json["secrets"].as_array().unwrap();
+        assert_eq!(secrets.iter().map(|s| s["key"].as_str().unwrap()).collect::<Vec<_>>(), ["s", "s@oss", "s@personal"]);
+        let shared = &secrets[0];
+        assert_eq!(shared["profile"], serde_json::Value::Null);
+        assert_eq!(shared["reach"], serde_json::json!({"profiles": null, "except": ["personal"]}));
+        assert_eq!((ids(shared, "instances", "instance"), ids(shared, "answers", "id")), (vec!["w0".to_string()], vec![KEPT.to_string()]));
+        assert_eq!(secrets[1]["untracked"], true, "a record without its `for` table");
+        assert_eq!(secrets[1]["instances"], serde_json::json!([]));
+        let personal = &secrets[2];
+        assert_eq!((personal["profile"].clone(), personal.get("reach"), personal.get("untracked")), ("personal".into(), None, None));
+        assert_eq!(personal["token"]["type"], "oauth");
+        assert_eq!(personal["broken"]["reason"], "its refresh was refused");
+        assert_eq!(personal["expires"], serde_json::json!({"at": 1_900_000_000u64, "days": 3, "expired": false, "warn": true}));
+        assert_eq!(ids(personal, "instances", "instance"), ["p0", "p1"]);
+        assert_eq!(ids(personal, "answers", "id"), [PERSONAL_KEPT]);
+
+        let text = render(Style::plain(), &list, now);
+        let v0 = &trimmed(0).version()[..12];
+        let want = format!(
+            "  rules\n    other, profile personal  ({ALWAYS})\n  \
+             secret    s: reaches every profile but personal\n    token     static\n    instances\n      w0  {v0}  approved\n    \
+             answers\n      w0  other  this instance  {KEPT}  2026-11-23T10:00:00Z\n  \
+             secret    s@oss (no `for.oss` table in credentials.toml: never used)\n    token     static\n    instances none here\n  \
+             secret    s@personal\n    token     oauth, expired 2027-01-15T08:00:00Z, refreshable until 2030-03-17T17:46:40Z\n    \
+             broken    its refresh was refused (since 2026-11-21T10:00:00Z): `devsandbox login s@personal`\n    \
+             expires   warning: in 3 days (2030-03-17T17:46:40Z): `devsandbox login s@personal` replaces it\n    \
+             instances\n      p0  {v0}  approved\n      p1  {v0}  approved\n    \
+             answers\n      p0  other  this instance  {PERSONAL_KEPT}  2026-11-23T10:00:00Z\n"
+        );
+        assert!(text.ends_with(&want), "{text}");
+        assert!(text.starts_with("s: sentry, source file\n  profiles  every profile\n"), "no inline token: {text}");
+        assert!(!text.contains(STATIC) && !text.contains("ghu_"), "{text}");
+
+        Store::in_data(&data).remove("s").unwrap();
+        let list = list_at(&data, &profiles_state(), Some("s"), &mut access_fixture, now).unwrap();
+        let text = render(Style::plain(), &list, now);
+        assert!(text.contains("  secret    s: reaches every profile but personal\n    token     none stored: `devsandbox login s --shared`\n"), "{text}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_shared_secret_reaches_its_profiles_but_those_holding_their_own() {
+        let mut e = Entry::new("sentry", Some(vec!["work".into(), "personal".into()]));
+        e.for_.insert("personal".into(), home::ProfileSecret::default());
+        e.for_.insert("oss".into(), home::ProfileSecret::default());
+        let r = reach(&e);
+        assert_eq!(r, Reach { profiles: Some(vec!["work".into()]), except: vec!["personal".into()] });
+        assert_eq!(reach_text(&r), "work; personal holds its own");
+        assert_eq!(reach_text(&reach(&Entry::new("sentry", None))), "every profile");
+        e.profiles = Some(vec!["personal".into()]);
+        assert_eq!(reach_text(&reach(&e)), "none; personal holds its own");
+        e.profiles = Some(vec!["work".into(), "personal".into(), "oss".into()]);
+        assert_eq!(reach_text(&reach(&e)), "work; personal, oss hold their own");
+    }
+
+    #[test]
+    fn revokes_one_profile_secret_and_names_where_its_instances_fall_back() {
+        let data = profiles_fixture("revoke-secret");
+        let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
+        let revoke = |arg: &str, all: bool, yes, term: &mut Script| revoke_at(&data, &state, arg, None, all, yes, term, &mut access_fixture);
+
+        let err = revoke("s@personal", false, false, &mut Script::new(false, &[], None)).unwrap_err().to_string();
+        assert!(err.contains("pass --yes to revoke"), "{err}");
+        let mut term = Script::new(true, &["Keep"], None);
+        assert!(revoke("s@personal", false, false, &mut term).unwrap_err().to_string().contains("not revoked"));
+        assert!(term.shown.starts_with("secret `s@personal` of credential `s`: its record and its `for.personal` table in credentials.toml go\n"), "{}", term.shown);
+        assert!(term.shown.contains("instances that lose it: p0 (falls back to `s`), p1 (falls back to `s`)\n"), "{}", term.shown);
+        assert!(term.shown.ends_with("Revoke `s@personal`?"), "{}", term.shown);
+
+        home::update(&path, |h| {
+            h.get_mut("s").unwrap().profiles = Some(vec!["work".into()]);
+            Ok(())
+        })
+        .unwrap();
+        let mut term = Script::new(true, &["Keep"], None);
+        assert!(revoke("s@personal", false, false, &mut term).is_err());
+        assert!(term.shown.contains("instances that lose it: p0 (falls back to nothing), p1 (falls back to nothing)\n"), "{}", term.shown);
+
+        let err = revoke("s@nope", false, true, &mut Script::new(false, &[], None)).unwrap_err().to_string();
+        assert_eq!(err, "credential `s` holds no secret for profile `nope` (its secrets: `s`, `s@personal`)");
+        let err = revoke("s@personal", true, true, &mut Script::new(false, &[], None)).unwrap_err().to_string();
+        assert_eq!(err, "`s@personal` names profile `personal`'s secret, --shared the shared one: pass one");
+        for (arg, all) in [("s@personal", false), ("s", true)] {
+            let err = revoke_at(&data, &state, arg, Some("abc"), all, true, &mut Script::new(false, &[], None), &mut access_fixture)
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("`--version` names a claim version of credential `s`, which all its secrets share"), "{err}");
+        }
+
+        home::update(&path, |h| {
+            let by_hand = Rule { scope: "issues.read".into(), repo: None, sandbox: None, profile: Some("personal".into()), id: None };
+            h.get_mut("s").unwrap().rules.push(by_hand);
+            Ok(())
+        })
+        .unwrap();
+        let mut term = Script::new(true, &["Revoke"], None);
+        let done = revoke("s@personal", false, false, &mut term).unwrap();
+        assert_eq!(done, "revoked `s@personal`: its OAuth token stays valid at the provider until it expires (revoke the app's access there)");
+        assert!(
+            term.shown.contains(&format!(
+                "what was approved for it goes too: the rule of request {ALWAYS} (other, profile personal), \
+                 the this-instance answer of request {PERSONAL_KEPT} (other for instance `p0`)\n"
+            )),
+            "{}",
+            term.shown
+        );
+        assert_eq!(store.get("s@personal").unwrap(), None);
+        let e = &home::load(&path).unwrap()["s"];
+        assert!(e.for_.is_empty());
+        assert_eq!(e.approved.len(), 1, "approvals are the credential's");
+        assert_eq!(e.rules.iter().map(|r| r.scope.as_str()).collect::<Vec<_>>(), ["issues.read"], "a hand-written rule stays");
+        let left = answers::load(&answers::path(&data)).unwrap();
+        assert_eq!(left.answers.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [KEPT], "the shared secret's answer stays");
+        assert!(store.get("s").unwrap().is_some(), "the shared secret untouched");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn revokes_the_shared_secret_and_keeps_the_rest() {
+        let data = profiles_fixture("revoke-shared");
+        let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
+        home::set_expires_at(&path, &SecretKey::shared("s"), 1_900_000_000).unwrap();
+        home::mark_broken(&path, &SecretKey::shared("s"), Broken { at: "2026-11-21T10:00:00Z".into(), reason: "x".into() }).unwrap();
+        let revoke = |yes, term: &mut Script| revoke_at(&data, &state, "s", None, true, yes, term, &mut access_fixture);
+
+        let mut term = Script::new(true, &["Revoke"], None);
+        let done = revoke(false, &mut term).unwrap();
+        assert_eq!(done, "revoked `s`'s shared secret");
+        assert!(
+            term.shown.starts_with(
+                "`s`'s shared secret goes, with its expiry and broken marks; its entry, approvals and rules stay, \
+                 and its profile secrets (`s@personal`)\ninstances that lose it, still taking `s` with no token: w0\n"
+            ),
+            "{}",
+            term.shown
+        );
+        assert_eq!(store.get("s").unwrap(), None);
+        assert!(store.get("s@personal").unwrap().is_some());
+        let e = &home::load(&path).unwrap()["s"];
+        assert_eq!((e.expires_at.clone(), e.broken.clone()), (None, None));
+        assert_eq!((e.for_.len(), e.approved.len(), e.rules.len()), (1, 1, 1));
+
+        let err = revoke(true, &mut Script::new(false, &[], None)).unwrap_err().to_string();
+        assert_eq!(err, "credential `s` holds no shared secret (its secrets: `s@personal`)");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn revoking_a_credential_of_several_secrets_picks_what_goes() {
+        let data = profiles_fixture("revoke-pick");
+        let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
+        let revoke = |yes, term: &mut Script| revoke_at(&data, &state, "s", None, false, yes, term, &mut access_fixture);
+
+        let err = revoke(false, &mut Script::new(false, &[], None)).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "credential `s` holds several secrets and there is no terminal to pick on: `devsandbox access revoke s --shared`, \
+             `devsandbox access revoke s@personal` drops one; pass --yes to revoke the whole credential"
+        );
+        for answer in ["Cancel", crate::commands::login::tests::ESC] {
+            let mut term = Script::new(true, &[answer], None);
+            assert!(revoke(false, &mut term).unwrap_err().to_string().contains("not revoked"));
+            let (choices, default) = &term.asked[0];
+            let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+            assert_eq!((labels, *default), (vec!["Cancel", "Whole credential", "s", "s@personal"], 0));
+            let want = format!(
+                "credential `s` (`sentry`) holds several secrets:\nsecret `s`: instances w0\n\
+                 secret `s@personal`: instances p0 (falls back to `s`), p1 (falls back to `s`); dropping it drops \
+                 the rule of request {ALWAYS} (other, profile personal), the this-instance answer of request {PERSONAL_KEPT} \
+                 (other for instance `p0`)\nthe whole credential drops every secret, its approvals and rules, and its \
+                 entry in credentials.toml; one secret drops only that secret\n"
+            );
+            assert!(term.shown.starts_with(&want), "{}", term.shown);
+        }
+        assert_eq!(store.profiles_of("s").unwrap(), ["personal"]);
+
+        let done = revoke(false, &mut Script::new(true, &["s@personal"], None)).unwrap();
+        assert!(done.starts_with("revoked `s@personal`"), "{done}");
+        assert!(home::load(&path).unwrap()["s"].for_.is_empty());
+        let mut term = Script::new(true, &["Keep"], None);
+        assert!(revoke(false, &mut term).is_err());
+        assert!(term.shown.ends_with("Revoke `s`?"), "one secret left: the plain question: {}", term.shown);
+        let _ = std::fs::remove_dir_all(&data);
+
+        let data = profiles_fixture("revoke-pick-whole");
+        let store = Store::in_data(&data);
+        let done = revoke_at(&data, &state, "s", None, false, false, &mut Script::new(true, &["Whole credential"], None), &mut access_fixture).unwrap();
+        assert_eq!(done, "revoked `s`: its OAuth token stays valid at the provider until it expires (revoke the app's access there)");
+        assert!(!home::load(&home::path(&data)).unwrap().contains_key("s"));
+        assert_eq!((store.get("s").unwrap(), store.get("s@personal").unwrap()), (None, None));
+        let _ = std::fs::remove_dir_all(&data);
+
+        let data = profiles_fixture("revoke-yes-whole");
+        let store = Store::in_data(&data);
+        store.put("s", &oauth_record()).unwrap();
+        let done = revoke_at(&data, &state, "s", None, false, true, &mut Script::new(false, &[], None), &mut access_fixture).unwrap();
+        assert_eq!(
+            done,
+            "revoked `s`: the OAuth tokens of `s`, `s@personal` stay valid at the provider until they expire (revoke the app's access there)"
+        );
+        assert!(!home::load(&home::path(&data)).unwrap().contains_key("s"));
+        assert!(store.profiles_of("s").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_secret_held_on_one_side_only_is_revoked() {
+        let data = profiles_fixture("revoke-half");
+        let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
+        let revoke = |arg: &str| revoke_at(&data, &state, arg, None, false, true, &mut Script::new(false, &[], None), &mut access_fixture);
+        store.put("s@oss", &Record::token(Secret::new(STATIC.into()))).unwrap();
+        assert_eq!(revoke("s@oss").unwrap(), "revoked `s@oss`");
+        assert_eq!(store.get("s@oss").unwrap(), None, "a record with no `for` table");
+        home::update(&path, |h| {
+            h.get_mut("s").unwrap().for_.insert("oss".into(), home::ProfileSecret::default());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(revoke("s@oss").unwrap(), "revoked `s@oss`");
+        let e = &home::load(&path).unwrap()["s"];
+        assert_eq!(e.for_.keys().map(String::as_str).collect::<Vec<_>>(), ["personal"], "a `for` table with no record");
+        assert!(store.get("s").unwrap().is_some() && store.get("s@personal").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn picking_the_shared_secret_drops_it_as_shared_does() {
+        let data = profiles_fixture("revoke-pick-shared");
+        let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
+        home::set_expires_at(&path, &SecretKey::shared("s"), 1_900_000_000).unwrap();
+        let done = revoke_at(&data, &state, "s", None, false, false, &mut Script::new(true, &["s"], None), &mut access_fixture).unwrap();
+        assert_eq!(done, "revoked `s`'s shared secret");
+        assert_eq!(store.get("s").unwrap(), None);
+        let e = &home::load(&path).unwrap()["s"];
+        assert_eq!((e.expires_at.clone(), e.for_.len(), e.approved.len(), e.rules.len()), (None, 1, 1, 1));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn yes_on_a_terminal_revokes_the_whole_credential_without_a_pick() {
+        let data = profiles_fixture("revoke-yes-tty");
+        let mut term = Script::new(true, &[], None);
+        let done = revoke_at(&data, &profiles_state(), "s", None, false, true, &mut term, &mut access_fixture).unwrap();
+        assert!(done.starts_with("revoked `s`:"), "{done}");
+        assert!(term.asked.is_empty(), "nothing asked");
+        assert!(!home::load(&home::path(&data)).unwrap().contains_key("s"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_whole_view_lists_an_empty_shared_secret_its_instances_take() {
+        let data = profiles_fixture("revoke-empty-shared");
+        let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
+        store.remove("s").unwrap();
+        home::update(&path, |h| {
+            h.get_mut("s").unwrap().for_.insert("oss".into(), home::ProfileSecret::default());
+            Ok(())
+        })
+        .unwrap();
+        let mut term = Script::new(true, &["Cancel"], None);
+        assert!(revoke_at(&data, &state, "s", None, false, false, &mut term, &mut access_fixture).is_err());
+        assert!(term.shown.contains("\nsecret `s` (holds no secret): instances w0\nsecret `s@oss`: no instance here takes it\n"), "{}", term.shown);
+        assert!(
+            term.shown.contains("instances p0 (falls back to `s`, which holds no secret), p1 (falls back to `s`, which holds no secret)"),
+            "{}",
+            term.shown
+        );
+        let labels: Vec<&str> = term.asked[0].0.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["Cancel", "Whole credential", "s@oss", "s@personal"], "only held secrets to pick");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn revoke_routes_a_request_id_or_a_credential() {
+        assert!(!revoke_route("gh", Some("3f2a"), true).unwrap());
+        assert!(revoke_route(RID, None, false).unwrap());
+        let err = revoke_route(RID, Some("3f2a"), false).unwrap_err().to_string();
+        assert_eq!(err, "`--version` names a claim version of a credential, not of a request");
+        let err = revoke_route(RID, None, true).unwrap_err().to_string();
+        assert_eq!(err, "`--shared` names a credential's shared secret, not a request");
+    }
+
+    #[test]
+    fn approving_a_profile_secret_names_the_credential() {
+        let data = profiles_fixture("approve-secret");
+        let err = approve_at(&data, "s@personal", None, true, &mut Script::new(false, &[], None)).unwrap_err().to_string();
+        assert_eq!(err, "claim versions are approved for the whole credential, shared by its secrets: `devsandbox access approve s`");
         let _ = std::fs::remove_dir_all(&data);
     }
 

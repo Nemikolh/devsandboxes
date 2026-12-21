@@ -297,6 +297,16 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      (`SCOPE` `login`: a sandbox's login brought back an account's tokens)
      takes only a plain `approve` (once) or `deny`; `--name` picks the
      credential it creates when it is new.
+   - **`access ls [<credential>] [--json]`** — this host's credentials,
+     never a secret: claim versions, rules, and each secret (the shared
+     one with the profiles it reaches, then each
+     `<credential>@<profile>`) with its token state, expiry and the
+     instances using it. **`access revoke <credential>[@<profile>]
+     [--shared] [--version <v>] [--yes]`** (the user's to run)
+     drops one profile's secret (`@<profile>`), the shared secret
+     (`--shared`), one claim version, or the whole credential (a
+     bare name; asks which on a terminal when it holds several secrets,
+     `--yes` for the whole credential off one).
    - **`web start [--port N] [--reach local|network|tailscale …]`**,
      **`web stop`**, **`web status`** — the web dashboard's server, run by
      devsandbox serve: `start` runs it now and whenever the daemon starts

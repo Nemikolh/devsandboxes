@@ -151,11 +151,15 @@ impl Store {
         Ok(out.expect("update runs f once loaded"))
     }
 
-    #[cfg(test)]
     pub fn remove(&self, name: &str) -> Result<bool> {
         let mut removed = false;
         self.update(|doc| removed = doc.secret.remove(name).is_some())?;
         Ok(removed)
+    }
+
+    pub fn profiles_of(&self, name: &str) -> Result<Vec<String>> {
+        let keys = self.load()?.secret.into_keys();
+        Ok(keys.filter_map(|k| k.split_once('@').filter(|(n, _)| *n == name).map(|(_, p)| p.to_string())).collect())
     }
 
     pub fn remove_credential(&self, name: &str) -> Result<bool> {
@@ -254,7 +258,10 @@ mod tests {
         for key in ["anthropic", "anthropic@personal", "anthropic@work", "anthropic2", "anthropic2@personal"] {
             store.put(key, &Record::token(Secret::new(key.into()))).unwrap();
         }
+        assert_eq!(store.profiles_of("anthropic").unwrap(), ["personal", "work"]);
+        assert_eq!(store.profiles_of("anthropic2").unwrap(), ["personal"]);
         assert!(store.remove_credential("anthropic").unwrap());
+        assert!(store.profiles_of("anthropic").unwrap().is_empty());
         for (key, kept) in [("anthropic", false), ("anthropic@personal", false), ("anthropic@work", false), ("anthropic2", true), ("anthropic2@personal", true)] {
             assert_eq!(store.get(key).unwrap().is_some(), kept, "{key}");
         }
