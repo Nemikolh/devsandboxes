@@ -392,9 +392,12 @@ gets the `401` that starts one; one configured with `/v1/mcp` or
   registered from the host for the agent's loopback callback, and the
   agent's code exchange goes out with that client, its secret, the
   host's verifier and the `resource`. Once confirmed on the home, the
-  login is stored as `devsandbox login` stores it, into the credential
-  granted to the instance (a new one named after the kind, granted to
-  the instance's profile, when none is); the agent gets phantoms and
+  login is stored as `devsandbox login` stores it, into the secret only
+  the instance's profile uses (its own `<credential>@<profile>`, added
+  when the granted credential's shared secret reaches other profiles
+  too, or a new credential named after the kind, granted to the
+  instance's profile, when none is granted; [broker](broker.md#policy)
+  step 2); the agent gets phantoms and
   its refreshes are answered by the broker. Like `devsandbox login`,
   the captured login asks for the `/mcp` resource, whichever path the
   agent calls (Linear's `/mcp/readonly`, Notion's, Intercom's and
@@ -522,9 +525,10 @@ Claude Code's provider (`src/credentials/builtin/anthropic.json`).
   there with the instance's refresh phantom is answered by the broker
   with the same phantoms, the home renewing the real token behind them
   ([refresh](broker.md#refresh)). Any other refresh is refused as
-  `invalid_grant` naming `devsandbox login <credential>` (the credential
-  the instance resolves to, else `anthropic`), and another claim's or
-  instance's phantom as a `leak` naming nothing to do. Every other
+  `invalid_grant` naming `devsandbox login <secret>` (the secret a login
+  from the instance would write, `anthropic` when none exists), and
+  another claim's or instance's phantom as a `leak` naming nothing to
+  do. Every other
   request there, another grant included, is refused in OAuth's shape
   naming `devsandbox login anthropic`; a malformed exchange or refresh
   body names only the field. The revoke endpoint is on

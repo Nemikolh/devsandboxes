@@ -1709,15 +1709,18 @@ export interface AccessRequest {
 export interface AccessLogin {
   /** Whose tokens they are, as the provider's token response names them; `null` when the claim names no account field (an MCP server's login). Control characters escaped. */
   account: string | null;
-  /** No credential by that name yet: `once` may carry the `name` of the one to create; else it replaces that credential's token. */
+  /** No credential by that name yet: `once` may carry the `name` of the one to create; else it replaces that credential's token, or adds a profile's secret to it (`replaces` `null`), taking no `name`. */
   new: boolean;
+  /** The profile whose secret the login writes (`credential` is then `<name>@<profile>`); `null` for the credential's shared secret. */
+  profile: string | null;
   /** The claim's terms note. Control characters escaped. */
   note: string | null;
   /**
    * What the login overwrites on an existing credential, as the home's store and `credentials.toml` describe
    * it (`<at>` RFC 3339 UTC): `a pasted token`, `a pasted token, expires|expired <at>`, `a login, renewable`,
    * `a login, renewable until <at>`, `a login, its refresh token expired <at>`, `a login, expires|expired <at>`,
-   * `a login, no expiry`, `nothing stored`, or `unknown (cannot read the store: <why>)`; `null` when `new`.
+   * `a login, no expiry`, `nothing stored`, or `unknown (cannot read the store: <why>)`; `null` when `new`, and
+   * for a profile's secret added to an existing credential (`new` false), whose other secrets stay.
    * A confirmed login is refused, nothing stored, when the credential reads otherwise by then.
    * Control characters escaped.
    */

@@ -897,7 +897,7 @@ fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
     let existing = Logins(Home::from([("claude".to_string(), claude(Some(vec!["work".into()])))]), None);
     let o = token(&existing);
     let x = exchanged(&o);
-    assert_eq!((x.credential.as_str(), x.new, &x.profiles), ("claude", false, &None));
+    assert_eq!((x.credential.as_str(), x.refresh.as_deref(), x.expect, &x.profiles), ("claude", Some("claude"), home::Expect::Replace, &None));
     assert_eq!(x.brokered, shipped.pinned.brokered.clone().unwrap());
     assert_eq!(x.endpoint, claim::Endpoint::Token);
     assert_eq!(x.builtin.as_deref(), Some(shipped.canonical().as_str()));
@@ -909,7 +909,7 @@ fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
     let new = Logins(Home::new(), None);
     let o = token(&new);
     let x = exchanged(&o);
-    assert_eq!((x.credential.as_str(), x.new, &x.profiles), ("anthropic", true, &Some(vec!["work".to_string()])));
+    assert_eq!((x.credential.as_str(), x.refresh.as_deref(), x.expect, &x.profiles), ("anthropic", None, home::Expect::New, &Some(vec!["work".to_string()])));
     let named = Logins(Home::new(), Some(Access { credential: Some("claude-work".into()), ..Access::default() }));
     assert_eq!(exchanged(&token(&named)).credential, "claude-work");
     let mut no_profile = anthropic_state();
@@ -922,13 +922,55 @@ fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
     let r = refused(&o, "a `anthropic` login or refresh from the sandbox is for credential `anthropic`, which is a `sentry` credential: or name another in `access.anthropic.credential`");
     assert_eq!((r.credential.as_deref(), o.context.shape.clone()), (Some("anthropic"), Some(Shape::Oauth {})));
     let ungranted = Logins(Home::from([("anthropic".to_string(), claude(Some(vec!["personal".into()])))]), None);
-    refused(&token(&ungranted), "exists and isn't granted to profile `work`: grant it (`profiles` of [anthropic] in credentials.toml)");
+    let o = token(&ungranted);
+    let x = exchanged(&o);
+    assert_eq!((x.credential.as_str(), x.refresh.as_deref(), x.expect, &x.profiles), ("anthropic@work", None, home::Expect::Add, &None), "exists, not granted: `work`'s secret added");
+    let o = exchange_at(&no_profile, &ungranted, "POST", "platform.claude.com", "/v1/oauth/token", "");
+    refused(&o, "exists and isn't granted to instances without a profile: grant it (`profiles` of [anthropic] in credentials.toml)");
     let both = Logins(Home::from([("a".to_string(), claude(None)), ("b".to_string(), claude(None))]), None);
     let o = token(&both);
     refused(&o, "name one in `access.anthropic.credential`");
     assert_eq!(o.context.shape, Some(Shape::Oauth {}));
     let named_other = Logins(Home::from([("gh".to_string(), Entry::new("github", None))]), Some(Access { credential: Some("gh".into()), ..Access::default() }));
     refused(&token(&named_other), "a `github` credential");
+}
+
+#[test]
+fn an_exchange_refreshes_what_its_profile_resolves_and_logs_into_the_secret_only_it_uses() {
+    let mut state = anthropic_state();
+    state.instances.get_mut("web-1").unwrap().profile = Some("personal".into());
+    let token = |state: &State, src: &Stored| exchanged(&exchange_at(state, src, "POST", "platform.claude.com", "/v1/oauth/token", "")).clone_targets();
+    let stored = |home: Home| Stored(Logins(home, None), Ok(None));
+
+    let shared = || Home::from([("claude".to_string(), claude(None))]);
+    assert_eq!(
+        token(&state, &stored(shared())),
+        ("claude@personal".into(), Some("claude".into()), home::Expect::Add, None),
+        "a shared secret granted to all: `personal`'s added, the refresh renews the shared one"
+    );
+    let mut own = claude(None);
+    own.for_.insert("personal".into(), Default::default());
+    let own = Home::from([("claude".to_string(), own)]);
+    assert_eq!(
+        token(&state, &stored(own)),
+        ("claude@personal".into(), Some("claude@personal".into()), home::Expect::Replace, Some("nothing stored".into()))
+    );
+    let mut work = anthropic_state();
+    work.instances.get_mut("web-1").unwrap().profile = Some("work".into());
+    let single = Home::from([("claude".to_string(), claude(Some(vec!["work".into()])))]);
+    assert_eq!(token(&work, &stored(single.clone())), ("claude".into(), Some("claude".into()), home::Expect::Replace, Some("nothing stored".into())), "only `work` uses it");
+    assert_eq!(token(&state, &stored(single)), ("anthropic".into(), None, home::Expect::New, None), "not granted, not the kind's name: a new credential");
+    let kinds = Home::from([("anthropic".to_string(), claude(Some(vec!["work".into()])))]);
+    assert_eq!(token(&state, &stored(kinds)), ("anthropic@personal".into(), None, home::Expect::Add, None), "not granted to `personal`: nothing to refresh");
+    let mut bare = anthropic_state();
+    bare.instances.get_mut("web-1").unwrap().profile = None;
+    assert_eq!(token(&bare, &stored(shared())), ("claude".into(), Some("claude".into()), home::Expect::Replace, Some("nothing stored".into())), "profile-less: today's");
+}
+
+impl Exchange {
+    fn clone_targets(&self) -> (String, Option<String>, home::Expect, Option<String>) {
+        (self.credential.clone(), self.refresh.clone(), self.expect, self.replaces.clone())
+    }
 }
 
 struct Stored(Logins, Result<Option<Record>, String>);
@@ -941,7 +983,7 @@ impl Sources for Stored {
         self.0.access(inst, kind)
     }
     fn secret(&self, name: &str) -> Result<Option<Record>> {
-        assert_eq!(name, "claude");
+        assert!(name == "claude" || name == "claude@personal", "{name}");
         self.1.clone().map_err(|e| anyhow::anyhow!(e))
     }
 }
@@ -953,7 +995,7 @@ fn an_exchange_onto_a_credential_says_what_its_store_holds() {
         exchanged(&exchange_at(&state, src, "POST", "platform.claude.com", "/v1/oauth/token", "")).replaces.clone()
     };
     let at = Instance::now() + 365 * 86_400;
-    let entry = Entry { expires_at: Some(crate::inbox::rfc3339(at)), ..claude(None) };
+    let entry = Entry { expires_at: Some(crate::inbox::rfc3339(at)), ..claude(Some(vec!["work".into()])) };
     let existing = || Logins(Home::from([("claude".to_string(), entry.clone())]), None);
     let pasted = Record::token(crate::credentials::store::Secret::new("sk-ant-oat01-x".into()));
     let says = format!("a pasted token, expires {}", crate::inbox::rfc3339(at));
@@ -2798,11 +2840,11 @@ fn the_shipped_mcp_claims_inject_bare_calls_capture_an_agents_login_and_pass_the
         }
         let o = exchange_at(&minted, &granted, "POST", at, &token, REGISTRATION);
         let x = exchanged(&o);
-        assert_eq!((x.credential.as_str(), x.new, x.clients.clone(), x.endpoint), (name.as_str(), false, vec![client.clone()], claim::Endpoint::Token), "{kind}");
+        assert_eq!((x.credential.as_str(), x.expect, x.clients.clone(), x.endpoint), (name.as_str(), home::Expect::Replace, vec![client.clone()], claim::Endpoint::Token), "{kind}");
         assert_eq!((x.brokered.resource.as_deref(), x.builtin.is_some()), (Some(resource_url.as_str()), true), "{kind}");
         let o = exchange_at(&minted, &none, "POST", at, &token, REGISTRATION);
         let x = exchanged(&o);
-        assert_eq!((x.credential.as_str(), x.new, x.profiles.clone()), (kind, true, Some(vec!["work".to_string()])), "{kind}: a new credential, granted to the profile");
+        assert_eq!((x.credential.as_str(), x.expect, x.profiles.clone()), (kind, home::Expect::New, Some(vec!["work".to_string()])), "{kind}: a new credential, granted to the profile");
 
         let hint = claim.pinned.revoke.clone().unwrap();
         let logout = format!("an agent's logout doesn't revoke the host's `{kind}` login: revoke it at the provider ({hint}), or remove the credential on the host");
@@ -2988,7 +3030,7 @@ fn a_registered_client_claims_token_endpoint_is_the_exchange_for_the_phantom_cli
 
     let o = token(&state, &Src { home: mcp_home(&claim), access: None }, "POST", "/token", REGISTRATION);
     let x = exchanged(&o);
-    assert_eq!((x.credential.as_str(), x.new, x.clients.clone(), x.endpoint), ("mcp-example-work", false, vec![client.to_string()], claim::Endpoint::Token));
+    assert_eq!((x.credential.as_str(), x.expect, x.clients.clone(), x.endpoint), ("mcp-example-work", home::Expect::Replace, vec![client.to_string()], claim::Endpoint::Token));
     assert_eq!((x.phantom.as_str(), x.brokered.token.as_str()), (OWN, "https://mcp.example.com/token"));
     assert_eq!((&o.context.shape, o.context.scope.as_deref(), o.context.credential.as_deref()), (&Some(Shape::Oauth {}), Some("login"), Some("mcp-example-work")));
     let o = token(&state, &Src { home: Home::default(), access: None }, "POST", "/token", REGISTRATION);

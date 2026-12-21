@@ -1168,7 +1168,12 @@ pub struct AccessLogin {
     /// none when the claim names no account field (an MCP server's login).
     pub account: Option<String>,
     /// No credential by that name yet: `once` may name the one to create.
+    /// False for a secret added to an existing credential, which takes no
+    /// name.
     pub new: bool,
+    /// The profile whose secret the login writes (`credential` is then
+    /// `<name>@<profile>`); null for the credential's shared secret.
+    pub profile: Option<String>,
     /// The claim's terms note.
     pub note: Option<String>,
     /// An existing credential's stored secret the login overwrites, as the
@@ -1179,7 +1184,8 @@ pub struct AccessLogin {
     /// `a login, no expiry`, `nothing stored`, or `unknown (cannot read
     /// the store: <why>)`. A confirmed login is refused, nothing stored,
     /// when the credential reads otherwise by then. None for a new
-    /// credential.
+    /// credential and for a profile's secret added to an existing one
+    /// (`new` false), whose other secrets stay.
     pub replaces: Option<String>,
 }
 
@@ -1201,6 +1207,7 @@ impl AccessRequest {
             login: r.login.as_ref().map(|l| AccessLogin {
                 account: l.account.as_deref().map(printable),
                 new: l.new,
+                profile: l.profile.clone(),
                 note: l.note.as_deref().map(printable),
                 replaces: l.replaces.as_deref().map(printable),
             }),
@@ -3073,11 +3080,11 @@ mod tests {
         let mut login = held_ask("login", "/v1/oauth/token");
         (login.key.repo, login.key.credential, login.kind) = (None, "anthropic".into(), "anthropic".into());
         login.login =
-            Some(asks::LoginAsk { account: Some("alice@example.com\u{1b}[2J".into()), new: true, note: Some("terms".into()), replaces: None });
+            Some(asks::LoginAsk { account: Some("alice@example.com\u{1b}[2J".into()), new: true, profile: None, note: Some("terms".into()), replaces: None });
         let id = registry.ask(&login).unwrap().id().to_string();
         let listed = access("access.pending", json!({})).unwrap();
         let row = &listed["requests"][0];
-        assert_eq!(row["login"], json!({"account": "alice@example.com\\u{1b}[2J", "new": true, "note": "terms", "replaces": null}));
+        assert_eq!(row["login"], json!({"account": "alice@example.com\\u{1b}[2J", "new": true, "profile": null, "note": "terms", "replaces": null}));
         crate::serve::dts::assert_matches("AccessRequest", row);
         crate::serve::dts::assert_matches("AccessLogin", &row["login"]);
         assert_eq!(listed, json!({"requests": [row.clone()]}));
@@ -3096,6 +3103,7 @@ mod tests {
         login.login = Some(asks::LoginAsk {
             account: None,
             new: false,
+            profile: None,
             note: None,
             replaces: Some("a pasted token\u{1b}[2J".into()),
         });
@@ -3105,6 +3113,15 @@ mod tests {
         assert_eq!(row["login"]["replaces"], "a pasted token\\u{1b}[2J");
         assert_eq!(row["login"]["account"], Value::Null, "a claim naming no account field");
         crate::serve::dts::assert_matches("AccessLogin", &row["login"]);
+        login.key.credential = "anthropic@personal".into();
+        login.login = Some(asks::LoginAsk { account: None, new: false, profile: Some("personal".into()), note: None, replaces: None });
+        let id = registry.ask(&login).unwrap().id().to_string();
+        let listed = access("access.pending", json!({})).unwrap();
+        let row = listed["requests"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).unwrap().clone();
+        assert_eq!((&row["credential"], &row["login"]["profile"], &row["login"]["replaces"]), (&json!("anthropic@personal"), &json!("personal"), &Value::Null));
+        crate::serve::dts::assert_matches("AccessLogin", &row["login"]);
+        let e = access("access.decide", json!({"request": id, "answer": "once", "name": "claude-personal"})).unwrap_err();
+        assert!(e.message.contains("adds profile `personal`'s secret to credential `anthropic`: it takes no name"), "{}", e.message);
         let scope = registry.ask(&held_ask("pr.read", "/")).unwrap().id().to_string();
         let e = access("access.decide", json!({"request": scope, "answer": "once", "name": "x"})).unwrap_err();
         assert_eq!(e.code, "invalid");

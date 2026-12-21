@@ -459,10 +459,14 @@ through the daemon worker: it subscribes to `access` and fetches
   (answered elsewhere, or expired) closes its modal with a status line.
 - **Login requests** (`AccessRequest::login`) read `` `<instance>`
   (sandbox <sandbox>) logs in credential `<credential>` (<kind>,
-  new|replaces <what>|fills an empty credential) as <account> `` (no
-  `as <account>` for a claim naming none, `commands::access::as_account`)
-  (`<what>` the stored secret as the home described it,
-  `AccessLogin::replaces`, through `commands::access::replacing`), then
+  <writes>) as <account> `` (no
+  `as <account>` for a claim naming none, `commands::access::as_account`;
+  `<credential>` without a profile secret's `@<profile>`,
+  `commands::access::login_credential`) (`<writes>` which secret it
+  writes, through `commands::access::replacing`: `new`, `adds profile
+  <profile>'s secret, its other secrets stay`, `profile <profile>'s
+  secret, replaces <what>` or `replaces <what>`, `<what>` the stored
+  secret as the home described it, `AccessLogin::replaces`), then
   the claim's note and the
   id; only `o` (confirm: `once`, no name, so a new credential takes its
   default name) and `d` deny answer it, `i` and `a` do nothing

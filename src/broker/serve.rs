@@ -967,7 +967,12 @@ impl Service {
         }
         let grant = match exchange::check(body, encoding, b, &x.clients, kind)? {
             exchange::Checked::Code(grant) => grant,
-            exchange::Checked::Refresh(token) => return self.refresh(caller, x, state, kind, &token, line),
+            exchange::Checked::Refresh(token) => {
+                if x.refresh.is_some() {
+                    line.credential = x.refresh.clone();
+                }
+                return self.refresh(caller, x, state, kind, &token, line).map_err(|r| Refusal { credential: r.credential.or_else(|| x.refresh.clone()), ..r });
+            }
         };
         let by_device = b.device.as_ref().is_some_and(|d| grant.redirect_uri() == d.redirect_uri);
         let mut client = None;
@@ -1070,7 +1075,13 @@ impl Service {
             method: head.method.clone(),
             route: route::path_only(head.target.path()).to_string(),
             hold: std::time::Duration::from_secs(b.hold.into()),
-            login: Some(LoginAsk { account: account.clone(), new: x.new, note: x.note.clone(), replaces: x.replaces.clone() }),
+            login: Some(LoginAsk {
+                account: account.clone(),
+                new: x.expect == home::Expect::New,
+                profile: SecretKey::parse(&x.credential).ok().and_then(|k| k.profile),
+                note: x.note.clone(),
+                replaces: x.replaces.clone(),
+            }),
         };
         let ticket = self.asks.ask(&ask)?;
         let id = ticket.id().to_string();
@@ -1078,7 +1089,7 @@ impl Service {
         if ticket.opened() {
             let now = std::time::Instant::now();
             if self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, None, now) {
-                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.replaces.as_deref(), &id));
+                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.expect == home::Expect::New, x.replaces.as_deref(), &id));
             }
         }
         let answer = self.asks.wait_login(ticket);
@@ -1129,7 +1140,7 @@ impl Service {
         let login = home::Login {
             kind,
             fresh: home::Entry::new(kind, x.profiles.clone()),
-            expect: if x.new { home::Expect::New } else { home::Expect::Replace },
+            expect: x.expect,
             expires_at: None,
             approve: x.builtin.as_deref().map_or(home::Approve::Nothing, home::Approve::Builtin),
             confirmed: x.replaces.as_deref().map(|replaces| home::Confirmed { replaces, read_at: x.read_at }),
@@ -1139,6 +1150,7 @@ impl Service {
             None => SecretKey::parse(&x.credential),
         };
         let name = key.as_ref().map_or_else(|_| x.credential.clone(), ToString::to_string);
+        let stored = key.as_ref().map_or_else(|_| format!("stored as credential `{name}`"), |k| exchange::stored_as(k, x.expect == home::Expect::Add));
         if let Err(e) = key.and_then(|key| home::store_login(&self.data, &key, &record, login)) {
             return Err(requested(Refusal {
                 credential: Some(name),
@@ -1147,7 +1159,7 @@ impl Service {
         }
         line.credential = Some(name.clone());
         line.verdict = "allow".into();
-        line.reason = Some(format!("stored as credential `{name}`"));
+        line.reason = Some(stored.clone());
         if let Some(client) = &agent_client
             && let Err(e) = self.remember_client(at, caller, kind, x, client)
         {
@@ -1163,7 +1175,7 @@ impl Service {
                     _ => "a refresh token, its phantom",
                 };
                 (self.log)(&format!("broker: cannot record `{}`'s `{kind}` login phantoms: {why}", caller.instance));
-                line.reason = Some(format!("stored as credential `{name}`; answered without {what} not recorded: {why}"));
+                line.reason = Some(format!("{stored}; answered without {what} not recorded: {why}"));
                 (None, None)
             }
         };
@@ -1284,15 +1296,14 @@ impl Service {
         token: &str,
         line: &mut Line,
     ) -> Result<Redeemed, Refusal> {
-        let name = &x.credential;
-        let login = if x.new { kind } else { name.as_str() };
+        let login = x.credential.as_str();
         let (phantom, held) = policy::refresh_holder(state, caller, kind, &x.phantom, login, token);
         line.phantom = phantom.map(policy::Phantom::marker);
         held?;
         let lost = |why: String| exchange::refresh_refused(login, why);
-        if x.new {
-            return Err(lost(format!("no credential `{name}` is on the home any more: log in again")));
-        }
+        let Some(name) = &x.refresh else {
+            return Err(lost(format!("no `{kind}` credential is granted to this instance any more: log in again")));
+        };
         let now = Instance::now();
         let (record, refreshed) = self.renewer.current(name, now, &self.refresher(now)).map_err(|f| match f {
             Failure::Missing => lost(format!("credential `{name}` holds no secret any more: log in again")),

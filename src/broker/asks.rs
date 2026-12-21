@@ -64,8 +64,15 @@ pub struct PresenceAt {
 pub struct LoginAsk {
     pub account: Option<String>,
     pub new: bool,
+    pub profile: Option<String>,
     pub note: Option<String>,
     pub replaces: Option<String>,
+}
+
+impl LoginAsk {
+    pub fn adds(&self) -> bool {
+        crate::credentials::tokens::login_adds(self.new, self.profile.as_deref(), self.replaces.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -685,6 +692,11 @@ fn answerable(request: &Request, answer: Answer, name: Option<&str>) -> Result<(
     let Some(name) = name else { return Ok(()) };
     match &request.login {
         None => bad(format!("request {id} isn't a login request: a name picks a new credential's name")),
+        Some(login) if login.adds() => {
+            let credential = crate::credentials::SecretKey::parse(&request.key.credential).map_or_else(|_| request.key.credential.clone(), |k| k.name);
+            let profile = login.profile.as_deref().unwrap_or_default();
+            bad(format!("request {id} adds profile `{profile}`'s secret to credential `{credential}`: it takes no name"))
+        }
         Some(login) if !login.new => {
             bad(format!("request {id} replaces the token of credential `{}`: it takes no name", request.key.credential))
         }

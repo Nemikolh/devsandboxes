@@ -2326,10 +2326,18 @@ fn token_endpoint(_: &str, body: &[u8]) -> Vec<u8> {
 type Shown = Arc<Mutex<Vec<(String, String)>>>;
 
 fn login_rig(tag: &str, port: u16, home: Home) -> (Rig, Shown) {
+    login_rig_on(tag, port, home, &[("web-1", "work", CLAUDE_PHANTOM)])
+}
+
+fn login_rig_on(tag: &str, port: u16, home: Home, instances: &[(&str, &str, &str)]) -> (Rig, Shown) {
     let claim = crate::credentials::builtin::by_kind("anthropic").unwrap().clone();
     let mut state = State::default();
-    let claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[CLAUDE_PHANTOM]);
-    state.instances.insert("web-1".into(), crate::broker::policy::tests::instance("web-1", claims));
+    for (key, profile, phantom) in instances {
+        let claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[phantom]);
+        let mut inst = crate::broker::policy::tests::instance(key, claims);
+        inst.profile = Some(profile.to_string());
+        state.instances.insert(key.to_string(), inst);
+    }
     let shown = Shown::default();
     let sink = shown.clone();
     let rig = Rig::with_service(tag, port, state, home, "unused", &claim, |s| {
@@ -2340,8 +2348,12 @@ fn login_rig(tag: &str, port: u16, home: Home) -> (Rig, Shown) {
 }
 
 fn opened_flow(rig: &Rig) {
+    opened_flow_of(rig, "web-1-id");
+}
+
+fn opened_flow_of(rig: &Rig, instance_id: &str) {
     rig.service.logins.record(crate::broker::logins::Flow {
-        instance_id: "web-1-id".into(),
+        instance_id: instance_id.into(),
         kind: "anthropic".into(),
         challenge: oauth::pkce_challenge(SANDBOX_VERIFIER),
         verifier: HOST_VERIFIER.into(),
@@ -2363,7 +2375,11 @@ fn code_exchange(code: &str) -> Vec<u8> {
 }
 
 fn exchange_call(rig: &Rig, code: &str) -> Answer {
-    let mut c = rig.intercept_to("platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
+    exchange_call_as(rig, caller(), code)
+}
+
+fn exchange_call_as(rig: &Rig, caller: Caller, code: &str) -> Answer {
+    let mut c = rig.intercept_as(caller, "platform.claude.com", 443, Some("platform.claude.com"), &[b"http/1.1"]).unwrap();
     c.call("POST", TOKEN_PATH, "Content-Type: application/json\r\n", &code_exchange(code))
 }
 
@@ -2535,6 +2551,10 @@ fn claude_home() -> Home {
 }
 
 fn login_record(rig: &Rig, port: u16, refresh: &str, expires_at: u64) {
+    login_record_at(rig, "claude", port, refresh, expires_at);
+}
+
+fn login_record_at(rig: &Rig, key: &str, port: u16, refresh: &str, expires_at: u64) {
     let rec = OAuthToken {
         access_token: Secret::new(REAL_ACCESS.into()),
         refresh_token: Some(Secret::new(refresh.into())),
@@ -2548,7 +2568,7 @@ fn login_record(rig: &Rig, port: u16, refresh: &str, expires_at: u64) {
         body: crate::credentials::claim::Body::Json,
         id_claims: None,
     };
-    Store::in_data(&rig.dir.join("data")).put("claude", &Record::OAuth(rec)).unwrap();
+    Store::in_data(&rig.dir.join("data")).put(key, &Record::OAuth(rec)).unwrap();
 }
 
 #[track_caller]
@@ -2652,7 +2672,7 @@ fn a_refresh_with_anything_but_the_refresh_phantom_or_a_lost_login_is_refused_an
     refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_made_up"), "invalid_grant", unknown);
     let a = refresh_call(&rig, CLAUDE_PHANTOM);
     refused(&a, "invalid_grant", "isn't its refresh phantom");
-    assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login claude", "the credential the instance resolves to");
+    assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login claude", "the secret a login from here writes");
     refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_foreign"), "unauthorized_client", "another instance's phantom");
     refused(&refresh_call(&rig, "sk-ant-oat01-dsbx_foreignrefresh"), "unauthorized_client", "another instance's phantom");
     assert_eq!(refresh_call(&rig, "sk-ant-oat01-dsbx_refresh").status, 200, "the instance's own refresh phantom passes");
@@ -2684,13 +2704,18 @@ fn a_refresh_with_anything_but_the_refresh_phantom_or_a_lost_login_is_refused_an
     let ungranted = Home::from([("anthropic".to_string(), home::Entry::new("anthropic", Some(vec!["personal".into()])))]);
     std::fs::write(home::path(&data), home::serialize(&ungranted).unwrap()).unwrap();
     let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
+    refused(&a, "invalid_grant", "no `anthropic` credential is granted to this instance any more");
+    assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login anthropic@work", "the secret a login from here would add");
+    let other_kind = Home::from([("anthropic".to_string(), home::Entry::new("sentry", None))]);
+    std::fs::write(home::path(&data), home::serialize(&other_kind).unwrap()).unwrap();
+    let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
     assert_eq!((a.status, a.json()["error"].as_str()), (403, Some("unauthorized_client")), "refused as its login would be: {a:?}");
     let d = a.json()["error_description"].as_str().unwrap().to_string();
-    assert!(d.contains("login or refresh from the sandbox is for credential `anthropic`, which exists and isn't granted to profile `work`"), "{d}");
+    assert!(d.contains("login or refresh from the sandbox is for credential `anthropic`, which is a `sentry` credential"), "{d}");
     std::fs::write(home::path(&data), home::serialize(&Home::new()).unwrap()).unwrap();
     let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
-    refused(&a, "invalid_grant", "no credential `anthropic` is on the home");
-    assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login anthropic", "none resolves: the kind");
+    refused(&a, "invalid_grant", "no `anthropic` credential is granted to this instance any more");
+    assert_eq!(a.json()["devsandbox"]["do"], "devsandbox login anthropic", "none resolves: the new credential a login would make");
     assert_eq!(seen.lock().unwrap().len(), 1);
 
     let log = rig.log(14);
@@ -2704,6 +2729,176 @@ fn a_refresh_with_anything_but_the_refresh_phantom_or_a_lost_login_is_refused_an
         "marked as in an inject slot"
     );
     assert_eq!(log[3]["verdict"], "leak");
+}
+
+const WEB_2_PHANTOM: &str = "sk-ant-oat01-dsbx_two";
+
+fn shared_anthropic() -> Home {
+    Home::from([("anthropic".to_string(), home::Entry::new("anthropic", None))])
+}
+
+fn confirm_logins(service: Arc<Service>, n: usize) -> thread::JoinHandle<Vec<asks::Request>> {
+    thread::spawn(move || {
+        let mut listed = Vec::new();
+        for _ in 0..500 {
+            listed = service.asks().pending();
+            if listed.len() >= n {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        for r in &listed {
+            service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+        }
+        listed
+    })
+}
+
+#[test]
+fn a_personal_login_next_to_a_shared_work_secret_adds_its_own_and_its_refresh_renews_that_one() {
+    let (port, seen) = upstream_server(renewing_endpoint);
+    let (rig, shown) = login_rig_on("login-profile-add", port, shared_anthropic(), &[("web-1", "personal", CLAUDE_PHANTOM)]);
+    let data = rig.dir.join("data");
+    let store = Store::in_data(&data);
+    store.put("anthropic", &Record::token(Secret::new("sk-ant-oat01-work".into()))).unwrap();
+    let work = || Store::in_data(&data).token_now("anthropic").unwrap().unwrap().expose().to_string();
+    opened_flow(&rig);
+    let approver = confirm_logins(rig.service.clone(), 1);
+    let a = exchange_call(&rig, "the-code");
+    let listed = approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let r = &listed[0];
+    let login = r.login.clone().unwrap();
+    assert_eq!(
+        (r.key.credential.as_str(), login.new, login.profile.as_deref(), login.replaces.as_deref()),
+        ("anthropic@personal", false, Some("personal"), None),
+        "adds a secret, replaces nothing"
+    );
+    let refresh = a.json()["refresh_token"].as_str().unwrap().to_string();
+    let Some(Record::OAuth(mut t)) = store.get("anthropic@personal").unwrap() else { panic!("stored on `personal`'s secret") };
+    assert_eq!(t.access_token.expose(), REAL_ACCESS);
+    assert_eq!(work(), "sk-ant-oat01-work", "the shared secret untouched");
+    let entry = &home::load(&home::path(&data)).unwrap()["anthropic"];
+    assert_eq!((entry.profiles.clone(), entry.for_.keys().map(String::as_str).collect::<Vec<_>>()), (None, vec!["personal"]));
+    let popup = format!("web-1 logs in anthropic as me@example.com, Acme (adds profile personal's secret, its other secrets stay): devsandbox access approve {}", r.id);
+    assert_eq!(*shown.lock().unwrap(), [("login request".to_string(), popup)]);
+    let log = rig.log(1);
+    assert_eq!(
+        (log[0]["credential"].as_str(), log[0]["reason"].as_str()),
+        (Some("anthropic@personal"), Some("stored as profile `personal`'s secret, added to credential `anthropic`"))
+    );
+
+    (t.expires_at, t.token_url) = (Some(1), format!("https://127.0.0.1:{port}{TOKEN_PATH}"));
+    store.put("anthropic@personal", &Record::OAuth(t)).unwrap();
+    let a = refresh_call(&rig, &refresh);
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2, "the code exchange, then `personal`'s renewal");
+    let Some(Record::OAuth(t)) = store.get("anthropic@personal").unwrap() else { unreachable!() };
+    assert_eq!(t.access_token.expose(), RENEWED_ACCESS);
+    assert_eq!(work(), "sk-ant-oat01-work");
+    let log = rig.log(2);
+    assert_eq!((log[1]["credential"].as_str(), log[1]["verdict"].as_str(), log[1]["refreshed"].as_bool()), (Some("anthropic@personal"), Some("allow"), Some(true)));
+}
+
+#[test]
+fn a_refresh_renews_the_shared_secret_its_profile_resolves_never_the_one_a_login_would_add() {
+    let (port, seen) = upstream_server(renewing_endpoint);
+    let (rig, _) = login_rig_on("refresh-profile-shared", port, shared_anthropic(), &[("web-1", "personal", CLAUDE_PHANTOM)]);
+    let data = rig.dir.join("data");
+    State::update_at(&data.join("state.toml"), |s| {
+        s.instances.get_mut("web-1").unwrap().claims[0].minted.insert("refresh_token".into(), "sk-ant-oat01-dsbx_refresh".into());
+        Ok(())
+    })
+    .unwrap();
+    login_record_at(&rig, "anthropic", port, REAL_REFRESH, 1);
+    let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
+    assert_eq!(a.status, 200, "{a:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "the home renewed the shared secret");
+    let Some(Record::OAuth(t)) = Store::in_data(&data).get("anthropic").unwrap() else { panic!("an OAuth record") };
+    assert_eq!(t.access_token.expose(), RENEWED_ACCESS);
+    assert!(Store::in_data(&data).get("anthropic@personal").unwrap().is_none(), "no record for `personal`");
+    assert!(home::load(&home::path(&data)).unwrap()["anthropic"].for_.is_empty(), "no `for.personal`");
+    let log = rig.log(1);
+    assert_eq!((log[0]["credential"].as_str(), log[0]["refreshed"].as_bool()), (Some("anthropic"), Some(true)));
+}
+
+#[test]
+fn a_first_login_from_two_profiles_makes_one_credential_and_the_second_waits_for_it() {
+    let (port, _) = upstream_server(token_endpoint);
+    let instances = [("web-1", "personal", CLAUDE_PHANTOM), ("web-2", "oss", WEB_2_PHANTOM)];
+    let (rig, _) = login_rig_on("login-profile-first", port, Home::new(), &instances);
+    let web_2 = || Caller { instance: "web-2".into(), instance_id: "web-2-id".into() };
+    opened_flow_of(&rig, "web-1-id");
+    opened_flow_of(&rig, "web-2-id");
+    let data = rig.dir.join("data");
+    thread::scope(|s| {
+        let first = s.spawn(|| exchange_call(&rig, "the-code"));
+        let r = first_pending(rig.service.asks());
+        assert_eq!((r.key.credential.as_str(), r.login.as_ref().map(|l| l.new)), ("anthropic", Some(true)));
+        let b = exchange_call_as(&rig, web_2(), "the-code");
+        assert_eq!(b.status, 403, "{b:?}");
+        let why = b.json()["error_description"].as_str().unwrap_or_default().to_string();
+        assert!(why.contains("another sandbox's login for credential `anthropic` is pending"), "both target the new credential: {why}");
+        rig.service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+        assert_eq!(first.join().unwrap().status, 200);
+    });
+    assert_eq!(home::load(&home::path(&data)).unwrap()["anthropic"].profiles, Some(vec!["personal".to_string()]));
+
+    opened_flow_of(&rig, "web-2-id");
+    let approver = confirm_logins(rig.service.clone(), 1);
+    let b = exchange_call_as(&rig, web_2(), "the-code");
+    assert_eq!(b.status, 200, "{b:?}");
+    assert_eq!(approver.join().unwrap()[0].key.credential, "anthropic@oss", "once it exists, `oss` adds its own");
+    assert_eq!(Store::in_data(&data).token_now("anthropic@oss").unwrap().unwrap().expose(), REAL_ACCESS);
+}
+
+#[test]
+fn two_profiles_logins_are_pending_at_once_each_adding_its_own_secret() {
+    let (port, _) = upstream_server(token_endpoint);
+    let instances = [("web-1", "personal", CLAUDE_PHANTOM), ("web-2", "oss", WEB_2_PHANTOM)];
+    let (rig, _) = login_rig_on("login-profile-two", port, shared_anthropic(), &instances);
+    opened_flow_of(&rig, "web-1-id");
+    opened_flow_of(&rig, "web-2-id");
+    let approver = confirm_logins(rig.service.clone(), 2);
+    let web_2 = Caller { instance: "web-2".into(), instance_id: "web-2-id".into() };
+    let (a, b) = thread::scope(|s| {
+        let a = s.spawn(|| exchange_call(&rig, "the-code"));
+        let b = s.spawn(|| exchange_call_as(&rig, web_2, "the-code"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let mut keys: Vec<String> = approver.join().unwrap().iter().map(|r| r.key.credential.clone()).collect();
+    keys.sort();
+    assert_eq!(keys, ["anthropic@oss", "anthropic@personal"], "both pending at once");
+    assert_eq!((a.status, b.status), (200, 200), "{a:?} {b:?}");
+    let data = rig.dir.join("data");
+    for key in ["anthropic@personal", "anthropic@oss"] {
+        assert_eq!(Store::in_data(&data).token_now(key).unwrap().unwrap().expose(), REAL_ACCESS, "{key}");
+    }
+    let entry = &home::load(&home::path(&data)).unwrap()["anthropic"];
+    assert_eq!(entry.for_.keys().map(String::as_str).collect::<Vec<_>>(), ["oss", "personal"]);
+}
+
+#[test]
+fn a_single_profile_credentials_re_login_replaces_it_in_place() {
+    let (port, _) = upstream_server(token_endpoint);
+    let home = Home::from([("anthropic".to_string(), home::Entry::new("anthropic", Some(vec!["personal".into()])))]);
+    let (rig, shown) = login_rig_on("login-profile-single", port, home, &[("web-1", "personal", CLAUDE_PHANTOM)]);
+    let data = rig.dir.join("data");
+    Store::in_data(&data).put("anthropic", &Record::token(Secret::new("sk-ant-oat01-pasted".into()))).unwrap();
+    opened_flow(&rig);
+    let approver = confirm_logins(rig.service.clone(), 1);
+    let a = exchange_call(&rig, "the-code");
+    let listed = approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let login = listed[0].login.clone().unwrap();
+    assert_eq!(
+        (listed[0].key.credential.as_str(), login.profile.as_deref(), login.replaces.as_deref()),
+        ("anthropic", None, Some("a pasted token"))
+    );
+    assert_eq!(Store::in_data(&data).token_now("anthropic").unwrap().unwrap().expose(), REAL_ACCESS);
+    assert!(home::load(&home::path(&data)).unwrap()["anthropic"].for_.is_empty(), "no profile secret made");
+    assert!(shown.lock().unwrap()[0].1.contains("logs in anthropic as me@example.com, Acme (replaces a pasted token)"));
+    assert_eq!(rig.log(1)[0]["reason"], "stored as credential `anthropic`");
 }
 
 const PLACEMENT: &str = "P-0123456789AB";

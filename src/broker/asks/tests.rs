@@ -488,7 +488,7 @@ fn login_ask(instance_id: &str, credential: &str, new: bool, hold: Duration) -> 
     a.key.credential = credential.into();
     a.kind = "anthropic".into();
     a.route = "/v1/oauth/token".into();
-    a.login = Some(LoginAsk { account: Some("alice@example.com (Acme)".into()), new, note: Some("consumer plan".into()), replaces: (!new).then(|| "a pasted token".into()) });
+    a.login = Some(LoginAsk { account: Some("alice@example.com (Acme)".into()), new, profile: None, note: Some("consumer plan".into()), replaces: (!new).then(|| "a pasted token".into()) });
     a
 }
 
@@ -591,6 +591,32 @@ fn one_login_per_credential_never_joined_and_outside_the_caps() {
     }
     assert!(r.ask(&ask("c", None, LONG)).is_err(), "the scope cap counts scope requests only");
     assert_eq!(r.pending().len(), 5);
+}
+
+fn added_ask(instance_id: &str, credential: &str, profile: &str) -> Ask {
+    let mut a = login_ask(instance_id, &format!("{credential}@{profile}"), false, LONG);
+    let l = a.login.as_mut().unwrap();
+    (l.profile, l.replaces) = (Some(profile.into()), None);
+    a
+}
+
+#[test]
+fn one_login_per_secret_so_two_profiles_log_in_at_once() {
+    let (r, _) = manual("login-per-secret");
+    let shared = r.ask(&login_ask("web-1-id", "anthropic", false, LONG)).unwrap();
+    let personal = r.ask(&added_ask("web-2-id", "anthropic", "personal")).unwrap();
+    let oss = r.ask(&added_ask("web-3-id", "anthropic", "oss")).unwrap();
+    assert!(personal.opened() && oss.opened() && personal.id != oss.id && personal.id != shared.id);
+    let e = r.ask(&added_ask("web-4-id", "anthropic", "personal")).unwrap_err();
+    assert_eq!(e.reason, "another sandbox's login for credential `anthropic@personal` is pending: retry once it's answered");
+    assert_eq!(r.pending().len(), 3);
+
+    let e = r.decide(personal.id(), Answer::Once, Some("claude-personal")).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!("request {} adds profile `personal`'s secret to credential `anthropic`: it takes no name", personal.id)
+    );
+    assert!(r.decide(personal.id(), Answer::Once, None).unwrap().is_some());
 }
 
 #[test]

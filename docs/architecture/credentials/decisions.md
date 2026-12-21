@@ -676,6 +676,21 @@ the config names a credential, the instance's profile picks its secret.
 An *always* answer to a request on `N@P` is a rule on N limited to
 profile P: the person approved that account, and a rule without a
 profile would also let the sandbox's calls through on N's other secrets.
+A login for profile P (a sandbox's brokered login) never touches a
+secret another profile reaches through `profiles` or `for`: it
+replaces what P resolves to when that is `N@P` or a shared secret
+whose `profiles` is exactly `["P"]`, else adds a new `N@P` on the
+credential that resolved (its shared secret reaches other profiles
+too) or on the credential named `access.<kind>.credential` (else the
+kind) when it exists but isn't granted to P; nothing of that name
+makes a new credential with `profiles = ["P"]` and the shared secret.
+A config naming a credential (`access.<kind>.credential`) takes its
+shared secret on any profile, past `profiles`, so a P login replacing a
+`profiles = ["P"]` shared secret changes it for those instances too;
+its login request says so as a replace, as any replace does. A
+profile-less login replaces the resolved shared secret. A refresh keeps
+renewing what P resolves to: the exchange carries both targets, decided
+before the body says which grant it is.
 
 - Why: two accounts of one kind (a work and a personal subscription)
   would otherwise need two credentials named by hand, and a sandbox's
@@ -683,7 +698,15 @@ profile would also let the sandbox's calls through on N's other secrets.
   secret of one credential beating another's shared grant (rather than
   both refused as ambiguous) is what makes a login for one profile land
   on that profile by itself. An existing `credentials.toml` means the
-  same: every entry is a shared secret under its bare name.
+  same: every entry is a shared secret under its bare name. A login
+  replacing a shared secret other profiles use would hand them the
+  new account (a personal login replacing the work token). A
+  single-profile credential re-logs in place, as the hand-made pair
+  per profile (the workaround before profile secrets) must keep doing
+  after an upgrade, even though a config naming it shares that secret
+  past `profiles`: the replace is asked as one; refusing
+  the login when the kind's name exists ungranted left no way to add
+  a second account from a sandbox.
 - Rejected: auto-named credentials on a collision (`anthropic-personal`:
   the names multiply, each approves claim versions on its own, and a
   config can't name "the anthropic one" for every profile); profile
@@ -695,7 +718,8 @@ profile would also let the sandbox's calls through on N's other secrets.
   profile is the only one the person can check; any other would let a
   sandbox plant an account for profiles it isn't in).
 - Code: `credentials::SecretKey`, `credentials::home::ProfileSecret`,
-  `credentials::home::resolve`, `credentials::home::store_login`,
+  `credentials::home::resolve`, `credentials::home::login_target`,
+  `credentials::home::store_login`, `broker::policy::Exchange`,
   `credentials::store::Store::remove_credential`
 
 ## Revoking
@@ -863,9 +887,11 @@ claims, and a JWT access token's record expires at the earlier of its
 `leak` as in an inject slot, and any other token, or a credential that
 no longer holds a login of the claim (a pasted token, removed, its
 renewal refused), is `invalid_grant` naming `devsandbox login` for the
-credential the instance resolves to (the kind when none does). A target
-a login would be refused for (not granted, another kind's) refuses the
-refresh the same way, before its body is read. A provider's error is
+secret a login from the instance would write (its login target, a new
+credential's name when none resolves), while the refresh itself renews
+the secret the instance resolves to. A target a login would be refused
+for (another kind's) refuses the refresh the same way, before its body
+is read. A provider's error is
 rebuilt, its `invalid_grant` on a recorded flow explained (a link copied
 by hand, or an expired code) in the answer, the log and a desktop
 notice; a renewal's error reaches the sandbox with the record's real
@@ -920,7 +946,8 @@ server's) has its login request name the kind and instance instead.
   to take from that client. A provider's error text may echo the token
   it refused, so the record's tokens are masked out of it before it
   names anything. `invalid_grant` is what has a client log in again; a lost login must lead there, and the advice names the
-  credential a login would refill, as an injected call's does. A
+  secret a login from the instance would write, so following it fixes
+  the instance it was given to. A
   refusal a new login would meet too isn't `invalid_grant`: logging in
   again wouldn't help. A hand-copied link
   carries the recorded challenge too, so `invalid_grant` is the first
@@ -1263,16 +1290,27 @@ provider.
 A login request is answered only `once` (a new credential's name
 with it) or `deny`, by a person: neither answer is kept, no rule or kept
 answer applies to it, and it leaves no late grant. One per target
-credential: while one is unanswered, another for that credential, from
-any instance, is refused at once, naming it.
+secret (`anthropic` and `anthropic@personal` are two): while one is
+unanswered, another for that secret, from any instance, is refused at
+once, naming it. So two profiles may log in at once once the
+credential exists; with none yet, both target the same new credential
+and the second is refused as pending until the first is answered (its
+retry then targets what exists by then: its own secret added to the
+credential the first made). The request names
+the profile whose secret it writes and whether it adds one; a name is
+taken only for a new credential, never for an added profile secret.
 
 - Why: a login decides whose account every instance of the profile
   uses; a rule or a kept answer would let a sandbox plant an account
-  later without a person seeing it.
+  later without a person seeing it. Per secret, since two profiles'
+  logins write different secrets and neither can overwrite the other.
+  An added secret belongs to the credential the instance resolved: a
+  name would move the profile's account out of it.
 - Rejected: `instance` and `always` (the same planting, on a timer);
   joining a second login to the pending one (each carries its own
   tokens, maybe another account's, so the person would confirm one and
-  store the other).
+  store the other); one pending per credential (a work and a personal
+  login of one credential would wait on each other for nothing).
 - Code: `broker::asks::LoginAsk`, `broker::asks::Registry::decide`,
   `broker::asks::Registry::wait_login`
 
@@ -1283,9 +1321,15 @@ stores, a pasted year-long `setup-token` included, once the request
 says what that is: `a pasted token, expires …`, `a login, renewable
 until …`, `nothing stored`. It is read on the home from the store and
 `credentials.toml`, never from the sandbox; a store that can't be read
-says `unknown (…)` and the login still asks. The confirmed login is
+says `unknown (…)` and the login still asks. A replaced profile
+secret's request names the profile too. The confirmed login is
 stored only if the credential still reads the same, rechecked under the
-store's lock; otherwise it is refused and nothing stored.
+store's lock; otherwise it is refused and nothing stored. A profile
+secret added to an existing credential replaces nothing and says so
+(`adds profile <P>'s secret, its other secrets stay`); it is stored
+only if the credential still exists and the secret still doesn't
+(`home::Expect::Add`), so a credential removed during the hold isn't
+made again from the login's fresh entry.
 
 - Why: confirming overwrites the record wholesale and revokes nothing,
   so the person trades a long-lived token for a renewable login with
@@ -1297,8 +1341,9 @@ store's lock; otherwise it is refused and nothing stored.
   `Service::redeem` before `store_login` (a refresh could still land in
   between); rewording at the store time's clock (an expiry passing
   during the hold would refuse a login nothing changed).
-- Code: `credentials::tokens::replaced`, `broker::policy::Sources::secret`,
-  `credentials::home::Confirmed`
+- Code: `credentials::tokens::replaced`, `credentials::tokens::login_writes`,
+  `broker::policy::Sources::secret`, `credentials::home::Confirmed`,
+  `credentials::home::Expect`
 
 ## JWT phantoms
 

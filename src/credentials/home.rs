@@ -351,6 +351,7 @@ fn shipped_version(kind: &str, claim: &str) -> Result<Version> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expect {
     New,
+    Add,
     Replace,
 }
 
@@ -383,6 +384,9 @@ pub fn store_login(data: &Path, key: &SecretKey, record: &Record, login: Login<'
     if let Some(p) = profile {
         crate::config::check_profile_name(p)?;
     }
+    if expect == Expect::Add && profile.is_none() {
+        bail!("credential `{name}`: only a profile's secret is added to an existing credential");
+    }
     if fresh.kind != kind {
         bail!("a new `{kind}` credential's entry is a `{}` one", fresh.kind);
     }
@@ -397,7 +401,10 @@ pub fn store_login(data: &Path, key: &SecretKey, record: &Record, login: Login<'
     update(&path(data), |h| {
         let held = h.get(name).is_some_and(|e| profile.is_none_or(|p| e.for_.contains_key(p)));
         match (expect, held, h.get(name)) {
-            (Expect::New, true, _) => bail!(
+            (Expect::Add, _, None) => {
+                bail!("credential `{name}` was removed while this login ran: nothing stored, run the login again")
+            }
+            (Expect::New | Expect::Add, true, _) => bail!(
                 "credential `{key}` was made while this login ran, and a new login never overwrites it: nothing stored, \
                  run the login again"
             ),
@@ -485,6 +492,43 @@ pub fn resolve<'a>(home: &'a Home, kind: &str, named: Option<&str>, profile: Opt
                 super::toml_key(kind)
             )
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub key: SecretKey,
+    pub expect: Expect,
+    pub profiles: Option<Vec<String>>,
+}
+
+pub fn login_target(home: &Home, kind: &str, named: Option<&str>, profile: Option<&str>) -> Result<Target> {
+    let target = |key: SecretKey, expect: Expect| Target { key, expect, profiles: None };
+    if let Some(r) = resolve(home, kind, named, profile)? {
+        return Ok(match (r.key.profile.as_deref(), profile) {
+            (Some(_), _) | (None, None) => target(r.key, Expect::Replace),
+            (None, Some(p)) if r.entry.profiles.as_deref().is_some_and(|l| l == [p]) => target(r.key, Expect::Replace),
+            (None, Some(p)) => target(SecretKey::of_profile(r.name, p), Expect::Add),
+        });
+    }
+    let name = named.unwrap_or(kind);
+    let instead = format!("or name another in `access.{}.credential`", super::toml_key(kind));
+    match (home.get(name), profile) {
+        (Some(e), _) if e.kind != kind => bail!(
+            "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which is a `{}` credential: {instead}",
+            e.kind
+        ),
+        (Some(_), Some(p)) => Ok(target(SecretKey::of_profile(name, p), Expect::Add)),
+        (Some(_), None) => bail!(
+            "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which exists and isn't granted to \
+             instances without a profile: grant it (`profiles` of [{}] in credentials.toml) {instead}",
+            super::toml_key(name)
+        ),
+        (None, _) => Ok(Target {
+            key: SecretKey::shared(name),
+            expect: Expect::New,
+            profiles: profile.map(|p| vec![p.to_string()]),
+        }),
     }
 }
 
@@ -780,6 +824,112 @@ pub(crate) mod tests {
             err.contains("credentials `anthropic`, `claude-work` are all `anthropic` credentials granted here: name one in `access.anthropic.credential`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_login_writes_the_secret_only_its_profile_uses() {
+        let t = |home: &Home, named: Option<&str>, profile: Option<&str>| {
+            let t = login_target(home, "anthropic", named, profile).unwrap();
+            (t.key.to_string(), t.expect, t.profiles)
+        };
+        let new = |key: &str, profile: Option<&str>| (key.to_string(), Expect::New, profile.map(|p| vec![p.to_string()]));
+        let add = |key: &str| (key.to_string(), Expect::Add, None);
+        let replace = |key: &str| (key.to_string(), Expect::Replace, None);
+        let one = |e: Entry| Home::from([("anthropic".to_string(), e)]);
+        let granted = |profiles: &[&str]| Entry::new("anthropic", Some(profiles.iter().map(|p| p.to_string()).collect()));
+
+        let empty = Home::new();
+        assert_eq!(t(&empty, None, Some("personal")), new("anthropic", Some("personal")));
+        assert_eq!(t(&empty, None, None), new("anthropic", None));
+        assert_eq!(t(&empty, Some("claude"), Some("personal")), new("claude", Some("personal")));
+        assert_eq!(t(&empty, Some("claude"), None), new("claude", None));
+        assert_eq!(t(&one(granted(&["work"])), Some("claude"), Some("work")), new("claude", Some("work")), "the named one, absent");
+
+        let shared = one(Entry::new("anthropic", None));
+        assert_eq!(t(&shared, None, Some("personal")), add("anthropic@personal"), "the shared secret reaches every profile");
+        assert_eq!(t(&shared, Some("anthropic"), Some("personal")), add("anthropic@personal"));
+        assert_eq!(t(&shared, None, None), replace("anthropic"), "a profile-less login replaces the shared secret");
+        assert_eq!(t(&shared, Some("anthropic"), None), replace("anthropic"));
+
+        let work = one(granted(&["work"]));
+        assert_eq!(t(&work, None, Some("work")), replace("anthropic"), "only `work` uses it");
+        assert_eq!(
+            t(&work, Some("anthropic"), Some("work")),
+            replace("anthropic"),
+            "named, its shared secret reaches every profile whose config names it, past `profiles`: still replaced, as its request says"
+        );
+        assert_eq!(t(&work, None, Some("personal")), add("anthropic@personal"), "exists, not granted to `personal`");
+        assert_eq!(t(&work, Some("anthropic"), Some("personal")), add("anthropic@personal"), "named, its shared secret is `work`'s");
+        assert_eq!(t(&one(granted(&["work", "personal"])), None, Some("work")), add("anthropic@work"));
+
+        let mut own = Entry::new("anthropic", None);
+        own.for_.insert("personal".into(), ProfileSecret::default());
+        let own = Home::from([("anthropic".to_string(), own), ("claude".to_string(), granted(&["personal"]))]);
+        assert_eq!(t(&own, None, Some("personal")), replace("anthropic@personal"), "before `claude`'s grant");
+        assert_eq!(t(&own, Some("anthropic"), Some("personal")), replace("anthropic@personal"));
+        assert_eq!(t(&own, Some("claude"), Some("personal")), replace("claude"));
+        assert_eq!(t(&own, None, Some("work")), add("anthropic@work"));
+        assert_eq!(t(&own, None, None), replace("anthropic"), "`for` is never read without a profile");
+
+        let err = |home: &Home, named: Option<&str>, profile: Option<&str>| {
+            login_target(home, "anthropic", named, profile).unwrap_err().to_string()
+        };
+        let sentry = one(Entry::new("sentry", None));
+        for profile in [Some("work"), None] {
+            assert_eq!(
+                err(&sentry, None, profile),
+                "a `anthropic` login or refresh from the sandbox is for credential `anthropic`, which is a `sentry` credential: \
+                 or name another in `access.anthropic.credential`"
+            );
+        }
+        assert!(err(&sentry, Some("anthropic"), Some("work")).contains("names `anthropic`, a `sentry` credential"));
+        assert_eq!(
+            err(&work, None, None),
+            "a `anthropic` login or refresh from the sandbox is for credential `anthropic`, which exists and isn't granted to \
+             instances without a profile: grant it (`profiles` of [anthropic] in credentials.toml) or name another in \
+             `access.anthropic.credential`"
+        );
+        let two = Home::from([("a".to_string(), Entry::new("anthropic", None)), ("b".to_string(), Entry::new("anthropic", None))]);
+        assert!(err(&two, None, Some("work")).contains("name one in `access.anthropic.credential`"));
+    }
+
+    #[test]
+    fn an_added_secret_needs_its_credential_and_never_overwrites_one() {
+        let dir = std::env::temp_dir().join(format!("dsv-cred-home-add-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = |t: &str| Record::token(super::super::store::Secret::new(t.into()));
+        let secret = |key: &str| Store::in_data(&dir).token_now(key).unwrap().map(|s| s.expose().to_string());
+        let personal = SecretKey::of_profile("anthropic", "personal");
+        let add = || Login {
+            kind: "anthropic",
+            fresh: Entry::new("anthropic", Some(vec!["personal".into()])),
+            expect: Expect::Add,
+            expires_at: None,
+            approve: Approve::Nothing,
+            confirmed: None,
+        };
+
+        let err = store_login(&dir, &personal, &record("p0"), add()).unwrap_err().to_string();
+        assert_eq!(err, "credential `anthropic` was removed while this login ran: nothing stored, run the login again");
+        assert!(!load(&path(&dir)).unwrap().contains_key("anthropic"), "never made again");
+        assert_eq!(secret("anthropic@personal"), None);
+
+        update(&path(&dir), |h| Ok(h.insert("anthropic".into(), Entry::new("anthropic", None)))).unwrap();
+        store_login(&dir, &SecretKey::shared("anthropic"), &record("w1"), Login { expect: Expect::Replace, ..add() }).unwrap();
+        let err = store_login(&dir, &SecretKey::shared("anthropic"), &record("x"), add()).unwrap_err().to_string();
+        assert!(err.contains("only a profile's secret is added"), "{err}");
+        assert!(!store_login(&dir, &personal, &record("p1"), add()).unwrap());
+        let e = &load(&path(&dir)).unwrap()["anthropic"];
+        assert_eq!((e.profiles.clone(), e.for_.keys().map(String::as_str).collect::<Vec<_>>()), (None, vec!["personal"]), "the entry's own fields kept");
+        assert_eq!((secret("anthropic@personal").as_deref(), secret("anthropic").as_deref()), (Some("p1"), Some("w1")));
+
+        let err = store_login(&dir, &personal, &record("p2"), add()).unwrap_err().to_string();
+        assert!(err.contains("credential `anthropic@personal` was made while this login ran, and a new login never overwrites it"), "{err}");
+        assert_eq!(secret("anthropic@personal").as_deref(), Some("p1"));
+        update(&path(&dir), |h| Ok(h.insert("anthropic".into(), Entry::new("sentry", None)))).unwrap();
+        let err = store_login(&dir, &SecretKey::of_profile("anthropic", "oss"), &record("o1"), add()).unwrap_err().to_string();
+        assert!(err.contains("a `sentry` credential, not `anthropic`"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

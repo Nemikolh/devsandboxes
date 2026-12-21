@@ -438,12 +438,22 @@ pub fn provider_error(status: u16, e: &OAuthError, kind: &str, secrets: &[&str],
     (status, body)
 }
 
-pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option<&str>, replaces: Option<&str>, id: &str) -> String {
-    let what = replaces.map_or("new".to_string(), |r| crate::credentials::tokens::replacing(&printable(r)));
-    let (instance, credential) = (printable(instance), printable(credential));
+pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option<&str>, new: bool, replaces: Option<&str>, id: &str) -> String {
+    let key = crate::credentials::SecretKey::parse(credential).unwrap_or_else(|_| crate::credentials::SecretKey::shared(credential));
+    let what = crate::credentials::tokens::login_writes(new, key.profile.as_deref(), replaces.map(printable).as_deref());
+    let (instance, credential) = (printable(instance), printable(&key.name));
     match account {
         Some(account) => format!("{instance} logs in {credential} as {account} ({what}): devsandbox access approve {id}"),
         None => format!("a {kind} login from {instance} into {credential} ({what}): devsandbox access approve {id}"),
+    }
+}
+
+pub fn stored_as(key: &crate::credentials::SecretKey, added: bool) -> String {
+    let name = &key.name;
+    match (&key.profile, added) {
+        (Some(p), true) => format!("stored as profile `{p}`'s secret, added to credential `{name}`"),
+        (Some(p), false) => format!("stored as profile `{p}`'s secret of credential `{name}`"),
+        (None, _) => format!("stored as credential `{name}`"),
     }
 }
 
@@ -1088,21 +1098,43 @@ mod tests {
     #[test]
     fn the_login_popup_escapes() {
         assert_eq!(
-            login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com"), None, "R-1"),
+            login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com"), true, None, "R-1"),
             "web-1\\u{1b} logs in claude as me@example.com (new): devsandbox access approve R-1"
         );
         assert_eq!(
-            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), Some("a pasted token\u{7}"), "R-1"),
+            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("a pasted token\u{7}"), "R-1"),
             "web-1 logs in claude as me@example.com (replaces a pasted token\\u{7}): devsandbox access approve R-1"
         );
         assert_eq!(
-            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), Some("nothing stored"), "R-1"),
+            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("nothing stored"), "R-1"),
             "web-1 logs in claude as me@example.com (fills an empty credential): devsandbox access approve R-1"
         );
         assert_eq!(
-            login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, None, "R-1"),
+            login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, true, None, "R-1"),
             "a mcp:linear login from web-1\\u{1b} into mcp-linear (new): devsandbox access approve R-1",
             "an MCP server names no account"
+        );
+        assert_eq!(
+            login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, None, "R-1"),
+            "web-1 logs in anthropic as me@example.com (adds profile personal's secret, its other secrets stay): devsandbox access approve R-1"
+        );
+        assert_eq!(
+            login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, Some("a login, renewable"), "R-1"),
+            "web-1 logs in anthropic as me@example.com (profile personal's secret, replaces a login, renewable): devsandbox access approve R-1"
+        );
+    }
+
+    #[test]
+    fn a_stored_login_names_the_secret_it_wrote() {
+        use crate::credentials::SecretKey;
+        assert_eq!(stored_as(&SecretKey::shared("anthropic"), false), "stored as credential `anthropic`");
+        assert_eq!(
+            stored_as(&SecretKey::of_profile("anthropic", "personal"), true),
+            "stored as profile `personal`'s secret, added to credential `anthropic`"
+        );
+        assert_eq!(
+            stored_as(&SecretKey::of_profile("anthropic", "personal"), false),
+            "stored as profile `personal`'s secret of credential `anthropic`"
         );
     }
 }

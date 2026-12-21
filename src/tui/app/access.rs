@@ -22,7 +22,7 @@ fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
             "`{}` (sandbox {}) logs in credential `{}` ({}, {}){}",
             r.instance,
             r.sandbox,
-            r.credential,
+            crate::commands::access::login_credential(r),
             r.kind,
             crate::commands::access::replacing(login),
             crate::commands::access::as_account(login)
@@ -227,6 +227,7 @@ mod tests {
             login: Some(AccessLogin {
                 account: Some("alice@example.com (Acme)".into()),
                 new,
+                profile: None,
                 note: note.map(String::from),
                 replaces: (!new).then(|| "a login, renewable".into()),
             }),
@@ -261,6 +262,28 @@ mod tests {
         assert_eq!(m.question, "`web-1` (sandbox web) logs in credential `mcp-linear` (mcp:linear, new)", "an MCP server names no account");
         app.on_key(key(KeyCode::Char('d')));
         assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Deny)));
+
+        let profile = |replaces: Option<&str>| {
+            let mut r = login(false, None);
+            r.credential = "claude@personal".into();
+            let l = r.login.as_mut().unwrap();
+            (l.profile, l.replaces) = (Some("personal".into()), replaces.map(String::from));
+            r
+        };
+        let mut app = new_app();
+        app.set_access(vec![profile(None)]);
+        let Modal::Confirm(m) = &app.modal else { unreachable!() };
+        assert_eq!(
+            m.question,
+            "`web-1` (sandbox web) logs in credential `claude` (anthropic, adds profile personal's secret, its other secrets stay) as alice@example.com (Acme)"
+        );
+        let mut app = new_app();
+        app.set_access(vec![profile(Some("a login, renewable"))]);
+        let Modal::Confirm(m) = &app.modal else { unreachable!() };
+        assert_eq!(
+            m.question,
+            "`web-1` (sandbox web) logs in credential `claude` (anthropic, profile personal's secret, replaces a login, renewable) as alice@example.com (Acme)"
+        );
     }
 
     #[test]

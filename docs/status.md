@@ -64,8 +64,11 @@ limitation means editing this file in the same commit.
   sandbox's login for one profile never replaces another profile's
   account. Built: the data model (`credentials.toml`'s `for` tables,
   the store keyed by secret key, resolution picking a profile's own
-  secret first, every call, refresh and mark by secret key). Next: the
-  broker's login target and login requests per secret (step 2).
+  secret first, every call, refresh and mark by secret key); the
+  broker's login target (a sandbox's login lands on the secret only its
+  profile uses, adding one when needed), login requests per secret.
+  Next: `devsandbox login N@P`, `--shared` and the profile pick
+  (step 3).
   → [plan](plans/active/per-profile-credentials.md)
 
 ## Planned

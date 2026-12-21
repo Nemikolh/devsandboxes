@@ -94,7 +94,7 @@ fn every_claude_code_call_is_decided_as_the_claim_means() {
                 r.status == 400 && o.context.shape == Some(claim::Refusal::Oauth {}) && r.reason.contains("is an auth host")
             }
             ("exchange", Action::Exchange(x)) => {
-                x.credential == "claude" && !x.new && x.brokered.token == format!("https://{}{}", c.host, c.call.split_once(' ').unwrap().1)
+                x.credential == "claude" && x.expect != crate::credentials::home::Expect::New && x.brokered.token == format!("https://{}{}", c.host, c.call.split_once(' ').unwrap().1)
             }
             ("pass", Action::Refuse(r)) => {
                 r.verdict == "leak"

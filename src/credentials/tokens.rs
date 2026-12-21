@@ -128,6 +128,20 @@ pub fn replacing(replaces: &str) -> String {
     if replaces == NOTHING_STORED { "fills an empty credential".into() } else { format!("replaces {replaces}") }
 }
 
+pub fn login_adds(new: bool, profile: Option<&str>, replaces: Option<&str>) -> bool {
+    !new && replaces.is_none() && profile.is_some()
+}
+
+pub fn login_writes(new: bool, profile: Option<&str>, replaces: Option<&str>) -> String {
+    match (new, profile, replaces) {
+        (true, _, _) => "new".into(),
+        (false, Some(p), None) => format!("adds profile {p}'s secret, its other secrets stay"),
+        (false, Some(p), Some(r)) => format!("profile {p}'s secret, {}", replacing(r)),
+        (false, None, Some(r)) => replacing(r),
+        (false, None, None) => "replaces its token".into(),
+    }
+}
+
 pub fn replaced(record: Option<&Record>, expires: Option<u64>, now: u64) -> String {
     let at = |what: &str, past: &str, t: u64| format!("{} {}", if t <= now { past } else { what }, crate::inbox::rfc3339(t));
     match record {
@@ -342,6 +356,22 @@ mod tests {
         ] {
             assert_eq!(replaced(record, expires, now), says);
         }
+    }
+
+    #[test]
+    fn a_login_says_which_secret_it_writes() {
+        for (new, profile, replaces, says) in [
+            (true, None, None, "new"),
+            (false, Some("personal"), None, "adds profile personal's secret, its other secrets stay"),
+            (false, Some("personal"), Some("a login, renewable"), "profile personal's secret, replaces a login, renewable"),
+            (false, Some("personal"), Some(NOTHING_STORED), "profile personal's secret, fills an empty credential"),
+            (false, None, Some("a pasted token"), "replaces a pasted token"),
+            (false, None, Some(NOTHING_STORED), "fills an empty credential"),
+        ] {
+            assert_eq!(login_writes(new, profile, replaces), says);
+            assert_eq!(login_adds(new, profile, replaces), says.starts_with("adds"), "{says}");
+        }
+        assert!(!login_adds(false, None, None), "a shared secret is never added");
     }
 
     #[test]

@@ -387,7 +387,13 @@ reads its kind instead, `` `mcp:linear` login (new) ``. What it replaces is one 
 renewable until <at>`, `a login, its refresh token expired <at>`, `a
 login, expires|expired <at>`, `a login, no expiry` or `unknown (cannot
 read the store: <why>)` (`<at>` RFC 3339 UTC); a credential with no
-secret stored reads `(fills an empty credential)`; `HELD` says
+secret stored reads `(fills an empty credential)`. A login on a
+profile's secret (its `CREDENTIAL` `<credential>@<profile>`) names
+the profile: `(adds profile personal's secret, its other secrets
+stay)` when it adds one to an existing credential, whose shared secret
+and other profiles' secrets are untouched, `(profile personal's
+secret, replaces a login, renewable)` when it replaces that profile's
+own; `HELD` says
 whether a call waits on it now (`yes (N calls)` for several); `no`: its hold ended, and
 only a late answer is left. `--json` prints `{"schema", "data":
 {"requests": [request…]}}`, each request as the API's.
@@ -401,7 +407,10 @@ request is refused, and so is `--for` with a credential; `--name
 creates (default: the one it lists), checked as `login` checks names
 (the daemon also refuses an existing credential's name, or another open
 login request's target), with `--for once` only, refused with a
-credential; `--yes` changes
+credential, and refused on a login that adds a profile's secret to an
+existing credential ("request R-… adds profile `personal`'s secret to
+credential `anthropic`: `--name` is only for a new credential"), as on
+one that replaces a secret; `--yes` changes
 nothing for a request, which isn't asked about (the user named it). `deny`
 takes a request id only (`deny_route`), refusing anything else with a
 pointer to `access revoke <credential> --version`. Both first show the
@@ -431,6 +440,12 @@ credential `claude-work` as alice@example.com (Acme)" (or "replaces
 credential `claude`'s token (a pasted token, expires …), as …": the
 stored record is overwritten and the old token isn't revoked; "fills
 credential `claude`, which held no token, as …" for one with no secret).
+A login on a profile's secret shows the credential's own name, "logs
+in credential `anthropic` (anthropic, adds profile personal's secret,
+its other secrets stay) as …"; confirmed, "confirmed login R-…:
+`web-1` adds profile `personal`'s secret to credential `anthropic` as
+…", or for a replace "replaces credential `anthropic@personal`'s token
+(…), as …".
 A claim naming no account (an MCP server's) drops "as <account>" from
 the request and reads "from its `<kind>` login" in its place once
 answered.

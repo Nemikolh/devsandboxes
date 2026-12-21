@@ -214,9 +214,7 @@ fn a_browser_code_exchange_from_the_sandbox_is_refused_by_its_callback() {
 #[test]
 fn a_policy_refusal_on_a_device_endpoint_is_a_400_never_codexs_pending_403() {
     let (state, _) = setup();
-    let mut entry = Entry::new("chatgpt", Some(vec!["personal".into()]));
-    entry.approve(Version::of(&chatgpt()));
-    let ungranted = Src(Home::from([("chatgpt".to_string(), entry)]));
+    let ungranted = Src(Home::from([("chatgpt".to_string(), Entry::new("anthropic", None))]));
     let post = |path: &str| {
         let raw = format!("POST {path} HTTP/1.1\r\nHost: auth.openai.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n");
         decide_raw(&state, &ungranted, "auth.openai.com", &raw)
@@ -225,7 +223,7 @@ fn a_policy_refusal_on_a_device_endpoint_is_a_400_never_codexs_pending_403() {
         let o = post(path);
         let Action::Refuse(r) = &o.action else { panic!("{path}: {:?}", o.action) };
         assert_eq!(r.status, 400, "{path}: Codex polls on a 403 or 404 until its 15 minutes run out");
-        assert!(r.reason.contains("isn't granted to profile `work`"), "{path}: {}", r.reason);
+        assert!(r.reason.contains("for credential `chatgpt`, which is a `anthropic` credential"), "{path}: {}", r.reason);
         assert_eq!(body(&o)["error"], "unauthorized_client", "{path}");
     }
     let Action::Refuse(r) = &post("/oauth/token").action else { panic!() };

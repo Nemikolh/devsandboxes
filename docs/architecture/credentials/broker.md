@@ -192,20 +192,36 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    other is a brokered claim's login endpoints: a `POST` with no query
    whose host and path are the claim's `brokered.token`, or its
    `brokered.device` `usercode` or `poll` (`Brokered::endpoint`), is
-   `Action::Exchange` for that endpoint ([Brokered login](#brokered-login),
-   [Device login](#device-login)), its target
-   credential and approved copy resolved here (`policy::exchange`). The
-   target is step 5's: `access.<kind>.credential`, else the one granted
-   to the profile; none names a new credential, `access.<kind>.credential`
-   or else the kind, refused when `credentials.toml` already has that
-   name (another kind's, or not granted to the instance's profile),
-   naming `profiles` and `access.<kind>.credential`; several granted
-   refuse as at step 5. The approved copy is step 6's, a new
-   credential's the built-in this devsandbox ships when its version is
-   the instance's (else the same `devsandbox rebuild` refusal), and its
-   `brokered` must name the same endpoint. These refusals take OAuth's
-   shape. Only those bare `pass` requests and the exchange reach an auth
-   host, never with a credential.
+   `Action::Exchange` for that endpoint ([Brokered
+   login](#brokered-login), [Device login](#device-login)), its two
+   targets and approved copy resolved here (`policy::exchange`), since
+   policy decides before the body says which grant it is. The **refresh
+   target** (`Exchange::refresh`) is the secret step 5 resolves, none
+   when nothing does. The **login target** (`Exchange::credential`,
+   `Exchange::expect`, `home::login_target`) never touches a secret
+   another profile reaches through `profiles` or `for`: the resolved
+   secret when it is the instance's profile P's (`<credential>@P`, or a
+   shared secret whose `profiles` is exactly `["P"]`, or any shared
+   secret for a profile-less instance), replaced (`Expect::Replace`,
+   `Exchange::replaces`); else, a shared secret reaching other profiles
+   too, a new `<credential>@P` on that credential (`Expect::Add`). A
+   config naming a credential (`access.<kind>.credential`) takes its
+   shared secret on any profile, past `profiles`, so a replace of a
+   `profiles = ["P"]` shared secret changes it for those instances too,
+   which its login request says as a replace. Nothing resolved names
+   `access.<kind>.credential` or else the kind: another kind's
+   credential of that name is refused, naming
+   `access.<kind>.credential`; one of the kind not granted to P gets a
+   new `<name>@P`, and for a profile-less instance is refused, naming
+   `profiles` and `access.<kind>.credential`; an absent name is a new
+   credential (`Expect::New`) holding the shared secret, its `profiles`
+   the instance's profile (`Exchange::profiles`). Several resolving
+   refuse as at step 5. The approved copy is step 6's, on the login
+   target's credential, a new credential's the built-in this devsandbox
+   ships when its version is the instance's (else the same `devsandbox
+   rebuild` refusal), and its `brokered` must name the same endpoint.
+   These refusals take OAuth's shape. Only those bare `pass` requests
+   and the exchange reach an auth host, never with a credential.
    **Auth route**: a call to another upstream of the claim matching one
    of its `authRoutes` (`Upstream::auth_routes`, a built-in's own OAuth
    endpoints on a resource host or on its authorization server's own
@@ -1439,22 +1455,28 @@ The token exchange is the claim's `brokered.token`, intercepted
    login <kind>`. The `access.log` line's `reason` says the same, and the
    daemon raises a desktop notice (`credentials`, `Service::notice_login`)
    through the popups' rate limit, coalesced per instance.
-6. **Tokens** open a login request ([Permission requests](#permission-requests)):
-   the key's credential the target, scope `login`, the account the
-   claim's `brokered.account` fields name in the token response, then
-   its `accountClaims` in the claims of the response's `id_token`
+6. **Tokens** open a login request ([Permission
+   requests](#permission-requests)): the key's credential the login
+   target's secret key, scope `login`, the account the claim's
+   `brokered.account` fields name in the token response, then its
+   `accountClaims` in the claims of the response's `id_token`
    (`exchange::account`: dotted paths, or for a claim paths of whole
    keys, the token parsed as `jwt::parse` does, never verified; the
    strings found joined `, `, escaped; none found reads "an account the
    provider didn't name"; a claim naming neither, as an MCP server's,
    has no account, and the request and its popup name the login's kind
    and instance instead: `a <kind> login from <instance> into
-   <credential> (…)`),
-   whether the credential is new, the built-in's terms note, what it
-   replaces, and the claim's `brokered.hold` as its hold. What it
-   replaces is read on the home when policy decides the exchange
-   (`policy::exchange`, through `Sources::secret`: the file store's
-   record and the `credentials.toml` entry, never the sandbox), worded by
+   <credential> (…)`), whether the credential is new, the profile whose
+   secret it writes (`LoginAsk::profile`, none for a shared secret), the
+   built-in's terms note, what it replaces, and the claim's
+   `brokered.hold` as its hold. Its popup and every rendering of it name
+   the credential and say which secret it writes
+   (`tokens::login_writes`): `new`, `adds profile <P>'s secret, its
+   other secrets stay`, `profile <P>'s secret, replaces <what>`, or
+   `replaces <what>` for the shared secret. What it replaces is read on
+   the home when policy decides the exchange (`policy::exchange`,
+   through `Sources::secret`: the file store's record and the
+   `credentials.toml` entry, never the sandbox), worded by
    `tokens::replaced` (`<at>` RFC 3339 UTC, the time the policy read it
    deciding the tense):
    - a `static` record: `a pasted token`, or with the entry's
@@ -1470,77 +1492,86 @@ The token exchange is the claim's `brokered.token`, intercepted
    - a store that can't be read: `unknown (cannot read the store:
      <why>)`, and the login request still opens.
 
-   A new credential has none.
-   A refusal to open one (another
-   login pending for the credential) is answered, the tokens dropped.
-   The exchange waits for the answer (`Registry::wait_login`):
+   A new credential has none, nor has an added secret
+   (`LoginAsk::adds`). A refusal to open one (another login pending for
+   the same secret) is answered, the tokens dropped. The exchange waits
+   for the answer (`Registry::wait_login`):
    - `once`: the tokens are stored before anything is answered
      (`home::store_login`: an `oauth` record with the claim's token URL
      and client id (a client registered per login: the flow's client,
-     its secret and `resource`, as `devsandbox login` stores them, so the
-     home renews it with devsandbox's client), and an `id_token` that parses as a JWT kept as its
-     header and claims in JSON text (`OAuthToken::id_claims`,
-     `oauth::id_claims`; no signature, enough to mint its phantom
-     again), its `body` the claim's refresh encoding (the one the home
-     renews it in), under the name the answer gave or the target; the
-     entry made with the instance's profile, or kept, `broken` and
-     `expires_at` cleared, the built-in's version recorded when it is the
-     shipped one). A replace overwrites the whole record, whatever the
-     request said it held (a pasted `setup-token` becomes the login's
-     `oauth` record), and revokes nothing: the old token stays valid at
-     the provider until it expires. A replace is stored only over what
-     the person confirmed: under the home's lock and the store's
-     (`Store::renew`), `home::store_login` rewords the stored record and
-     the entry at the policy's time (`home::Confirmed`), and when that
-     differs from the request's (a host `login` or a refresh during the
-     hold) it stores nothing and the login is refused, the tokens
-     dropped: "credential `<credential>` changed while the login request
-     was pending (it held <was>, now <is>): nothing stored, log in
-     again". A new credential whose name exists by then, or a
-     replaced one that is gone or changed kind, is refused and nothing
-     is stored. A token response with a `refresh_token` then gets the
-     instance a refresh phantom for the claim, and one with an
-     `id_token` that parses as a JWT an id phantom, each minted with the
-     claim's phantom head (`instance::mint_brokered`) and recorded in
-     one `state.toml` write under the claim's `minted` (`refresh_token`,
-     `id_token`; `Service::mint_login`), replacing the one an earlier
-     login (or `run`, for a phantom file: [images and
+     its secret and `resource`, as `devsandbox login` stores them, so
+     the home renews it with devsandbox's client), and an `id_token`
+     that parses as a JWT kept as its header and claims in JSON text
+     (`OAuthToken::id_claims`, `oauth::id_claims`; no signature, enough
+     to mint its phantom again), its `body` the claim's refresh encoding
+     (the one the home renews it in), under the name the answer gave or
+     the login target's secret key (`home::Expect::New` for a new
+     credential, `Expect::Add` for an added secret, `Expect::Replace`
+     else); the entry made with the instance's profile, or kept, the
+     secret's `broken` and `expires_at` cleared (an added or replaced
+     profile secret's in its `for.<P>` table, the credential's own
+     fields and its other secrets untouched), the built-in's version
+     recorded when it is the shipped one). The `access.log` reason says
+     where: `stored as credential <name>`, `stored as profile <P>'s
+     secret of credential <name>`, or `stored as profile <P>'s secret,
+     added to credential <name>` (`exchange::stored_as`). A replace
+     overwrites the whole record, whatever the request said it held (a
+     pasted `setup-token` becomes the login's `oauth` record), and
+     revokes nothing: the old token stays valid at the provider until it
+     expires. A replace is stored only over what the person confirmed:
+     under the home's lock and the store's (`Store::renew`),
+     `home::store_login` rewords the stored record and the entry at the
+     policy's time (`home::Confirmed`), and when that differs from the
+     request's (a host `login` or a refresh during the hold) it stores
+     nothing and the login is refused, the tokens dropped: "credential
+     `<credential>` changed while the login request was pending (it held
+     <was>, now <is>): nothing stored, log in again". A new credential
+     whose name exists by then, an added secret whose credential is gone
+     (never made again) or whose secret exists by then, or a replaced
+     one that is gone or changed kind, is refused and nothing is stored.
+     A token response with a `refresh_token` then gets the instance a
+     refresh phantom for the claim, and one with an `id_token` that
+     parses as a JWT an id phantom, each minted with the claim's phantom
+     head (`instance::mint_brokered`) and recorded in one `state.toml`
+     write under the claim's `minted` (`refresh_token`, `id_token`;
+     `Service::mint_login`), replacing the one an earlier login (or
+     `run`, for a phantom file: [images and
      features](../instances/images-and-features.md#credential-claims))
-     minted, and drops the claim's recorded phantom files filled from
-     a login (`InstanceClaim::drop_login_files`): the tool wrote its
-     own; `run` keeps them with the claim's
-     phantom at a rebuild (`instance::plan`, and `instance::keep_minted`
-     at its final write, so one recorded mid-rebuild stays) and `rm`
-     drops them with the record. An id phantom is never injected: in an
-     inject slot it is a `leak`, as a refresh phantom is. A login whose
-     flow's agent client is a client metadata document's URL has that
-     URL remembered on the claim for its refreshes, in one more
-     `state.toml` write (`InstanceClaim::agent_clients` through
+     minted, and drops the claim's recorded phantom files filled from a
+     login (`InstanceClaim::drop_login_files`): the tool wrote its own;
+     `run` keeps them with the claim's phantom at a rebuild
+     (`instance::plan`, and `instance::keep_minted` at its final write,
+     so one recorded mid-rebuild stays) and `rm` drops them with the
+     record. An id phantom is never injected: in an inject slot it is a
+     `leak`, as a refresh phantom is. A login whose flow's agent client
+     is a client metadata document's URL has that URL remembered on the
+     claim for its refreshes, in one more `state.toml` write
+     (`InstanceClaim::agent_clients` through
      `instance::remember_client`: once, newest last, at most
      `instance::MAX_AGENT_CLIENTS` (4); `Service::remember_client`),
      kept at a rebuild as `minted` is; it is no phantom (in a slot it is
-     a foreign token, never a `leak`), and one that can't be recorded
-     is only logged, its refreshes then refused. Then the tool gets `200` `application/json`: the
-     provider's JSON object with `access_token` the instance's phantom
-     for the claim (a JWT phantom when the real token is a JWT,
-     `jwt::phantom`: the real header and claims, `iat` now and
-     `exp` the real token's, else now plus `expires_in`, the phantom as
-     its marker), `refresh_token` its refresh phantom, `id_token` a JWT
-     phantom of the real one the same way with the id phantom as its
-     marker (removed when the real one isn't a JWT or no id phantom was
-     recorded), every other field kept, any other copy of the real refresh
-     token replaced by the refresh phantom, of the real id token by its
-     phantom, of the real access token (or an id token without one) by
-     the access phantom, a partial copy masked, and the host's
-     verifier (a device login's real code, verifier and handle) masked
-     (`exchange::answer`). When the login's phantoms
-     can't be recorded (the instance's record or claim gone, `state.toml`
+     a foreign token, never a `leak`), and one that can't be recorded is
+     only logged, its refreshes then refused. Then the tool gets `200`
+     `application/json`: the provider's JSON object with `access_token`
+     the instance's phantom for the claim (a JWT phantom when the real
+     token is a JWT, `jwt::phantom`: the real header and claims, `iat`
+     now and `exp` the real token's, else now plus `expires_in`, the
+     phantom as its marker), `refresh_token` its refresh phantom,
+     `id_token` a JWT phantom of the real one the same way with the id
+     phantom as its marker (removed when the real one isn't a JWT or no
+     id phantom was recorded), every other field kept, any other copy of
+     the real refresh token replaced by the refresh phantom, of the real
+     id token by its phantom, of the real access token (or an id token
+     without one) by the access phantom, a partial copy masked, and the
+     host's verifier (a device login's real code, verifier and handle)
+     masked (`exchange::answer`). When the login's phantoms can't be
+     recorded (the instance's record or claim gone, `state.toml`
      unwritable) the credential stays stored, the daemon's log says why,
      the answer carries no `refresh_token` and no `id_token`, and the
-     `access.log` reason says so. A name picked at the answer (`access approve
-     --name`) is used only by instances that resolve it: one whose
-     `access.<kind>.credential` names another credential keeps being
-     refused until its config names the new one.
+     `access.log` reason says so. A name picked at the answer (`access
+     approve --name`) is used only by instances that resolve it: one
+     whose `access.<kind>.credential` names another credential keeps
+     being refused until its config names the new one.
    - `deny`: `400` `access_denied`, "denied on the home (request <id>)".
    - none while draining: the release refusal with `Retry-After`
      (`asks::released`); none else: `400`, "the login wasn't confirmed
@@ -1561,7 +1592,7 @@ A claim's `brokered.device` names a device login in OpenAI's shape
 `redirectUri`. A `POST` without a query to either endpoint is
 `Action::Exchange` too, for that endpoint (`claim::Endpoint`, policy
 decided as for the exchange, but a refusal there that would be a `403`
-or `404`, a credential no longer granted say, is a `400`: Codex reads
+or `404`, a credential of another kind say, is a `400`: Codex reads
 either from a poll as pending and would poll on silently), its body
 read as step 1 above but always `application/json`, then served by
 `Service::device_code` and
@@ -1638,14 +1669,16 @@ is answered by the broker itself and never forwarded
 (`Service::refresh`). Policy decides it before the body is read, as any
 request to the endpoint (`policy::exchange`, [Policy](#policy) step 2),
 so its refusals answer a refresh as they answer a login, `403`
-`unauthorized_client` with no body read: a credential of the target's
-name that is another kind's or isn't granted to the instance's profile
-(`a <kind> login or refresh from the sandbox is for credential <name>,
-which …`, naming
-`access.<kind>.credential` and `profiles`), several granted, an
-`access.<kind>.credential` naming another kind's, an unapproved claim
-version. A login would be refused the same way, so none of them tells
-the client to log in again. Then:
+`unauthorized_client` with no body read: a credential of the login
+target's name that is another kind's, or for a profile-less instance
+isn't granted to it (`a <kind> login or refresh from the sandbox is for
+credential <name>, which …`, naming `access.<kind>.credential` and
+`profiles`), several granted, an `access.<kind>.credential` naming
+another kind's, an unapproved claim version. A login would be refused
+the same way, so none of them tells the client to log in again. The
+refresh uses the refresh target, never the login target: a refresh
+from profile P renews the secret P resolves to, a shared one included.
+Then:
 
 1. **Checked strictly** (`exchange::check`, `Checked::Refresh`): only
    `grant_type`, `refresh_token`, `client_id`, `scope` and
@@ -1668,13 +1701,15 @@ the client to log in again. Then:
    as in an inject slot;
    anything else (a real token, a phantom a later login replaced, none
    minted) is refused. A refused one is `400` `invalid_grant`
-   (`exchange::refresh_refused`) naming `devsandbox login <credential>`,
-   the credential the instance resolves to, or `devsandbox login <kind>`
-   when none does; a `leak` names nothing to do. `invalid_grant` is what
-   has the client log in again.
-3. **The login behind it**: no credential resolving (policy's target is
-   a new one) is `400` `invalid_grant` naming `devsandbox login <kind>`.
-   The resolved one is read through the service's `Renewer`
+   (`exchange::refresh_refused`) naming `devsandbox login <secret>`,
+   the login target (the secret a login from this instance writes,
+   `<credential>@<profile>` included); a `leak` names nothing to do.
+   `invalid_grant` is what has the client log in again.
+3. **The login behind it**: no refresh target (nothing resolves: a
+   login would make a new credential or add a profile's secret) is
+   `400` `invalid_grant`, "no `<kind>` credential is granted to this
+   instance any more", naming `devsandbox login <secret>` as step 2
+   does. The refresh target is read through the service's `Renewer`
    (`Renewer::current`, [Renewal](#renewal)), which renews the real
    token first when it is due. It must be an `oauth` record with a
    refresh token and the claim's `clientId` (registered per login: the
@@ -1682,7 +1717,7 @@ the client to log in again. Then:
    devsandbox registered for that login): a pasted token in its place
    (or any other record), a removed secret, or a renewal the provider
    refused is `400` `invalid_grant` naming `devsandbox login
-   <credential>`; an unreachable provider is the renewal's `503` with
+   <secret>`; an unreachable provider is the renewal's `503` with
    `Retry-After: 30`, an unusable store its `503`, neither naming a
    login.
 4. **The answer** (`exchange::refreshed`, over the record
@@ -2016,31 +2051,37 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   dropped. A `once` then becomes a one-shot grant: the instance's next
   call with that key within `LATE_GRANT` takes it (`Registry::granted`)
   and goes through unheld; the other answers are kept as above.
-- **Login requests** (`Ask::login`, an `asks::LoginAsk`: the account
-  the tokens belong to, whether the credential is new, the claim's terms
-  note, and for an existing credential what its token replaces,
-  [Brokered login](#brokered-login) step 6) stand for tokens a sandbox's login
-  brought back, held in memory by the brokered exchange that opens it
-  ([Brokered login](#brokered-login)). Its key's credential is the target credential, its
-  scope `login`. It is answered only `once` or `deny`
-  (`instance` and `always` refuse with `asks::BadAnswer`, left
-  unanswered), and `once` on a new credential may carry the name of the
-  one to create (`Registry::decide`, checked by
-  `credentials::check_name`, and refused when `credentials.toml` has it,
-  can't be read, or another open login request targets it; a name on any
-  other request or answer is a `BadAnswer`). The opener reads the answer
-  and the name through `Registry::wait_login` (`asks::LoginAnswer`).
-  Neither answer is kept (`asks::remember` writes nothing), so no rule,
-  kept answer or late grant ever answers one. It never joins nor is
-  joined: while one for a credential (as its target or the name it was
-  given) is unanswered, or answered with its waiter not yet woken,
-  another for that credential is refused at once, `403` `pending`:
-  from the same instance "another login pending for credential
-  `<credential>`: <id>", from another "another sandbox's login for
-  credential `<credential>` is pending: retry once it's answered", with
-  no id. It has no late window: when its hold ends unanswered it is gone
-  (its answer, like any, stays readable by `access wait` for
-  `LATE_GRANT`), and a drain releases it like any held call.
+- **Login requests** (`Ask::login`, an `asks::LoginAsk`: the account the
+  tokens belong to, whether the credential is new, the profile whose
+  secret it writes, the claim's terms note, and for a replaced secret
+  what it holds, [Brokered login](#brokered-login) step 6) stand for
+  tokens a sandbox's login brought back, held in memory by the brokered
+  exchange that opens it ([Brokered login](#brokered-login)). Its key's
+  credential is the login target's secret key (`<credential>` or
+  `<credential>@<profile>`), its scope `login`. It is answered only
+  `once` or `deny` (`instance` and `always` refuse with
+  `asks::BadAnswer`, left unanswered), and `once` on a new credential
+  may carry the name of the one to create (`Registry::decide`, checked
+  by `credentials::check_name`, and refused when `credentials.toml` has
+  it, can't be read, or another open login request targets it; a name on
+  any other request or answer is a `BadAnswer`, an added profile
+  secret's saying it adds a secret to that credential and takes no
+  name). The opener reads the answer and the name through
+  `Registry::wait_login` (`asks::LoginAnswer`). Neither answer is kept
+  (`asks::remember` writes nothing), so no rule, kept answer or late
+  grant ever answers one. It never joins nor is joined: while one for a
+  secret (as its target or the name it was given) is unanswered, or
+  answered with its waiter not yet woken, another for that secret is
+  refused at once, `403` `pending` (`anthropic` and `anthropic@personal`
+  are two secrets, so two profiles' logins may be pending at once once
+  the credential exists; with none yet, both target the same new
+  credential and the second is refused as pending until the first is
+  answered): from the same instance "another login pending for
+  credential `<credential>`: <id>", from another "another sandbox's
+  login for credential `<credential>` is pending: retry once it's
+  answered", with no id. It has no late window: when its hold ends
+  unanswered it is gone (its answer, like any, stays readable by `access
+  wait` for `LATE_GRANT`), and a drain releases it like any held call.
 - **Waiting in the container**: `devsbd access wait <request>
   [--timeout SECS]` (the `access-wait` control op,
   [protocol](../helper/protocol.md#control)) is how an agent refused
@@ -2080,8 +2121,10 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   "<instance> asks <credential> <scope>[ on <repo>][, for <target>]:
   devsandbox access approve <id>", escaped by `open::printable`. A
   login request's is titled `devsandbox: login request`: "<instance>
-  logs in <credential> as <account> (new|replaces <what>|fills an empty credential): devsandbox
-  access approve <id>" (`exchange::login_popup`), or for a claim naming
+  logs in <credential> as <account> (<writes>): devsandbox
+  access approve <id>" (`exchange::login_popup`; `<writes>` as
+  `tokens::login_writes` words it, [Brokered login](#brokered-login)
+  step 6), or for a claim naming
   no account "a <kind> login from <instance> into <credential> (…):
   devsandbox access approve <id>". Each instance's popups go
   through a `desktop::RateLimit`, as the cap bounds a burst of asks but

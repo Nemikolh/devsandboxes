@@ -22,8 +22,9 @@ A credential holds a **shared secret** (its bare name, reaching the
 profiles in `profiles`, as today) and any number of **profile secrets**,
 each spelled `<credential>@<profile>` (`anthropic@personal`), reaching
 only that profile and shadowing the shared one there. A login for a
-profile writes the secret only that profile uses, so it lands on the
-right profile by itself and never touches another profile's.
+profile writes the secret only that profile reaches, so it lands on the
+right profile by itself and never touches a secret another profile
+reaches through `profiles` or `for`.
 
 `@` is outside both the credential name grammar (`credentials::check_name`)
 and the profile one (`config::check_profile_name`), so the spelling
@@ -49,9 +50,13 @@ claim state), for an instance on profile P:
 **A login for P** (a sandbox's brokered code exchange, or
 `devsandbox login N@P`) writes the secret only P uses:
 
-1. What P resolves to, when nothing else uses it: `N@P`, or N's shared
-   secret when `profiles = ["P"]`. Replaced (the login request says what
-   it replaces, as today).
+1. What P resolves to, when no other profile reaches it through
+   `profiles` or `for`: `N@P`, or N's shared secret when `profiles =
+   ["P"]`. Replaced (the login request says what it replaces, as
+   today). A config naming N (`access.<kind>.credential`) takes its
+   shared secret on any profile, past `profiles`, so replacing a
+   `profiles = ["P"]` shared secret changes it for those instances
+   too; the request says so as a replace.
 2. Else, when an entry resolved (the shared secret reaches other
    profiles too): a new `N@P` on it. This is the user's case: the work
    `anthropic` keeps its token, `anthropic@personal` is added.
@@ -137,7 +142,8 @@ resolved.
 ## Login requests
 
 One pending per target secret, not per credential: two profiles may log
-in at once. The request (`asks::LoginAsk`, the popup, `access pending`,
+in at once once the credential exists (with none yet, both target the
+same new credential and the second waits as pending). The request (`asks::LoginAsk`, the popup, `access pending`,
 the dashboard's rendering) names the profile whose
 secret it writes and whether it adds one (`adds profile personal's
 secret to credential anthropic; profile work keeps its own`).

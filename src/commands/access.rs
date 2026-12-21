@@ -880,6 +880,11 @@ fn decide_with(id: &str, answer: Answer, name: Option<&str>, call: &mut Call, sh
         Some(_) if matches!(answer, Answer::Instance | Answer::Always) => {
             bail!("request {id} is a login request: approve it once (no `--for`) or deny it, never for an instance or always")
         }
+        Some(login) if name.is_some() && adds(login) => bail!(
+            "request {id} adds profile `{}`'s secret to credential `{}`: `--name` is only for a new credential",
+            login.profile.as_deref().unwrap_or_default(),
+            login_credential(request)
+        ),
         Some(login) if name.is_some() && !login.new => {
             bail!("request {id} replaces credential `{}`'s token: `--name` is only for a new credential", request.credential)
         }
@@ -914,11 +919,15 @@ fn whose(r: &AccessRequest, login: &AccessLogin) -> String {
 }
 
 pub(crate) fn replacing(login: &AccessLogin) -> String {
-    match &login.replaces {
-        _ if login.new => "new".into(),
-        Some(what) => tokens::replacing(what),
-        None => "replaces its token".into(),
-    }
+    tokens::login_writes(login.new, login.profile.as_deref(), login.replaces.as_deref())
+}
+
+fn adds(login: &AccessLogin) -> bool {
+    tokens::login_adds(login.new, login.profile.as_deref(), login.replaces.as_deref())
+}
+
+pub(crate) fn login_credential(r: &AccessRequest) -> String {
+    crate::credentials::SecretKey::parse(&r.credential).map_or_else(|_| r.credential.clone(), |k| k.name)
 }
 
 fn what(r: &AccessRequest) -> String {
@@ -927,7 +936,7 @@ fn what(r: &AccessRequest) -> String {
             "`{}` (sandbox {}) logs in credential `{}` ({}, {}){}",
             r.instance,
             r.sandbox,
-            r.credential,
+            login_credential(r),
             r.kind,
             replacing(login),
             as_account(login)
@@ -951,6 +960,12 @@ pub(crate) fn decided_line(r: &AccessRequest, answer: Answer, name: Option<&str>
         return match answer {
             Answer::Deny => format!("denied login {id}: `{}` {whose}, nothing stored", r.instance),
             _ if login.new => format!("confirmed login {id}: `{}` creates credential `{credential}` {whose}", r.instance),
+            _ if adds(login) => format!(
+                "confirmed login {id}: `{}` adds profile `{}`'s secret to credential `{}` {whose}",
+                r.instance,
+                login.profile.as_deref().unwrap_or_default(),
+                login_credential(r)
+            ),
             _ if login.replaces.as_deref() == Some(tokens::NOTHING_STORED) => {
                 format!("confirmed login {id}: `{}` fills credential `{credential}`, which held no token, {whose}", r.instance)
             }
@@ -1693,6 +1708,7 @@ mod tests {
             login: Some(AccessLogin {
                 account: Some("alice@example.com (Acme)".into()),
                 new,
+                profile: None,
                 note: Some("consumer plan".into()),
                 replaces: (!new).then(|| "a pasted token, expires 2027-06-01T00:00:00Z".into()),
             }),
@@ -1765,6 +1781,36 @@ mod tests {
         assert_eq!(call_text(&mcp), "`mcp:linear` login (new)");
         assert_eq!(decided_line(&mcp, Answer::Once, None), "confirmed login R-7Q2M9XK4TB0D: `web-1` creates credential `mcp-linear` from its `mcp:linear` login");
         assert_eq!(decided_line(&mcp, Answer::Deny, None), "denied login R-7Q2M9XK4TB0D: `web-1` from its `mcp:linear` login, nothing stored");
+    }
+
+    #[test]
+    fn a_login_request_names_the_profile_whose_secret_it_writes() {
+        let mut added = login_request(false);
+        added.credential = "claude@personal".into();
+        let l = added.login.as_mut().unwrap();
+        (l.profile, l.replaces) = (Some("personal".into()), None);
+        assert_eq!(
+            what(&added),
+            "`web-1` (sandbox web) logs in credential `claude` (anthropic, adds profile personal's secret, its other secrets stay) as alice@example.com (Acme)"
+        );
+        assert_eq!(call_text(&added), "login as alice@example.com (Acme) (adds profile personal's secret, its other secrets stay)");
+        assert_eq!(
+            decided_line(&added, Answer::Once, None),
+            "confirmed login R-7Q2M9XK4TB0D: `web-1` adds profile `personal`'s secret to credential `claude` as alice@example.com (Acme)"
+        );
+        let mut sent = Vec::new();
+        let err = decide_with(RID, Answer::Once, Some("x"), &mut daemon(vec![clone(&added)], answered(clone(&added)), &mut sent), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err.to_string(), "request R-7Q2M9XK4TB0D adds profile `personal`'s secret to credential `claude`: `--name` is only for a new credential");
+        assert!(sent.is_empty(), "never sent");
+
+        let mut replace = added.clone();
+        replace.login.as_mut().unwrap().replaces = Some("a login, renewable".into());
+        assert_eq!(
+            what(&replace),
+            "`web-1` (sandbox web) logs in credential `claude` (anthropic, profile personal's secret, replaces a login, renewable) as alice@example.com (Acme)"
+        );
+        assert!(decided_line(&replace, Answer::Once, None).contains("replaces credential `claude@personal`'s token (a login, renewable)"));
     }
 
     fn tag_request() -> AccessRequest {

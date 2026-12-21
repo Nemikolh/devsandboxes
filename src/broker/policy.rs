@@ -35,7 +35,7 @@ use crate::credentials::home::{self, Home};
 use crate::credentials::instance::{self, ClaimState, InstanceClaim};
 use crate::credentials::jwt;
 use crate::credentials::store::Record;
-use crate::credentials::{SecretKey, toml_key};
+use crate::credentials::toml_key;
 use crate::devsbd::bridge::Caller;
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
@@ -134,7 +134,8 @@ pub struct Register {
 #[derive(Debug)]
 pub struct Exchange {
     pub credential: String,
-    pub new: bool,
+    pub refresh: Option<String>,
+    pub expect: home::Expect,
     pub profiles: Option<Vec<String>>,
     pub brokered: Brokered,
     pub clients: Vec<String>,
@@ -934,34 +935,15 @@ fn exchange(
     cx.scope = Some(exchange::LOGIN_SCOPE.to_string());
     let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
-    let (name, target, entry) = match resolved(&home, kind, &access, profile)? {
-        Some(r) => (r.name.to_string(), r.key, Some(r.entry)),
-        None => {
-            let name = access.credential.clone().unwrap_or_else(|| kind.to_string());
-            cx.credential = Some(name.clone());
-            let instead = format!("or name another in `access.{}.credential`", toml_key(kind));
-            match home.get(&name) {
-                Some(e) if e.kind != kind => {
-                    return Err(Refusal::refused(format!(
-                        "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which is a `{}` credential: {instead}",
-                        e.kind
-                    )));
-                }
-                Some(_) => {
-                    let to = profile.map_or("instances without a profile".to_string(), |p| format!("profile `{p}`"));
-                    return Err(Refusal::refused(format!(
-                        "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which exists and isn't granted to {to}: \
-                         grant it (`profiles` of [{}] in credentials.toml) {instead}",
-                        toml_key(&name)
-                    )));
-                }
-                None => (name.clone(), SecretKey::shared(&name), None),
-            }
-        }
-    };
-    let secret = target.to_string();
+    let refresh = resolved(&home, kind, &access, profile)?.map(|r| r.key.to_string());
+    if refresh.is_none() {
+        cx.credential = Some(access.credential.clone().unwrap_or_else(|| kind.to_string()));
+    }
+    let target = home::login_target(&home, kind, access.credential.as_deref(), profile).map_err(|e| Refusal::refused(format!("{e:#}")))?;
+    let (name, secret) = (target.key.name.as_str(), target.key.to_string());
     cx.credential = Some(secret.clone());
-    let approved = approved_copy(own, entry, &name, key)?;
+    let entry = home.get(name);
+    let approved = approved_copy(own, entry, name, key)?;
     let Some((endpoint, brokered)) = approved.brokered.clone().and_then(|b| Some((b.endpoint(url)?, b))) else {
         return Err(Refusal::new(400, "refused", format!("`{url}` is no login endpoint the approved `{kind}` claim brokers")));
     };
@@ -971,14 +953,15 @@ fn exchange(
     };
     let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
     let read_at = Instance::now();
-    let replaces = entry.map(|e| match sources.secret(&secret) {
-        Ok(record) => crate::credentials::tokens::replaced(record.as_ref(), e.expires_of(target.profile.as_deref()), read_at),
+    let replaces = entry.filter(|_| target.expect == home::Expect::Replace).map(|e| match sources.secret(&secret) {
+        Ok(record) => crate::credentials::tokens::replaced(record.as_ref(), e.expires_of(target.key.profile.as_deref()), read_at),
         Err(err) => format!("unknown (cannot read the store: {err:#})"),
     });
     Ok(Action::Exchange(Box::new(Exchange {
         credential: secret,
-        new: entry.is_none(),
-        profiles: entry.is_none().then(|| profile.map(|p| vec![p.to_string()])).flatten(),
+        refresh,
+        expect: target.expect,
+        profiles: target.profiles,
         brokered,
         clients,
         endpoint,
