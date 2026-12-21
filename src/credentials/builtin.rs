@@ -28,9 +28,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("mcp:cloudflare", include_str!("builtin/mcp-cloudflare.json")),
     ("mcp:intercom", include_str!("builtin/mcp-intercom.json")),
     ("mcp:intercom-eu", include_str!("builtin/mcp-intercom-eu.json")),
+    ("mcp:paypal", include_str!("builtin/mcp-paypal.json")),
 ];
 
-const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu"];
+const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal"];
 
 #[cfg(not(test))]
 const TEST_SOURCES: &[(&str, &str)] = &[];
@@ -117,7 +118,7 @@ pub(crate) mod tests {
         }
         assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
         let n = native_claim();
-        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", NATIVE_KIND]);
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", NATIVE_KIND]);
         assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
         assert_eq!(n.pinned.bare.len(), 3);
         assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -339,6 +340,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mcp_paypal_injects_on_its_resource_and_sse_paths_and_takes_a_browser_login_only() {
+        let resource = ["DELETE /mcp", "GET /mcp", "GET /sse", "POST /mcp", "POST /sse/message"];
+        let scope = "openid email https://uri.paypal.com/services/invoicing https://uri.paypal.com/services/reporting/search/read \
+                     https://uri.paypal.com/services/paypalattributes https://uri.paypal.com/services/checkout/payment-resources/readwrite \
+                     https://uri.paypal.com/services/disputes/read";
+        let p = &mcp_claim("mcp:paypal", "mcp.paypal.com", "", scope, &resource).pinned;
+        assert_eq!(p.login.len(), 1, "no paste: PayPal's remote-server docs name client credentials, not an access token");
+        assert_eq!(p.tokens, None);
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("PayPal: ")), "{:?}", p.revoke);
+    }
+
+    #[test]
     fn the_mcp_claims_versions_are_pinned() {
         for (kind, version) in [
             ("mcp:linear", "bdaac9d4458fab4df2c26e72f835355827966eca8987f756ebaa80f0533a6d64"),
@@ -347,6 +360,7 @@ pub(crate) mod tests {
             ("mcp:cloudflare", "1cd313b64c2716932efae339d16727152475a91b166313b902fd312dfe022e3d"),
             ("mcp:intercom", "7933025a43386e3937fe4c96c0510406bf4c034751645dbf9865e4c0e700008f"),
             ("mcp:intercom-eu", "a8c0ad45b216e30ef936039493c62794494f18fb6060a0aa81f0bd7650479c70"),
+            ("mcp:paypal", "3d79d246d105dc95055d80082f39411dc413e8bdf470c1ca5112d2489e58fea1"),
         ] {
             assert_eq!(
                 by_kind(kind).unwrap().version(),
@@ -406,5 +420,10 @@ pub(crate) mod tests {
     #[test]
     fn mcp_intercom_eus_endpoints_match_the_live_server_when_it_is_reachable() {
         live_metadata_names_the_pinned_endpoints("mcp:intercom-eu");
+    }
+
+    #[test]
+    fn mcp_paypals_endpoints_match_the_live_server_when_it_is_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:paypal");
     }
 }

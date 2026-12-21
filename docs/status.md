@@ -24,7 +24,8 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials**: hosted MCP servers on a list devsandbox ships
-  (Linear, Notion, Sentry, Cloudflare, Intercom so far), their tokens
+  (Linear, Notion, Sentry, Cloudflare, Intercom, PayPal so far), their
+  tokens
   on the host
   and spent by the broker for every agent, with no agent config. Built:
   the claim contract (`bare` routes, replaced tokens, `authRoutes`,
@@ -55,8 +56,9 @@ limitation means editing this file in the same commit.
   metadata, not yet live with an agent; `mcp:intercom` and
   `mcp:intercom-eu`, one per region, built the same way (with a
   pasted Intercom access token too), checked against each region's
-  live metadata, not yet live with an agent; next, Atlassian, Stripe
-  and PayPal.
+  live metadata, not yet live with an agent; `mcp:paypal` built the
+  same way (a browser login only), checked against PayPal's live
+  metadata, not yet live with an agent; next, Atlassian and Stripe.
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
@@ -611,14 +613,15 @@ is frozen: no new work on it.
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
 - MCP servers off devsandbox's list (any but the hosted Linear,
-  Notion, Sentry, Cloudflare API and Intercom servers) keep an agent's
-  own login
+  Notion, Sentry, Cloudflare API, Intercom and PayPal servers) keep an
+  agent's own login
   in the sandbox, and so do those on the list with no host login.
   → [plan](plans/active/mcp-servers.md)
 - On `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
-  `mcp.cloudflare.com`, `mcp.intercom.com` and `mcp.eu.intercom.com`,
-  a path off the claim's resource routes (Linear's `/mcp` and
-  `/mcp/readonly`, Notion's and Intercom's `/mcp`, `GET /sse` and
+  `mcp.cloudflare.com`, `mcp.intercom.com`, `mcp.eu.intercom.com` and
+  `mcp.paypal.com`, a path off the claim's resource routes (Linear's
+  `/mcp` and `/mcp/readonly`, Notion's, Intercom's and PayPal's `/mcp`,
+  `GET /sse` and
   `POST /sse/message`, Sentry's `/mcp`, `/mcp/{org}` and
   `/mcp/{org}/{project}`, Cloudflare's `/mcp`) goes uninjected: the
   server's `401` reaches the agent, and while a host login exists the agent
@@ -640,6 +643,22 @@ is frozen: no new work on it.
   call, so a revoked or wrong host credential (a US login on an EU
   workspace) never gets the `401` that renews it or refuses it naming
   `devsandbox login`: the agent sees tool errors instead.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- PayPal serves its legacy `/sse` as its own protected resource
+  (`https://mcp.paypal.com/sse`), while `devsandbox login mcp:paypal`
+  and a captured login both ask for `/mcp`: whether PayPal accepts a
+  `/mcp` token on `/sse` is to be checked live.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- PayPal's MCP server answers any bearer at the transport level
+  (`initialize`, `tools/list`, the SSE stream), so a revoked or wrong host credential
+  never gets the `401` that renews it or refuses it naming `devsandbox
+  login`; where it checks the token instead (a tool call, likely) is
+  unconfirmed.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- PayPal's MCP docs name no page where an MCP grant is revoked: the
+  `revoke` text names PayPal's *Permissions you've given*, where apps
+  a PayPal account is connected to are removed; whether the MCP
+  server's grant is listed there is unconfirmed.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - Intercom's MCP server doesn't serve AU-hosted workspaces yet, so
   devsandbox ships no AU kind.
@@ -682,8 +701,8 @@ is frozen: no new work on it.
   whose host login Codex uses: Codex reads the status from its own
   store and the server's metadata, whatever its `GET /mcp` answers.
   → [providers](architecture/credentials/providers.md#codex)
-- An MCP listening stream (`GET /mcp`, Notion's and Intercom's
-  `GET /sse`) silent for
+- An MCP listening stream (`GET /mcp`, Notion's, Intercom's and
+  PayPal's `GET /sse`) silent for
   5 minutes is cut by the broker (`broker::upstream::IDLE`), in every
   sandbox wired for the MCP claims, logged in or not; whether each
   client reconnects is to be checked per client.

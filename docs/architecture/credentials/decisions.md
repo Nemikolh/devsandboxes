@@ -271,10 +271,10 @@ granted.
   ever holds phantom handles, codes and verifiers. A revoke from the
   sandbox has no such pair and stays closed, as does whatever a provider
   adds.
-- Why auth routes: Linear, Notion, Sentry, Cloudflare, Intercom and other MCP
-  servers serve their authorize, token and registration endpoints on
-  the MCP host itself, so
-  marking the host `auth` would refuse the resource routes too. While
+- Why auth routes: Linear, Notion, Sentry, Cloudflare, Intercom, PayPal
+  and other MCP servers serve their authorize, token and registration
+  endpoints on the MCP host itself, so marking the host `auth` would
+  refuse the resource routes too. While
   a credential is granted, the host login is the one the user chose,
   and a code redeemed from the sandbox would put a second, real token
   there. With none granted nothing is brokered on that host, so
@@ -294,8 +294,8 @@ granted.
   the credential only once the home confirms it, as on an auth host.
   The code it carries is bound to the host's verifier, so nothing is
   redeemable from the sandbox either way.
-- Why refuse a logout (Linear, Notion, Sentry, Cloudflare and Intercom
-  serve RFC 7009 on their token endpoint):
+- Why refuse a logout (Linear, Notion, Sentry, Cloudflare, Intercom and
+  PayPal serve RFC 7009 on their token endpoint):
   forwarded, a phantom's revocation means nothing upstream and a real
   token's would revoke the login every sandbox shares; answered `200`
   (RFC 7009's answer to any token it doesn't know), the agent would
@@ -383,8 +383,8 @@ Some claims ship in devsandbox, as data in the feature-claim format
 takes (`claim::parse_builtin`) but with no wiring: one per model
 provider (`anthropic`, `chatgpt`), which agent features wire, and one
 per hosted MCP server and region (`mcp:linear`, `mcp:notion`,
-`mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`),
-which `run` wires itself ([Native claims](#native-claims)). Each is an intercept claim on
+`mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`,
+`mcp:paypal`), which `run` wires itself ([Native claims](#native-claims)). Each is an intercept claim on
 the provider's own hosts, every route its scope table doesn't name
 denied. A model provider's is OAuth only, its auth hosts refused but a
 brokered login's code exchange; an MCP server's injects calls carrying
@@ -471,6 +471,7 @@ endpoints from one copy.
   `src/credentials/builtin/mcp-cloudflare.json`,
   `src/credentials/builtin/mcp-intercom.json`,
   `src/credentials/builtin/mcp-intercom-eu.json`,
+  `src/credentials/builtin/mcp-paypal.json`,
   `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
@@ -872,8 +873,8 @@ server's) has its login request name the kind and instance instead.
   phantom client, or a client metadata document's URL, the agent's
   public identity (Codex names `https://chatgpt.com/oauth/codex/client.json`
   and never registers when the server advertises
-  `client_id_metadata_document_supported`, as Linear, Notion, Sentry and
-  Cloudflare do),
+  `client_id_metadata_document_supported`, as Linear, Notion, Sentry,
+  Cloudflare and PayPal do),
   which like the phantom never reaches the vendor, since devsandbox's
   client replaces it. A URL naming another client (one the sandbox
   registered at the server some other way) is never opened with the

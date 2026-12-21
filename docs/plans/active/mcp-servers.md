@@ -243,7 +243,7 @@ unconfirmed.
 | `mcp:cloudflare` | `mcp.cloudflare.com` `/mcp` (the per-product `*.mcp.cloudflare.com` servers parked) | same host | DCR, CIMD | API token |
 | `mcp:stripe` | `mcp.stripe.com` | `access.stripe.com` | DCR | API key |
 | `mcp:intercom`, `mcp:intercom-eu` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp`, `/sse` (each its own OAuth server, so one kind per region; no AU server) | same host | DCR | access token |
-| `mcp:paypal` | `mcp.paypal.com` `/http` | same host | DCR | token |
+| `mcp:paypal` | `mcp.paypal.com` `/mcp`, `/sse` (`/http` gone, a `404`; `mcp.sandbox.paypal.com` its own OAuth server) | same host | DCR, CIMD | client-credentials bearer? |
 | `mcp:slack` | `mcp.slack.com` `/mcp` | `slack.com` | registered app, confidential | ? |
 | `mcp:github` | `api.githubcopilot.com` `/mcp/` | `github.com/login/oauth` | registered app | PAT |
 | `mcp:asana` | `mcp.asana.com` `/v2/mcp` | `app.asana.com` | registered app, confidential | ? |
