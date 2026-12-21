@@ -1,6 +1,6 @@
 # Per-profile credentials: one name, one secret per profile
 
-Status: explored, not agreed.
+Status: agreed, not started.
 
 ## Problem
 
@@ -99,16 +99,38 @@ resolved.
 ## CLI
 
 - `devsandbox login N@P`: a login for P, by the rules above.
-  `login --profile` goes once the transition ends (*Migration* 1): on a
-  new credential it set `profiles`, which `login N@P` does for one
-  profile; several profiles sharing one secret are then an edit of
-  `profiles`.
+- `devsandbox login N --shared`: writes N's shared secret, a
+  property of the secret named at login as `--broad` is. It reaches the
+  profiles N's `profiles` grants; a new credential gets `profiles`
+  unset, so every profile. Profiles holding their own `@P` keep it, and
+  the login says which. Refused with `N@P`.
+- `devsandbox login N`, with neither: the profile is asked. The known
+  profiles are the `[profiles.*]` of the config `run` would find from
+  here (`-C` included), the profiles of the instances in `state.toml`,
+  and N's own `profiles` and `for` keys.
+  - None known: the shared secret, as with `--shared` (a host
+    without profiles has nothing to pick).
+  - One: a login for it, noted `profile: P (N@P or --shared to
+    choose)`, as `run` notes the profile it picks.
+  - Several: on a terminal, a pick (`docs/architecture/cli-prompts.md`)
+    of each profile, then "shared". Esc or Ctrl-C ends the login
+    with nothing changed, and `--yes` doesn't pick. Off a terminal it is
+    refused, naming `devsandbox login N@<p>` for each profile and
+    `--shared`, as `run` and `rebuild` refuse an ambiguous
+    instance (bridged for now: *Migration* 2).
+  `login --profile` goes once the bridges end (*Migration* 1).
 - `devsandbox access ls [N]`: each credential lists its secrets (the
   shared one with its reach, then each `@P`), each with its own state
   and the instances using it (`access::uses` resolves per instance).
-- `devsandbox access revoke N@P`: drops that secret (record, then its
-  `for.P` table). `revoke N` drops the credential with every secret,
-  listing them first. `--version` takes the bare name only.
+- `devsandbox access revoke N@P` drops that secret (its record, then
+  its `for.P` table). `revoke N --shared` drops the shared secret
+  and keeps the profile secrets. `revoke N` names the whole credential,
+  as today. When N holds more than one secret, the terminal's
+  confirmation becomes a pick: Cancel (preselected), the whole
+  credential (every secret, its approvals and rules), or one secret.
+  Off a terminal, `--yes` revokes the whole credential, as today; without
+  it the refusal names each secret's spelling. `--version` takes the
+  bare name only.
 - Every hint naming a login names the secret: `devsandbox login
   anthropic@personal`.
 
@@ -181,16 +203,22 @@ Compatible by design, nothing to migrate:
 
 What would break, and the bridge:
 
-1. **`login --profile`** stays for the transition, with a `warning:`
-   naming the new spelling. On a new credential it keeps its meaning
-   (`profiles` set, shared secret: the same as `login N@P` for one
-   profile, and still the only CLI way to share one secret across
-   several). On an existing credential, refused today, one `--profile P`
-   is read as `N@P`.
-2. **`access ls --json`** only gains fields: each credential's existing
+1. **`login --profile`** stays while the bridges last, with a
+   `warning:` naming the new spelling. On a new credential it keeps its
+   meaning: `profiles` set, with the shared secret. For one profile that
+   is what `login N@P` does; for several, what `--shared` does
+   after editing `profiles`. On an existing credential, where it's
+   refused today, one `--profile P` is read as `N@P`.
+2. **A bare `login N` off a terminal** with several known profiles
+   keeps today's meaning while the bridges last: the shared secret, an
+   existing credential's `profiles` untouched, a new one's unset. It
+   prints a `warning:` naming `N@P` and `--shared`, and is refused
+   once the bridges end. Scripts piping a token in keep working until
+   then.
+3. **`access ls --json`** only gains fields: each credential's existing
    ones stay, describing its shared secret, and a `secrets` array is
    added. The reshaped document waits for the removal release.
-3. **A sandbox re-login that now adds `N@P`** instead of replacing a
+4. **A sandbox re-login that now adds `N@P`** instead of replacing a
    shared secret reaching several profiles: the login request says
    it plainly ("adds profile `personal`'s secret: `anthropic` keeps its
    token for profile `work`"), and the first `run` after the upgrade
@@ -198,15 +226,17 @@ What would break, and the bridge:
    one declared profile prints one `note:` per credential explaining the
    new rule, recorded in `state.toml` so it shows once. `CHANGELOG.md`
    gets a note (asked for here, against the usual pre-1.0 rule).
-4. **Downgrades**: an older binary refuses a `credentials.toml` with a
+5. **Downgrades**: an older binary refuses a `credentials.toml` with a
    `for` table (`deny_unknown_fields`). Not bridged (old binaries
    can't learn); `for` is written only when a login needs it, and the
    changelog note says a downgrade after one needs
    `devsandbox access revoke N@P` first.
 
-Removal, one release later: the `--profile` alias (or keep the flag for
-several profiles only, a decision then), the legacy JSON fields, the
-upgrade note and its `state.toml` marker, and the status line.
+The bridges last a few releases. The release that removes them is
+picked when the time comes and announced in `CHANGELOG.md` one release
+ahead. It removes the `--profile` alias, the bare off-terminal login's
+old meaning, the legacy JSON fields, the upgrade note and its
+`state.toml` marker, and the status line.
 
 ## Rollout
 
@@ -216,31 +246,32 @@ upgrade note and its `state.toml` marker, and the status line.
 2. Broker: policy, serve, asks, refresh, the login request wire field,
    d.ts, TUI and web views; tests of a personal login next to a shared
    work secret, a refresh after it, two profiles' logins pending at once.
-3. Host side: `login N@P`, `access ls`/`revoke`, `run`, git guard, fleet.
-4. Migration bridges (*Migration* 1 to 3), with tests that an
+3. Host side: `login N@P`, `--shared`, the profile pick, `access
+   ls`/`revoke` with its pick, `run`, git guard, fleet.
+4. Migration bridges (*Migration* 1 to 4), with tests that an
    untouched pre-upgrade `credentials.toml` and store resolve, refresh
    and re-login as before for single-profile credentials, and that
    `access ls --json` keeps its old fields.
 5. Docs, skills, site, `CHANGELOG.md`, the `docs/status.md` line.
-6. Later release: remove the bridges.
+6. A few releases later: remove the bridges.
 
-## Decisions to confirm
+## Decisions
 
-- **Spelling**: `N@P` on the CLI and in every hint (recommended: one
-  spelling, copied from a log line into a command), `login --profile`
-  kept only as the transition alias (*Migration* 1). Alternative: keep
-  `login --profile P` for good and add `access revoke --profile`,
-  showing `N@P` only in logs.
-- **Bridge lifetime**: one release (recommended), or until 1.0.
+- **Spelling**: `N@P` on the CLI and in every hint, one spelling
+  copied from a log line into a command; `login --profile` survives
+  only as a bridge. A bare `N` on `login` and `access revoke` asks on
+  a terminal and refuses off one when it's ambiguous.
+- **`--shared`** names the shared secret at login, as `--broad`
+  names a broad token.
+- **Bridges** last a few releases.
 - **Precedence**: a profile secret of one credential beats another
-  credential's shared grant (recommended), rather than refusing both as
+  credential's shared grant, rather than both being refused as
   ambiguous.
-- **Shared on the credential**: `broad` and `orgs` per credential
-  (recommended for now) rather than per secret; two accounts reaching
-  different Sentry orgs then need two credentials.
-- **`access.<kind>.credential = "N@P"`**: refused (recommended: the
-  config names a credential, the profile picks its secret), rather than
-  pinning one profile's secret for every profile of the sandbox.
+- **Shared on the credential**: `broad` and `orgs` stay per credential,
+  not per secret, so two accounts reaching different Sentry orgs need
+  two credentials.
+- **`access.<kind>.credential = "N@P"`** is refused: the config names a
+  credential, and the profile picks its secret.
 
 ## Rejected
 
