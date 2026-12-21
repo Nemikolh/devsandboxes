@@ -533,7 +533,10 @@ enum Command {
     #[cfg(unix)]
     Login {
         /// The credential's name in credentials.toml (`sentry-work`); a
-        /// built-in claim's kind (`anthropic`) logs in to that claim
+        /// built-in claim's kind (`anthropic`) logs in to that claim.
+        /// `<credential>@<profile>` (`anthropic@personal`) logs in the
+        /// secret only that profile uses; a bare name asks which profile on
+        /// a terminal when several are known
         credential: String,
         /// The feature whose claim to approve: an OCI ref, or a local folder
         /// (`./…`, `../…`, `/…`, from the current dir); one wiring a built-in
@@ -546,10 +549,16 @@ enum Command {
         /// (`anthropic`) picks that claim
         #[arg(long)]
         kind: Option<String>,
-        /// A profile a new credential is granted to (repeatable; none: every
-        /// profile)
+        /// Going away: a profile a new credential is granted to (repeatable;
+        /// none: every profile); on an existing credential, one is read as
+        /// `<credential>@<profile>`
         #[arg(long = "profile", value_name = "PROFILE")]
         profiles: Vec<String>,
+        /// The credential's shared secret: it reaches the profiles its
+        /// `profiles` grants (a new credential: every profile), except those
+        /// holding their own `<credential>@<profile>` secret
+        #[arg(long = "shared")]
+        shared_secret: bool,
         /// Approve the claim, and with --broad a broad credential, without
         /// asking (required off a terminal; a built-in claim is never asked)
         #[arg(long)]
@@ -1459,8 +1468,21 @@ fn dispatch(
             MachineCommand::Allow { allow } => commands::machine::allow(allow.change()),
         },
         #[cfg(unix)]
-        Command::Login { credential, feature, kind, profiles, yes, method, client_id, owner, broad, orgs } => {
-            commands::login::login(commands::login::Args { credential, feature, kind, profiles, yes, method, client_id, owner, broad, orgs })
+        Command::Login { credential, feature, kind, profiles, shared_secret, yes, method, client_id, owner, broad, orgs } => {
+            commands::login::login(commands::login::Args {
+                credential,
+                feature,
+                kind,
+                profiles,
+                shared_secret,
+                dir: dir.to_path_buf(),
+                yes,
+                method,
+                client_id,
+                owner,
+                broad,
+                orgs,
+            })
         }
         #[cfg(unix)]
         Command::Access { cmd: AccessCommand::Approve { credential, version, yes, for_, name } } => {

@@ -56,8 +56,13 @@ records a review's tree as `Fold::plain_lines` prints it):
   `browser`, `paste`, each with a hint and its first letter as hotkey),
   the method `choose` picks preselected; asked only when there are
   several.
+- `login::secret_profile`: ``Log in `<credential>` for``, one choice
+  per known profile (its `<credential>@<profile>` as hint) then `all
+  profiles`, the first preselected; asked only for a bare name with
+  several known profiles on a terminal.
 
-All treat a cancel as the safe answer (for the method pick: no login). docs/reference/credentials-cli.md
+All treat a cancel as the safe answer (for the method and profile
+picks: no login). docs/reference/credentials-cli.md
 has what the user sees.
 
 The other commands ask through three helpers in `src/commands/mod.rs`:

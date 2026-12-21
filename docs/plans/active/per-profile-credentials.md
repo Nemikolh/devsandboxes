@@ -115,8 +115,12 @@ resolved.
   and N's own `profiles` and `for` keys.
   - None known: the shared secret, as with `--shared` (a host
     without profiles has nothing to pick).
-  - One: a login for it, noted `profile: P (N@P or --shared to
-    choose)`, as `run` notes the profile it picks.
+  - One, P: N's `N@P` when it has one (replaced), else N's shared
+    secret as today (replaced, or a new credential with `profiles`
+    unset), with no note. A login for P would add `N@P` next to a
+    shared secret with `profiles` unset, so every single-profile user's
+    `devsandbox login gh` (scripted ones included) would stop replacing
+    `gh` and leave it stale.
   - Several: on a terminal, a pick (`docs/architecture/cli-prompts.md`)
     of each profile, then "shared". Esc or Ctrl-C ends the login
     with nothing changed, and `--yes` doesn't pick. Off a terminal it is
@@ -190,8 +194,9 @@ or dropped from the config leaves its `@P` secrets unused until revoked.
 The small user base must not break on upgrade. Each item below is
 short-lived: `docs/status.md` lists it under in progress with the
 release that drops it, and the code lives in named places
-(`commands::login::legacy_profile`, `access::ls_json_legacy`) so the
-removal is a deletion.
+(`commands::login::legacy_profile` for item 1,
+`commands::login::unpicked_shared` for item 2,
+`access::ls_json_legacy`) so the removal is a deletion.
 
 Compatible by design, nothing to migrate:
 

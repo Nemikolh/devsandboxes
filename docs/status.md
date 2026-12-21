@@ -66,10 +66,18 @@ limitation means editing this file in the same commit.
   the store keyed by secret key, resolution picking a profile's own
   secret first, every call, refresh and mark by secret key); the
   broker's login target (a sandbox's login lands on the secret only its
-  profile uses, adding one when needed), login requests per secret.
-  Next: `devsandbox login N@P`, `--shared` and the profile pick
-  (step 3).
+  profile uses, adding one when needed), login requests per secret;
+  `devsandbox login N@P`, `--shared` and the profile pick. Next:
+  `access ls` and `access revoke` per secret (step 4).
   → [plan](plans/active/per-profile-credentials.md)
+- **credentials** (per profile, transition bridges, removed in a future
+  release): `devsandbox login --profile` still works, with a warning
+  naming `N@P` (on an existing credential one `--profile P` is read as
+  `N@P`), and a bare `devsandbox login N` off a terminal with several
+  known profiles writes N's shared secret with a warning instead of
+  being refused. `commands::login::legacy_profile`,
+  `commands::login::unpicked_shared`
+  → [plan](plans/active/per-profile-credentials.md#migration)
 
 ## Planned
 

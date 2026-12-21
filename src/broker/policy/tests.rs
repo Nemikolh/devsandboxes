@@ -919,7 +919,7 @@ fn a_brokered_claims_token_endpoint_is_the_exchange_with_its_target_resolved() {
 
     let other_kind = Logins(Home::from([("anthropic".to_string(), Entry::new("sentry", None))]), None);
     let o = token(&other_kind);
-    let r = refused(&o, "a `anthropic` login or refresh from the sandbox is for credential `anthropic`, which is a `sentry` credential: or name another in `access.anthropic.credential`");
+    let r = refused(&o, "a `anthropic` login or refresh is for credential `anthropic`, which is a `sentry` credential: or name another in `access.anthropic.credential`");
     assert_eq!((r.credential.as_deref(), o.context.shape.clone()), (Some("anthropic"), Some(Shape::Oauth {})));
     let ungranted = Logins(Home::from([("anthropic".to_string(), claude(Some(vec!["personal".into()])))]), None);
     let o = token(&ungranted);

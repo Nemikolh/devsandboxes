@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use crate::ask::{Answer, Choice, Node, Style};
 use crate::broker::head::Header;
 use crate::credentials::claim::{self, Claim, Create, Level, Login, Pinned, Route, Scope, Slot};
+use crate::credentials::SecretKey;
 use crate::credentials::home::{self, Entry, Version};
 use crate::credentials::oauth::{self, Clock, Http, browser, device, openai_device};
 use crate::credentials::store::{Record, Secret};
@@ -25,6 +26,8 @@ pub struct Args {
     pub feature: Option<String>,
     pub kind: Option<String>,
     pub profiles: Vec<String>,
+    pub shared_secret: bool,
+    pub dir: PathBuf,
     pub yes: bool,
     pub method: Option<String>,
     pub client_id: Option<String>,
@@ -40,41 +43,54 @@ pub(crate) struct Flows {
     pub open: Box<dyn FnMut(&str)>,
     pub browser_timeout: Duration,
     pub authority: Box<dyn Fn(&str) -> String>,
+    pub for_profile: ForProfile,
 }
 
+pub(crate) type Opener = (bool, Box<dyn FnMut(&str)>);
+pub(crate) type ForProfile = Box<dyn FnMut(Option<&str>, &mut dyn Term) -> Option<Opener>>;
+
 impl Flows {
-    fn host(profile: Option<String>, term: &mut dyn Term) -> Flows {
-        let os = std::env::consts::OS;
-        let profiles = match &profile {
-            Some(p) => crate::open::profiles_path().and_then(|path| crate::open::load_profiles(&path)).unwrap_or_else(|e| {
-                let e = crate::open::printable(&format!("{e:#}"));
-                term.show(&format!("warning: {e}; opening pages for profile `{p}` with the system opener\n"));
-                crate::open::HostProfiles::new()
-            }),
-            None => crate::open::HostProfiles::new(),
-        };
-        let argv = move |url: &str| {
-            crate::open::open_argv(os, profile.as_deref(), &profiles, url)
-                .filter(|_| crate::open::has_display(os, |k| std::env::var_os(k)))
-        };
+    fn host() -> Flows {
+        let (browser, open) = host_opener(None, &mut Stdio);
         Flows {
             http: Box::new(Http::from_host),
             clock: Box::new(oauth::SystemClock::new()),
-            browser: argv("").is_some(),
-            open: Box::new(move |url| {
-                if let Some(argv) = argv(url) {
-                    let _ = std::process::Command::new(&argv[0])
-                        .args(&argv[1..])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
-            }),
+            browser,
+            open,
             browser_timeout: browser::TIMEOUT,
             authority: Box::new(str::to_string),
+            for_profile: Box::new(|profile, term| Some(host_opener(profile, term))),
         }
     }
+}
+
+fn host_opener(profile: Option<&str>, term: &mut dyn Term) -> Opener {
+    let os = std::env::consts::OS;
+    let profile = profile.map(str::to_string);
+    let profiles = match &profile {
+        Some(p) => crate::open::profiles_path().and_then(|path| crate::open::load_profiles(&path)).unwrap_or_else(|e| {
+            let e = crate::open::printable(&format!("{e:#}"));
+            term.show(&format!("warning: {e}; opening pages for profile `{p}` with the system opener\n"));
+            crate::open::HostProfiles::new()
+        }),
+        None => crate::open::HostProfiles::new(),
+    };
+    let argv = move |url: &str| {
+        crate::open::open_argv(os, profile.as_deref(), &profiles, url)
+            .filter(|_| crate::open::has_display(os, |k| std::env::var_os(k)))
+    };
+    let browser = argv("").is_some();
+    let open = Box::new(move |url: &str| {
+        if let Some(argv) = argv(url) {
+            let _ = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    });
+    (browser, open)
 }
 
 struct TermUi<'a> {
@@ -187,22 +203,119 @@ pub fn login(args: Args) -> Result<()> {
         None => None,
     };
     let data = data_dir()?;
-    let existing = home::load(&home::path(&data))?.remove(&args.credential);
-    let profile = login_profile(existing.as_ref(), &args.profiles);
-    let mut flows = Flows::host(profile, &mut Stdio);
+    let mut flows = Flows::host();
     let done = login_at(&data, &args, claims, &mut Stdio, &mut flows)?;
     println!("{}", crate::style::Style::stdout().ok(&done));
     Ok(())
 }
 
-fn login_profile(entry: Option<&Entry>, flags: &[String]) -> Option<String> {
-    let profiles = match entry {
-        Some(e) => e.profiles.as_deref()?,
-        None => flags,
-    };
-    match profiles {
+fn login_profile(reach: Option<&[String]>) -> Option<String> {
+    match reach? {
         [one] => Some(one.clone()),
         _ => None,
+    }
+}
+
+fn known_profiles(config: Option<&crate::config::Config>, state: &crate::state::State, entry: Option<&Entry>) -> Vec<String> {
+    let mut known = std::collections::BTreeSet::new();
+    known.extend(config.into_iter().flat_map(|c| c.profiles.keys().cloned()));
+    known.extend(state.instances.values().filter_map(|i| i.profile.clone()));
+    if let Some(e) = entry {
+        known.extend(e.profiles.iter().flatten().cloned());
+        known.extend(e.for_.keys().cloned());
+    }
+    known.into_iter().collect()
+}
+
+fn secret_profile(
+    term: &mut dyn Term,
+    args: &Args,
+    key: &SecretKey,
+    existing: Option<&Entry>,
+    known: Vec<String>,
+    path: &Path,
+) -> Result<Option<String>> {
+    let name = key.name.as_str();
+    if !args.profiles.is_empty() {
+        return legacy_profile(term, args, key, existing, path);
+    }
+    if let Some(p) = &key.profile {
+        return Ok(Some(p.clone()));
+    }
+    if args.shared_secret {
+        return Ok(None);
+    }
+    match known.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(existing.filter(|e| e.for_.contains_key(one)).map(|_| one.clone())),
+        many if term.tty() => {
+            let mut choices: Vec<Choice> = many.iter().map(|p| Choice::new(p.as_str()).hint(format!("{name}@{p}"))).collect();
+            choices.push(Choice::new("shared").hint(format!("{name}, for profiles without their own secret")));
+            match term.choose(&format!("Log in `{name}` for"), &choices, 0)? {
+                Answer::Picked(i) => Ok(many.get(i).cloned()),
+                Answer::Cancelled => bail!("no profile picked: nothing changed"),
+            }
+        }
+        many => Ok(unpicked_shared(term, name, many)),
+    }
+}
+
+fn legacy_profile(term: &mut dyn Term, args: &Args, key: &SecretKey, existing: Option<&Entry>, path: &Path) -> Result<Option<String>> {
+    let name = key.name.as_str();
+    if key.profile.is_some() {
+        bail!("--profile is the old spelling of `{name}@<profile>`: drop it");
+    }
+    if args.shared_secret {
+        let when = if existing.is_some() { "" } else { " once this login makes it" };
+        bail!(
+            "--profile with --shared: drop --profile; the shared secret reaches the profiles in `profiles` of \
+             [{}] in {}, set there{when}",
+            crate::credentials::toml_key(name),
+            path.display()
+        );
+    }
+    match (args.profiles.as_slice(), existing) {
+        ([one], Some(_)) => {
+            term.show(&format!(
+                "warning: --profile is going away: `devsandbox login {name}@{one}` logs in profile `{one}`'s secret\n"
+            ));
+            Ok(Some(one.clone()))
+        }
+        (_, Some(_)) => bail!(
+            "credential `{name}` exists: its profiles are `profiles` in {}; log in one profile's secret with \
+             `devsandbox login {name}@<profile>`",
+            path.display()
+        ),
+        (list, None) => {
+            let instead = match list {
+                [one] => format!("`devsandbox login {name}@{one}` does the same"),
+                _ => format!("log in with `devsandbox login {name} --shared`, then set `profiles` in credentials.toml"),
+            };
+            term.show(&format!("warning: --profile is going away: {instead}\n"));
+            Ok(None)
+        }
+    }
+}
+
+fn unpicked_shared(term: &mut dyn Term, name: &str, known: &[String]) -> Option<String> {
+    let each: Vec<String> = known.iter().map(|p| format!("`devsandbox login {name}@{p}`")).collect();
+    term.show(&format!(
+        "warning: several profiles here ({}) and no terminal to pick one on: logging in `{name}`'s shared secret, \
+         which a future release will refuse; name the secret with {} or `devsandbox login {name} --shared`\n",
+        known.join(", "),
+        each.join(", ")
+    ));
+    None
+}
+
+fn kept_note(name: &str, entry: &Entry) -> Option<String> {
+    let kept: Vec<&String> = entry.for_.keys().collect();
+    let keys = kept.iter().map(|p| format!("`{name}@{p}`")).collect::<Vec<_>>().join(", ");
+    let list = kept.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
+    match kept.len() {
+        0 => None,
+        1 => Some(format!("profile {list} keeps its own secret ({keys})")),
+        _ => Some(format!("profiles {list} keep their own secrets ({keys})")),
     }
 }
 
@@ -465,7 +578,7 @@ fn obtain(
                 }
             }
             let secret = term.secret(&match hint {
-                Some(hint) => format!("Paste {hint}"),
+                Some(hint) => format!("Paste {hint} for `{name}`"),
                 None => format!("Paste the `{name}` secret"),
             })?;
             let secret = Secret::new(secret.expose().trim().to_string());
@@ -610,20 +723,29 @@ pub(crate) fn login_at(
     term: &mut dyn Term,
     flows: &mut Flows,
 ) -> Result<String> {
-    let name = args.credential.as_str();
-    crate::credentials::check_name(name)?;
+    let key = SecretKey::parse(&args.credential)?;
+    let name = key.name.as_str();
     if let Some(k) = &args.kind {
         crate::credentials::check_name_of(name, k)?;
+    }
+    if let Some(p) = &key.profile
+        && args.shared_secret
+    {
+        bail!("`{key}` is profile `{p}`'s secret, --shared `{name}`'s shared one: pass one of them");
     }
     for p in &args.profiles {
         crate::config::check_profile_name(p)?;
     }
     let path = home::path(data);
-    let existing = home::load(&path)?.remove(name);
-    if existing.is_some() && !args.profiles.is_empty() {
-        bail!("credential `{name}` exists: its profiles are `profiles` in {}", path.display());
-    }
+    let home_now = home::load(&path)?;
+    let existing = home_now.get(name).cloned();
     let orgs = org_slugs(&args.orgs)?;
+    if let Some(id) = &args.client_id {
+        check_client_id(id)?;
+    }
+    if let Some(owner) = &args.owner {
+        check_owner(owner)?;
+    }
     if existing.is_some() && !orgs.is_empty() {
         bail!("credential `{name}` exists: its orgs are `orgs` in {}", path.display());
     }
@@ -682,35 +804,50 @@ pub(crate) fn login_at(
     if !orgs.is_empty() && pinned.orgs.is_none() {
         bail!("the `{kind}` claim has no org fence: --org changes nothing");
     }
+    if args.method.is_some() {
+        let named = choose(&pinned.login, args.method.as_deref(), args.client_id.is_some(), args.broad, term.tty(), false, &kind)?;
+        check_flags_fit(named, args, &kind)?;
+    }
+
+    let state = crate::state::State::load_at(&data.join("state.toml")).unwrap_or_default();
+    let config = crate::config::Config::load(&args.dir).ok();
+    let known = known_profiles(config.as_ref(), &state, existing.as_ref());
+    let target = match secret_profile(term, args, &key, existing.as_ref(), known, &path)? {
+        Some(p) => home::login_target(&home_now, &kind, Some(name), Some(&p))?,
+        None => home::Target {
+            key: SecretKey::shared(name),
+            expect: if existing.is_some() { home::Expect::Replace } else { home::Expect::New },
+            profiles: (!args.profiles.is_empty()).then(|| args.profiles.clone()),
+        },
+    };
+    if target.key.profile.is_none()
+        && let Some(note) = existing.as_ref().and_then(|e| kept_note(name, e))
+    {
+        term.show(&format!("note: {note}\n"));
+    }
+    let reach: Option<Vec<String>> = match (&target.key.profile, &existing) {
+        (Some(p), _) => Some(vec![p.clone()]),
+        (None, Some(e)) => e.profiles.clone().map(|mut list| {
+            list.retain(|p| !e.for_.contains_key(p));
+            list
+        }),
+        (None, None) => target.profiles.clone(),
+    };
+    if let Some((browser, open)) = (flows.for_profile)(login_profile(reach.as_deref()).as_deref(), term) {
+        flows.browser = browser;
+        flows.open = open;
+    }
+    let secret = target.key.to_string();
     let login =
         choose(&pinned.login, args.method.as_deref(), args.client_id.is_some(), args.broad, term.tty(), flows.browser, &kind)?;
-    if let Some(id) = &args.client_id {
-        match login {
-            Login::Paste { .. } => bail!("--client-id is for the device and browser logins, not paste"),
-            Login::OpenaiDevice { .. } => {
-                bail!("--client-id is for the device and browser logins naming no app: the `{kind}` claim's device login is OpenAI's, with the claim's client")
-            }
-            _ => {}
-        }
-        check_client_id(id)?;
-    }
+    check_flags_fit(login, args, &kind)?;
     let page_of = |login: &Login| match login {
         Login::Paste { create: Some(create), .. } if !args.broad => {
-            let profiles = match &existing {
-                Some(e) => e.profiles.as_deref(),
-                None => (!args.profiles.is_empty()).then_some(args.profiles.as_slice()),
-            };
             let max = existing.as_ref().and_then(|e| e.max.as_deref());
-            Some(create_url(create, &pinned.scopes, max, name, profiles, args.owner.as_deref()))
+            Some(create_url(create, &pinned.scopes, max, name, reach.as_deref(), args.owner.as_deref()))
         }
         _ => None,
     };
-    if let Some(owner) = &args.owner {
-        if page_of(login).is_none() {
-            bail!("--owner is for a paste login that opens a token page; the `{kind}` claim's {} login has none", method_name(login));
-        }
-        check_owner(owner)?;
-    }
     let approving = candidate
         .as_ref()
         .filter(|c| existing.as_ref().and_then(|e| e.approved_claim(&c.version)).is_none());
@@ -728,7 +865,7 @@ pub(crate) fn login_at(
     let login = match &args.method {
         None if term.tty() => {
             let offered = offered(&pinned.login, args.client_id.is_some(), args.broad, flows.browser, args.owner.is_some());
-            pick_method(term, name, &offered, login)?
+            pick_method(term, &secret, &offered, login)?
         }
         _ => login,
     };
@@ -738,8 +875,7 @@ pub(crate) fn login_at(
         term.show(&format!("note: {}\n", crate::open::printable(note)));
     }
 
-    let record = obtain(login, &pinned, name, page.as_deref(), args, term, flows)?;
-    let state = crate::state::State::load_at(&data.join("state.toml")).unwrap_or_default();
+    let record = obtain(login, &pinned, &secret, page.as_deref(), args, term, flows)?;
     let known: Vec<String> = state.instances.values().flat_map(|i| &i.claims).flat_map(|c| c.phantoms().map(String::from)).collect();
     if crate::credentials::instance::looks_like_phantom(record.access_token().expose(), &heads, &known) {
         bail!("that's a sandbox's placeholder (a phantom), not a token: log in with the real one; nothing changed");
@@ -768,25 +904,47 @@ pub(crate) fn login_at(
             }
         }
     }
-    let profiles = (!args.profiles.is_empty()).then(|| args.profiles.clone());
     let approve = match approving {
         Some(c) if builtin => home::Approve::Builtin(&c.claim),
         Some(c) => home::Approve::Version(c),
         None => home::Approve::Nothing,
     };
-    let fresh = Entry { broad: args.broad, orgs: orgs.clone(), ..Entry::new(&kind, profiles) };
-    let expect = if existing.is_some() { home::Expect::Replace } else { home::Expect::New };
-    let login = home::Login { kind: &kind, fresh, expect, expires_at, approve, confirmed: None };
-    let approved = home::store_login(data, &crate::credentials::SecretKey::shared(name), &record, login)?;
+    let fresh = Entry { broad: args.broad, orgs: orgs.clone(), ..Entry::new(&kind, target.profiles.clone()) };
+    let login = home::Login { kind: &kind, fresh, expect: target.expect, expires_at, approve, confirmed: None };
+    let approved = home::store_login(data, &target.key, &record, login)?;
     if existing.as_ref().is_none_or(|e| e.orgs.is_empty()) && orgs.is_empty() && pinned.orgs.is_some() {
         term.show(&format!("note: {}\n", no_orgs_note(name, &path)));
     }
     let whose = whose.map(|w| format!(" as {}", crate::open::printable(&w))).unwrap_or_default();
+    let done = format!("logged in `{}` ({kind}){whose}", target.key);
+    let added = match (target.expect, target.profiles.as_deref()) {
+        (home::Expect::Add, _) => ": profile secret added".to_string(),
+        (home::Expect::New, Some([only])) => format!(", for profile `{only}` only"),
+        _ => String::new(),
+    };
     Ok(match (approved, approving) {
-        (true, Some(c)) if builtin => format!("logged in `{name}` ({kind}){whose}; built-in claim version {} recorded", c.short()),
-        (true, Some(c)) => format!("logged in `{name}` ({kind}){whose}; claim version {} approved", c.short()),
-        _ => format!("logged in `{name}` ({kind}){whose}: secret replaced"),
+        (true, Some(c)) if builtin => format!("{done}{added}; built-in claim version {} recorded", c.short()),
+        (true, Some(c)) => format!("{done}{added}; claim version {} approved", c.short()),
+        _ if target.expect == home::Expect::Add => format!("{done}{added}"),
+        _ => format!("{done}: secret replaced"),
     })
+}
+
+fn check_flags_fit(login: &Login, args: &Args, kind: &str) -> Result<()> {
+    if args.client_id.is_some() {
+        match login {
+            Login::Paste { .. } => bail!("--client-id is for the device and browser logins, not paste"),
+            Login::OpenaiDevice { .. } => {
+                bail!("--client-id is for the device and browser logins naming no app: the `{kind}` claim's device login is OpenAI's, with the claim's client")
+            }
+            _ => {}
+        }
+    }
+    let page = matches!(login, Login::Paste { create: Some(_), .. }) && !args.broad;
+    if args.owner.is_some() && !page {
+        bail!("--owner is for a paste login that opens a token page; the `{kind}` claim's {} login has none", method_name(login));
+    }
+    Ok(())
 }
 
 pub(crate) fn no_orgs_note(name: &str, path: &Path) -> String {
@@ -858,6 +1016,7 @@ pub(crate) mod tests {
         pub secret: Option<String>,
         pub shown: String,
         pub asked: Vec<(Vec<Choice>, usize)>,
+        pub prompts: Vec<String>,
     }
 
     impl Script {
@@ -868,6 +1027,7 @@ pub(crate) mod tests {
                 secret: secret.map(String::from),
                 shown: String::new(),
                 asked: Vec::new(),
+                prompts: Vec::new(),
             }
         }
     }
@@ -898,7 +1058,8 @@ pub(crate) mod tests {
             }
             self.choose(question, choices, default)
         }
-        fn secret(&mut self, _: &str) -> Result<Secret> {
+        fn secret(&mut self, prompt: &str) -> Result<Secret> {
+            self.prompts.push(prompt.to_string());
             Ok(Secret::new(self.secret.take().expect("one secret read")))
         }
     }
@@ -917,11 +1078,16 @@ pub(crate) mod tests {
             open: Box::new(|_| {}),
             browser_timeout: Duration::from_secs(1),
             authority: Box::new(str::to_string),
+            for_profile: Box::new(|_, _| None),
         }
     }
 
     fn login_at(data: &Path, args: &Args, claims: Option<Vec<Claim>>, term: &mut dyn Term) -> Result<String> {
         super::login_at(data, args, claims, term, &mut offline())
+    }
+
+    pub(crate) fn no_config() -> PathBuf {
+        std::env::temp_dir().join("dsv-login-no-config")
     }
 
     fn args(name: &str) -> Args {
@@ -930,6 +1096,8 @@ pub(crate) mod tests {
             feature: None,
             kind: None,
             profiles: Vec::new(),
+            shared_secret: false,
+            dir: no_config(),
             yes: false,
             method: None,
             client_id: None,
@@ -948,15 +1116,9 @@ pub(crate) mod tests {
     #[test]
     fn pages_open_in_the_credentials_only_profile() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let entry = |p: Option<&[&str]>| Entry::new("github", p.map(names));
-        assert_eq!(login_profile(None, &names(&["work"])), Some("work".into()));
-        assert_eq!(login_profile(None, &names(&["work", "oss"])), None, "several");
-        assert_eq!(login_profile(None, &[]), None, "every profile");
-        assert_eq!(login_profile(Some(&entry(Some(&["work"]))), &[]), Some("work".into()));
-        assert_eq!(login_profile(Some(&entry(Some(&["work", "oss"]))), &[]), None);
-        assert_eq!(login_profile(Some(&entry(None)), &[]), None, "an entry for every profile");
-        assert_eq!(login_profile(Some(&entry(Some(&["work"]))), &names(&["oss"])), Some("work".into()), "the entry's");
-        assert_eq!(login_profile(Some(&entry(None)), &names(&["oss"])), None, "the entry's, every profile");
+        assert_eq!(login_profile(Some(&names(&["work"]))), Some("work".into()));
+        assert_eq!(login_profile(Some(&names(&["work", "oss"]))), None, "several");
+        assert_eq!(login_profile(None), None, "every profile");
     }
 
     #[test]
@@ -998,8 +1160,9 @@ pub(crate) mod tests {
         login_at(&data, &args("sentry-work"), None, &mut term).unwrap();
         assert_eq!(Store::in_data(&data).token_now("sentry-work").unwrap().unwrap().expose(), "tok-3");
         assert_eq!(home::load(&home::path(&data)).unwrap(), h, "the entry untouched");
+        a.profiles.push("oss".into());
         let err = login_at(&data, &a, None, &mut Script::new(false, &[], Some("x"))).unwrap_err().to_string();
-        assert!(err.contains("its profiles are `profiles` in"), "{err}");
+        assert!(err.contains("its profiles are `profiles` in") && err.ends_with("`devsandbox login sentry-work@<profile>`"), "{err}");
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -1636,6 +1799,7 @@ pub(crate) mod tests {
             open: Box::new(open),
             browser_timeout: Duration::from_secs(20),
             authority: Box::new(|_| "127.0.0.1:1".into()),
+            for_profile: Box::new(|_, _| None),
         }
     }
 
@@ -2263,5 +2427,384 @@ pub(crate) mod tests {
             assert!(!home::path(&data).exists() && !Store::in_data(&data).path().exists());
             let _ = std::fs::remove_dir_all(&data);
         }
+    }
+
+    fn profiled(tag: &str, profiles: &[&str]) -> PathBuf {
+        let dir = temp(&format!("{tag}-config"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tables: String = profiles.iter().map(|p| format!("[profiles.{p}]\n")).collect();
+        std::fs::write(dir.join(crate::config::CONFIG_FILE), tables).unwrap();
+        dir
+    }
+
+    fn entry(data: &Path, name: &str) -> Option<Entry> {
+        home::load(&home::path(data)).unwrap().remove(name)
+    }
+
+    fn token(data: &Path, key: &str) -> Option<String> {
+        Store::in_data(data).token_now(key).unwrap().map(|t| t.expose().to_string())
+    }
+
+    fn strings(v: &[&str]) -> Option<Vec<String>> {
+        Some(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn a_login_for_a_profile_makes_adds_or_replaces_the_secret_only_it_uses() {
+        let data = temp("at-profile");
+        let login = |name: &str, paste: &str| {
+            let mut term = Script::new(false, &[], Some(paste));
+            let done = login_at(&data, &args(name), None, &mut term).unwrap();
+            (done, term.shown)
+        };
+        let (done, shown) = login("anthropic@work", "sk-ant-oat01-work");
+        assert!(done.starts_with("logged in `anthropic` (anthropic), for profile `work` only; built-in claim version "), "{done}");
+        assert!(!shown.contains("profile:") && !shown.contains("warning: several"), "nothing asked: {shown}");
+        let e = entry(&data, "anthropic").unwrap();
+        assert_eq!((e.profiles, e.for_.is_empty()), (strings(&["work"]), true), "a new credential for `work`, its shared secret");
+        assert_eq!(token(&data, "anthropic").as_deref(), Some("sk-ant-oat01-work"));
+
+        let (done, _) = login("anthropic@work", "sk-ant-oat01-work-2");
+        assert_eq!(done, "logged in `anthropic` (anthropic): secret replaced", "`profiles = [\"work\"]`: replaced in place");
+        assert_eq!(token(&data, "anthropic").as_deref(), Some("sk-ant-oat01-work-2"));
+        assert!(entry(&data, "anthropic").unwrap().for_.is_empty());
+
+        let (done, _) = login("anthropic@personal", "sk-ant-oat01-personal");
+        assert_eq!(done, "logged in `anthropic@personal` (anthropic): profile secret added");
+        let e = entry(&data, "anthropic").unwrap();
+        assert_eq!((e.profiles, e.for_.keys().map(String::as_str).collect::<Vec<_>>()), (strings(&["work"]), vec!["personal"]));
+        assert_eq!(token(&data, "anthropic@personal").as_deref(), Some("sk-ant-oat01-personal"));
+        assert_eq!(token(&data, "anthropic").as_deref(), Some("sk-ant-oat01-work-2"), "`work`'s token kept");
+
+        let (done, _) = login("anthropic@personal", "sk-ant-oat01-personal-2");
+        assert_eq!(done, "logged in `anthropic@personal` (anthropic): secret replaced");
+        assert_eq!(token(&data, "anthropic@personal").as_deref(), Some("sk-ant-oat01-personal-2"));
+
+        let both = Args { shared_secret: true, ..args("anthropic@work") };
+        let err = login_at(&data, &both, None, &mut Script::new(false, &[], Some(OAT))).unwrap_err().to_string();
+        assert_eq!(err, "`anthropic@work` is profile `work`'s secret, --shared `anthropic`'s shared one: pass one of them");
+        let err = login_at(&data, &args("anthropic@Work"), None, &mut Script::new(false, &[], Some(OAT))).unwrap_err().to_string();
+        assert!(err.contains("profile name `Work`"), "{err}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn shared_writes_the_shared_secret_and_names_the_profiles_keeping_their_own() {
+        let data = temp("shared-secret");
+        let dir = profiled("shared-secret", &["work", "personal"]);
+        let all = Args { shared_secret: true, dir: dir.clone(), ..args("anthropic") };
+        let mut term = Script::new(true, &[], Some(OAT));
+        login_at(&data, &all, None, &mut term).unwrap();
+        assert!(term.asked.is_empty(), "nothing asked");
+        assert_eq!(entry(&data, "anthropic").unwrap().profiles, None, "a new credential: every profile");
+
+        login_at(&data, &args("anthropic@personal"), None, &mut Script::new(false, &[], Some("sk-ant-oat01-personal"))).unwrap();
+        let mut term = Script::new(true, &[], Some("sk-ant-oat01-shared"));
+        let done = login_at(&data, &all, None, &mut term).unwrap();
+        assert_eq!(done, "logged in `anthropic` (anthropic): secret replaced");
+        assert!(term.shown.contains("note: profile personal keeps its own secret (`anthropic@personal`)\n"), "{}", term.shown);
+        assert_eq!(token(&data, "anthropic").as_deref(), Some("sk-ant-oat01-shared"));
+        assert_eq!(token(&data, "anthropic@personal").as_deref(), Some("sk-ant-oat01-personal"));
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_known_profiles_are_the_configs_the_instances_and_the_credentials() {
+        let data = temp("known");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("state.toml"),
+            "[instance.web]\nsandbox = \"web\"\ninstance_id = \"web-id\"\ncontainer = \"devsandbox-web\"\nfolder = \"/src/web\"\n\
+             workspace = \"/workspaces/web\"\ncreated_unix = 1\nprofile = \"oss\"\n",
+        )
+        .unwrap();
+        let state = crate::state::State::load_at(&data.join("state.toml")).unwrap();
+        let dir = profiled("known", &["work", "oss"]);
+        let config = crate::config::Config::load(&dir).unwrap();
+        let mut e = Entry::new("anthropic", strings(&["team"]));
+        e.for_.insert("personal".into(), home::ProfileSecret::default());
+        assert_eq!(known_profiles(Some(&config), &state, Some(&e)), ["oss", "personal", "team", "work"]);
+        assert_eq!(known_profiles(None, &crate::state::State::default(), None), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bare_name_with_one_known_profile_logs_in_as_before_and_asks_among_several() {
+        let none = temp("pick-none");
+        let mut term = Script::new(true, &[], Some(OAT));
+        login_at(&none, &args("anthropic"), None, &mut term).unwrap();
+        assert!(term.asked.is_empty() && !term.shown.contains("profile:"), "{}", term.shown);
+        assert_eq!(entry(&none, "anthropic").unwrap().profiles, None, "no profile known: the shared secret");
+
+        let one = temp("pick-one");
+        let one_dir = profiled("pick-one", &["work"]);
+        let only = Args { dir: one_dir.clone(), ..args("anthropic") };
+        let mut term = Script::new(true, &[], Some(OAT));
+        login_at(&one, &only, None, &mut term).unwrap();
+        assert!(term.asked.is_empty() && !term.shown.contains("profile") && !term.shown.contains("warning: several"), "{}", term.shown);
+        assert_eq!(entry(&one, "anthropic").unwrap().profiles, None, "one profile known: the shared secret, as before");
+        let mut term = Script::new(true, &[], Some("sk-ant-oat01-again"));
+        assert_eq!(login_at(&one, &only, None, &mut term).unwrap(), "logged in `anthropic` (anthropic): secret replaced");
+        assert!(entry(&one, "anthropic").unwrap().for_.is_empty(), "replaced in place, no `@` secret");
+        assert_eq!(token(&one, "anthropic").as_deref(), Some("sk-ant-oat01-again"));
+        login_at(&one, &args("anthropic@work"), None, &mut Script::new(false, &[], Some("sk-ant-oat01-work"))).unwrap();
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-work-2"));
+        assert_eq!(login_at(&one, &only, None, &mut term).unwrap(), "logged in `anthropic@work` (anthropic): secret replaced");
+        assert_eq!(token(&one, "anthropic@work").as_deref(), Some("sk-ant-oat01-work-2"), "the profile's own secret");
+        assert_eq!(token(&one, "anthropic").as_deref(), Some("sk-ant-oat01-again"), "the shared one kept");
+
+        let dir = profiled("pick-several", &["work", "personal"]);
+        let bare = Args { dir: dir.clone(), yes: true, ..args("anthropic") };
+        let picked = temp("pick-picked");
+        let mut term = Script::new(true, &["personal"], Some(OAT));
+        login_at(&picked, &bare, None, &mut term).unwrap();
+        assert!(term.shown.starts_with("Log in `anthropic` for"), "{}", term.shown);
+        let (choices, default) = &term.asked[0];
+        let labels: Vec<(&str, Option<&str>)> = choices.iter().map(|c| (c.label.as_str(), c.hint.as_deref())).collect();
+        assert_eq!(
+            (labels, *default),
+            (
+                vec![
+                    ("personal", Some("anthropic@personal")),
+                    ("work", Some("anthropic@work")),
+                    ("shared", Some("anthropic, for profiles without their own secret"))
+                ],
+                0
+            ),
+            "--yes doesn't pick"
+        );
+        assert_eq!(entry(&picked, "anthropic").unwrap().profiles, strings(&["personal"]));
+        let mut term = Script::new(true, &["work"], Some("sk-ant-oat01-work"));
+        assert_eq!(login_at(&picked, &bare, None, &mut term).unwrap(), "logged in `anthropic@work` (anthropic): profile secret added");
+        assert!(term.prompts[0].starts_with("Paste ") && term.prompts[0].ends_with(" for `anthropic@work`"), "{:?}", term.prompts);
+
+        let all = temp("pick-all");
+        login_at(&all, &bare, None, &mut Script::new(true, &["shared"], Some(OAT))).unwrap();
+        assert_eq!(entry(&all, "anthropic").unwrap().profiles, None);
+
+        let esc = temp("pick-esc");
+        let err = login_at(&esc, &bare, None, &mut Script::new(true, &[ESC], Some(OAT))).unwrap_err().to_string();
+        assert_eq!(err, "no profile picked: nothing changed");
+        assert!(!home::path(&esc).exists() && !Store::in_data(&esc).path().exists());
+
+        let piped = temp("pick-piped");
+        let mut term = Script::new(false, &[], Some(OAT));
+        login_at(&piped, &bare, None, &mut term).unwrap();
+        assert!(term.asked.is_empty());
+        assert!(
+            term.shown.starts_with(
+                "warning: several profiles here (personal, work) and no terminal to pick one on: logging in `anthropic`'s \
+                 shared secret, which a future release will refuse; name the secret with `devsandbox login anthropic@personal`, \
+                 `devsandbox login anthropic@work` or `devsandbox login anthropic --shared`\n"
+            ),
+            "{}",
+            term.shown
+        );
+        assert_eq!(entry(&piped, "anthropic").unwrap().profiles, None, "a new credential's `profiles` unset, as before");
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-again"));
+        assert_eq!(login_at(&piped, &bare, None, &mut term).unwrap(), "logged in `anthropic` (anthropic): secret replaced");
+        assert_eq!(token(&piped, "anthropic").as_deref(), Some("sk-ant-oat01-again"));
+        home::update(&home::path(&piped), |h: &mut Home| {
+            h.get_mut("anthropic").unwrap().profiles = strings(&["work", "personal"]);
+            Ok(())
+        })
+        .unwrap();
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-third"));
+        assert_eq!(login_at(&piped, &bare, None, &mut term).unwrap(), "logged in `anthropic` (anthropic): secret replaced");
+        assert!(term.shown.starts_with("warning: several profiles here"), "{}", term.shown);
+        assert_eq!(entry(&piped, "anthropic").unwrap().profiles, strings(&["work", "personal"]), "an existing `profiles` untouched");
+        for d in [none, one, one_dir, picked, all, esc, piped, dir] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn the_profile_flag_still_grants_a_new_credential_and_names_one_secret_of_an_existing_one() {
+        let data = temp("profile-flag");
+        let flag = |name: &str, profiles: &[&str]| Args { profiles: strings(profiles).unwrap(), ..args(name) };
+        let mut term = Script::new(false, &[], Some(OAT));
+        login_at(&data, &flag("anthropic", &["work"]), None, &mut term).unwrap();
+        assert!(term.shown.starts_with("warning: --profile is going away: `devsandbox login anthropic@work` does the same\n"), "{}", term.shown);
+        assert_eq!(entry(&data, "anthropic").unwrap().profiles, strings(&["work"]));
+
+        let mut term = Script::new(false, &[], Some(OAT));
+        let claude = Args { kind: Some("anthropic".into()), ..flag("claude", &["work", "oss"]) };
+        login_at(&data, &claude, None, &mut term).unwrap();
+        assert!(
+            term.shown.starts_with(
+                "warning: --profile is going away: log in with `devsandbox login claude --shared`, then set \
+                 `profiles` in credentials.toml\n"
+            ),
+            "{}",
+            term.shown
+        );
+        assert_eq!(entry(&data, "claude").unwrap().profiles, strings(&["work", "oss"]), "the list kept");
+
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-personal"));
+        let done = login_at(&data, &flag("anthropic", &["personal"]), None, &mut term).unwrap();
+        assert_eq!(done, "logged in `anthropic@personal` (anthropic): profile secret added", "read as `anthropic@personal`");
+        assert!(
+            term.shown.starts_with("warning: --profile is going away: `devsandbox login anthropic@personal` logs in profile `personal`'s secret\n"),
+            "{}",
+            term.shown
+        );
+        assert_eq!(entry(&data, "anthropic").unwrap().profiles, strings(&["work"]), "`profiles` untouched");
+
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-work-2"));
+        let done = login_at(&data, &flag("anthropic", &["work"]), None, &mut term).unwrap();
+        assert_eq!(done, "logged in `anthropic` (anthropic): secret replaced", "read as `anthropic@work`: `profiles = [\"work\"]`, in place");
+        assert_eq!(token(&data, "anthropic").as_deref(), Some("sk-ant-oat01-work-2"));
+        assert_eq!(entry(&data, "anthropic").unwrap().for_.keys().map(String::as_str).collect::<Vec<_>>(), ["personal"]);
+
+        let refused = |a: &Args| login_at(&data, a, None, &mut Script::new(false, &[], Some(OAT))).unwrap_err().to_string();
+        let err = refused(&flag("anthropic", &["personal", "oss"]));
+        assert!(err.starts_with("credential `anthropic` exists: its profiles are `profiles` in"), "{err}");
+        assert_eq!(refused(&flag("anthropic@work", &["work"])), "--profile is the old spelling of `anthropic@<profile>`: drop it");
+        let file = home::path(&data);
+        assert_eq!(
+            refused(&Args { shared_secret: true, ..flag("anthropic", &["work"]) }),
+            format!(
+                "--profile with --shared: drop --profile; the shared secret reaches the profiles in `profiles` of \
+                 [anthropic] in {}, set there",
+                file.display()
+            )
+        );
+        let new = Args { shared_secret: true, kind: Some("anthropic".into()), ..flag("codex", &["work", "oss"]) };
+        assert!(refused(&new).ends_with("set there once this login makes it"));
+        assert!(entry(&data, "codex").is_none());
+        assert_eq!(token(&data, "anthropic@personal").as_deref(), Some("sk-ant-oat01-personal"), "nothing changed");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn pages_open_in_the_browser_of_the_profile_the_secret_reaches() {
+        let data = temp("opener");
+        let opened_for = |a: &Args| {
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut f = offline();
+            let record = seen.clone();
+            f.for_profile = Box::new(move |p, _| {
+                record.borrow_mut().push(p.map(String::from));
+                None
+            });
+            super::login_at(&data, a, None, &mut Script::new(false, &[], Some(OAT)), &mut f).unwrap();
+            seen.borrow().clone()
+        };
+        let all = Args { shared_secret: true, ..args("anthropic") };
+        assert_eq!(opened_for(&all), [None], "a new credential for every profile");
+        assert_eq!(opened_for(&args("anthropic@personal")), [Some("personal".to_string())], "the profile's own secret");
+        assert_eq!(opened_for(&all), [None], "the shared secret, `profiles` unset");
+        home::update(&home::path(&data), |h: &mut Home| {
+            h.get_mut("anthropic").unwrap().profiles = strings(&["work"]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(opened_for(&all), [Some("work".to_string())], "the shared secret's only profile");
+        assert_eq!(opened_for(&args("anthropic@work")), [Some("work".to_string())], "replaced in place");
+        home::update(&home::path(&data), |h: &mut Home| {
+            h.get_mut("anthropic").unwrap().profiles = strings(&["personal", "work"]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(opened_for(&all), [Some("work".to_string())], "`personal` uses its own secret, not the shared one");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_token_page_names_the_profiles_the_secret_reaches() {
+        use crate::credentials::home::tests::github;
+        let data = temp("page-reach");
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mut f = offline();
+        let seen = opened.clone();
+        f.open = Box::new(move |url| seen.borrow_mut().push(url.to_string()));
+        let paste = |name: &str| Args { yes: true, method: Some("paste".into()), ..args(name) };
+        let mut login = |a: &Args, claims: Option<Vec<Claim>>, token: &str| {
+            super::login_at(&data, a, claims, &mut Script::new(true, &[], Some(token)), &mut f).unwrap();
+            opened.borrow_mut().pop().expect("the page opened")
+        };
+        login(&paste("gh"), Some(vec![github()]), "github_pat_1");
+        home::update(&home::path(&data), |h: &mut Home| {
+            h.get_mut("gh").unwrap().profiles = strings(&["personal", "work"]);
+            Ok(())
+        })
+        .unwrap();
+        let url = login(&paste("gh@personal"), None, "github_pat_2");
+        assert!(url.contains("description=devsandbox%20credential%20gh%2C%20profiles%3A%20personal&"), "{url}");
+        let url = login(&Args { shared_secret: true, ..paste("gh") }, None, "github_pat_3");
+        assert!(url.contains("description=devsandbox%20credential%20gh%2C%20profiles%3A%20work&"), "`personal` has its own: {url}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_method_question_and_the_paste_prompt_name_the_secret() {
+        let data = temp("names-secret");
+        let mut two = sentry();
+        two.pinned.login = vec![
+            Login::Paste { hint: None, create: None },
+            Login::Device { client_id: Some("c".into()), device_url: "https://x/d".into(), token_url: "https://x/t".into(), scope: None, broad: false },
+        ];
+        let mut term = Script::new(true, &["Approve", "paste"], Some("tok"));
+        let done = login_at(&data, &args("s@work"), Some(vec![two.clone()]), &mut term).unwrap();
+        assert!(term.shown.contains("Approve this claim for `s`?") && term.shown.contains("Log in `s` by"), "{}", term.shown);
+        assert_eq!(term.prompts, ["Paste the `s` secret"], "a new credential's shared secret");
+        assert!(done.starts_with("logged in `s` (sentry), for profile `work` only; claim version "), "{done}");
+        let mut term = Script::new(true, &["paste"], Some("tok-2"));
+        let done = login_at(&data, &args("s@personal"), Some(vec![two]), &mut term).unwrap();
+        assert!(term.shown.contains("Log in `s@personal` by"), "{}", term.shown);
+        assert_eq!(term.prompts, ["Paste the `s@personal` secret"]);
+        assert_eq!(done, "logged in `s@personal` (sentry): profile secret added");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_profile_is_picked_before_the_claim_is_approved_and_bad_flags_are_refused_before_both() {
+        let dir = profiled("pick-order", &["work", "personal"]);
+        let bare = Args { dir: dir.clone(), method: Some("paste".into()), ..args("sentry-work") };
+        let data = temp("pick-order");
+        let mut term = Script::new(true, &["work", "Approve"], Some("tok"));
+        login_at(&data, &bare, Some(vec![sentry()]), &mut term).unwrap();
+        let pick = term.shown.find("Log in `sentry-work` for").expect("the pick");
+        let approve = term.shown.find("Approve this claim for `sentry-work`?").expect("the approval");
+        assert!(pick < approve, "{}", term.shown);
+        assert_eq!(entry(&data, "sentry-work").unwrap().profiles, strings(&["work"]));
+
+        let esc = temp("pick-order-esc");
+        let mut term = Script::new(true, &[ESC], Some("tok"));
+        let err = login_at(&esc, &bare, Some(vec![sentry()]), &mut term).unwrap_err().to_string();
+        assert_eq!(err, "no profile picked: nothing changed");
+        assert!(term.asked.len() == 1 && !term.shown.contains("Approve"), "{}", term.shown);
+
+        for (a, want) in [
+            (Args { broad: true, ..args("sentry-work") }, "the `sentry` claim takes no broad token"),
+            (Args { orgs: vec!["acme".into()], ..args("sentry-work") }, "the `sentry` claim has no org fence"),
+            (Args { method: Some("browser".into()), ..args("sentry-work") }, "logs in by"),
+            (Args { client_id: Some("c".into()), method: Some("paste".into()), ..args("sentry-work") }, "--client-id is for the device"),
+            (Args { owner: Some("acme".into()), method: Some("device".into()), ..args("sentry-work") }, "--owner is for a paste login"),
+        ] {
+            let mut term = Script::new(true, &[], Some("tok"));
+            let err = login_at(&esc, &Args { dir: dir.clone(), ..a }, Some(vec![unfenced()]), &mut term).unwrap_err().to_string();
+            assert!(err.contains(want), "{want}: {err}");
+            assert!(term.asked.is_empty(), "refused before the pick: {}", term.shown);
+        }
+        assert!(!home::path(&esc).exists() && !Store::in_data(&esc).path().exists());
+        for d in [data, esc, dir] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_broad_login_for_a_profile_makes_a_broad_credential_for_it() {
+        use crate::credentials::home::tests::github;
+        let data = temp("broad-profile");
+        let a = Args { broad: true, yes: true, method: Some("paste".into()), ..args("gh@work") };
+        let done = login_at(&data, &a, Some(vec![github()]), &mut Script::new(false, &[], Some("gho_x"))).unwrap();
+        assert!(done.starts_with("logged in `gh` (github), for profile `work` only; claim version "), "{done}");
+        let e = entry(&data, "gh").unwrap();
+        assert_eq!((e.broad, e.profiles, e.for_.is_empty()), (true, strings(&["work"]), true));
+        assert_eq!(token(&data, "gh").as_deref(), Some("gho_x"));
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

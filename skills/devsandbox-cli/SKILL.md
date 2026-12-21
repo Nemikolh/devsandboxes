@@ -267,7 +267,8 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      args go to its command, e.g. a version), in a throwaway container from
      the newest sandbox image built with the feature
      (docs/reference/update-cli.md).
-   - **`login <credential> [--feature <ref>] [--kind <kind>]`** — store a
+   - **`login <credential>[@<profile>] [--shared] [--feature <ref>]
+     [--kind <kind>]`** — store a
      credential on this host for sandboxes' brokered calls (the user's to
      run: it asks for the secret, or for a code entered on the provider's
      page). A built-in claim's kind as the name or
@@ -282,6 +283,13 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      config) logs in with no
      approval question; otherwise `--feature` names
      the feature whose claim it is for (docs/reference/credentials-cli.md).
+     `<credential>@<profile>` (`anthropic@personal`) logs in the secret
+     only that profile uses, so a second account of one kind lives under
+     the same credential; `--shared` logs in its shared secret; a
+     bare name asks which on a terminal when several profiles are known
+     (with one, it logs in that profile's own secret if the credential
+     has one, else the shared secret). `--profile` is the old spelling,
+     going away.
    - **`access pending`**, **`access approve <request> [--for
      once|instance|always] [--name <credential>]`**, **`access deny
      <request>`** — list and answer the permission requests sandboxes'

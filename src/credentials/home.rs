@@ -515,12 +515,12 @@ pub fn login_target(home: &Home, kind: &str, named: Option<&str>, profile: Optio
     let instead = format!("or name another in `access.{}.credential`", super::toml_key(kind));
     match (home.get(name), profile) {
         (Some(e), _) if e.kind != kind => bail!(
-            "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which is a `{}` credential: {instead}",
+            "a `{kind}` login or refresh is for credential `{name}`, which is a `{}` credential: {instead}",
             e.kind
         ),
         (Some(_), Some(p)) => Ok(target(SecretKey::of_profile(name, p), Expect::Add)),
         (Some(_), None) => bail!(
-            "a `{kind}` login or refresh from the sandbox is for credential `{name}`, which exists and isn't granted to \
+            "a `{kind}` login or refresh is for credential `{name}`, which exists and isn't granted to \
              instances without a profile: grant it (`profiles` of [{}] in credentials.toml) {instead}",
             super::toml_key(name)
         ),
@@ -878,14 +878,14 @@ pub(crate) mod tests {
         for profile in [Some("work"), None] {
             assert_eq!(
                 err(&sentry, None, profile),
-                "a `anthropic` login or refresh from the sandbox is for credential `anthropic`, which is a `sentry` credential: \
+                "a `anthropic` login or refresh is for credential `anthropic`, which is a `sentry` credential: \
                  or name another in `access.anthropic.credential`"
             );
         }
         assert!(err(&sentry, Some("anthropic"), Some("work")).contains("names `anthropic`, a `sentry` credential"));
         assert_eq!(
             err(&work, None, None),
-            "a `anthropic` login or refresh from the sandbox is for credential `anthropic`, which exists and isn't granted to \
+            "a `anthropic` login or refresh is for credential `anthropic`, which exists and isn't granted to \
              instances without a profile: grant it (`profiles` of [anthropic] in credentials.toml) or name another in \
              `access.anthropic.credential`"
         );

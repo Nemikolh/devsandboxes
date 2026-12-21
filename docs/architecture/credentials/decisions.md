@@ -690,7 +690,17 @@ shared secret on any profile, past `profiles`, so a P login replacing a
 its login request says so as a replace, as any replace does. A
 profile-less login replaces the resolved shared secret. A refresh keeps
 renewing what P resolves to: the exchange carries both targets, decided
-before the body says which grant it is.
+before the body says which grant it is. On the CLI, `N@P` is the one
+spelling of a profile's secret, in `login` and in every hint naming a
+secret (a hint naming only a kind stays `devsandbox login <kind>`),
+and `devsandbox login N@P` is a login for P by the same rules;
+`--shared` names the shared secret at login, as `--broad` names a
+broad token. A bare `login N` with one known profile P logs in `N@P`
+when N has it, else N's shared secret: a login for P there would add
+`N@P` next to a shared secret reaching every profile, so a
+single-profile host's re-login (scripted ones included) would stop
+replacing the secret its instances use. With several known profiles it
+asks the profile on a terminal and is refused off one.
 
 - Why: two accounts of one kind (a work and a personal subscription)
   would otherwise need two credentials named by hand, and a sandbox's
@@ -719,6 +729,7 @@ before the body says which grant it is.
   sandbox plant an account for profiles it isn't in).
 - Code: `credentials::SecretKey`, `credentials::home::ProfileSecret`,
   `credentials::home::resolve`, `credentials::home::login_target`,
+  `commands::login::secret_profile`,
   `credentials::home::store_login`, `broker::policy::Exchange`,
   `credentials::store::Store::remove_credential`
 
@@ -740,8 +751,13 @@ or rule without asking: the calls it covered are asked again, nothing is lost.
 
 `devsandbox login` picks the claim first: a feature's (`--feature`), else
 the built-in one `--kind` or the credential's name is, else the version
-pending for the credential. It approves a feature's claim next, then asks
-for the login method (a refused claim never asks; `--yes` approves, it
+pending for the credential. It refuses a flag the claim can't take
+(`--broad`, `--org`, a `--method` it doesn't list and the flags that
+method refuses), then decides the secret (the profile, asked when a
+bare name leaves several), since that picks the token page's text and
+the browser a page opens in, so no profile is asked only to refuse a
+flag after. It approves a feature's claim next, then asks for the
+login method (a refused claim never asks; `--yes` approves, it
 doesn't pick the method); a built-in claim has no approval step, no
 review and no question, its version recorded approved with the secret
 (`home::record_builtin`); the built-in is the one this devsandbox ships,

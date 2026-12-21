@@ -10,7 +10,9 @@ for permission requests, which are the local daemon's (*Permission
 requests*).
 
 Code: `src/main.rs` (`Command::Login`, `AccessCommand`),
-`src/commands/login.rs` (`login_at`, `pick`, `pending_one`, `choose`,
+`src/commands/login.rs` (`login_at`, `secret_profile`,
+`legacy_profile`, `unpicked_shared`, `known_profiles`, `kept_note`,
+`login_profile`, `check_flags_fit`, `pick`, `pending_one`, `choose`,
 `obtain`, `create_url`, `check_request`, `read_check`, `check_token`, `Flows`, `Term`, `Stdio`, `styled`, `EchoOff`, `approve_or_refuse`, `approved`), `src/commands/access.rs` (`approve_at`, `ask_approve`, `show_origin`, `review_pending`, `confirm_revoke`,
 `pick_pending`, `approve_route`, `deny_route`, `pending_text`, `decide_with`, `list_at`, `uses`, `render`, `fences`, `render_fences`, `revoke_at`, `pick_any`,
 `revoke_answer_at`, `forget_at`), `src/credentials/home.rs` (`Entry`, `Rule`, `Source`, `Version`, `Origin`,
@@ -22,9 +24,9 @@ logins: [login](../architecture/credentials/login.md)), `src/credentials/review.
 `Line`).
 
 ```
-devsandbox login <credential> [--feature <ref>] [--kind <kind>] [--profile <p>]... [--yes]
-                 [--method paste|device|browser] [--client-id <id>] [--owner <user|org>] [--broad]
-                 [--org <slug>]...
+devsandbox login <credential>[@<profile>] [--shared] [--feature <ref>] [--kind <kind>]
+                 [--profile <p>]... [--yes] [--method paste|device|browser] [--client-id <id>]
+                 [--owner <user|org>] [--broad] [--org <slug>]...
 devsandbox access approve <credential> [--version <v>] [--yes]
 devsandbox access approve <request> [--for once|instance|always]
 devsandbox access deny <request>
@@ -81,15 +83,62 @@ The claim to approve (`login_at`):
   re-login). No such credential, or one with no version at all: refused,
   naming `--feature`.
 
+The claim, `--kind`, the built-in lookup, the pending version and the
+approvals are the credential's, named by `<credential>` without its
+`@<profile>`. Which of its secrets the login writes
+([decisions](../architecture/credentials/decisions.md#secrets-per-profile)),
+decided once the kind is known (`secret_profile`, then
+`home::login_target`):
+
+- `<credential>@<profile>`: a login for that profile, the secret only
+  it uses. Its own `@<profile>` secret, or the shared secret when the
+  credential's `profiles` is exactly that profile, is replaced; else a
+  new `@<profile>` secret is added (its `for.<profile>` table); no such
+  credential makes it, with `profiles = ["<profile>"]` and the shared
+  secret. The profile is checked as a profile name, not against any
+  config: login works anywhere.
+- `--shared`: the shared secret, reaching what `profiles` grants
+  (a new credential: `profiles` unset, every profile). Refused with
+  `@<profile>`.
+- Neither: the known profiles decide (`known_profiles`: the
+  `[profiles.*]` of the config in the dir `-C` names, one that doesn't
+  load counting none, the profiles of the instances in `state.toml`, and
+  the credential's own `profiles` and `for` keys). None known: the
+  shared secret, as `--shared`. One, `<p>`: the credential's
+  `<credential>@<p>` when it has one (replaced), else its shared secret
+  (replaced, or a new credential with `profiles` unset), with no note.
+  Several, on a terminal: ``Log in `<credential>` for``, a pick of each
+  profile (sorted, the secret's spelling as hint) then `shared`,
+  the first preselected; `--yes` doesn't pick, and Esc or Ctrl-C ends
+  the login: `no profile picked: nothing changed`. Several off a
+  terminal (`unpicked_shared`): the shared secret (an existing
+  credential's `profiles` untouched, a new one's unset), with a
+  `warning:` naming `devsandbox login <credential>@<p>` for each and
+  `--shared`, and that a future release refuses it.
+- `--profile <p>` (repeatable, `legacy_profile`), with a `warning:`
+  naming `<credential>@<p>`: on a new credential, its `profiles` with
+  the shared secret; on an existing one, a single `--profile <p>` is
+  read as `<credential>@<p>`, several are refused (edit `profiles` in
+  the file). Refused with `@<profile>`, and with `--shared`,
+  naming `profiles` in the file as where the shared secret's profiles
+  are set.
+
+A login writing the shared secret of a credential whose profiles hold
+their own says so (`kept_note`): ``note: profile personal keeps its own
+secret (`anthropic@personal`)``. The profile is decided after the flag
+checks that need only the claim (`--broad`, `--org`, and with
+`--method` the method, `--client-id` and `--owner`:
+`check_flags_fit`) and before the claim is approved: it picks the token
+page's text and the browser pages open in.
+
 An existing credential keeps its kind (another kind is refused) and its
-grant: `--profile` is refused on it (edit `profiles` in the file), and so
-is `--broad` on one that isn't broad, or a login without `--broad` on
-one that is (edit `broad` in the file), and `--org` (edit `orgs` in the
-file). A
-claim version already approved for the credential is not asked about
-again. A built-in claim is never asked about, and no review is shown: it
-is devsandbox's own, so its version is recorded approved with the
-secret (`home::record_builtin`), on or off a terminal, `--yes` or not.
+grant: `--broad` on one that isn't broad is refused, or a login without
+`--broad` on one that is (edit `broad` in the file), and `--org` (edit
+`orgs` in the file). A claim version already approved for the
+credential is not asked about again. A built-in claim is never asked
+about, and no review is shown: it is devsandbox's own, so its version
+is recorded approved with the secret (`home::record_builtin`), on or
+off a terminal, `--yes` or not.
 
 Before reading the secret, a built-in claim's `note` is shown
 (`anthropic`: pasted, only `claude setup-token`'s token lasts, a year,
@@ -155,7 +204,8 @@ checked before anything is asked.
 On a terminal with no `--method`, when more than one method works here
 (`offered`: those rules, less all but a paste with a token page with
 `--owner`), the user picks it
-(`pick_method`): ``Log in `<name>` by``, a pick of `device` (`d`, "enter
+(`pick_method`): ``Log in `<secret>` by`` (the secret the login
+writes, `<credential>` or `<credential>@<profile>`), a pick of `device` (`d`, "enter
 a code on the provider's page"), `browser` (`b`, "sign in in this host's
 browser") and `paste` (`p`, `paste <hint>` with the claim's paste
 `hint`, else "paste a token"), in the terminal order above, the method
@@ -209,7 +259,8 @@ method question, so a refused claim is never asked it; the secret
 (`obtain`), by:
 
 - `paste`: from stdin (`Stdio::secret`: on a terminal, after the claim's
-  paste `hint` as `? <hint>:` (styled as a question), with echo off
+  paste `hint` as ``? Paste <hint> for `<secret>`:``, else ``? Paste
+  the `<secret>` secret:`` (styled as a question), with echo off
   (`EchoOff`, termios `ECHO` cleared, line
   editing kept); else all of stdin, so `login x < file` works), trimmed,
   empty refused. Stored as a static token. When the claim's paste login
@@ -217,8 +268,10 @@ method question, so a refused claim is never asked it; the secret
   or fragment) and stdin is a terminal, it first shows that page and opens
   it (`oauth::openable`, through `Flows.open`), prefilled by `create_url`:
   `name` `devsandbox <credential>` (cut to GitHub's 40 characters),
-  `description` naming the credential and its profiles (the existing
-  entry's, else the `--profile`s; none: every profile), `target_name`
+  `description` naming the credential and the profiles the secret
+  reaches (a profile secret's one, else the entry's `profiles` but
+  those holding their own secret, else a new entry's; none: every
+  profile), `target_name`
   from `--owner`, and with `permissions` each permission of the granted
   scopes (the claim's within the entry's `max`; a new credential: all) as
   `<permission>=<level>`, at the highest level any of them asks. No
@@ -238,9 +291,10 @@ method question, so a refused claim is never asked it; the secret
 - `browser`: the authorization code with PKCE; it prints and opens the
   provider's authorize page and waits up to 5 minutes for the redirect.
 
-Every page opens in the browser of the credential's profile when it has
-exactly one (the existing entry's `profiles`, else the `--profile`s):
-that profile's `open` command in `profiles.toml`
+Every page opens in the browser of the profile the secret reaches when
+it reaches exactly one (`login_profile` over the same profiles as the
+token page's text; through `Flows.for_profile`): that profile's `open`
+command in `profiles.toml`
 ([profiles](../architecture/instances/profiles.md#on-the-opening-host)),
 else the system opener. Several or every profile, a profile the file
 doesn't map, or an unreadable file (a warning): the system opener
@@ -312,13 +366,18 @@ not the claim has a `check`. The answer (`read_org`):
   org stored unchecked.
 
 The record goes into the store first (an approved claim with no secret
-serves nothing), replacing any earlier one whole; then the entry (created
-with `--profile`s as `profiles`, none: unset, and `--org`s as `orgs`) and the approved version
-into `credentials.toml`. A re-login touches the record only, but for
-clearing `broken` and setting `expires_at` to the check's (else unset).
-It prints `logged in …` with `as <whose>` when the check showed it
-(escaped, `open::printable`), then the approved version, or `secret
-replaced`.
+serves nothing), under the secret's key (`<credential>` or
+`<credential>@<profile>`), replacing any earlier one whole; then the
+entry (created with the target's `profiles` and `--org`s as `orgs`), an
+added secret's `for.<profile>` table, and the approved version into
+`credentials.toml` (`home::store_login`). A re-login touches the record
+only, but for clearing the secret's `broken` and setting its
+`expires_at` to the check's (else unset). It prints ``logged in
+`<secret>` (<kind>)`` with `as <whose>` when the check showed it
+(escaped, `open::printable`), then `: profile secret added` for an
+added one, or ``, for profile `<p>` only`` for a new credential whose
+`profiles` is that one profile, then the approved version, or `:
+secret replaced`.
 
 ## `access approve`
 

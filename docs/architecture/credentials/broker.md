@@ -1671,8 +1671,8 @@ request to the endpoint (`policy::exchange`, [Policy](#policy) step 2),
 so its refusals answer a refresh as they answer a login, `403`
 `unauthorized_client` with no body read: a credential of the login
 target's name that is another kind's, or for a profile-less instance
-isn't granted to it (`a <kind> login or refresh from the sandbox is for
-credential <name>, which …`, naming `access.<kind>.credential` and
+isn't granted to it (`a <kind> login or refresh is for credential
+<name>, which …`, naming `access.<kind>.credential` and
 `profiles`), several granted, an `access.<kind>.credential` naming
 another kind's, an unapproved claim version. A login would be refused
 the same way, so none of them tells the client to log in again. The

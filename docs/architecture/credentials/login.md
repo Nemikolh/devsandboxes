@@ -22,8 +22,9 @@ Code: `src/credentials/oauth/mod.rs` (`Http`, `parse_token_reply`,
 `src/credentials/store.rs` (`Record`, `OAuthToken`, `Store::renew`),
 `src/commands/login.rs` (`obtain`, `dial`, `create_url`, `check_request`,
 `credentialed`, `read_check`, `check_token`, `org_slugs`, `check_org`,
-`read_org`, `Flows`, `login_profile`), `src/credentials/home.rs`
-(`store_login`, `Login`, `Expect`, `Approve`).
+`read_org`, `Flows`, `host_opener`, `login_profile`),
+`src/credentials/home.rs` (`store_login`, `Login`, `Expect`,
+`Approve`).
 
 ## The endpoints
 
@@ -218,16 +219,19 @@ so its token is stored unchecked.
 ## Where pages open
 
 Every page a login opens (the device page, the authorize page, a paste
-login's token page) goes through `Flows.open`, which `Flows::host` builds
-on the mapping container URLs use
+login's token page) goes through `Flows.open`, which `login_at` sets
+through `Flows.for_profile` once it knows the secret it writes
+(`host_opener` on the host), on the mapping container URLs use
 ([profiles](../instances/profiles.md#on-the-opening-host)):
-`open::open_argv` with the credential's profile, so the page lands in the
+`open::open_argv` with the secret's profile, so the page lands in the
 browser where that profile's account is signed in. The profile
-(`login_profile`, pure) is the credential's `profiles` (the existing
-entry's, else the `--profile`s) when it names exactly one; several, or
-every profile, is none. `profiles.toml` (`open::load_profiles`) is read
-only for a profile, once per login; unreadable or invalid, `login` warns
-and uses the system opener, as for a profile the file doesn't map.
+(`login_profile`, pure) is the one the secret reaches when it reaches
+exactly one: a profile secret's own, else the existing entry's
+`profiles` but those holding their own secret (they don't use the
+shared one), else a new entry's; several, or every profile, is none.
+`profiles.toml` (`open::load_profiles`) is read only for a profile,
+once per login; unreadable or invalid, `login` warns and uses the
+system opener, as for a profile the file doesn't map.
 `Flows.browser` (whether a browser login is possible here) is whether
 that argv exists where a display is (`open::has_display`): a mapped
 profile counts as a browser.
@@ -295,7 +299,7 @@ credential, as the login found it, must still be absent, a replaced
 one still there, else nothing is stored and the login is to be run
 again; an existing entry of another kind refuses), then the record is
 put in the store, then the entry made
-(`login`'s `--profile`, `--broad` and `--org`; a brokered one's
+(`login`'s target `profiles`, `--broad` and `--org`; a brokered one's
 instance profile) or kept, `broken` cleared, `expires_at` set (a pasted
 token's checked expiry, else none), and the claim version recorded
 (`Approve`: a feature's approved, a built-in's through

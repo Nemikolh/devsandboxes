@@ -211,9 +211,10 @@ The display rule is the same for every command
 ([bridges.md](../helper/bridges.md#opening-urls-kind-open)).
 
 `devsandbox login` is the other opener on a host: its pages open with
-`open::open_argv` too, for the credential's profile when it has exactly
-one, the file read once per login and an unreadable one a warning on the
-terminal
+`open::open_argv` too, for the profile of the secret it writes (a
+profile secret's own, or the one profile the shared secret reaches, but
+those holding their own secret), the file read once per login and an
+unreadable one a warning on the terminal
 ([login](../credentials/login.md#where-pages-open)).
 
 Commands only ever come from the opening host's own `profiles.toml`, never

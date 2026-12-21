@@ -2711,7 +2711,7 @@ fn a_refresh_with_anything_but_the_refresh_phantom_or_a_lost_login_is_refused_an
     let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
     assert_eq!((a.status, a.json()["error"].as_str()), (403, Some("unauthorized_client")), "refused as its login would be: {a:?}");
     let d = a.json()["error_description"].as_str().unwrap().to_string();
-    assert!(d.contains("login or refresh from the sandbox is for credential `anthropic`, which is a `sentry` credential"), "{d}");
+    assert!(d.contains("login or refresh is for credential `anthropic`, which is a `sentry` credential"), "{d}");
     std::fs::write(home::path(&data), home::serialize(&Home::new()).unwrap()).unwrap();
     let a = refresh_call(&rig, "sk-ant-oat01-dsbx_refresh");
     refused(&a, "invalid_grant", "no `anthropic` credential is granted to this instance any more");
