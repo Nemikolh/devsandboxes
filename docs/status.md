@@ -59,21 +59,8 @@ limitation means editing this file in the same commit.
   pinned endpoints checked against its live metadata, none yet
   checked live with an agent.
   → [plan](plans/active/mcp-servers.md)
-- **credentials** (per profile): one credential holding a secret per
-  profile (`<credential>@<profile>`) besides its shared one, so a
-  sandbox's login for one profile never replaces another profile's
-  account. Built: the data model (`credentials.toml`'s `for` tables,
-  the store keyed by secret key, resolution picking a profile's own
-  secret first, every call, refresh and mark by secret key); the
-  broker's login target (a sandbox's login lands on the secret only its
-  profile uses, adding one when needed), login requests per secret;
-  `devsandbox login N@P`, `--shared` and the profile pick;
-  `access ls` and `access revoke` per secret; the upgrade note, the
-  changelog, docs, skills and site. Next: closing the plan (its content
-  into the living docs), then removing the bridges a few releases on.
-  → [plan](plans/active/per-profile-credentials.md)
-- **credentials** (per profile, transition bridges, removed in a future
-  release): `devsandbox login --profile` still works, with a warning
+- **credentials** (per profile, transition bridges, removed a few
+  releases on): `devsandbox login --profile` still works, with a warning
   naming `N@P` (on an existing credential one `--profile P` is read as
   `N@P`), and a bare `devsandbox login N` off a terminal with several
   known profiles writes N's shared secret with a warning instead of
@@ -88,7 +75,7 @@ limitation means editing this file in the same commit.
   `commands::login::legacy_profile`,
   `commands::login::unpicked_shared`, `commands::access::ls_json_legacy`,
   `commands::run::claims::profile_secrets_upgrade_note`
-  → [plan](plans/active/per-profile-credentials.md#migration)
+  → [plan](plans/active/per-profile-bridges.md)
 
 ## Planned
 
