@@ -24,7 +24,7 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials**: hosted MCP servers on a list devsandbox ships
-  (Linear, Notion first), their tokens on the host and spent by the
+  (Linear, Notion, Sentry so far), their tokens on the host and spent by the
   broker for every agent, with no agent config. Built: the claim
   contract (`bare` routes, replaced tokens, `authRoutes`,
   `insufficient_scope` refusals) and the host login (`mcp:` names,
@@ -46,8 +46,11 @@ limitation means editing this file in the same commit.
   on `/token`) refused whatever the grant, naming where to revoke the
   host's login, Codex's client metadata document client id accepted as
   the agent's, all checked live with zidane, Claude Code, `mcp-remote`
-  and Codex. Next: the rest of the dynamic-registration servers (step
-  6).
+  and Codex. Step 6, the rest of the dynamic-registration servers:
+  `mcp:sentry` built, native and captured as the other two, its pinned
+  endpoints checked against Sentry's live metadata, not yet checked
+  live with an agent; next, Atlassian, Cloudflare, Stripe, Intercom
+  and PayPal.
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
@@ -595,15 +598,27 @@ is frozen: no new work on it.
   entitlement check (`/backend-api/accounts/verified_access`) and the
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
-- MCP servers off devsandbox's list (any but Linear's and Notion's
-  hosted ones) keep an agent's own login in the sandbox, and so do
-  Linear and Notion with no host login.
+- MCP servers off devsandbox's list (any but Linear's, Notion's and
+  Sentry's hosted ones) keep an agent's own login in the sandbox, and
+  so do those on the list with no host login.
   → [plan](plans/active/mcp-servers.md)
-- On `mcp.linear.app` and `mcp.notion.com`, a path off the claim's
-  resource routes (Linear's `/mcp` and `/mcp/readonly`, Notion's `/mcp`,
-  `GET /sse` and `POST /sse/message`) goes uninjected: the server's
+- On `mcp.linear.app`, `mcp.notion.com` and `mcp.sentry.dev`, a path
+  off the claim's resource routes (Linear's `/mcp` and `/mcp/readonly`,
+  Notion's `/mcp`, `GET /sse` and `POST /sse/message`, Sentry's `/mcp`,
+  `/mcp/{org}` and `/mcp/{org}/{project}`) goes uninjected: the server's
   `401` reaches the agent, and while a host login exists the agent
   can't log in itself there, the auth routes refused.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Sentry serves each of its MCP paths as its own protected resource,
+  while `devsandbox login mcp:sentry` and a captured login both ask for
+  `/mcp`, whichever path the agent called: whether Sentry accepts a
+  `/mcp` token on `/mcp/{org}` and `/mcp/{org}/{project}` is to be
+  checked live.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Sentry's MCP server reaches Sentry through one OAuth app for every
+  client, so revoking that app in Sentry's Authorized Applications, as
+  `run`'s warning about a sandbox's earlier login says, likely ends the
+  host's `mcp:sentry` login too (unconfirmed): log in again after.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - `codex mcp list` shows Linear and Notion `Not logged in` in a sandbox
   whose host login Codex uses: Codex reads the status from its own
@@ -611,7 +626,7 @@ is frozen: no new work on it.
   → [providers](architecture/credentials/providers.md#codex)
 - An MCP listening stream (`GET /mcp`, Notion's `GET /sse`) silent for
   5 minutes is cut by the broker (`broker::upstream::IDLE`), in every
-  sandbox wired for Linear and Notion, logged in or not; whether each
+  sandbox wired for the MCP claims, logged in or not; whether each
   client reconnects is to be checked per client.
   → [plan](plans/active/mcp-servers.md)
 - An auth route on a resource host (`authRoutes`) matches the path as

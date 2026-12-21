@@ -18,9 +18,9 @@ route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
 
 ## The registry
 
-Four ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
-model access, `mcp:linear` and `mcp:notion` for those hosted MCP
-servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
+Five ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
+model access, `mcp:linear`, `mcp:notion` and `mcp:sentry` for those
+hosted MCP servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
 every file once (a `LazyLock`) through `claim::parse_builtin`, so a
@@ -35,7 +35,7 @@ never ships. `is_builtin` answers from the file list, parsed or not.
 `builtin::NATIVE` lists the built-ins `run` wires itself in every
 sandbox it can, with no feature (`builtin::native`; *How a claim reaches an
 instance* in [claims](claims.md#how-a-claim-reaches-an-instance)):
-`mcp:linear` and `mcp:notion`. A
+`mcp:linear`, `mcp:notion` and `mcp:sentry`. A
 test build adds one test-only kind to both lists (`TEST_SOURCES`,
 `TEST_NATIVE`), `native-test`, an intercept claim on `native.example.com` with `bare`
 routes.
@@ -233,23 +233,27 @@ a warning), so the feature mounting it keys that mount per instance
 
 ## The MCP claims
 
-`mcp:linear` (`src/credentials/builtin/mcp-linear.json`) and
-`mcp:notion` (`src/credentials/builtin/mcp-notion.json`), native: `run`
-wires both in every sandbox it can, credential or not
+`mcp:linear` (`src/credentials/builtin/mcp-linear.json`),
+`mcp:notion` (`src/credentials/builtin/mcp-notion.json`) and
+`mcp:sentry` (`src/credentials/builtin/mcp-sentry.json`), native: `run`
+wires each in every sandbox it can, credential or not
 ([decisions](decisions.md#native-claims)), so a host login reaches
 every agent in every sandbox the credential's profiles grant, with no
 rebuild and no MCP config in the agent. Each pins the same shape on its
-one host, `mcp.linear.app` or `mcp.notion.com`:
+one host, `mcp.linear.app`, `mcp.notion.com` or `mcp.sentry.dev`:
 
 - **Resource routes**, the scope `mcp`, each path the server serves an
   MCP transport on:
-  - both: `POST /mcp`, `GET /mcp` and `DELETE /mcp`, streamable HTTP
+  - all: `POST /mcp`, `GET /mcp` and `DELETE /mcp`, streamable HTTP
     (a message, the listening stream, the session's end);
   - Linear: the same three on `/mcp/readonly`, its read-only server
     (Linear's legacy `/sse` is gone, a `404`);
   - Notion: `GET /sse`, the legacy SSE transport's stream, and `POST
     /sse/message`, its message endpoint (called with a `sessionId`
-    query, which the route ignores).
+    query, which the route ignores);
+  - Sentry: the same three on `/mcp/{org}` and `/mcp/{org}/{project}`,
+    its server held to one org or one project, each path its own
+    protected resource (Sentry's legacy `/sse` is gone, a `410`).
 
   `other: deny` refuses any other route called with the phantom. A path
   off the list goes uninjected as it came, so the server's `401` reaches
@@ -270,20 +274,23 @@ one host, `mcp.linear.app` or `mcp.notion.com`:
 - **`revoke`**: where to revoke it, the provider first: `Linear:
   Settings → Security & access → Authorized applications, then Revoke
   access`; `Notion: Settings → Connections, then the connection's •••
-  menu → Disconnect`.
+  menu → Disconnect`; `Sentry: Settings → Account → Authorized
+  Applications, then revoke the Sentry MCP app`.
 - **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
-  on the resource host itself, where both servers serve their OAuth
-  endpoints. `POST /register` and `POST /token` are the captured
-  login's (below) whatever the grant; `GET /authorize` is refused while
+  (Sentry's under `/oauth`: `GET /oauth/authorize`, `POST /oauth/token`,
+  `POST /oauth/register`) on the resource host itself, where every
+  server serves its OAuth endpoints. The registration and token routes
+  are the captured login's (below) whatever the grant; the authorize
+  route is refused while
   a credential is granted and passed with none; the `/.well-known/`
   metadata `GET`s always pass ([broker](broker.md#policy)).
 - **Brokered**: an agent's own login from the sandbox (zidane's, Claude
-  Code's, Codex's: *Codex*) is captured by the host, a second way to log in beside
-  `devsandbox login`: `register` `https://<host>/register`, `authorize`
-  `https://<host>/authorize`, `redirectUri` `loopback`, `token`
-  `https://<host>/token`, a `form` body, `revoke` the same `/token`
-  (RFC 7009, as both servers serve it), `resource`
-  `https://<host>/mcp`, no account field, `hold` 300, as `anthropic`'s:
+  Code's, Codex's: *Codex*) is captured by the host, a second way to
+  log in beside `devsandbox login`: `register` `https://<host>/register`,
+  `authorize` `https://<host>/authorize`, `redirectUri` `loopback`,
+  `token` `https://<host>/token` (all three under `/oauth` for Sentry),
+  a `form` body, `revoke` the same token URL (RFC 7009, as every server
+  serves it), `resource` `https://<host>/mcp`, no account field, `hold` 300, as `anthropic`'s:
   the agent's code exchange waits on the home's confirmation. The
   broker answers the agent's registration with a phantom client (an
   agent naming a client metadata document registers nothing), the
@@ -296,22 +303,30 @@ one host, `mcp.linear.app` or `mcp.notion.com`:
   the instance's profile, when none is); the agent gets phantoms and
   its refreshes are answered by the broker. Like `devsandbox login`,
   the captured login asks for the `/mcp` resource, whichever path the
-  agent calls (Linear's `/mcp/readonly`, Notion's `/sse`). An agent's
-  logout, a revocation on `/token`, is refused, never forwarded,
+  agent calls (Linear's `/mcp/readonly`, Notion's `/sse`, Sentry's
+  `/mcp/{org}`). An agent's logout, a revocation on the token URL, is
+  refused, never forwarded,
   naming the claim's `revoke` text ([brokered
   login](broker.md#brokered-login)).
 - **Slot**: `Authorization: Bearer {token}`; the phantom's prefix is
-  `dsbx_mcp_linear_` or `dsbx_mcp_notion_`, the default start with the
+  `dsbx_mcp_linear_`, `dsbx_mcp_notion_` or `dsbx_mcp_sentry_`, the
+  default start with the
   `:` as `_`. No feature needs the phantom: a bare call stands for it.
-- **Login**: `devsandbox login mcp:linear` (or `mcp:notion`) on the
-  host, a `browser` login with no client of devsandbox's: it registers
-  one per login at `/register`, sends `resource` (`https://<host>/mcp`)
+- **Login**: `devsandbox login mcp:linear` (or `mcp:notion`,
+  `mcp:sentry`) on the host, a `browser` login with no client of
+  devsandbox's: it registers one per login at the registration
+  endpoint, sends `resource` (`https://<host>/mcp`)
   on the authorize, token and refresh requests, and first checks the
   pinned endpoints against the server's metadata at
   `/.well-known/oauth-protected-resource/mcp`
   ([login](login.md#browser), [decisions](decisions.md#endpoints-pinned-checked-against-the-server)).
   Its `scope` is what the server's `401` challenge asks: `read write`
-  for Linear, `default` for Notion. Linear also takes a `paste` of a
+  for Linear, `default` for Notion; Sentry's challenge names none, so
+  its `scope` is the metadata's `scopes_supported`, space-separated, as
+  the MCP authorization spec falls back to (`org:read project:write
+  team:write event:write alerts:write dashboard:read dashboard:write
+  saved_query:read saved_query:write`). Sentry's remote server takes
+  OAuth only, so its claim has no `paste`. Linear also takes a `paste` of a
   personal API key (`lin_api_…`), sent as the same bearer, for a key
   narrower than an OAuth grant; no `tokens.accept` holds it to that
   prefix, since `accept` applies to every login's token and the OAuth
@@ -320,7 +335,7 @@ one host, `mcp.linear.app` or `mcp.notion.com`:
   config.
 - **Refusal**: `mcp`, a JSON-RPC error with `"id": null`.
 
-A feature's own claim on either host is refused (*How a feature wires a
+A feature's own claim on any of these hosts is refused (*How a feature wires a
 built-in*); `access."mcp:linear".enabled = false` keeps one off a
 sandbox. `builtin::tests` holds each claim's shape and version, and
 checks its pinned endpoints against the live server's metadata when it
@@ -342,8 +357,8 @@ model calls (*How a feature wires a built-in*).
   and the server's OAuth metadata, which always passes, whatever its
   `GET /mcp` answers.
 - **Captured login**: `codex mcp login <server>` never registers when the
-  server's metadata takes client metadata documents, as Linear's and
-  Notion's do: its authorize URL names Codex's CIMD client id
+  server's metadata takes client metadata documents, as Linear's,
+  Notion's and Sentry's do: its authorize URL names Codex's CIMD client id
   (`https://chatgpt.com/oauth/codex/client.json`), which the broker
   accepts as the agent's client ([brokered login](broker.md#brokered-login)).
   Its callback is a loopback `127.0.0.1:<port>/callback`; its refresh

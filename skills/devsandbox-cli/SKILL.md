@@ -274,7 +274,7 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      `--kind` (`devsandbox login anthropic`, a pasted `claude setup-token`
      token; `devsandbox login chatgpt`, a code entered at
      `https://auth.openai.com/codex/device`; `devsandbox login mcp:linear`
-     or `mcp:notion`, a browser login to that MCP server, which every
+     (or `mcp:notion`, `mcp:sentry`), a browser login to that MCP server, which every
      sandbox's agents then use with no MCP auth config) logs in with no
      approval question; otherwise `--feature` names
      the feature whose claim it is for (docs/reference/credentials-cli.md).

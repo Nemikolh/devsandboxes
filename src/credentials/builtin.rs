@@ -1,5 +1,5 @@
 //! The claims devsandbox ships: one per model provider (`anthropic`,
-//! `chatgpt`) and one per hosted MCP server (`mcp:linear`, `mcp:notion`)
+//! `chatgpt`) and one per hosted MCP server (`mcp:linear`, `mcp:notion`, …)
 //! (docs/architecture/credentials/providers.md). Each is
 //! a JSON file under `builtin/` in exactly the format of a feature's
 //! `customizations.devsandbox.credentials.<kind>`, parsed once by
@@ -24,9 +24,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("chatgpt", include_str!("builtin/chatgpt.json")),
     ("mcp:linear", include_str!("builtin/mcp-linear.json")),
     ("mcp:notion", include_str!("builtin/mcp-notion.json")),
+    ("mcp:sentry", include_str!("builtin/mcp-sentry.json")),
 ];
 
-const NATIVE: &[&str] = &["mcp:linear", "mcp:notion"];
+const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry"];
 
 #[cfg(not(test))]
 const TEST_SOURCES: &[(&str, &str)] = &[];
@@ -113,7 +114,7 @@ pub(crate) mod tests {
         }
         assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
         let n = native_claim();
-        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", NATIVE_KIND]);
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", NATIVE_KIND]);
         assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
         assert_eq!(n.pinned.bare.len(), 3);
         assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -200,14 +201,14 @@ pub(crate) mod tests {
     }
 
     #[track_caller]
-    fn mcp_claim(kind: &str, host: &str, scope: &str, resource: &[&str]) -> &'static Claim {
+    fn mcp_claim(kind: &str, host: &str, auth: &str, scope: &str, resource: &[&str]) -> &'static Claim {
         let c = by_kind(kind).unwrap();
         let p = &c.pinned;
         assert_eq!(p.mode, claim::Mode::Intercept);
         let [u] = &p.upstreams[..] else { panic!("one host: {:?}", p.upstreams) };
         assert_eq!((u.host.as_str(), u.auth, u.private), (host, false, false), "the auth endpoints share the resource host");
         assert!(u.pass.is_empty());
-        assert_eq!(sorted(&u.auth_routes), ["GET /authorize", "POST /register", "POST /token"]);
+        assert_eq!(sorted(&u.auth_routes), [format!("GET {auth}/authorize"), format!("POST {auth}/register"), format!("POST {auth}/token")]);
         assert_eq!(p.inject, [claim::Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }]);
         assert_eq!(sorted(&p.bare), resource, "a call with no token is injected on every resource route the server serves");
         assert_eq!(p.scopes.keys().collect::<Vec<_>>(), ["mcp"]);
@@ -217,11 +218,12 @@ pub(crate) mod tests {
         assert_eq!(p.refusal, Some(claim::Refusal::Mcp {}));
         assert_eq!(p.prefix.as_deref(), Some(format!("dsbx_{}_", kind.replace(':', "_")).as_str()));
         let base = format!("https://{host}");
+        let at = format!("{base}{auth}");
         let browser = claim::Login::Browser {
             client_id: None,
-            authorize_url: format!("{base}/authorize"),
-            token_url: format!("{base}/token"),
-            register_url: Some(format!("{base}/register")),
+            authorize_url: format!("{at}/authorize"),
+            token_url: format!("{at}/token"),
+            register_url: Some(format!("{at}/register")),
             scope: Some(scope.into()),
             resource: Some(format!("{base}/mcp")),
             metadata: Some(format!("{base}/.well-known/oauth-protected-resource/mcp")),
@@ -229,14 +231,14 @@ pub(crate) mod tests {
         };
         assert!(p.login.contains(&browser), "{:?}", p.login);
         let b = p.brokered.as_ref().expect("an agent's own login is captured");
-        assert_eq!((b.client_id.as_deref(), b.register.as_deref()), (None, Some(format!("{base}/register").as_str())), "a client registered per login");
-        assert_eq!((&b.authorize[..], b.redirect_uri.as_deref()), (&[format!("{base}/authorize")][..], Some(claim::LOOPBACK)), "the agent's loopback callback");
-        assert_eq!((b.token.as_str(), b.revoke.as_deref()), (format!("{base}/token").as_str(), Some(format!("{base}/token").as_str())), "RFC 7009 on `/token`");
+        assert_eq!((b.client_id.as_deref(), b.register.as_deref()), (None, Some(format!("{at}/register").as_str())), "a client registered per login");
+        assert_eq!((&b.authorize[..], b.redirect_uri.as_deref()), (&[format!("{at}/authorize")][..], Some(claim::LOOPBACK)), "the agent's loopback callback");
+        assert_eq!((b.token.as_str(), b.revoke.as_deref()), (format!("{at}/token").as_str(), Some(format!("{at}/token").as_str())), "RFC 7009 on `/token`");
         assert_eq!(b.resource.as_deref(), Some(format!("{base}/mcp").as_str()), "the host login's resource, whichever path the agent calls");
         assert_eq!((b.body, b.refresh_encoding()), (claim::Body::Form, claim::Body::Form));
         assert!(b.account.is_empty() && b.account_claims.is_empty() && b.account_id.is_none() && b.device.is_none(), "an MCP server names no account");
         assert_eq!(b.hold, 300, "as `anthropic`'s: the agent's exchange waits on the home's confirmation");
-        assert_eq!(b.endpoint(&format!("{base}/token")), Some(claim::Endpoint::Token));
+        assert_eq!(b.endpoint(&format!("{at}/token")), Some(claim::Endpoint::Token));
         assert!(p.note.as_deref().is_some_and(|n| n.contains("every agent in every sandbox") && n.contains(host)), "{:?}", p.note);
         assert!(p.revoke.as_deref().is_some_and(|r| r.contains(": Settings → ")), "the provider, then where `run`'s warning sends the user: {:?}", p.revoke);
         assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -253,7 +255,7 @@ pub(crate) mod tests {
             "POST /mcp",
             "POST /mcp/readonly",
         ];
-        let p = &mcp_claim("mcp:linear", "mcp.linear.app", "read write", &resource).pinned;
+        let p = &mcp_claim("mcp:linear", "mcp.linear.app", "", "read write", &resource).pinned;
         assert_eq!(p.login.len(), 2);
         assert!(matches!(&p.login[0], claim::Login::Paste { hint: Some(h), create: None } if h.contains("lin_api_")), "{:?}", p.login);
         assert_eq!(p.tokens, None, "`tokens.accept` would refuse the browser login's OAuth token too");
@@ -263,10 +265,30 @@ pub(crate) mod tests {
     #[test]
     fn mcp_notion_injects_on_its_resource_routes_and_takes_a_browser_login() {
         let resource = ["DELETE /mcp", "GET /mcp", "GET /sse", "POST /mcp", "POST /sse/message"];
-        let p = &mcp_claim("mcp:notion", "mcp.notion.com", "default", &resource).pinned;
+        let p = &mcp_claim("mcp:notion", "mcp.notion.com", "", "default", &resource).pinned;
         assert_eq!(p.login.len(), 1);
         assert_eq!(p.tokens, None);
         assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Notion: ")), "{:?}", p.revoke);
+    }
+
+    #[test]
+    fn mcp_sentry_injects_on_its_org_and_project_paths_and_takes_a_browser_login_only() {
+        let resource = [
+            "DELETE /mcp",
+            "DELETE /mcp/{org}",
+            "DELETE /mcp/{org}/{project}",
+            "GET /mcp",
+            "GET /mcp/{org}",
+            "GET /mcp/{org}/{project}",
+            "POST /mcp",
+            "POST /mcp/{org}",
+            "POST /mcp/{org}/{project}",
+        ];
+        let scope = "org:read project:write team:write event:write alerts:write dashboard:read dashboard:write saved_query:read saved_query:write";
+        let p = &mcp_claim("mcp:sentry", "mcp.sentry.dev", "/oauth", scope, &resource).pinned;
+        assert_eq!(p.login.len(), 1, "Sentry's remote MCP takes OAuth only");
+        assert_eq!(p.tokens, None);
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Sentry: ")), "{:?}", p.revoke);
     }
 
     #[test]
@@ -274,6 +296,7 @@ pub(crate) mod tests {
         for (kind, version) in [
             ("mcp:linear", "bdaac9d4458fab4df2c26e72f835355827966eca8987f756ebaa80f0533a6d64"),
             ("mcp:notion", "1564796807b00eb40ebe1fe972801fce861be0410b56f325d50e526e606ad484"),
+            ("mcp:sentry", "2e6cfaa54c3fd96234d71de7cb57fde9e444f8cf3ad6bbd51ea16c65a51afc6c"),
         ] {
             assert_eq!(
                 by_kind(kind).unwrap().version(),
@@ -313,5 +336,10 @@ pub(crate) mod tests {
     #[test]
     fn mcp_notions_endpoints_match_the_live_server_when_it_is_reachable() {
         live_metadata_names_the_pinned_endpoints("mcp:notion");
+    }
+
+    #[test]
+    fn mcp_sentrys_endpoints_match_the_live_server_when_it_is_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:sentry");
     }
 }

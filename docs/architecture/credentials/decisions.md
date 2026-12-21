@@ -271,7 +271,8 @@ granted.
   sandbox has no such pair and stays closed, as does whatever a provider
   adds.
 - Why auth routes: Linear, Notion, Sentry and other MCP servers serve
-  `/authorize`, `/token` and `/register` on the MCP host itself, so
+  their authorize, token and registration endpoints on the MCP host
+  itself, so
   marking the host `auth` would refuse the resource routes too. While
   a credential is granted, the host login is the one the user chose,
   and a code redeemed from the sandbox would put a second, real token
@@ -292,7 +293,8 @@ granted.
   the credential only once the home confirms it, as on an auth host.
   The code it carries is bound to the host's verifier, so nothing is
   redeemable from the sandbox either way.
-- Why refuse a logout (Linear and Notion serve RFC 7009 on `/token`):
+- Why refuse a logout (Linear, Notion and Sentry serve RFC 7009 on
+  their token endpoint):
   forwarded, a phantom's revocation means nothing upstream and a real
   token's would revoke the login every sandbox shares; answered `200`
   (RFC 7009's answer to any token it doesn't know), the agent would
@@ -379,8 +381,8 @@ Some claims ship in devsandbox, as data in the feature-claim format
 (`credentials::builtin`), parsed by the same rules a feature's claim
 takes (`claim::parse_builtin`) but with no wiring: one per model
 provider (`anthropic`, `chatgpt`), which agent features wire, and one
-per hosted MCP server (`mcp:linear`, `mcp:notion`), which `run` wires
-itself ([Native claims](#native-claims)). Each is an intercept claim on
+per hosted MCP server (`mcp:linear`, `mcp:notion`, `mcp:sentry`),
+which `run` wires itself ([Native claims](#native-claims)). Each is an intercept claim on
 the provider's own hosts, every route its scope table doesn't name
 denied. A model provider's is OAuth only, its auth hosts refused but a
 brokered login's code exchange; an MCP server's injects calls carrying
@@ -463,7 +465,8 @@ endpoints from one copy.
   per process: no static secret at home, but nothing needs them yet.
 - Code: `credentials::builtin::by_kind`, `src/credentials/builtin/anthropic.json`,
   `src/credentials/builtin/chatgpt.json`, `src/credentials/builtin/mcp-linear.json`,
-  `src/credentials/builtin/mcp-notion.json`, `credentials::oauth::openai_device`,
+  `src/credentials/builtin/mcp-notion.json`, `src/credentials/builtin/mcp-sentry.json`,
+  `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
   `broker::anthropic_claim`, `broker::chatgpt_claim`
@@ -864,7 +867,7 @@ server's) has its login request name the kind and instance instead.
   phantom client, or a client metadata document's URL, the agent's
   public identity (Codex names `https://chatgpt.com/oauth/codex/client.json`
   and never registers when the server advertises
-  `client_id_metadata_document_supported`, as Linear and Notion do),
+  `client_id_metadata_document_supported`, as Linear, Notion and Sentry do),
   which like the phantom never reaches the vendor, since devsandbox's
   client replaces it. A URL naming another client (one the sandbox
   registered at the server some other way) is never opened with the

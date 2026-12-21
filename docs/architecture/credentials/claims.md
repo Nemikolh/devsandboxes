@@ -25,7 +25,7 @@ Code: `src/credentials/claim.rs` (`parse`, `parse_all`,
 |---|---|---|---|---|
 | feature claim (`github`, `sentry`) | the feature's `customizations.devsandbox.credentials.<kind>` (`claim::from_customizations`) | the feature | the feature in the config | the user approves each version |
 | built-in claim (`anthropic`, `chatgpt`) | devsandbox (`credentials::builtin`) | a feature naming the kind (`claim::parse`) | a feature naming it; with none, nothing is wired | none (`home::record_builtin`) |
-| native claim | devsandbox, a built-in listed in `builtin::NATIVE` (`mcp:linear`, `mcp:notion`) | nothing of its own, plus any feature naming the kind | `run` itself, credential or not, unless a skip condition holds (`commands::run::native::skip`) or `access.<kind>.enabled` says otherwise | none, as a built-in |
+| native claim | devsandbox, a built-in listed in `builtin::NATIVE` (`mcp:linear`, `mcp:notion`, `mcp:sentry`) | nothing of its own, plus any feature naming the kind | `run` itself, credential or not, unless a skip condition holds (`commands::run::native::skip`) or `access.<kind>.enabled` says otherwise | none, as a built-in |
 
 A native claim's wiring is labeled `instance::NATIVE_WIRING` in
 `Selected::wirings` and `InstanceClaim::features`, and the instance
