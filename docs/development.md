@@ -193,7 +193,8 @@ requests:
   extensions (`.zidane/extensions`), whose tests run under bun (`bun
   test`), as zidane runs them.
 - `devsbts` runs `go vet`, `go test` and `govulncheck` on the sidecar's
-  Go module (`devsbts/`): `govulncheck` fails on a known vulnerability
+  Go module (`devsbts/`), with the build tags it ships with
+  (`scripts/devsbts-tags.sh`): `govulncheck` fails on a known vulnerability
   in code the sidecar reaches, and Dependabot (`.github/dependabot.yml`)
   proposes the module's updates weekly, so its dependencies
   (`tailscale.com` among them) stay tracked.

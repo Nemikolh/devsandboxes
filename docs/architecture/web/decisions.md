@@ -259,3 +259,37 @@ own exit.
   daemon's version, and nothing to stop it when the daemon goes).
 - Code: `src/serve/web.rs` `Web`, `src/serve/daemon.rs` `start_web`,
   `src/web_server/serve.rs` `run`
+
+## The sidecar keeps only the Tailscale it uses
+
+The sidecar is built with every Tailscale feature compiled out
+(`ts_omit_*` tags) except those tsnet needs (`netstack`) and five:
+`acme` (the HTTPS certificate `ListenTLS` serves), `ipnbus`
+(`WatchIPNBus`, the status lines), `nattraversal` (direct connections
+to the phone), `useproxy` (reaching Tailscale's control server from
+behind an HTTP proxy) and `bakedroots` (fallback roots for that
+connection where the system has none).
+
+- Why: `build.rs` embeds the sidecar in every `devsandbox` binary, and
+  the cut takes it from 7.3 MB to 5.6 MB compressed (22.7 MB to 17.7 MB
+  extracted) on linux-amd64. Code compiled out is code the node can't
+  expose: SSH, Taildrop, serve and funnel, exit nodes, routes, the web
+  client, the PeerAPI server and log upload are gone, not just unused.
+  The tags come from Tailscale's `featuretags`, so a feature a
+  Tailscale update adds is compiled out until it is named here. Vet,
+  tests and `govulncheck` run with the same tags, on what ships.
+- Cost: a Tailscale feature the node turns out to need fails at run
+  time, not at build: each one added back is named in
+  `scripts/devsbts-tags.sh`.
+- Rejected: tsnet's bare minimum (no HTTPS certificate, and without
+  `useproxy` no control server from behind a proxy, as in a sandbox);
+  keeping `portmapper` (UPnP, NAT-PMP and PCP port mapping, 125 KB:
+  STUN hole punching still makes direct connections, and the relays
+  carry the rest) and `dns` (it only
+  resolves names for the node's own dials, and the sidecar dials none;
+  the certificate domains come from the netmap); UPX (it breaks the
+  darwin/arm64 code signature `build.rs` keeps byte for byte, and zstd
+  already compresses the embedded copy);
+  zstd's `--ultra -22 --long` over level 19 (a few KB).
+- Code: `scripts/devsbts-tags.sh`, `scripts/build-devsbts.sh`,
+  `.github/workflows/ci.yml` (`devsbts`)

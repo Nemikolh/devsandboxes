@@ -39,7 +39,7 @@ Code: `src/web_server/mod.rs`, `src/web_server/http.rs` (`serve`,
 `whole_text`, `TERMINAL_ENV`, `LOGIN_SHELL`, `GRACE`),
 `src/web_server/tailnet.rs` (`read_preamble`, `Preamble`,
 `PREAMBLE_MAX`, `parse_status`, `Status`), `build.rs` (`embed_web`,
-`embed_devsbts`, `go_target`), `scripts/build-web.sh`,
+`embed_devsbts`, `go_target`), `scripts/build-web.sh`, `scripts/devsbts-tags.sh`,
 `scripts/build-devsbts.sh`, `src/devsbts.rs` (`available`, `binary`,
 `state_dir`, `logged_in`, `logged_in_before`),
 `devsbts/` (`main.go`, `status.go` `StatusLine`, `preamble.go`
@@ -320,7 +320,11 @@ or control characters, and `None` for anything else.
   *The door*).
 
 **Building and embedding.** `scripts/build-devsbts.sh` builds it with
-`CGO_ENABLED=0` for the host, or `GOOS`/`GOARCH`, into
+`CGO_ENABLED=0` and the build tags `scripts/devsbts-tags.sh` prints
+(Tailscale's `featuretags --tsnet --min` keeping `acme`, `ipnbus`,
+`nattraversal`, `useproxy` and `bakedroots`: every other Tailscale
+feature compiled out, [why](decisions.md#the-sidecar-keeps-only-the-tailscale-it-uses)),
+for the host, or `GOOS`/`GOARCH`, into
 `target/devsbts/<goos>-<goarch>/devsbts`, which `.cargo/config.toml`
 names as `DEVSANDBOX_DEVSBTS_DIR`. `build.rs` (`embed_devsbts`) embeds
 the one for the target being built (`go_target`: `macos` is `darwin`,
