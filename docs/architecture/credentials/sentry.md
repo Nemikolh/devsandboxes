@@ -50,7 +50,7 @@ anywhere, by slug or by the id a DSN carries.
 - **Refusals**: Sentry's JSON `detail`.
 - **Profiles**: one credential per account (`sentry-work`), granted to
   the profiles that may use it; an instance takes the one its profile is
-  granted, or the one `access.sentry.credential` names
+  granted, or, of those, the one `access.sentry.credential` names
   ([credentials CLI](../../reference/credentials-cli.md#names-and-kinds)).
 
 ## The installer

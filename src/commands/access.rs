@@ -1570,7 +1570,7 @@ mod tests {
         for (key, claim, profile) in [
             ("w0", trimmed(0), Some("work")),
             ("w2", trimmed(2), Some("work")),
-            ("named", trimmed(1), Some("work")),
+            ("named", trimmed(1), Some("oss")),
             ("lost", trimmed(1), Some("work")),
             ("stray", trimmed(1), Some("home")),
         ] {

@@ -462,19 +462,21 @@ pub fn resolve<'a>(home: &'a Home, kind: &str, named: Option<&str>, profile: Opt
         };
         Resolved { name: name.as_str(), key, entry }
     };
+    let granted = |e: &Entry| match &e.profiles {
+        None => true,
+        Some(list) => profile.is_some_and(|p| list.iter().any(|l| l == p)),
+    };
+    let own = |e: &Entry| profile.is_some_and(|p| e.for_.contains_key(p));
     if let Some(name) = named {
         return match home.get_key_value(name) {
             None => Ok(None),
             Some((_, e)) if e.kind != kind => {
                 bail!("`access.{}.credential` names `{name}`, a `{}` credential", super::toml_key(kind), e.kind)
             }
-            Some((n, e)) => Ok(Some(resolved(n, e))),
+            Some((n, e)) if own(e) || granted(e) => Ok(Some(resolved(n, e))),
+            Some(_) => Ok(None),
         };
     }
-    let granted = |e: &Entry| match &e.profiles {
-        None => true,
-        Some(list) => profile.is_some_and(|p| list.iter().any(|l| l == p)),
-    };
     let of_kind = || home.iter().filter(|(_, e)| e.kind == kind);
     let own: Vec<(&String, &Entry)> = match profile {
         Some(p) => of_kind().filter(|(_, e)| e.for_.contains_key(p)).collect(),
@@ -822,7 +824,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resolve_takes_the_named_entry_else_the_one_granted() {
+    fn resolve_takes_the_named_entry_if_granted_else_the_one_granted() {
         let mut work = Entry::new("sentry", Some(vec!["work".into()]));
         work.approve(Version::of(&sentry()));
         let home = Home::from([
@@ -835,7 +837,9 @@ pub(crate) mod tests {
         assert_eq!(name(resolve(&home, "sentry", None, Some("home"))), None);
         assert_eq!(name(resolve(&home, "sentry", None, None)), None);
         assert_eq!(name(resolve(&home, "github", None, None)), Some("gh".into()));
-        assert_eq!(name(resolve(&home, "sentry", Some("sentry-oss"), Some("work"))), Some("sentry-oss".into()));
+        assert_eq!(name(resolve(&home, "sentry", Some("sentry-oss"), Some("oss"))), Some("sentry-oss".into()));
+        assert_eq!(name(resolve(&home, "sentry", Some("sentry-oss"), Some("work"))), None, "named, not granted to `work`");
+        assert_eq!(name(resolve(&home, "sentry", Some("sentry-oss"), None)), None, "named, not granted without a profile");
         assert_eq!(name(resolve(&home, "sentry", Some("nope"), None)), None);
         let err = resolve(&home, "sentry", Some("gh"), None).unwrap_err().to_string();
         assert!(err.contains("a `github` credential"), "{err}");
@@ -871,6 +875,10 @@ pub(crate) mod tests {
         only.get_mut("claude-work").unwrap().profiles = Some(vec!["work".into()]);
         assert_eq!(key(&only, None, None), pair("anthropic", "anthropic"), "`for` is never read without a profile");
         assert_eq!(key(&only, None, Some("oss")), pair("anthropic", "anthropic"));
+        assert_eq!(key(&only, Some("claude-work"), Some("personal")), None, "named, its grant leaves `personal` out");
+        let mut own_only = only.clone();
+        own_only.get_mut("claude-work").unwrap().for_.insert("personal".into(), ProfileSecret::default());
+        assert_eq!(key(&own_only, Some("claude-work"), Some("personal")), pair("claude-work", "claude-work@personal"), "its own secret, whatever the grant");
 
         let mut two = home.clone();
         two.get_mut("claude-work").unwrap().for_.insert("personal".into(), ProfileSecret::default());
@@ -920,10 +928,10 @@ pub(crate) mod tests {
         assert_eq!(
             t(&work, Some("anthropic"), Some("work")),
             replace("anthropic"),
-            "named, its shared secret reaches every profile whose config names it, past `profiles`: still replaced, as its request says"
+            "named, its shared secret reaches only the profiles its grant does: `work` alone"
         );
         assert_eq!(t(&work, None, Some("personal")), add("anthropic@personal"), "exists, not granted to `personal`");
-        assert_eq!(t(&work, Some("anthropic"), Some("personal")), add("anthropic@personal"), "named, its shared secret is `work`'s");
+        assert_eq!(t(&work, Some("anthropic"), Some("personal")), add("anthropic@personal"), "named, not granted to `personal`");
         assert_eq!(t(&one(granted(&["work", "personal"])), None, Some("work")), add("anthropic@work"));
         let mut work_own = granted(&["work"]);
         work_own.for_.insert("work".into(), ProfileSecret::default());
@@ -969,6 +977,7 @@ pub(crate) mod tests {
              instances without a profile: grant it (`profiles` of [anthropic] in credentials.toml) or name another in \
              `access.anthropic.credential`"
         );
+        assert_eq!(err(&work, Some("anthropic"), None), err(&work, None, None), "named, its grant leaves profile-less instances out");
         let two = Home::from([("a".to_string(), Entry::new("anthropic", None)), ("b".to_string(), Entry::new("anthropic", None))]);
         assert!(err(&two, None, Some("work")).contains("name one in `access.anthropic.credential`"));
     }

@@ -165,7 +165,7 @@ secrets, `<credential>@<profile>` (a
 reaching only its profile and shadowing the shared one there. For an
 instance on profile P, a credential the config names
 (`access.<kind>.credential`) gives its `@P` secret when it has one,
-else its shared one; otherwise the credentials of the kind holding an
+else its shared one when its `profiles` grant P, else none; otherwise the credentials of the kind holding an
 `@P` secret come first, then those whose `profiles` grant P. A
 profile-less instance only ever resolves shared secrets.
 `access.<kind>.credential = "N@P"` is refused: the config names a

@@ -344,9 +344,9 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   either moves ([fleet](../daemon/fleet.md#cred)). A `rebuild` asks
   again with the instance's phantoms.
 - **The credential** (`home::resolve` over `credentials.toml`): the one
-  `access.<kind>.credential` names, else the one of that kind granted to
-  the instance's profile; several granted is refused, naming them. None
-  is a warning naming `devsandbox login`: the claim is wired anyway, so a
+  `access.<kind>.credential` names, within its grant, else the one of
+  that kind granted to the instance's profile; several granted is
+  refused, naming them. None is a warning naming `devsandbox login`: the claim is wired anyway, so a
   later login needs no rebuild, but for a phantom file filled from the
   login (*Phantom files*), which the warning says the next rebuild writes
   while the tool can log in itself now (`claims::no_credential`). A

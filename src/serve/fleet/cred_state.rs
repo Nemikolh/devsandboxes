@@ -295,7 +295,8 @@ mod tests {
         let home = Home::from([("sentry-work".to_string(), approved(Some(vec!["work".into()])))]);
         assert_eq!(at(&home, &none, Some("work")), ClaimState::Granted);
         assert_eq!(at(&home, &none, None), ClaimState::None, "not granted to no profile");
-        assert_eq!(at(&home, &access(Some("sentry-work")), None), ClaimState::Granted, "named in `access`");
+        assert_eq!(at(&home, &access(Some("sentry-work")), Some("work")), ClaimState::Granted, "named in `access`");
+        assert_eq!(at(&home, &access(Some("sentry-work")), None), ClaimState::None, "named, not granted to no profile");
         assert_eq!(at(&home, &access(Some("other")), Some("work")), ClaimState::None, "named, absent");
         assert_eq!(at(&Home::new(), &none, Some("work")), ClaimState::None, "logged out");
         let unapproved = Home::from([("sentry-work".to_string(), home::Entry::new("sentry", None))]);

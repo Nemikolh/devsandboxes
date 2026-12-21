@@ -589,6 +589,14 @@ fn credential_resolution() {
     let mut c = Case::new();
     c.src.home.get_mut("sentry-work").unwrap().profiles = Some(vec!["personal".into()]);
     refused(&c.get("/api/0/", &bearer(OWN)), "granted to profile `work`");
+
+    c.src.access = Some(Access { credential: Some("sentry-work".into()), ..Access::default() });
+    let r = refused(&c.get("/api/0/", &bearer(OWN)), "credential `sentry-work` (`access.sentry.credential`) isn't granted to profile `work`");
+    assert_eq!(r.todo.as_deref(), Some("devsandbox login sentry-work@work"));
+    c.src.home.get_mut("sentry-work").unwrap().for_.insert("work".into(), home::ProfileSecret::default());
+    assert_eq!(injected(&c.get("/api/0/", &bearer(OWN))).credential, "sentry-work@work", "its own secret, whatever the grant");
+    c.state.instances.get_mut("web-1").unwrap().profile = None;
+    refused(&c.get("/api/0/", &bearer(OWN)), "isn't granted to instances without a profile: grant it (`profiles` of [sentry-work] in credentials.toml)");
 }
 
 #[test]

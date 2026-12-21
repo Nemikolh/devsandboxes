@@ -668,7 +668,8 @@ resolution reads only `credentials.toml`); the claim and the grant stay
 on the credential, shared by its secrets (`kind`, `approved`, `pending`,
 `rules`, `max`, `as`, `broad`, `orgs`). Resolution for an instance on
 profile P: a named credential (`access.<kind>.credential`) gives its
-`@P` secret if it has one, else its shared one; else the entries of the
+`@P` secret if it has one, else its shared one when its `profiles`
+grant P, else nothing; else the entries of the
 kind holding an `@P` secret come first, then those whose `profiles`
 grant P, two at one level refused; a profile-less instance only ever
 resolves shared secrets. `access.<kind>.credential = "N@P"` is refused:
@@ -694,10 +695,13 @@ none when it can't be read), the one `run` would find from here for
 `devsandbox login` and `access revoke`, the run's for the upgrade note
 (`credentials::home::Known`, `Known::of_host`,
 `broker::policy::Sources::declared_profiles`). A config naming a
-credential (`access.<kind>.credential`) takes its shared secret on any
-profile, past `profiles`, so a P login replacing that shared secret
-changes it for those instances too; its login request says so as a
-replace, as any replace does. A profile-less login replaces the resolved shared
+credential stays within its grant: naming picks among the credentials,
+never widens one, so the profiles a shared secret reaches are exactly
+those its `profiles` grant, the ones the known-profiles rule counts.
+Rejected: a named credential's shared secret reaching any profile, past
+`profiles`, since a P login judging "only P uses it" from the grant
+would replace the secret instances on other profiles took through their
+config, and no host can read every config to count them. A profile-less login replaces the resolved shared
 secret. A refresh keeps renewing what P resolves to: the exchange
 carries both targets, decided before the body says which grant it is.
 On the CLI, `N@P` is the one spelling of a profile's secret, in

@@ -346,8 +346,9 @@ pub struct Access {
     /// Scopes held for an answer instead of denied.
     #[serde(default)]
     pub ask: Vec<String>,
-    /// The home's credential to take (`sentry-work`), over the one granted
-    /// to the instance's profile.
+    /// The home's credential to take (`sentry-work`) instead of picking one
+    /// by profile, within its `profiles` grant: on a profile it neither
+    /// grants nor holds a secret for, the claim has no credential.
     pub credential: Option<String>,
     #[serde(default)]
     pub repos: Vec<String>,

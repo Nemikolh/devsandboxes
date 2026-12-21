@@ -215,13 +215,8 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    no profile-less instance uses, or any shared secret for a
    profile-less instance), replaced (`Expect::Replace`,
    `Exchange::replaces`); else, a shared secret another known profile
-   or a profile-less instance uses, or one a config naming the
-   credential reaches past a grant that leaves P out, a new
-   `<credential>@P` on that credential (`Expect::Add`). A config
-   naming a credential (`access.<kind>.credential`) takes its shared
-   secret on any profile, past `profiles`, so replacing it changes it
-   for those instances too, which its login request says as a replace.
-   Nothing resolved names `access.<kind>.credential` or else the kind:
+   or a profile-less instance uses, a new `<credential>@P` on that
+   credential (`Expect::Add`). Nothing resolved names `access.<kind>.credential` or else the kind:
    another kind's credential of that name is refused, naming
    `access.<kind>.credential`; one of the kind not granted to P gets a
    new `<name>@P`, and for a profile-less instance is refused, naming
@@ -358,7 +353,10 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    keeps too, though a placed instance's logins never reach policy here).
 5. **Credential**: `home::resolve` with `access.<kind>.credential` and
    the instance's profile picks a secret: the named credential's
-   `<name>@<profile>` if it has one, else its shared secret; else the
+   `<name>@<profile>` if it has one, else its shared secret when its
+   `profiles` grant the profile, else none, refused naming the grant
+   and `devsandbox login <name>@<profile>` (an instance without a
+   profile: naming the credential's `profiles`); else the
    one credential of the kind holding a secret for the profile (its
    `for.<profile>`), else the one whose `profiles` grant the profile,
    with its shared secret; two at one level refuse, naming

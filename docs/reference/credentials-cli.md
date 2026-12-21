@@ -834,7 +834,8 @@ shared by its secrets. A `for` key must be a profile name.
 `home::resolve` picks the secret a claim takes (`home::Resolved`: the
 credential's name, its entry and the `credentials::SecretKey`, `<name>`
 or `<name>@<profile>`): the credential `access.<kind>.credential` names,
-its `for.<profile>` secret if it has one, else its shared one; else, for
+its `for.<profile>` secret if it has one, else its shared one when its
+`profiles` grant the instance's profile, else none; else, for
 an instance on a profile, the one credential of that kind with a
 `for.<profile>` secret, else the one whose `profiles` grant the profile,
 with its shared secret. Two at the same level refuse, naming

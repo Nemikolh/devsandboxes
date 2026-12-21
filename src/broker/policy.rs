@@ -395,6 +395,16 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     let found = match resolved(&home, kind, &access, profile)? {
         None if stands_in(cx) => return Ok(Action::Uninjected { private }),
         None => {
+            if let Some(named) = access.credential.as_deref().filter(|n| home.contains_key(*n)) {
+                let why = format!("credential `{named}` (`access.{}.credential`) isn't granted to", toml_key(kind));
+                return Err(match profile {
+                    Some(p) => Refusal::refused(format!("{why} profile `{p}`")).todo(format!("devsandbox login {named}@{p}")),
+                    None => Refusal::refused(format!(
+                        "{why} instances without a profile: grant it (`profiles` of [{}] in credentials.toml)",
+                        toml_key(named)
+                    )),
+                });
+            }
             let to = match (&access.credential, profile) {
                 (Some(named), _) => format!("named `{named}` (`access.{}.credential`)", toml_key(kind)),
                 (None, Some(p)) => format!("granted to profile `{p}`"),
