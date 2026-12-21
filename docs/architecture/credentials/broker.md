@@ -208,7 +208,8 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    host, never with a credential.
    **Auth route**: a call to another upstream of the claim matching one
    of its `authRoutes` (`Upstream::auth_routes`, a built-in's own OAuth
-   endpoints on a resource host; `policy::auth_route`, by method and
+   endpoints on a resource host or on its authorization server's own
+   host, not `auth`; `policy::auth_route`, by method and
    path as any route, an encoded `/` in a variable's segment a `400`)
    is decided here too, in OAuth's shape (`policy::on_auth_route`).
    Another claim's or instance's phantom in a slot is a `leak`, and so

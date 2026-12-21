@@ -1853,6 +1853,124 @@ fn codexs_mcp_login_with_a_client_metadata_document_on_the_shipped_mcp_linear_cl
     }
 }
 
+fn stripe_auth_server(head: &str, body: &[u8]) -> Vec<u8> {
+    match path(head) {
+        "/mcp/oauth2/register" | "/mcp/oauth2/token" | "/mcp/oauth2/revoke" => mcp_auth_server(&head.replacen(" /mcp/oauth2/", " /", 1), body),
+        _ => json(404, "{}"),
+    }
+}
+
+#[test]
+fn an_agents_login_on_the_shipped_mcp_stripe_claim_is_captured_on_its_auth_server_another_host() {
+    const MCP: &str = "mcp.stripe.com";
+    const ACCESS: &str = "access.stripe.com";
+    const RESOURCE: &str = "https://mcp.stripe.com";
+    const PHANTOM: &str = "dsbx_mcp_stripe_own";
+    let (port, seen) = upstream_server(stripe_auth_server);
+    let (mcp_port, mcp_seen) = upstream_server(mcp_server);
+    let claim = crate::credentials::builtin::by_kind("mcp:stripe").unwrap().clone();
+    let mut claims = crate::broker::policy::tests::claims(std::slice::from_ref(&claim), &[PHANTOM]);
+    claims.iter_mut().for_each(|c| c.listeners.clear());
+    let mut state = State::default();
+    state.instances.insert("web-1".into(), crate::broker::policy::tests::instance("web-1", claims));
+    let (authority, mcp_authority) = (format!("localhost:{port}"), format!("localhost:{mcp_port}"));
+    let rig = Rig::with_service("mcp-stripe-new", port, state, Home::new(), "unused", &claim, |s| {
+        s.with_private_host(MCP, &mcp_authority).with_private_host(ACCESS, &authority)
+    });
+    MemberCa::load_or_create(&rig.dir.join("data")).unwrap().ensure_hosts(&BTreeSet::from([MCP.to_string(), ACCESS.to_string()])).unwrap();
+    let call = |host: &str, path: &str, extra: &str, body: &[u8]| rig.intercept_to(host, 443, Some(host), &[b"http/1.1"]).unwrap().call("POST", path, extra, body);
+    let posts_to = |at: &str| seen.lock().unwrap().iter().filter(|(head, _)| path(head) == at).map(|(_, body)| form(body)).collect::<Vec<_>>();
+
+    let a = call(ACCESS, "/mcp/oauth2/register", JSON_BODY, REGISTRATION);
+    assert_eq!(a.status, 201, "{a:?}");
+    let phantom_client = a.json()["client_id"].as_str().unwrap().to_string();
+    assert!(phantom_client.starts_with("dsbx_mcp_stripe_"), "{phantom_client}");
+    assert!(seen.lock().unwrap().is_empty() && mcp_seen.lock().unwrap().is_empty(), "the agent's registration never reached Stripe");
+
+    let url = format!(
+        "https://{ACCESS}/mcp/oauth2/authorize?response_type=code&client_id={phantom_client}&code_challenge={}&code_challenge_method=S256\
+         &redirect_uri={}&state=st&scope=mcp",
+        oauth::pkce_challenge(SANDBOX_VERIFIER),
+        crate::broker::policy::percent_encode(AGENT_REDIRECT)
+    );
+    let http = crate::credentials::oauth::tests::http();
+    let at = format!("https://127.0.0.1:{port}/mcp/oauth2/register");
+    let mut register = |r: &crate::broker::logins::Registration<'_>| {
+        assert_eq!(r.register, "https://access.stripe.com/mcp/oauth2/register", "registered at the auth server, not the resource host");
+        oauth::browser::register(&http, &at, r.redirect_uri, r.scope).map_err(|e| format!("{e:#}"))
+    };
+    let brokered = [("mcp:stripe".to_string(), claim.pinned.brokered.clone().unwrap())];
+    let clients = [("mcp:stripe".to_string(), phantom_client.clone())];
+    let rewritten = crate::broker::logins::rewrite(&url, "web-1-id", &brokered, &clients, HOST_VERIFIER, std::time::Instant::now(), &mut register);
+    let crate::broker::logins::Rewrite::Brokered { url, flow } = rewritten else { panic!("{rewritten:?}") };
+    assert!(url.starts_with("https://access.stripe.com/mcp/oauth2/authorize?"), "{url}");
+    assert!(url.contains(&format!("client_id={REAL_CLIENT}")) && url.ends_with("&resource=https%3A%2F%2Fmcp.stripe.com"), "{url}");
+    rig.service.logins.record(*flow);
+
+    let service = rig.service.clone();
+    let approver = thread::spawn(move || {
+        let r = first_pending(service.asks());
+        let login = r.login.clone().expect("a login request");
+        assert_eq!((login.new, login.account.as_deref()), (true, None), "a new credential, no account");
+        assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("mcp:stripe", "login", "/mcp/oauth2/token"));
+        service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
+    });
+    let exchange = oauth::form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("code", "the-code"),
+        ("redirect_uri", AGENT_REDIRECT),
+        ("client_id", &phantom_client),
+        ("code_verifier", SANDBOX_VERIFIER),
+        ("resource", RESOURCE),
+    ]);
+    let a = call(ACCESS, "/mcp/oauth2/token", FORM_BODY, exchange.as_bytes());
+    approver.join().unwrap();
+    assert_eq!(a.status, 200, "{a:?}");
+    let v = a.json();
+    assert_eq!(v["access_token"], PHANTOM, "the instance's phantom");
+    let refresh = v["refresh_token"].as_str().expect("a refresh phantom").to_string();
+    {
+        let posts = posts_to("/mcp/oauth2/token");
+        let [sent] = &posts[..] else { panic!("{posts:?}") };
+        assert_eq!(
+            ["client_id", "client_secret", "code_verifier", "resource"].map(|k| field(sent, k)),
+            [Some(REAL_CLIENT), Some(REAL_CLIENT_SECRET), Some(HOST_VERIFIER), Some(RESOURCE)],
+            "devsandbox's client, the host's verifier and the claim's resource: {sent:?}"
+        );
+        assert_eq!(posts_to("/mcp/oauth2/register").len(), 1, "devsandbox's client, registered from the host");
+        assert!(mcp_seen.lock().unwrap().is_empty(), "the registration and the exchange went to the auth server alone");
+    }
+    let data = rig.dir.join("data");
+    let home = home::load(&home::path(&data)).unwrap();
+    assert_eq!(home["mcp:stripe"].profiles, Some(vec!["work".to_string()]), "granted to the instance's profile");
+    let Some(Record::OAuth(t)) = Store::in_data(&data).get("mcp:stripe").unwrap() else { panic!("an OAuth record") };
+    assert_eq!((t.access_token.expose(), t.client_id.as_str()), (MCP_ACCESS, REAL_CLIENT));
+    assert_eq!((t.token_url.as_str(), t.resource.as_deref()), ("https://access.stripe.com/mcp/oauth2/token", Some(RESOURCE)));
+
+    assert_eq!(call(MCP, "/", JSON_BODY, INITIALIZE).status, 200);
+    let head = mcp_seen.lock().unwrap().last().unwrap().0.to_ascii_lowercase();
+    assert!(head.starts_with("post / ") && head.contains(&format!("\r\nauthorization: bearer {}\r\n", MCP_ACCESS.to_ascii_lowercase())), "the stored token injected: {head}");
+    assert_eq!(mcp_seen.lock().unwrap().len(), 1, "the injected call went to the resource host");
+    assert!(seen.lock().unwrap().iter().all(|(head, _)| path(head).starts_with("/mcp/oauth2/")), "and never to the auth server");
+
+    let a = call(ACCESS, "/mcp/oauth2/revoke", FORM_BODY, oauth::form_encode(&[("token", &refresh)]).as_bytes());
+    assert_eq!(a.status, 400, "{a:?}");
+    let v = a.json();
+    assert_eq!((v["error"].as_str(), v["devsandbox"]["do"].as_str()), (Some("unsupported_token_type"), Some("devsandbox access revoke mcp:stripe")), "{v}");
+    assert!(v["error_description"].as_str().unwrap().contains("revoke it at the provider (Stripe: Settings → "), "{v}");
+    assert!(posts_to("/mcp/oauth2/revoke").is_empty(), "the agent's logout never reached Stripe");
+
+    let a = call(ACCESS, "/mcp/oauth2/token", &format!("{}{FORM_BODY}", bearer(PHANTOM)), exchange.as_bytes());
+    assert_eq!(a.status, 400, "{a:?}");
+    let d = a.json()["error_description"].as_str().unwrap().to_string();
+    assert!(d.contains("the `mcp:stripe` claim's phantom was sent to `POST /mcp/oauth2/token` on `access.stripe.com`, an auth route"), "{d}");
+    assert_eq!(posts_to("/mcp/oauth2/token").len(), 1, "the leak never reached Stripe");
+    let text = serde_json::to_string(&rig.log(6)).unwrap();
+    for s in [MCP_ACCESS, MCP_REFRESH, REAL_CLIENT_SECRET, HOST_VERIFIER, SANDBOX_VERIFIER, phantom_client.as_str(), refresh.as_str()] {
+        assert!(!text.contains(s), "{s} in {text}");
+    }
+}
+
 #[test]
 fn an_agents_mcp_exchange_with_no_flow_another_client_or_redirect_and_a_revocation_are_refused_never_forwarded() {
     let (port, seen) = upstream_server(mcp_auth_server);

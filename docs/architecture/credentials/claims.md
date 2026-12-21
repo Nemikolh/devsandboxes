@@ -25,7 +25,7 @@ Code: `src/credentials/claim.rs` (`parse`, `parse_all`,
 |---|---|---|---|---|
 | feature claim (`github`, `sentry`) | the feature's `customizations.devsandbox.credentials.<kind>` (`claim::from_customizations`) | the feature | the feature in the config | the user approves each version |
 | built-in claim (`anthropic`, `chatgpt`) | devsandbox (`credentials::builtin`) | a feature naming the kind (`claim::parse`) | a feature naming it; with none, nothing is wired | none (`home::record_builtin`) |
-| native claim | devsandbox, a built-in listed in `builtin::NATIVE` (`mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal`) | nothing of its own, plus any feature naming the kind | `run` itself, credential or not, unless a skip condition holds (`commands::run::native::skip`) or `access.<kind>.enabled` says otherwise | none, as a built-in |
+| native claim | devsandbox, a built-in listed in `builtin::NATIVE` (`mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal`, `mcp:stripe`) | nothing of its own, plus any feature naming the kind | `run` itself, credential or not, unless a skip condition holds (`commands::run::native::skip`) or `access.<kind>.enabled` says otherwise | none, as a built-in |
 
 A native claim's wiring is labeled `instance::NATIVE_WIRING` in
 `Selected::wirings` and `InstanceClaim::features`, and the instance
@@ -46,7 +46,7 @@ in the container and the container could ignore anyway (`Wiring`).
 
 | field | part | says |
 |---|---|---|
-| `upstreams` | pinned | the hosts the credential is for; one may be `private` (on the LAN, [broker](broker.md#the-call)); on an `intercept` claim, `auth` ones (a provider's login and token hosts, never a `git` host) are refused every request but the `GET`/`HEAD` routes their `pass` lists (the auth-host check of [broker](broker.md#policy)); on a built-in's other upstreams, `authRoutes` lists the HTTP routes a resource host serves its own OAuth on (`POST /token`, `GET /authorize`, `{var}` allowed), refused while a credential is granted and passed uninjected without one ([broker](broker.md#policy)) |
+| `upstreams` | pinned | the hosts the credential is for; one may be `private` (on the LAN, [broker](broker.md#the-call)); on an `intercept` claim, `auth` ones (a provider's login and token hosts, never a `git` host) are refused every request but the `GET`/`HEAD` routes their `pass` lists (the auth-host check of [broker](broker.md#policy)); on a built-in's other upstreams, `authRoutes` lists the HTTP routes of the claim's OAuth endpoints on that host, a resource host serving its own OAuth or an authorization server's own host (`POST /token`, `GET /authorize`, `{var}` allowed), refused while a credential is granted and passed uninjected without one ([broker](broker.md#policy)) |
 | `mode` | pinned | `base-url` (plain HTTP to a loopback listener) or `intercept` (`HTTPS_PROXY` and the member CA) |
 | `inject` | pinned | where the token goes: a header with its `format`, basic auth with a username, or a query parameter; at most two slots, the one holding the phantom taken |
 | `phantom` | wiring, but `prefix` | env vars and files from templates in the remote user's home that hold the phantom; `prefix`, pinned, when the client reads its mode from the token's |
@@ -70,7 +70,7 @@ in the container and the container could ignore anyway (`Wiring`).
 | `lfs` | pinned | `intercept` with `git`: the LFS hosts and the scope uploads need ([git](git.md#lfs)) |
 | `note` | pinned | built-ins only: one line `devsandbox login` says about the provider |
 | `revoke` | pinned | built-ins only: one line naming the provider, then where in its settings a login is revoked (`Linear: Settings → …`), named by the warning about a token the broker replaced ([broker](broker.md#replaced-tokens)); out of the version, as `note` |
-| `brokered`, `browserRefused` | pinned | built-ins only: the client's own OAuth flow the broker brokers, its client pinned (`clientId`, on `auth` upstreams) or registered per login (`register`, on a resource host's `authRoutes`), and the browser login it refuses ([providers](providers.md#the-fields-a-built-in-uses)) |
+| `brokered`, `browserRefused` | pinned | built-ins only: the client's own OAuth flow the broker brokers, its client pinned (`clientId`, on `auth` upstreams) or registered per login (`register`, on an upstream's `authRoutes`), and the browser login it refuses ([providers](providers.md#the-fields-a-built-in-uses)) |
 | `websocket` | pinned | `intercept` mode: the `GET` routes a client may switch to a WebSocket ([broker](broker.md#websockets)) |
 | `bare` | pinned | built-ins only, `intercept` mode with exactly one `header` slot: the `GET`, `POST` and `DELETE` routes (none of them `never`) where a call sending no slot counts as carrying the instance's phantom, the header added, and one sending the slot with anything but the phantom has its value replaced when the call is injected ([broker](broker.md#policy)) |
 

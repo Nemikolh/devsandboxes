@@ -226,10 +226,13 @@ itself with the real handle behind the instance's phantom one
 with any other token, or a poll with any other handle, is refused the
 same way.
 
-The rule reaches a host the claim shares with its resource routes
-through the upstream's pinned `authRoutes` (built-ins only): a call on
-one is decided before the strict path and the phantom's slot, refused
-the same way while a credential is granted to the instance (a placed
+The rule reaches an upstream not marked `auth` through its pinned
+`authRoutes` (built-ins only), on a host the claim shares with its
+resource routes or on an authorization server's own host (Stripe's
+`access.stripe.com`), where the claim holds its auth routes and, as on
+every upstream, its resource routes, the contract having no
+host-qualified route: a call on one is decided before the strict path
+and the phantom's slot, refused the same way while a credential is granted to the instance (a placed
 one's claim `granted`) or while that can't be told (the home or config
 unreadable, a `503`; several credentials granted, a `400`), and
 forwarded uninjected,
@@ -284,6 +287,18 @@ granted.
   built-in claims carry `authRoutes`, the routes pinned in devsandbox's
   own claim for hosts whose login devsandbox brokers, and only while a
   credential is granted.
+- Why auth routes, not `auth`, on an authorization server's own host
+  (Stripe's MCP server logs in on `access.stripe.com/mcp/oauth2/`): an
+  `auth` host refuses every request but its `pass` probes and a pinned
+  client's token and device endpoints, so the agent's registration,
+  which the broker answers only on an auth route, would be refused and
+  the captured login with it, as would the authorize route's
+  pass-through while no credential is granted; and the rest of the
+  host is the server's: beyond those MCP routes the claim holds only
+  its resource routes there, which every upstream shares (Stripe's
+  `POST /` and `GET /`, a `404` there), a phantom on any other route
+  denied by the claim's `other: deny` and a phantom-less call forwarded
+  as it came.
 - Why the registration: answering it hands out no credential, only a
   phantom client id the broker alone can redeem, so it needs no grant;
   forwarded, it would register the agent's own client at the server,
@@ -295,7 +310,8 @@ granted.
   The code it carries is bound to the host's verifier, so nothing is
   redeemable from the sandbox either way.
 - Why refuse a logout (Linear, Notion, Sentry, Cloudflare, Intercom and
-  PayPal serve RFC 7009 on their token endpoint):
+  PayPal serve RFC 7009 on their token endpoint, Stripe on a
+  revocation endpoint of its own):
   forwarded, a phantom's revocation means nothing upstream and a real
   token's would revoke the login every sandbox shares; answered `200`
   (RFC 7009's answer to any token it doesn't know), the agent would
@@ -332,7 +348,14 @@ granted.
   forwarding an auth route while the home can't be read (an unreadable
   file would open a login the grant closes); an auth route with a query
   constraint (a call dropping or repeating the parameter would miss it
-  and go uninjected).
+  and go uninjected); marking an authorization server's own host
+  `auth` (the agent's registration refused, so no login captured, and
+  a client registered per login has no auth routes to be pinned on); a
+  marker for an auth-only upstream refusing its other routes (they
+  aren't the claim's to refuse); host-qualified resource routes, so
+  Stripe's `/` holds on `mcp.stripe.com` alone (a claim-contract change
+  for a `404` on Stripe's own host,
+  [status](../../status.md#known-limitations)).
 - Code: `credentials::claim::Upstream::auth`, `credentials::claim::Upstream::pass`,
   `credentials::claim::Upstream::auth_routes`, `broker::policy::steps`,
   `broker::policy::is_auth_host`, `broker::policy::auth_host_refusal`,
@@ -384,14 +407,15 @@ takes (`claim::parse_builtin`) but with no wiring: one per model
 provider (`anthropic`, `chatgpt`), which agent features wire, and one
 per hosted MCP server and region (`mcp:linear`, `mcp:notion`,
 `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`,
-`mcp:paypal`), which `run` wires itself ([Native claims](#native-claims)). Each is an intercept claim on
-the provider's own hosts, every route its scope table doesn't name
-denied. A model provider's is OAuth only, its auth hosts refused but a
+`mcp:paypal`, `mcp:stripe`), which `run` wires itself
+([Native claims](#native-claims)). Each is an intercept claim on the
+provider's own hosts, every route its scope table doesn't name denied. A model provider's is OAuth only, its auth hosts refused but a
 brokered login's code exchange; an MCP server's injects calls carrying
 no token on its resource routes
 ([Bare calls on a claim's resource routes](#bare-calls-on-a-claims-resource-routes)),
-its OAuth endpoints auth routes on that host, refused only while a
-credential is granted. Features
+its OAuth endpoints auth routes on that host (or on its authorization
+server's own host, Stripe's), refused only while a credential is
+granted. Features
 wire a built-in: `credentials.<builtin-kind>` with wiring fields only
 (`phantom.env`, `phantom.files`, `ca`, each optional: a tool writing its
 own token file after a brokered login needs no phantom wiring); any other field there is
@@ -472,6 +496,7 @@ endpoints from one copy.
   `src/credentials/builtin/mcp-intercom.json`,
   `src/credentials/builtin/mcp-intercom-eu.json`,
   `src/credentials/builtin/mcp-paypal.json`,
+  `src/credentials/builtin/mcp-stripe.json`,
   `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
@@ -1487,17 +1512,29 @@ sandbox on a claim whose `brokered.register` is set registers the same
 way, from the host, when its authorize URL is opened: for the agent's
 exact loopback redirect and the URL's `scope`, the issued client and
 secret kept with the login's flow for its exchange, then with the
-credential it stores.
+credential it stores. Its `register`, `token`, `revoke` and `authorize`
+URLs are each an auth route of the upstream serving it, the MCP host
+or the authorization server's own host (Stripe's `access.stripe.com`),
+never an `auth` one. Such a host is no auth-only host: the claim's
+resource routes hold there too, as on every upstream (Stripe's `POST
+/` and `GET /`).
 
 - Why: no client devsandbox ships could be pre-registered with every
   MCP server; servers such as Cloudflare's `workers-oauth-provider`
   match redirect URIs exactly, and the loopback port is random per
-  login; Notion's refresh needs the registered client.
+  login; Notion's refresh needs the registered client. Auth routes, not
+  an `auth` host: the broker answers the agent's registration on an
+  auth route, and an `auth` host refuses it.
 - Rejected: one registration per host reused across logins (its
-  redirect URI wouldn't match a new port); a client metadata document
-  hosted on devsandboxes.com (CIMD) for now, since every first-tier
-  server takes dynamic registration and CIMD's loopback redirect rules
-  are unclear.
+  redirect URI wouldn't match a new port); `register` on an `auth`
+  host, as a pinned client's endpoints are (the host refuses the
+  agent's registration, and the captured login with it); host-qualified
+  resource routes keeping the auth server's host to its auth routes (a
+  claim-contract change for a `404` on Stripe's own host,
+  [status](../../status.md#known-limitations)); a client metadata
+  document hosted on devsandboxes.com (CIMD) for now, since every
+  first-tier server takes dynamic registration and CIMD's loopback
+  redirect rules are unclear.
 - Code: `credentials::oauth::browser::register`,
   `credentials::oauth::browser::Client`, `credentials::store::OAuthToken`,
   `broker::logins::rewrite`,

@@ -24,10 +24,9 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials**: hosted MCP servers on a list devsandbox ships
-  (Linear, Notion, Sentry, Cloudflare, Intercom, PayPal so far), their
-  tokens
-  on the host
-  and spent by the broker for every agent, with no agent config. Built:
+  (Linear, Notion, Sentry, Cloudflare, Intercom, PayPal, Stripe so
+  far), their tokens on the host and spent by the broker for every
+  agent, with no agent config. Built:
   the claim contract (`bare` routes, replaced tokens, `authRoutes`,
   `insufficient_scope` refusals) and the host login (`mcp:` names,
   `resource`, a client registered per login, the pinned endpoints
@@ -58,7 +57,11 @@ limitation means editing this file in the same commit.
   pasted Intercom access token too), checked against each region's
   live metadata, not yet live with an agent; `mcp:paypal` built the
   same way (a browser login only), checked against PayPal's live
-  metadata, not yet live with an agent; next, Atlassian and Stripe.
+  metadata, not yet live with an agent; `mcp:stripe` built the same
+  way (with a pasted Stripe agent API key too), the first whose OAuth
+  server is another host (`access.stripe.com`, auth routes there),
+  checked against Stripe's live metadata on both hosts, not yet live
+  with an agent; next, Atlassian.
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
@@ -613,17 +616,19 @@ is frozen: no new work on it.
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
 - MCP servers off devsandbox's list (any but the hosted Linear,
-  Notion, Sentry, Cloudflare API, Intercom and PayPal servers) keep an
-  agent's own login
+  Notion, Sentry, Cloudflare API, Intercom, PayPal and Stripe servers)
+  keep an agent's own login
   in the sandbox, and so do those on the list with no host login.
   → [plan](plans/active/mcp-servers.md)
 - On `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
-  `mcp.cloudflare.com`, `mcp.intercom.com`, `mcp.eu.intercom.com` and
-  `mcp.paypal.com`, a path off the claim's resource routes (Linear's
+  `mcp.cloudflare.com`, `mcp.intercom.com`, `mcp.eu.intercom.com`,
+  `mcp.paypal.com` and `mcp.stripe.com`, a path off the claim's
+  resource routes (Linear's
   `/mcp` and `/mcp/readonly`, Notion's, Intercom's and PayPal's `/mcp`,
   `GET /sse` and
   `POST /sse/message`, Sentry's `/mcp`, `/mcp/{org}` and
-  `/mcp/{org}/{project}`, Cloudflare's `/mcp`) goes uninjected: the
+  `/mcp/{org}/{project}`, Cloudflare's `/mcp`, Stripe's `POST /` and
+  `GET /`) goes uninjected: the
   server's `401` reaches the agent, and while a host login exists the agent
   can't log in itself there, the auth routes refused.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
@@ -654,6 +659,24 @@ is frozen: no new work on it.
   never gets the `401` that renews it or refuses it naming `devsandbox
   login`; where it checks the token instead (a tool call, likely) is
   unconfirmed.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- `mcp:stripe`'s resource routes, `POST /` and `GET /`, hold on
+  `access.stripe.com` too, as a claim's routes hold on each of its
+  upstreams: a call there with no token (a `404`) gets the host's
+  Stripe token, sent only to Stripe's own authorization server, and
+  one carrying another bearer has it replaced by the host's and
+  recorded as a replaced token, so `run` may warn about a sandbox
+  login to Stripe the sandbox doesn't hold.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Stripe ends an MCP OAuth session 14 days after it was authorized,
+  refreshes included, so the host's `mcp:stripe` browser login stops
+  renewing then: `devsandbox login mcp:stripe` again, or paste an
+  agent API key instead.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- A Stripe agent API key set in an agent's own MCP config is replaced
+  by the host's `mcp:stripe` credential while one is granted, and
+  `run`'s warning about it names OAuth sessions, not the API keys page
+  where a key is rolled or expired.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - PayPal's MCP docs name no page where an MCP grant is revoked: the
   `revoke` text names PayPal's *Permissions you've given*, where apps
@@ -702,12 +725,12 @@ is frozen: no new work on it.
   store and the server's metadata, whatever its `GET /mcp` answers.
   → [providers](architecture/credentials/providers.md#codex)
 - An MCP listening stream (`GET /mcp`, Notion's, Intercom's and
-  PayPal's `GET /sse`) silent for
+  PayPal's `GET /sse`, Stripe's `GET /`) silent for
   5 minutes is cut by the broker (`broker::upstream::IDLE`), in every
   sandbox wired for the MCP claims, logged in or not; whether each
   client reconnects is to be checked per client.
   → [plan](plans/active/mcp-servers.md)
-- An auth route on a resource host (`authRoutes`) matches the path as
+- An auth route (`authRoutes`) matches the path as
   written: a spelling it doesn't match (`/token/`, `%74oken`) goes
   uninjected while a credential is granted, so a sandbox can still run
   its own login there; nothing of the host's credential reaches it.

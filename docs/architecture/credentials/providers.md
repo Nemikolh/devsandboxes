@@ -18,10 +18,10 @@ route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
 
 ## The registry
 
-Nine ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
+Ten ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
 model access, `mcp:linear`, `mcp:notion`, `mcp:sentry`,
-`mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu` and `mcp:paypal`
-for those
+`mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal` and
+`mcp:stripe` for those
 hosted MCP servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
@@ -38,9 +38,8 @@ never ships. `is_builtin` answers from the file list, parsed or not.
 sandbox it can, with no feature (`builtin::native`; *How a claim reaches an
 instance* in [claims](claims.md#how-a-claim-reaches-an-instance)):
 `mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`,
-`mcp:intercom`, `mcp:intercom-eu` and `mcp:paypal`. A test build adds
-one test-only
-kind to both lists (`TEST_SOURCES`, `TEST_NATIVE`), `native-test`, an
+`mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal` and `mcp:stripe`. A
+test build adds one test-only kind to both lists (`TEST_SOURCES`, `TEST_NATIVE`), `native-test`, an
 intercept claim on `native.example.com` with `bare` routes.
 
 ## The fields a built-in uses
@@ -51,11 +50,12 @@ intercept claim on `native.example.com` with `bare` routes.
   `auth` (authorize, token, revoke, device, registration hosts), each
   refused every request ([broker](broker.md#policy), step 2) but the
   probes its `pass` lists, forwarded uninjected when sent with no query
-  and no body. An MCP server's one host instead lists its OAuth
-  endpoints as `authRoutes` (built-ins only): the routes on a resource
-  host refused while a credential is granted and passed as they came
-  with none ([broker](broker.md#policy)), none of them a scoped,
-  `never` or `bare` route.
+  and no body. An MCP claim instead lists its OAuth endpoints as
+  `authRoutes` (built-ins only) on the host serving them, the MCP host
+  itself or the authorization server's own host (Stripe's), neither
+  marked `auth`: the routes refused while a credential is granted and
+  passed as they came with none ([broker](broker.md#policy)), none of
+  them a scoped, `never` or `bare` route.
 - `inject`: the one slot the provider's OAuth access token goes in.
 - `tokens.accept`: the prefixes a pasted token must have (every
   login's token is held to them, an OAuth one included).
@@ -112,7 +112,7 @@ intercept claim on `native.example.com` with `bare` routes.
   token, user-code and poll endpoints are three. A field left out leaves
   the canonical form as it was.
   A client registered per login (`register`; an MCP server's) is a
-  browser login on a resource host: its `redirectUri` is the literal
+  browser login on a host's `authRoutes`: its `redirectUri` is the literal
   `loopback` (the tool's own loopback callback, kept as the tool sends
   it; `loopback` is refused without `register`), no `device`, `revoke`
   optionally the server's RFC 7009 revocation endpoint and `resource`
@@ -241,16 +241,33 @@ a warning), so the feature mounting it keys that mount per instance
 `mcp:sentry` (`src/credentials/builtin/mcp-sentry.json`),
 `mcp:cloudflare` (`src/credentials/builtin/mcp-cloudflare.json`),
 `mcp:intercom` (`src/credentials/builtin/mcp-intercom.json`),
-`mcp:intercom-eu` (`src/credentials/builtin/mcp-intercom-eu.json`) and
-`mcp:paypal` (`src/credentials/builtin/mcp-paypal.json`),
+`mcp:intercom-eu` (`src/credentials/builtin/mcp-intercom-eu.json`),
+`mcp:paypal` (`src/credentials/builtin/mcp-paypal.json`) and
+`mcp:stripe` (`src/credentials/builtin/mcp-stripe.json`),
 native: `run`
 wires each in every sandbox it can, credential or not
 ([decisions](decisions.md#native-claims)), so a host login reaches
 every agent in every sandbox the credential's profiles grant, with no
 rebuild and no MCP config in the agent. Each pins the same shape on its
-one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
-`mcp.cloudflare.com`, `mcp.intercom.com`, `mcp.eu.intercom.com` or
-`mcp.paypal.com`. Intercom serves a US-hosted workspace on
+MCP host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
+`mcp.cloudflare.com`, `mcp.intercom.com`, `mcp.eu.intercom.com`,
+`mcp.paypal.com` or `mcp.stripe.com`, every one but Stripe's serving
+its OAuth endpoints on that host too. Stripe's authorization server is
+`access.stripe.com` (its metadata's issuer
+`https://access.stripe.com/mcp`), so `mcp:stripe` has two upstreams:
+`mcp.stripe.com` and `access.stripe.com`, its auth routes (under
+`/mcp/oauth2/`) on the second. The claim's resource routes hold on
+both, as every claim's hold on each of its upstreams (the contract has
+no host-qualified route), so `POST /` and `GET /` on
+`access.stripe.com` are injected too; every other route there is the
+server's, a phantom on it denied by `other: deny` and a phantom-less
+call forwarded as it came. That host is an `authRoutes` upstream, not
+an `auth` one: an `auth` host refuses every request but its `pass`
+probes and a pinned client's token and device endpoints, so it would
+refuse the agent's registration, which the broker answers on an auth
+route, and the captured login with it
+([decisions](decisions.md#auth-hosts-fail-closed)).
+Intercom serves a US-hosted workspace on
 `mcp.intercom.com` and an EU-hosted one on `mcp.eu.intercom.com`, each region's metadata naming
 its own authorization server and resource, and a claim pins one
 resource and one login, so each region is its own kind
@@ -282,7 +299,15 @@ logs in to each.
     trying streamable HTTP first (`mcp-remote`'s default) would get a
     stream it can't read, while uninjected it gets the server's `401`. PayPal's sandbox-environment server,
     `mcp.sandbox.paypal.com`, runs its own OAuth server and isn't this
-    claim's host.
+    claim's host;
+  - Stripe: `POST /` and `GET /` only, its streamable HTTP served on
+    the root (`/mcp` is a `404`). Its `DELETE /` isn't the transport's
+    (a `404` from Stripe's API router, not the spec's `405`), so it
+    isn't pinned: a `DELETE /` carrying the phantom (a captured agent
+    closing its session) is refused by `other: deny` instead of
+    reaching Stripe's `404`, and one carrying none goes as it came. A
+    claim's routes hold on each of its upstreams, so `/` on
+    `access.stripe.com` is a resource route too, a `404` there.
 
   `other: deny` refuses any other route called with the phantom. A path
   off the list goes uninjected as it came, so the server's `401` reaches
@@ -309,11 +334,15 @@ logs in to each.
   MCP server's access`; `Intercom: Settings → Integrations → App
   Store, then Uninstall the Intercom MCP app` (both regions); `PayPal:
   Settings → Data & Privacy → Permissions you've given, then Remove
-  the MCP server's access`.
+  the MCP server's access`; `Stripe: Settings → User settings → OAuth
+  sessions, then the client's ⋯ menu → Revoke access`.
 - **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
   (Sentry's under `/oauth`: `GET /oauth/authorize`, `POST /oauth/token`,
   `POST /oauth/register`) on the resource host itself, where every
-  server serves its OAuth endpoints. The registration and token routes
+  server but Stripe's serves its OAuth endpoints; Stripe's on
+  `access.stripe.com`, `GET /mcp/oauth2/authorize`, `POST
+  /mcp/oauth2/token`, `POST /mcp/oauth2/register` and `POST
+  /mcp/oauth2/revoke`, its revocation endpoint. The registration and token routes
   are the captured login's (below) whatever the grant; the authorize
   route is refused while
   a credential is granted and passed with none; the `/.well-known/`
@@ -324,7 +353,10 @@ logs in to each.
   `authorize` `https://<host>/authorize`, `redirectUri` `loopback`,
   `token` `https://<host>/token` (all three under `/oauth` for Sentry),
   a `form` body, `revoke` the same token URL (RFC 7009, as every server
-  serves it), `resource` `https://<host>/mcp`, no account field, `hold` 300, as `anthropic`'s:
+  but Stripe's serves it), `resource` `https://<host>/mcp`; Stripe's
+  three under `https://access.stripe.com/mcp/oauth2/`, `revoke` its own
+  `…/revoke` and `resource` `https://mcp.stripe.com`, as Stripe's
+  metadata writes it; no account field, `hold` 300, as `anthropic`'s:
   the agent's code exchange waits on the home's confirmation. The
   broker answers the agent's registration with a phantom client (an
   agent naming a client metadata document registers nothing), the
@@ -338,24 +370,29 @@ logs in to each.
   its refreshes are answered by the broker. Like `devsandbox login`,
   the captured login asks for the `/mcp` resource, whichever path the
   agent calls (Linear's `/mcp/readonly`, Notion's, Intercom's and
-  PayPal's `/sse`, Sentry's `/mcp/{org}`). An agent's logout, a revocation on the token URL, is
-  refused, never forwarded,
+  PayPal's `/sse`, Sentry's `/mcp/{org}`). An agent's logout, a
+  revocation on the token URL or any `POST` to Stripe's revocation
+  endpoint, is refused, never forwarded,
   naming the claim's `revoke` text ([brokered
   login](broker.md#brokered-login)).
 - **Slot**: `Authorization: Bearer {token}`; the phantom's prefix is
   `dsbx_mcp_linear_`, `dsbx_mcp_notion_`, `dsbx_mcp_sentry_`,
   `dsbx_mcp_cloudflare_`, `dsbx_mcp_intercom_`,
-  `dsbx_mcp_intercom-eu_` or `dsbx_mcp_paypal_`, the default start with the `:` as `_` and the
+  `dsbx_mcp_intercom-eu_`, `dsbx_mcp_paypal_` or `dsbx_mcp_stripe_`,
+  the default start with the `:` as `_` and the
   kind's `-` kept. No
   feature needs the phantom: a bare call stands for it.
 - **Login**: `devsandbox login mcp:linear` (or `mcp:notion`,
   `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`,
-  `mcp:paypal`) on the host, a `browser` login with
+  `mcp:paypal`, `mcp:stripe`) on the host, a `browser` login with
   no client of devsandbox's: it registers one per login at the registration
-  endpoint, sends `resource` (`https://<host>/mcp`)
+  endpoint, sends `resource` (`https://<host>/mcp`, Stripe's
+  `https://mcp.stripe.com`)
   on the authorize, token and refresh requests, and first checks the
   pinned endpoints against the server's metadata at
-  `/.well-known/oauth-protected-resource/mcp`
+  `/.well-known/oauth-protected-resource/mcp` (Stripe's at
+  `/.well-known/oauth-protected-resource`, its authorization server's
+  on `access.stripe.com`)
   ([login](login.md#browser), [decisions](decisions.md#endpoints-pinned-checked-against-the-server)).
   Its `scope` is what the server's `401` challenge asks: `read write`
   for Linear, `default` for Notion, `mcp operator` for Intercom,
@@ -375,7 +412,8 @@ logs in to each.
   its `scope` is the metadata's `scopes_supported`, space-separated, as
   the MCP authorization spec falls back to (`org:read project:write
   team:write event:write alerts:write dashboard:read dashboard:write
-  saved_query:read saved_query:write`). Sentry's remote server takes
+  saved_query:read saved_query:write`), and Stripe's names none either,
+  so its `scope` is `mcp`, its metadata's one. Sentry's remote server takes
   OAuth only, so its claim has no `paste`. PayPal's remote server takes
   an app's client-credentials access token, which lasts hours and has
   no refresh, so its claim has no `paste` either. Linear also takes a
@@ -383,7 +421,9 @@ logs in to each.
   personal API key (`lin_api_…`), Cloudflare one of a Cloudflare API
   token (a user or an account token, which Cloudflare's docs name for
   its server), and Intercom one of an Intercom access token (a
-  Developer Hub app's, which Intercom's docs name for its server), sent
+  Developer Hub app's, which Intercom's docs name for its server), and
+  Stripe one of a Stripe agent API key (a secret key created for an AI
+  agent, the only key Stripe's docs name for its server), sent
   as the same bearer, for a key narrower than an
   OAuth grant; no `tokens.accept` holds a paste to a prefix, since
   `accept` applies to every login's token and the OAuth one has no

@@ -947,7 +947,7 @@ fn auth_routes(raw: &[String], mode: Mode, auth: bool, builtin: bool, upstream: 
         bail!("{at} is only for `intercept` mode, as an auth host is");
     }
     if auth {
-        bail!("{at}: an `auth` upstream refuses every request already; auth routes are a resource host's");
+        bail!("{at}: an `auth` upstream refuses every request already; auth routes are for an upstream not marked `auth`");
     }
     let mut out = Vec::new();
     for (i, s) in raw.iter().enumerate() {
@@ -1375,7 +1375,7 @@ fn brokered(raw: Option<Brokered>, upstreams: &[Upstream]) -> Result<Option<Brok
 
 fn registered_client(raw: &Brokered, register: &str, upstreams: &[Upstream]) -> Result<()> {
     if !upstreams.iter().any(|u| !u.auth_routes.is_empty()) {
-        bail!("`brokered.register` needs an upstream with `authRoutes`: a client registered per login logs in on its resource host");
+        bail!("`brokered.register` needs an upstream with `authRoutes`: a client registered per login logs in on auth routes");
     }
     if raw.redirect_uri.as_deref() != Some(LOOPBACK) {
         bail!("`brokered.redirectUri` must be `{LOOPBACK}` with `register`: the tool's own callback, registered per login");

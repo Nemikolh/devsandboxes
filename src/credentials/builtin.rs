@@ -29,9 +29,11 @@ const SOURCES: &[(&str, &str)] = &[
     ("mcp:intercom", include_str!("builtin/mcp-intercom.json")),
     ("mcp:intercom-eu", include_str!("builtin/mcp-intercom-eu.json")),
     ("mcp:paypal", include_str!("builtin/mcp-paypal.json")),
+    ("mcp:stripe", include_str!("builtin/mcp-stripe.json")),
 ];
 
-const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal"];
+const NATIVE: &[&str] =
+    &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe"];
 
 #[cfg(not(test))]
 const TEST_SOURCES: &[(&str, &str)] = &[];
@@ -118,7 +120,7 @@ pub(crate) mod tests {
         }
         assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
         let n = native_claim();
-        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", NATIVE_KIND]);
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe", NATIVE_KIND]);
         assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
         assert_eq!(n.pinned.bare.len(), 3);
         assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -204,15 +206,40 @@ pub(crate) mod tests {
         out
     }
 
+    struct McpLogin<'a> {
+        upstreams: &'a [(&'a str, &'a [&'a str])],
+        at: &'a str,
+        resource: &'a str,
+        metadata: &'a str,
+        revoke: &'a str,
+    }
+
     #[track_caller]
     fn mcp_claim(kind: &str, host: &str, auth: &str, scope: &str, resource: &[&str]) -> &'static Claim {
+        let routes = [format!("GET {auth}/authorize"), format!("POST {auth}/register"), format!("POST {auth}/token")];
+        let routes: Vec<&str> = routes.iter().map(String::as_str).collect();
+        let base = format!("https://{host}");
+        let at = format!("{base}{auth}");
+        let login = McpLogin {
+            upstreams: &[(host, routes.as_slice())],
+            at: &at,
+            resource: &format!("{base}/mcp"),
+            metadata: &format!("{base}/.well-known/oauth-protected-resource/mcp"),
+            revoke: &format!("{at}/token"),
+        };
+        mcp_claim_with(kind, &login, scope, resource)
+    }
+
+    #[track_caller]
+    fn mcp_claim_with(kind: &str, l: &McpLogin<'_>, scope: &str, resource: &[&str]) -> &'static Claim {
         let c = by_kind(kind).unwrap();
         let p = &c.pinned;
         assert_eq!(p.mode, claim::Mode::Intercept);
-        let [u] = &p.upstreams[..] else { panic!("one host: {:?}", p.upstreams) };
-        assert_eq!((u.host.as_str(), u.auth, u.private), (host, false, false), "the auth endpoints share the resource host");
-        assert!(u.pass.is_empty());
-        assert_eq!(sorted(&u.auth_routes), [format!("GET {auth}/authorize"), format!("POST {auth}/register"), format!("POST {auth}/token")]);
+        let hosts: Vec<(&str, Vec<String>)> = p.upstreams.iter().map(|u| (u.host.as_str(), sorted(&u.auth_routes))).collect();
+        let want: Vec<(&str, Vec<String>)> = l.upstreams.iter().map(|(h, r)| (*h, r.iter().map(ToString::to_string).collect())).collect();
+        assert_eq!(hosts, want, "the resource host, then the auth endpoints' host when it is another");
+        assert!(p.upstreams.iter().all(|u| !u.auth && !u.private && u.pass.is_empty()), "no host refuses every request: {:?}", p.upstreams);
+        let host = l.upstreams[0].0;
         assert_eq!(p.inject, [claim::Slot::Header { name: "authorization".into(), format: "Bearer {token}".into() }]);
         assert_eq!(sorted(&p.bare), resource, "a call with no token is injected on every resource route the server serves");
         assert_eq!(p.scopes.keys().collect::<Vec<_>>(), ["mcp"]);
@@ -221,24 +248,23 @@ pub(crate) mod tests {
         assert!(p.never.is_empty() && p.websocket.is_empty() && p.check.is_none());
         assert_eq!(p.refusal, Some(claim::Refusal::Mcp {}));
         assert_eq!(p.prefix.as_deref(), Some(format!("dsbx_{}_", kind.replace(':', "_")).as_str()));
-        let base = format!("https://{host}");
-        let at = format!("{base}{auth}");
+        let at = l.at;
         let browser = claim::Login::Browser {
             client_id: None,
             authorize_url: format!("{at}/authorize"),
             token_url: format!("{at}/token"),
             register_url: Some(format!("{at}/register")),
             scope: Some(scope.into()),
-            resource: Some(format!("{base}/mcp")),
-            metadata: Some(format!("{base}/.well-known/oauth-protected-resource/mcp")),
+            resource: Some(l.resource.into()),
+            metadata: Some(l.metadata.into()),
             broad: false,
         };
         assert!(p.login.contains(&browser), "{:?}", p.login);
         let b = p.brokered.as_ref().expect("an agent's own login is captured");
         assert_eq!((b.client_id.as_deref(), b.register.as_deref()), (None, Some(format!("{at}/register").as_str())), "a client registered per login");
         assert_eq!((&b.authorize[..], b.redirect_uri.as_deref()), (&[format!("{at}/authorize")][..], Some(claim::LOOPBACK)), "the agent's loopback callback");
-        assert_eq!((b.token.as_str(), b.revoke.as_deref()), (format!("{at}/token").as_str(), Some(format!("{at}/token").as_str())), "RFC 7009 on `/token`");
-        assert_eq!(b.resource.as_deref(), Some(format!("{base}/mcp").as_str()), "the host login's resource, whichever path the agent calls");
+        assert_eq!((b.token.as_str(), b.revoke.as_deref()), (format!("{at}/token").as_str(), Some(l.revoke)), "RFC 7009 where the server serves it");
+        assert_eq!(b.resource.as_deref(), Some(l.resource), "the host login's resource, whichever path the agent calls");
         assert_eq!((b.body, b.refresh_encoding()), (claim::Body::Form, claim::Body::Form));
         assert!(b.account.is_empty() && b.account_claims.is_empty() && b.account_id.is_none() && b.device.is_none(), "an MCP server names no account");
         assert_eq!(b.hold, 300, "as `anthropic`'s: the agent's exchange waits on the home's confirmation");
@@ -352,6 +378,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mcp_stripe_injects_on_its_root_and_logs_in_on_its_auth_server_another_host_that_isnt_an_auth_host() {
+        let at = "https://access.stripe.com/mcp/oauth2";
+        let auth = ["GET /mcp/oauth2/authorize", "POST /mcp/oauth2/register", "POST /mcp/oauth2/revoke", "POST /mcp/oauth2/token"];
+        let login = McpLogin {
+            upstreams: &[("mcp.stripe.com", &[]), ("access.stripe.com", &auth)],
+            at,
+            resource: "https://mcp.stripe.com",
+            metadata: "https://mcp.stripe.com/.well-known/oauth-protected-resource",
+            revoke: &format!("{at}/revoke"),
+        };
+        let p = &mcp_claim_with("mcp:stripe", &login, "mcp", &["GET /", "POST /"]).pinned;
+        assert_eq!(p.login.len(), 2);
+        assert!(
+            p.login.iter().any(|l| matches!(l, claim::Login::Paste { hint: Some(h), create: None } if h.contains("Stripe agent API key"))),
+            "{:?}",
+            p.login
+        );
+        assert_eq!(p.tokens, None, "`tokens.accept` would refuse the browser login's OAuth token too");
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Stripe: ")), "{:?}", p.revoke);
+    }
+
+    #[test]
     fn the_mcp_claims_versions_are_pinned() {
         for (kind, version) in [
             ("mcp:linear", "bdaac9d4458fab4df2c26e72f835355827966eca8987f756ebaa80f0533a6d64"),
@@ -361,6 +409,7 @@ pub(crate) mod tests {
             ("mcp:intercom", "7933025a43386e3937fe4c96c0510406bf4c034751645dbf9865e4c0e700008f"),
             ("mcp:intercom-eu", "a8c0ad45b216e30ef936039493c62794494f18fb6060a0aa81f0bd7650479c70"),
             ("mcp:paypal", "3d79d246d105dc95055d80082f39411dc413e8bdf470c1ca5112d2489e58fea1"),
+            ("mcp:stripe", "b43f12b585d43cedfeb5f26fa0f4dff21a3d9eb4ec1e0e66ee5cb6e51c6936cd"),
         ] {
             assert_eq!(
                 by_kind(kind).unwrap().version(),
@@ -384,11 +433,26 @@ pub(crate) mod tests {
         let pinned = metadata::Pinned { resource, authorize_url, token_url, register_url: register_url.as_deref() };
         match metadata::verify(&http, url, &pinned) {
             Ok(None) => {}
-            Ok(Some(unreadable)) => eprintln!("skipping `{kind}`'s live metadata check: {unreadable}"),
+            Ok(Some(unreadable)) => {
+                eprintln!("skipping `{kind}`'s live metadata check: {unreadable}");
+                return;
+            }
             Err(metadata::Problem::Unreadable(why)) if why.starts_with("cannot read ") => {
-                eprintln!("skipping `{kind}`'s live metadata check: {why}")
+                eprintln!("skipping `{kind}`'s live metadata check: {why}");
+                return;
             }
             Err(problem) => panic!("`{kind}`'s live metadata disagrees with its claim, update it: {problem:?}"),
+        }
+        let json = |url: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
+            let (status, _, body) = http.fetch("GET", url, &[], false).unwrap();
+            (status == 200).then(|| serde_json::from_slice(&body).unwrap())
+        };
+        let issuer = metadata::issuer(&json(url).unwrap(), resource).unwrap();
+        let (rfc8414, openid) = metadata::lookup_urls(&issuer).unwrap();
+        let server = json(&rfc8414).or_else(|| json(&openid)).unwrap();
+        let revoke = by_kind(kind).unwrap().pinned.brokered.as_ref().and_then(|b| b.revoke.as_deref());
+        if let Some(there) = server.get("revocation_endpoint") {
+            assert_eq!(there.as_str(), revoke, "`{kind}`'s `brokered.revoke` is the live `revocation_endpoint` ({rfc8414})");
         }
     }
 
@@ -425,5 +489,10 @@ pub(crate) mod tests {
     #[test]
     fn mcp_paypals_endpoints_match_the_live_server_when_it_is_reachable() {
         live_metadata_names_the_pinned_endpoints("mcp:paypal");
+    }
+
+    #[test]
+    fn mcp_stripes_endpoints_match_the_live_server_and_its_auth_server_on_another_host_when_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:stripe");
     }
 }

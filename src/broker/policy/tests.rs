@@ -150,7 +150,7 @@ impl Sources for Src {
         Ok(self.home.clone())
     }
     fn access(&self, _: &Instance, kind: &str) -> Result<Option<Access>> {
-        assert!(["sentry", "github", "mcp:example", "mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal"].contains(&kind), "{kind}");
+        assert!(["sentry", "github", "mcp:example", "mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", "mcp:paypal", "mcp:stripe"].contains(&kind), "{kind}");
         Ok(self.access.clone())
     }
 }
@@ -2720,14 +2720,30 @@ fn the_shipped_mcp_claims_inject_bare_calls_capture_an_agents_login_and_pass_the
         &[("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("GET", "/sse"), ("POST", "/sse/message?sessionId=x")];
     let paypal: &[(&str, &str)] =
         &[("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("GET", "/sse"), ("POST", "/sse/message?sessionId=6268ee51-7628-4c87-86d6-f64b98cafc71")];
-    for (kind, host, auth, resource) in [
-        ("mcp:linear", "mcp.linear.app", "", linear),
-        ("mcp:notion", "mcp.notion.com", "", notion),
-        ("mcp:sentry", "mcp.sentry.dev", "/oauth", sentry),
-        ("mcp:cloudflare", "mcp.cloudflare.com", "", cloudflare),
-        ("mcp:intercom", "mcp.intercom.com", "", intercom),
-        ("mcp:intercom-eu", "mcp.eu.intercom.com", "", intercom),
-        ("mcp:paypal", "mcp.paypal.com", "", paypal),
+    let stripe: &[(&str, &str)] = &[("POST", "/"), ("GET", "/")];
+    let on_mcp = |host: &'static str, auth: &'static str, resource| {
+        let metadata = ["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"];
+        (host, (host, auth), format!("https://{host}/mcp"), "/token", metadata.map(|p| (host, p)), resource)
+    };
+    for (kind, (host, (at, auth), resource_url, revoke, metadata, resource)) in [
+        ("mcp:linear", on_mcp("mcp.linear.app", "", linear)),
+        ("mcp:notion", on_mcp("mcp.notion.com", "", notion)),
+        ("mcp:sentry", on_mcp("mcp.sentry.dev", "/oauth", sentry)),
+        ("mcp:cloudflare", on_mcp("mcp.cloudflare.com", "", cloudflare)),
+        ("mcp:intercom", on_mcp("mcp.intercom.com", "", intercom)),
+        ("mcp:intercom-eu", on_mcp("mcp.eu.intercom.com", "", intercom)),
+        ("mcp:paypal", on_mcp("mcp.paypal.com", "", paypal)),
+        (
+            "mcp:stripe",
+            (
+                "mcp.stripe.com",
+                ("access.stripe.com", "/mcp/oauth2"),
+                "https://mcp.stripe.com".to_string(),
+                "/revoke",
+                [("mcp.stripe.com", "/.well-known/oauth-protected-resource"), ("access.stripe.com", "/.well-known/oauth-authorization-server/mcp")],
+                stripe,
+            ),
+        ),
     ] {
         let claim = crate::credentials::builtin::by_kind(kind).unwrap().clone();
         let name = format!("{}-work", kind.replace(':', "-"));
@@ -2747,42 +2763,72 @@ fn the_shipped_mcp_claims_inject_bare_calls_capture_an_agents_login_and_pass_the
             assert_eq!((injected(&o).credential.as_str(), o.context.phantom), (name.as_str(), Some(Phantom::Replaced)), "{kind}: {method} {path}");
         }
         let (authorize, register, token) = (format!("{auth}/authorize?client_id=c"), format!("{auth}/register"), format!("{auth}/token"));
-        let o = exchange_at(&state, &granted, "GET", host, &authorize, "");
-        let r = auth_route_refused(&o, &format!("`GET {auth}/authorize` on `{host}` is an auth route of the `{kind}` claim"));
+        let o = exchange_at(&state, &granted, "GET", at, &authorize, "");
+        let r = auth_route_refused(&o, &format!("`GET {auth}/authorize` on `{at}` is an auth route of the `{kind}` claim"));
         assert_eq!(r.todo, Some(format!("devsandbox login {kind}")), "{kind}: the authorize URL is the opener's, never a call");
-        uninjected(&exchange_at(&state, &none, "GET", host, &authorize, ""), "authorize");
+        uninjected(&exchange_at(&state, &none, "GET", at, &authorize, ""), "authorize");
 
         let mut minted = state_with(claim.clone());
         let client = format!("dsbx_{}_ownclient", kind.replace(':', "_"));
         minted.instances.get_mut("web-1").unwrap().claims[0].minted.insert(CLIENT_ID.into(), client.clone());
         for (src, what) in [(&granted, "granted"), (&none, "none granted")] {
-            let o = exchange_at(&state, src, "POST", host, &register, REGISTRATION);
+            let o = exchange_at(&state, src, "POST", at, &register, REGISTRATION);
             assert_eq!(registered(&o).phantom, OWN, "{kind}: {what}: the agent's registration gets a phantom client");
-            let o = exchange_at(&state, src, "POST", host, &token, REGISTRATION);
+            let o = exchange_at(&state, src, "POST", at, &token, REGISTRATION);
             assert!(exchanged(&o).clients.is_empty(), "{kind}: {what}: no phantom client, as Codex's client metadata document login has");
         }
-        let o = exchange_at(&minted, &granted, "POST", host, &token, REGISTRATION);
+        let o = exchange_at(&minted, &granted, "POST", at, &token, REGISTRATION);
         let x = exchanged(&o);
         assert_eq!((x.credential.as_str(), x.new, x.clients.clone(), x.endpoint), (name.as_str(), false, vec![client.clone()], claim::Endpoint::Token), "{kind}");
-        assert_eq!((x.brokered.resource.as_deref(), x.builtin.is_some()), (Some(format!("https://{host}/mcp").as_str()), true), "{kind}");
-        let o = exchange_at(&minted, &none, "POST", host, &token, REGISTRATION);
+        assert_eq!((x.brokered.resource.as_deref(), x.builtin.is_some()), (Some(resource_url.as_str()), true), "{kind}");
+        let o = exchange_at(&minted, &none, "POST", at, &token, REGISTRATION);
         let x = exchanged(&o);
         assert_eq!((x.credential.as_str(), x.new, x.profiles.clone()), (kind, true, Some(vec!["work".to_string()])), "{kind}: a new credential, granted to the profile");
 
         let hint = claim.pinned.revoke.clone().unwrap();
         let logout = format!("an agent's logout doesn't revoke the host's `{kind}` login: revoke it at the provider ({hint}), or remove the credential on the host");
         for (state, src, todo) in [(&minted, &granted, name.as_str()), (&state, &granted, name.as_str()), (&minted, &none, "<credential>")] {
-            let o = revoking_at(state, src, host, &token, true);
+            let o = revoking_at(state, src, at, &format!("{auth}{revoke}"), revoke == "/token");
             let r = auth_route_refused(&o, &logout);
             assert_eq!((r.oauth_error, r.todo), (Some("unsupported_token_type"), Some(format!("devsandbox access revoke {todo}"))), "{kind}");
         }
-        for path in ["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"] {
-            uninjected(&exchange_at(&state, &granted, "GET", host, path, ""), path);
-            uninjected(&exchange_at(&state, &none, "GET", host, path, ""), path);
+        for (on, path) in metadata {
+            uninjected(&exchange_at(&state, &granted, "GET", on, path, ""), path);
+            uninjected(&exchange_at(&state, &none, "GET", on, path, ""), path);
         }
-        uninjected(&exchange_at(&state, &granted, "GET", host, "/elsewhere", ""), "a path off the list");
-        refused(&exchange_at(&state, &granted, "GET", host, "/elsewhere", &bearer(OWN)), "and the claim denies");
+        for on in [host, at] {
+            uninjected(&exchange_at(&state, &granted, "GET", on, "/elsewhere", ""), "a path off the list");
+            refused(&exchange_at(&state, &granted, "GET", on, "/elsewhere", &bearer(OWN)), "and the claim denies");
+        }
+        let o = exchange_at(&state, &granted, "POST", at, &token, &bearer(OWN));
+        assert_eq!(auth_route_refused(&o, "an auth route").verdict, "leak", "{kind}");
     }
+}
+
+#[test]
+fn mcp_stripes_auth_server_holds_its_auth_routes_and_like_every_upstream_the_claims_resource_routes() {
+    let claim = crate::credentials::builtin::by_kind("mcp:stripe").unwrap().clone();
+    let mut e = Entry::new("mcp:stripe", Some(vec!["work".into()]));
+    e.approve(Version::of(&claim));
+    let granted = Src { home: Home::from([("mcp-stripe-work".to_string(), e)]), access: None };
+    let state = state_with(claim.clone());
+    let o = exchange_at(&state, &granted, "POST", "access.stripe.com", "/mcp/oauth2/token", &bearer(OWN));
+    let r = auth_route_refused(&o, "the `mcp:stripe` claim's phantom was sent to `POST /mcp/oauth2/token` on `access.stripe.com`, an auth route");
+    assert_eq!((r.verdict, o.context.phantom), ("leak", Some(Phantom::Own)));
+    let o = revoking_at(&state, &granted, "access.stripe.com", "/mcp/oauth2/revoke", false);
+    assert_eq!((auth_route_refused(&o, "an agent's logout").oauth_error, o.context.scope.as_deref()), (Some("unsupported_token_type"), Some("login")));
+    for path in ["/mcp/oauth2/register", "/mcp/oauth2/token", "/mcp/oauth2/revoke"] {
+        let o = exchange_at(&state, &granted, "POST", "mcp.stripe.com", path, "");
+        assert!(matches!(o.action, Action::Uninjected { private: false }), "not an auth route on the resource host: {path}: {:?}", o.action);
+    }
+    let o = exchange_at(&state, &granted, "GET", "access.stripe.com", "/mcp/oauth2/authorize?client_id=c", "");
+    auth_route_refused(&o, "while a credential is granted");
+    let o = exchange_at(&state, &granted, "GET", "access.stripe.com", "/", "");
+    assert_eq!(
+        (injected(&o).credential.as_str(), o.context.phantom),
+        ("mcp-stripe-work", Some(Phantom::Bare)),
+        "a claim's routes hold on each of its upstreams, so `/` on the auth server is a resource route too"
+    );
 }
 
 #[track_caller]

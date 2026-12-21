@@ -42,7 +42,7 @@ devsandbox access revoke sentry   # drop it from your host
 - `login` stores the credential on your host and approves the feature's claim. `sentry` opens Sentry's own login page and waits for you to approve it there. `--org`, repeatable, names the orgs sandboxes may reach, and calls naming another one are refused.
 - With no credential stored, `run` warns and wires the claim anyway, so you can log in later without a rebuild.
 - A new feature release that changes its claim shows the change on `run` and asks you to approve it. Off a terminal (`-d`, `--json`, the dashboard, `rebuild`) the run is refused and names `devsandbox access approve <credential>`. A release that leaves the claim alone doesn't ask, and instances on an older approved version keep working.
-- Built-in claims ship with devsandbox and never ask: `anthropic` (Claude Code) and `chatgpt` (Codex), which their features wire, and `mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu` and `mcp:paypal` (those hosted MCP servers, Intercom's one per region), which every sandbox gets with no feature.
+- Built-in claims ship with devsandbox and never ask: `anthropic` (Claude Code) and `chatgpt` (Codex), which their features wire, and `mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal` and `mcp:stripe` (those hosted MCP servers, Intercom's one per region), which every sandbox gets with no feature.
 
 `access` narrows one sandbox without a rebuild:
 

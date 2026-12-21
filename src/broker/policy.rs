@@ -773,7 +773,7 @@ fn auth_route(claim: &Pinned, header: &ProxyHeader, head: &RequestHead) -> Optio
         .find(|m| *m != route::Match::No)
 }
 
-#[allow(clippy::too_many_arguments, reason = "step 2's inputs for a call on a resource host's auth route, decided before the steps after it")]
+#[allow(clippy::too_many_arguments, reason = "step 2's inputs for a call on an auth route, decided before the steps after it")]
 fn on_auth_route(
     head: &RequestHead,
     revocation: bool,
