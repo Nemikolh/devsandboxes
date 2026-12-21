@@ -24,9 +24,9 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials**: hosted MCP servers on a list devsandbox ships
-  (Linear, Notion, Sentry so far), their tokens on the host and spent by the
-  broker for every agent, with no agent config. Built: the claim
-  contract (`bare` routes, replaced tokens, `authRoutes`,
+  (Linear, Notion, Sentry, Cloudflare so far), their tokens on the host
+  and spent by the broker for every agent, with no agent config. Built:
+  the claim contract (`bare` routes, replaced tokens, `authRoutes`,
   `insufficient_scope` refusals) and the host login (`mcp:` names,
   `resource`, a client registered per login, the pinned endpoints
   checked), native claims wired by `run` with no feature, with their
@@ -49,8 +49,10 @@ limitation means editing this file in the same commit.
   and Codex. Step 6, the rest of the dynamic-registration servers:
   `mcp:sentry` built, native and captured as the other two, its pinned
   endpoints checked against Sentry's live metadata, not yet checked
-  live with an agent; next, Atlassian, Cloudflare, Stripe, Intercom
-  and PayPal.
+  live with an agent; `mcp:cloudflare` built the same way (with a
+  pasted Cloudflare API token too), checked against Cloudflare's live
+  metadata, not yet live with an agent; next, Atlassian, Stripe,
+  Intercom and PayPal.
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
@@ -136,6 +138,12 @@ is frozen: no new work on it.
   config-supplied upstreams ([npm-registry](plans/active/npm-registry.md)
   step 11).
   → [Claims in feature metadata](architecture/credentials/decisions.md#claims-in-feature-metadata)
+- **credentials** (MCP): Cloudflare's per-product MCP servers
+  (`*.mcp.cloudflare.com`: observability, bindings, …): each
+  authenticated one runs its own OAuth server, so each is one login
+  and its own kind; waits on demand or on servers off the list
+  ([mcp-servers](plans/active/mcp-servers.md) step 8).
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - **credentials**: devsandbox as an OIDC issuer, Anthropic's workload
   identity federation, an agent identity per process: no static secret
   at home, but nothing needs them yet.
@@ -598,14 +606,15 @@ is frozen: no new work on it.
   entitlement check (`/backend-api/accounts/verified_access`) and the
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
-- MCP servers off devsandbox's list (any but Linear's, Notion's and
-  Sentry's hosted ones) keep an agent's own login in the sandbox, and
-  so do those on the list with no host login.
+- MCP servers off devsandbox's list (any but the hosted Linear,
+  Notion, Sentry and Cloudflare API servers) keep an agent's own login
+  in the sandbox, and so do those on the list with no host login.
   → [plan](plans/active/mcp-servers.md)
-- On `mcp.linear.app`, `mcp.notion.com` and `mcp.sentry.dev`, a path
-  off the claim's resource routes (Linear's `/mcp` and `/mcp/readonly`,
-  Notion's `/mcp`, `GET /sse` and `POST /sse/message`, Sentry's `/mcp`,
-  `/mcp/{org}` and `/mcp/{org}/{project}`) goes uninjected: the server's
+- On `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` and
+  `mcp.cloudflare.com`, a path off the claim's resource routes
+  (Linear's `/mcp` and `/mcp/readonly`, Notion's `/mcp`, `GET /sse`
+  and `POST /sse/message`, Sentry's `/mcp`, `/mcp/{org}` and
+  `/mcp/{org}/{project}`, Cloudflare's `/mcp`) goes uninjected: the server's
   `401` reaches the agent, and while a host login exists the agent
   can't log in itself there, the auth routes refused.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
@@ -619,6 +628,24 @@ is frozen: no new work on it.
   client, so revoking that app in Sentry's Authorized Applications, as
   `run`'s warning about a sandbox's earlier login says, likely ends the
   host's `mcp:sentry` login too (unconfirmed): log in again after.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Cloudflare's API MCP server reaches Cloudflare through one OAuth app
+  for every client, so revoking it in Cloudflare's Connected
+  Applications, as `run`'s warning about a sandbox's earlier login
+  says, likely ends the host's `mcp:cloudflare` OAuth login too
+  (unconfirmed): log in again after.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- A Cloudflare API token set in an agent's own MCP config is replaced
+  by the host's `mcp:cloudflare` credential while one is granted, and
+  `run`'s warning about it names Connected Applications, where OAuth
+  grants are revoked, not the API Tokens page; with a pasted token as
+  the host credential, a `403` for a token lacking access is reported
+  as a missing OAuth scope.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- `devsandbox login mcp:cloudflare` after an `insufficient_scope`
+  refusal asks for the same baseline scopes; whether Cloudflare's
+  consent page then offers broader permissions while the earlier grant
+  stands is unconfirmed (revoking it first may be needed).
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - `codex mcp list` shows Linear and Notion `Not logged in` in a sandbox
   whose host login Codex uses: Codex reads the status from its own

@@ -53,7 +53,7 @@ a config's `access.<kind>` name the kind; `credentials.toml` and
 `access.<kind>.credential` name the credential, so one host can hold one
 credential per Sentry org, each granted to its own profiles. A built-in
 claim's kind (`anthropic`, `chatgpt`, `mcp:linear`, `mcp:notion`,
-`mcp:sentry`,
+`mcp:sentry`, `mcp:cloudflare`,
 [providers](../architecture/credentials/providers.md))
 may be the credential's name too: `devsandbox login anthropic` logs in to
 that claim, `devsandbox login anthropic-work --kind anthropic` to the

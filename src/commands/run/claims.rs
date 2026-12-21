@@ -974,9 +974,16 @@ pub(crate) mod tests {
         let labels: Vec<(&str, &str)> = added.iter().map(|(l, c)| (l.as_str(), c.kind.as_str())).collect();
         assert_eq!(
             labels,
-            [("./s", "sentry"), (NATIVE_WIRING, "mcp:linear"), (NATIVE_WIRING, "mcp:notion"), (NATIVE_WIRING, "mcp:sentry"), (NATIVE_WIRING, "native-test")]
+            [
+                ("./s", "sentry"),
+                (NATIVE_WIRING, "mcp:linear"),
+                (NATIVE_WIRING, "mcp:notion"),
+                (NATIVE_WIRING, "mcp:sentry"),
+                (NATIVE_WIRING, "mcp:cloudflare"),
+                (NATIVE_WIRING, "native-test")
+            ]
         );
-        assert_eq!(added[4].1, crate::credentials::builtin::tests::native_claim());
+        assert_eq!(added[5].1, crate::credentials::builtin::tests::native_claim());
 
         let input = |helper, enabled: &str| {
             let props = props_of(enabled);
@@ -991,9 +998,9 @@ pub(crate) mod tests {
             };
             with_native(Vec::new(), &props, &input).len()
         };
-        assert_eq!(input(true, ""), 4);
+        assert_eq!(input(true, ""), 5);
         assert_eq!(input(false, ""), 0);
-        assert_eq!(input(true, "[sandbox.s.access.native-test]\nenabled = false\n"), 3, "opted out");
+        assert_eq!(input(true, "[sandbox.s.access.native-test]\nenabled = false\n"), 4, "opted out");
         #[cfg(unix)]
         {
             let found = found_at(&props_of(""), Path::new("/nonexistent")).unwrap();
@@ -1077,7 +1084,7 @@ pub(crate) mod tests {
     #[test]
     fn wire_warns_for_the_kinds_its_credential_check_granted() {
         let kept = instance::select(add_native(Vec::new(), all_natives())).unwrap();
-        let credentials = [Some("lin".to_string()), None, None, Some("n".to_string())];
+        let credentials = [Some("lin".to_string()), None, None, None, Some("n".to_string())];
         assert_eq!(granted_of(&kept, &credentials), ["mcp:linear", "native-test"]);
         assert!(granted_of(&kept, &[]).is_empty(), "a placer's claims: no check here");
     }

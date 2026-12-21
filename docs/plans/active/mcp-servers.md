@@ -240,7 +240,7 @@ unconfirmed.
 | `mcp:notion` | `mcp.notion.com` `/mcp` | same host | DCR, CIMD | ? |
 | `mcp:sentry` | `mcp.sentry.dev` `/mcp`, `/mcp/{org}[/{project}]` | same host | DCR, CIMD | ? |
 | `mcp:atlassian` | `mcp.atlassian.com` `/v2/mcp` | `auth.atlassian.com` | DCR | service key, API token (Basic) |
-| `mcp:cloudflare` | `mcp.cloudflare.com` `/mcp`, `*.mcp.cloudflare.com` | same host | DCR | API token |
+| `mcp:cloudflare` | `mcp.cloudflare.com` `/mcp` (the per-product `*.mcp.cloudflare.com` servers parked) | same host | DCR, CIMD | API token |
 | `mcp:stripe` | `mcp.stripe.com` | `access.stripe.com` | DCR | API key |
 | `mcp:intercom` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp` | same host | DCR | token |
 | `mcp:paypal` | `mcp.paypal.com` `/http` | same host | DCR | token |

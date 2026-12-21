@@ -18,9 +18,9 @@ route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
 
 ## The registry
 
-Five ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
-model access, `mcp:linear`, `mcp:notion` and `mcp:sentry` for those
-hosted MCP servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
+Six ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
+model access, `mcp:linear`, `mcp:notion`, `mcp:sentry` and
+`mcp:cloudflare` for those hosted MCP servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
 every file once (a `LazyLock`) through `claim::parse_builtin`, so a
@@ -35,7 +35,7 @@ never ships. `is_builtin` answers from the file list, parsed or not.
 `builtin::NATIVE` lists the built-ins `run` wires itself in every
 sandbox it can, with no feature (`builtin::native`; *How a claim reaches an
 instance* in [claims](claims.md#how-a-claim-reaches-an-instance)):
-`mcp:linear`, `mcp:notion` and `mcp:sentry`. A
+`mcp:linear`, `mcp:notion`, `mcp:sentry` and `mcp:cloudflare`. A
 test build adds one test-only kind to both lists (`TEST_SOURCES`,
 `TEST_NATIVE`), `native-test`, an intercept claim on `native.example.com` with `bare`
 routes.
@@ -234,13 +234,16 @@ a warning), so the feature mounting it keys that mount per instance
 ## The MCP claims
 
 `mcp:linear` (`src/credentials/builtin/mcp-linear.json`),
-`mcp:notion` (`src/credentials/builtin/mcp-notion.json`) and
-`mcp:sentry` (`src/credentials/builtin/mcp-sentry.json`), native: `run`
+`mcp:notion` (`src/credentials/builtin/mcp-notion.json`),
+`mcp:sentry` (`src/credentials/builtin/mcp-sentry.json`) and
+`mcp:cloudflare` (`src/credentials/builtin/mcp-cloudflare.json`),
+native: `run`
 wires each in every sandbox it can, credential or not
 ([decisions](decisions.md#native-claims)), so a host login reaches
 every agent in every sandbox the credential's profiles grant, with no
 rebuild and no MCP config in the agent. Each pins the same shape on its
-one host, `mcp.linear.app`, `mcp.notion.com` or `mcp.sentry.dev`:
+one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` or
+`mcp.cloudflare.com`:
 
 - **Resource routes**, the scope `mcp`, each path the server serves an
   MCP transport on:
@@ -253,7 +256,12 @@ one host, `mcp.linear.app`, `mcp.notion.com` or `mcp.sentry.dev`:
     query, which the route ignores);
   - Sentry: the same three on `/mcp/{org}` and `/mcp/{org}/{project}`,
     its server held to one org or one project, each path its own
-    protected resource (Sentry's legacy `/sse` is gone, a `410`).
+    protected resource (Sentry's legacy `/sse` is gone, a `410`);
+  - Cloudflare: the three only, its Cloudflare API server (its legacy
+    `/sse` is gone, a `404`), `?codemode=false` included, a query the
+    route ignores. Cloudflare's per-product servers on
+    `*.mcp.cloudflare.com` each run their own OAuth server and aren't
+    this claim's hosts.
 
   `other: deny` refuses any other route called with the phantom. A path
   off the list goes uninjected as it came, so the server's `401` reaches
@@ -275,7 +283,9 @@ one host, `mcp.linear.app`, `mcp.notion.com` or `mcp.sentry.dev`:
   Settings → Security & access → Authorized applications, then Revoke
   access`; `Notion: Settings → Connections, then the connection's •••
   menu → Disconnect`; `Sentry: Settings → Account → Authorized
-  Applications, then revoke the Sentry MCP app`.
+  Applications, then revoke the Sentry MCP app`; `Cloudflare: My
+  Profile → Access Management → Connected Applications, then Revoke the
+  MCP server's access`.
 - **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
   (Sentry's under `/oauth`: `GET /oauth/authorize`, `POST /oauth/token`,
   `POST /oauth/register`) on the resource host itself, where every
@@ -309,28 +319,41 @@ one host, `mcp.linear.app`, `mcp.notion.com` or `mcp.sentry.dev`:
   naming the claim's `revoke` text ([brokered
   login](broker.md#brokered-login)).
 - **Slot**: `Authorization: Bearer {token}`; the phantom's prefix is
-  `dsbx_mcp_linear_`, `dsbx_mcp_notion_` or `dsbx_mcp_sentry_`, the
+  `dsbx_mcp_linear_`, `dsbx_mcp_notion_`, `dsbx_mcp_sentry_` or
+  `dsbx_mcp_cloudflare_`, the
   default start with the
   `:` as `_`. No feature needs the phantom: a bare call stands for it.
 - **Login**: `devsandbox login mcp:linear` (or `mcp:notion`,
-  `mcp:sentry`) on the host, a `browser` login with no client of
-  devsandbox's: it registers one per login at the registration
+  `mcp:sentry`, `mcp:cloudflare`) on the host, a `browser` login with
+  no client of devsandbox's: it registers one per login at the registration
   endpoint, sends `resource` (`https://<host>/mcp`)
   on the authorize, token and refresh requests, and first checks the
   pinned endpoints against the server's metadata at
   `/.well-known/oauth-protected-resource/mcp`
   ([login](login.md#browser), [decisions](decisions.md#endpoints-pinned-checked-against-the-server)).
   Its `scope` is what the server's `401` challenge asks: `read write`
-  for Linear, `default` for Notion; Sentry's challenge names none, so
+  for Linear, `default` for Notion, `user:read account:read` for
+  Cloudflare, whose server adds `offline_access` (its refresh token)
+  to every request itself and, for a request asking only the
+  challenge's scopes, offers its least-access preset on its consent
+  page, where the user can pick broader permissions. A call needing
+  more gets Cloudflare's `insufficient_scope` step-up: as an HTTP
+  `403` for most clients, answered by the broker's refusal naming
+  `devsandbox login` ([broker](broker.md#the-call)); as a tool result
+  for Codex, which then logs in again from the sandbox, captured by
+  the host with the scope its URL asks.
+  Sentry's challenge names none, so
   its `scope` is the metadata's `scopes_supported`, space-separated, as
   the MCP authorization spec falls back to (`org:read project:write
   team:write event:write alerts:write dashboard:read dashboard:write
   saved_query:read saved_query:write`). Sentry's remote server takes
   OAuth only, so its claim has no `paste`. Linear also takes a `paste` of a
-  personal API key (`lin_api_…`), sent as the same bearer, for a key
-  narrower than an OAuth grant; no `tokens.accept` holds it to that
-  prefix, since `accept` applies to every login's token and the OAuth
-  one has no prefix to name. The claim's `note`, shown before the
+  personal API key (`lin_api_…`), and Cloudflare one of a Cloudflare API
+  token (a user or an account token, which Cloudflare's docs name for
+  its server), sent as the same bearer, for a key narrower than an
+  OAuth grant; no `tokens.accept` holds a paste to a prefix, since
+  `accept` applies to every login's token and the OAuth one has no
+  prefix to name. The claim's `note`, shown before the
   login, says the login reaches every agent in every sandbox with no MCP
   config.
 - **Refusal**: `mcp`, a JSON-RPC error with `"id": null`.
@@ -358,7 +381,7 @@ model calls (*How a feature wires a built-in*).
   `GET /mcp` answers.
 - **Captured login**: `codex mcp login <server>` never registers when the
   server's metadata takes client metadata documents, as Linear's,
-  Notion's and Sentry's do: its authorize URL names Codex's CIMD client id
+  Notion's, Sentry's and Cloudflare's do: its authorize URL names Codex's CIMD client id
   (`https://chatgpt.com/oauth/codex/client.json`), which the broker
   accepts as the agent's client ([brokered login](broker.md#brokered-login)).
   Its callback is a loopback `127.0.0.1:<port>/callback`; its refresh

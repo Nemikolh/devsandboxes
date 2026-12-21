@@ -2400,7 +2400,7 @@ folder = "../web"
         let err = format!("{:#}", Config::parse("[sandbox.s.access.sentry]\nenabled = true\n").unwrap().resolve_sandbox("s").unwrap_err());
         assert_eq!(
             err,
-            "sandbox `s`: `access.sentry.enabled`: only devsandbox's native claims take it (`mcp:linear`, `mcp:notion`, `mcp:sentry`, `native-test`)"
+            "sandbox `s`: `access.sentry.enabled`: only devsandbox's native claims take it (`mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `native-test`)"
         );
         let linear = Config::parse("[sandbox.s.access.\"mcp:linear\"]\nenabled = false\n").unwrap().resolve_sandbox("s").unwrap();
         assert_eq!(linear.properties.access.as_ref().unwrap()["mcp:linear"].enabled, Some(false));

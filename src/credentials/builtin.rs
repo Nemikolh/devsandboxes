@@ -25,9 +25,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("mcp:linear", include_str!("builtin/mcp-linear.json")),
     ("mcp:notion", include_str!("builtin/mcp-notion.json")),
     ("mcp:sentry", include_str!("builtin/mcp-sentry.json")),
+    ("mcp:cloudflare", include_str!("builtin/mcp-cloudflare.json")),
 ];
 
-const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry"];
+const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare"];
 
 #[cfg(not(test))]
 const TEST_SOURCES: &[(&str, &str)] = &[];
@@ -114,7 +115,7 @@ pub(crate) mod tests {
         }
         assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
         let n = native_claim();
-        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", NATIVE_KIND]);
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", NATIVE_KIND]);
         assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
         assert_eq!(n.pinned.bare.len(), 3);
         assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -240,7 +241,11 @@ pub(crate) mod tests {
         assert_eq!(b.hold, 300, "as `anthropic`'s: the agent's exchange waits on the home's confirmation");
         assert_eq!(b.endpoint(&format!("{at}/token")), Some(claim::Endpoint::Token));
         assert!(p.note.as_deref().is_some_and(|n| n.contains("every agent in every sandbox") && n.contains(host)), "{:?}", p.note);
-        assert!(p.revoke.as_deref().is_some_and(|r| r.contains(": Settings → ")), "the provider, then where `run`'s warning sends the user: {:?}", p.revoke);
+        assert!(
+            p.revoke.as_deref().and_then(|r| r.split_once(": ")).is_some_and(|(_, path)| path.contains(" → ")),
+            "the provider, then the path in its pages where `run`'s warning sends the user: {:?}",
+            p.revoke
+        );
         assert_eq!(c.wiring, claim::Wiring::default(), "a built-in holds no wiring");
         c
     }
@@ -292,11 +297,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mcp_cloudflare_injects_on_its_one_resource_path_and_takes_a_browser_login_or_an_api_token() {
+        let resource = ["DELETE /mcp", "GET /mcp", "POST /mcp"];
+        let p = &mcp_claim("mcp:cloudflare", "mcp.cloudflare.com", "", "user:read account:read", &resource).pinned;
+        assert_eq!(p.login.len(), 2);
+        assert!(
+            p.login.iter().any(|l| matches!(l, claim::Login::Paste { hint: Some(h), create: None } if h.contains("Cloudflare API token"))),
+            "{:?}",
+            p.login
+        );
+        assert_eq!(p.tokens, None, "`tokens.accept` would refuse the browser login's OAuth token too");
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Cloudflare: ")), "{:?}", p.revoke);
+    }
+
+    #[test]
     fn the_mcp_claims_versions_are_pinned() {
         for (kind, version) in [
             ("mcp:linear", "bdaac9d4458fab4df2c26e72f835355827966eca8987f756ebaa80f0533a6d64"),
             ("mcp:notion", "1564796807b00eb40ebe1fe972801fce861be0410b56f325d50e526e606ad484"),
             ("mcp:sentry", "2e6cfaa54c3fd96234d71de7cb57fde9e444f8cf3ad6bbd51ea16c65a51afc6c"),
+            ("mcp:cloudflare", "1cd313b64c2716932efae339d16727152475a91b166313b902fd312dfe022e3d"),
         ] {
             assert_eq!(
                 by_kind(kind).unwrap().version(),
@@ -341,5 +361,10 @@ pub(crate) mod tests {
     #[test]
     fn mcp_sentrys_endpoints_match_the_live_server_when_it_is_reachable() {
         live_metadata_names_the_pinned_endpoints("mcp:sentry");
+    }
+
+    #[test]
+    fn mcp_cloudflares_endpoints_match_the_live_server_when_it_is_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:cloudflare");
     }
 }
