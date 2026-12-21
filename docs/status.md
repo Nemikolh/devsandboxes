@@ -59,6 +59,14 @@ limitation means editing this file in the same commit.
   pinned endpoints checked against its live metadata, none yet
   checked live with an agent.
   → [plan](plans/active/mcp-servers.md)
+- **credentials** (per profile): one credential holding a secret per
+  profile (`<credential>@<profile>`) besides its shared one, so a
+  sandbox's login for one profile never replaces another profile's
+  account. Built: the data model (`credentials.toml`'s `for` tables,
+  the store keyed by secret key, resolution picking a profile's own
+  secret first, every call, refresh and mark by secret key). Next: the
+  broker's login target and login requests per secret (step 2).
+  → [plan](plans/active/per-profile-credentials.md)
 
 ## Planned
 

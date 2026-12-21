@@ -4356,27 +4356,36 @@ fn a_pasted_tokens_reported_expiry_is_recorded_and_noticed_once_a_day() {
             .into_bytes()
     });
     let claim = private(crate::credentials::home::tests::github());
-    let mut state = intercept_state(claim.clone());
-    state.instances.get_mut("web-1").unwrap().github_repos = vec!["o/r".into()];
-    let shown = Arc::new(Mutex::new(Vec::<String>::new()));
-    let sink = shown.clone();
-    let rig = Rig::with_service("expiry", port, state, intercept_home(&claim), "github-work", &claim, |s| {
-        s.with_notify(move |subject, body| {
-            assert_eq!(subject, "credentials");
-            sink.lock().unwrap().push(body.to_string())
-        })
-    });
-    let mut c = git_client(&rig);
-    for _ in 0..2 {
-        let a = c.call("GET", "/o/r.git/info/refs?service=git-upload-pack", &git_headers(), b"");
-        assert_eq!(a.status, 200, "{a:?}");
+    for (tag, credential) in [("expiry", "github-work"), ("expiry-profile", "github-work@work")] {
+        let mut state = intercept_state(claim.clone());
+        state.instances.get_mut("web-1").unwrap().github_repos = vec!["o/r".into()];
+        let mut creds = intercept_home(&claim);
+        if credential.contains('@') {
+            creds.get_mut("github-work").unwrap().for_.insert("work".into(), home::ProfileSecret::default());
+        }
+        let shown = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = shown.clone();
+        let rig = Rig::with_service(tag, port, state, creds, credential, &claim, |s| {
+            s.with_notify(move |subject, body| {
+                assert_eq!(subject, "credentials");
+                sink.lock().unwrap().push(body.to_string())
+            })
+        });
+        let mut c = git_client(&rig);
+        for _ in 0..2 {
+            let a = c.call("GET", "/o/r.git/info/refs?service=git-upload-pack", &git_headers(), b"");
+            assert_eq!(a.status, 200, "{a:?}");
+        }
+        let entry = home::load(&home::path(&rig.dir.join("data"))).unwrap()["github-work"].clone();
+        match credential.split_once('@') {
+            Some((_, p)) => assert_eq!((entry.expires_of(Some(p)), entry.expires()), (Some(end), None), "on the profile's secret only"),
+            None => assert_eq!(entry.expires(), Some(end)),
+        }
+        let shown = shown.lock().unwrap();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        let rfc = crate::inbox::rfc3339(end);
+        assert!(shown[0].starts_with(&format!("credential `{credential}` expires in ")) && shown[0].contains(&rfc), "{}", shown[0]);
     }
-    let entry = home::load(&home::path(&rig.dir.join("data"))).unwrap()["github-work"].clone();
-    assert_eq!(entry.expires(), Some(end));
-    let shown = shown.lock().unwrap();
-    assert_eq!(shown.len(), 1, "{shown:?}");
-    let rfc = crate::inbox::rfc3339(end);
-    assert!(shown[0].starts_with("credential `github-work` expires in ") && shown[0].contains(&rfc), "{}", shown[0]);
 }
 
 #[test]

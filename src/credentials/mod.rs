@@ -48,6 +48,45 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the home's files (unix) key secrets"))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SecretKey {
+    pub name: String,
+    pub profile: Option<String>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the home's files (unix) key secrets"))]
+impl SecretKey {
+    pub fn shared(name: &str) -> SecretKey {
+        SecretKey { name: name.to_string(), profile: None }
+    }
+
+    pub fn of_profile(name: &str, profile: &str) -> SecretKey {
+        SecretKey { name: name.to_string(), profile: Some(profile.to_string()) }
+    }
+
+    pub fn parse(key: &str) -> Result<SecretKey> {
+        let (name, profile) = match key.split_once('@') {
+            Some((name, profile)) => (name, Some(profile)),
+            None => (key, None),
+        };
+        check_name(name)?;
+        if let Some(p) = profile {
+            crate::config::check_profile_name(p)?;
+        }
+        Ok(SecretKey { name: name.to_string(), profile: profile.map(str::to_string) })
+    }
+}
+
+impl std::fmt::Display for SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.profile {
+            Some(p) => write!(f, "{}@{p}", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
 pub fn check_name_of(name: &str, kind: &str) -> Result<()> {
     let ns = claim::MCP_NAMESPACE;
     if name.starts_with(ns) && !kind.starts_with(ns) {
@@ -101,6 +140,31 @@ mod tests {
         let doc = format!("[{}]\nx = 1\n", toml_key("mcp:li\"n\\e\n"));
         let parsed: toml::Table = toml::from_str(&doc).unwrap();
         assert!(parsed.contains_key("mcp:li\"n\\e\n"), "{doc}");
+    }
+
+    #[test]
+    fn secret_keys_parse_at_the_at_and_display_back() {
+        for (text, name, profile) in [
+            ("anthropic", "anthropic", None),
+            ("anthropic@personal", "anthropic", Some("personal")),
+            ("mcp:linear@w.o-r_k", "mcp:linear", Some("w.o-r_k")),
+        ] {
+            let key = SecretKey::parse(text).unwrap();
+            assert_eq!((key.name.as_str(), key.profile.as_deref()), (name, profile), "{text}");
+            assert_eq!(key.to_string(), text);
+        }
+        assert_eq!(SecretKey::shared("gh"), SecretKey::parse("gh").unwrap());
+        assert_eq!(SecretKey::of_profile("gh", "work").to_string(), "gh@work");
+        for (bad, wants) in [
+            ("Gh@work", "credential name `Gh`"),
+            ("@work", "credential name ``"),
+            ("gh@", "profile name ``"),
+            ("gh@Work", "profile name `Work`"),
+            ("gh@work@home", "profile name `work@home`"),
+        ] {
+            let err = format!("{:#}", SecretKey::parse(bad).unwrap_err());
+            assert!(err.contains(wants), "{bad}: {err}");
+        }
     }
 
     #[test]

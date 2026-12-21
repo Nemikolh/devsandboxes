@@ -185,6 +185,20 @@ fn always_is_a_rule_on_the_credential_and_wakes_the_waiters() {
 }
 
 #[test]
+fn always_on_a_profile_secret_is_a_rule_on_its_credential() {
+    let r = registry("always-profile");
+    let path = home::path(&r.data);
+    home::update(&path, |h| Ok(h.insert("github-work".into(), home::Entry::new("github", None)))).unwrap();
+    let mut asked = ask("pr.write", Some("o/r"), LONG);
+    asked.key.credential = "github-work@personal".into();
+    let t = r.ask(&asked).unwrap();
+    r.answer(t.id(), Answer::Always).unwrap().unwrap();
+    let rules = home::load(&path).unwrap()["github-work"].rules.clone();
+    assert_eq!(rules.len(), 1);
+    assert_eq!((rules[0].profile.as_deref(), rules[0].sandbox.as_deref()), (Some("personal"), Some(asked.sandbox.as_str())), "only that profile's account");
+}
+
+#[test]
 fn a_late_instance_answer_is_kept_and_leaves_no_one_shot_grant() {
     let (r, clock) = manual("late-kept");
     let key = ask("pr.write", None, LONG).key;

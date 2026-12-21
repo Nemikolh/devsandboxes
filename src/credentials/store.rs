@@ -1,9 +1,9 @@
 //! The file store (docs/reference/credentials-cli.md, *The file store*:
 //! `source = "file"`): every secret of the home's credentials, by
-//! credential name, in one 0600 file beside `member.key`
+//! secret key ([`super::SecretKey`]), in one 0600 file beside `member.key`
 //! (`daemon_config::CREDENTIAL_STORE`).
 //!
-//! Each credential's [`Record`] is a pasted token or the token set an OAuth
+//! Each secret's [`Record`] is a pasted token or the token set an OAuth
 //! login got, with what refreshing it takes (its token URL and the client
 //! id it was issued to, which may be the home's own rather than the
 //! claim's: `login --client-id`, or registered at the login with its
@@ -151,9 +151,20 @@ impl Store {
         Ok(out.expect("update runs f once loaded"))
     }
 
+    #[cfg(test)]
     pub fn remove(&self, name: &str) -> Result<bool> {
         let mut removed = false;
         self.update(|doc| removed = doc.secret.remove(name).is_some())?;
+        Ok(removed)
+    }
+
+    pub fn remove_credential(&self, name: &str) -> Result<bool> {
+        let mut removed = false;
+        self.update(|doc| {
+            let before = doc.secret.len();
+            doc.secret.retain(|key, _| key != name && key.split_once('@').is_none_or(|(n, _)| n != name));
+            removed = doc.secret.len() != before;
+        })?;
         Ok(removed)
     }
 
@@ -233,6 +244,21 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_credential_removes_each_of_its_secrets() {
+        let dir = temp("credential");
+        let store = Store::in_data(&dir);
+        for key in ["anthropic", "anthropic@personal", "anthropic@work", "anthropic2", "anthropic2@personal"] {
+            store.put(key, &Record::token(Secret::new(key.into()))).unwrap();
+        }
+        assert!(store.remove_credential("anthropic").unwrap());
+        for (key, kept) in [("anthropic", false), ("anthropic@personal", false), ("anthropic@work", false), ("anthropic2", true), ("anthropic2@personal", true)] {
+            assert_eq!(store.get(key).unwrap().is_some(), kept, "{key}");
+        }
+        assert!(!store.remove_credential("anthropic").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -248,7 +248,7 @@ fn uses(home: &Home, state: &State, access_of: &mut AccessOf) -> BTreeMap<String
             });
             let entries: Vec<(&str, &Entry, Option<String>)> = match found {
                 Ok(None) => Vec::new(),
-                Ok(Some((name, entry))) => vec![(name, entry, None)],
+                Ok(Some(r)) => vec![(r.name, r.entry, None)],
                 Err(why) => home
                     .iter()
                     .filter(|(_, e)| e.kind == kind)
@@ -589,7 +589,7 @@ fn revoke_credential(data: &Path, name: &str, entry: &Entry, uses: &[Use], yes: 
     }
     term.show(&text);
     confirm_revoke(term, yes, &format!("Revoke `{name}`?"), Choice::new("Revoke").hotkey('r'))?;
-    store.remove(name)?;
+    store.remove_credential(name)?;
     home::update(&home::path(data), |h| Ok(h.remove(name).is_some()))?;
     let mut done = format!("revoked `{name}`");
     if oauth {
@@ -973,7 +973,8 @@ pub(crate) fn decided_line(r: &AccessRequest, answer: Answer, name: Option<&str>
         ),
         Answer::Always => format!(
             "approved {id} always: a rule on `{}` lets sandbox {}'s {scope} through (`devsandbox access revoke {id}` drops it)",
-            r.credential, r.sandbox
+            r.credential.split_once('@').map_or(r.credential.as_str(), |(name, _)| name),
+            r.sandbox
         ),
         Answer::Deny => format!("denied {id}: {covers}, kept until `devsandbox access revoke {id}`"),
     }
@@ -1361,7 +1362,7 @@ mod tests {
         assert!(text.contains("\n  broad     its token may reach every repo the account can access (login --broad)\n"), "{text}");
 
         let broken = Broken { at: "2026-11-21T10:00:00Z".into(), reason: "its refresh was refused".into() };
-        home::mark_broken(&home::path(&data), "sentry-work", broken).unwrap();
+        home::mark_broken(&home::path(&data), &crate::credentials::SecretKey::shared("sentry-work"), broken).unwrap();
         let list = list_at(&data, &state_fixture(), Some("sentry-work"), &mut access_fixture, 0).unwrap();
         let json = serde_json::to_value(&list[0]).unwrap();
         assert_eq!(json["broken"], serde_json::json!({"at": "2026-11-21T10:00:00Z", "reason": "its refresh was refused"}));
@@ -1428,7 +1429,7 @@ mod tests {
         assert_eq!(json, serde_json::Value::Null, "a pasted token with no reported expiry");
         assert!(!text.contains("expires"), "{text}");
 
-        home::set_expires_at(&home::path(&data), "sentry-work", now + 30 * day).unwrap();
+        home::set_expires_at(&home::path(&data), &crate::credentials::SecretKey::shared("sentry-work"), now + 30 * day).unwrap();
         let (json, text) = show(&data, now);
         assert_eq!(json, serde_json::json!({"at": now + 30 * day, "days": 30, "expired": false, "warn": false}));
         assert!(text.contains("  expires   in 30 days (2027-02-14T08:00:00Z)\n"), "{text}");
@@ -1844,6 +1845,8 @@ mod tests {
             "approved R-7Q2M9XK4TB0D always: a rule on `gh` lets sandbox web's pr.write on o/r through \
              (`devsandbox access revoke R-7Q2M9XK4TB0D` drops it)"
         );
+        let profile_secret = AccessRequest { credential: "gh@personal".into(), ..request(Some("o/r"), 1) };
+        assert!(line(Answer::Always, profile_secret).contains("a rule on `gh` lets"), "the rule lands on the credential");
         assert_eq!(
             line(Answer::Deny, request(Some("o/r"), 1)),
             "denied R-7Q2M9XK4TB0D: `web-1` `gh` pr.write on o/r, kept until `devsandbox access revoke R-7Q2M9XK4TB0D`"

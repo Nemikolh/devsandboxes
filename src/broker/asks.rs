@@ -702,12 +702,16 @@ fn remember(data: &Path, request: &Request, answer: Answer) -> Result<()> {
         Answer::Once => return Ok(()),
         Answer::Always => {
             return home::update(&home::path(data), |h| {
-                let entry = h.get_mut(&key.credential).with_context(|| format!("credential `{}` is gone", key.credential))?;
+                let (name, profile) = match crate::credentials::SecretKey::parse(&key.credential) {
+                    Ok(k) => (k.name, k.profile),
+                    Err(_) => (key.credential.clone(), None),
+                };
+                let entry = h.get_mut(&name).with_context(|| format!("credential `{name}` is gone"))?;
                 entry.rules.push(Rule {
                     scope: key.scope.clone(),
                     repo: key.repo.clone(),
                     sandbox: Some(request.sandbox.clone()),
-                    profile: None,
+                    profile,
                     id: Some(request.id.clone()),
                 });
                 Ok(())

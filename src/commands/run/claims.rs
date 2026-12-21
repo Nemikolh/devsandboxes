@@ -748,7 +748,7 @@ pub(crate) fn check_credentials_for(
         let access = props.access.as_ref().and_then(|a| a.get(kind));
         let named = access.and_then(|a| a.credential.as_deref());
         let wanted = access.and_then(|a| a.as_.as_deref()).map(TokenKind::parse).transpose()?;
-        let Some((name, entry)) = home::resolve(&creds, kind, named, profile)? else {
+        let Some(found) = home::resolve(&creds, kind, named, profile)? else {
             let any = [TokenKind::App, TokenKind::User];
             tokens::pick(claim.pinned.tokens.as_ref(), &any, wanted, kind, named.unwrap_or(kind))?;
             match asked {
@@ -761,6 +761,7 @@ pub(crate) fn check_credentials_for(
             }
             return Ok(None);
         };
+        let (name, entry) = (found.name, found.entry);
         let version = claim.version();
         if s.builtin && entry.approved_claim(&version).is_none() {
             home::update(path, |h| home::record_builtin(h, name, &claim.canonical()))?;
@@ -768,7 +769,7 @@ pub(crate) fn check_credentials_for(
             settle_unapproved(path, name, s, mode, rebuilt, term, asked.map(|a| a.origin))?;
         }
         tokens::pick(claim.pinned.tokens.as_ref(), &tokens::offered(&entry.as_)?, wanted, kind, name)?;
-        Ok(Some(name.to_string()))
+        Ok(Some(found.key.to_string()))
     };
     let mut resolved = Vec::new();
     for s in kept {
@@ -863,9 +864,9 @@ fn approve_pending(
     for s in approvable {
         let kind = s.claim.kind.as_str();
         let named = props.access.as_ref().and_then(|a| a.get(kind)).and_then(|a| a.credential.as_deref());
-        let Some((name, entry)) = home::resolve(&creds, kind, named, profile)? else { continue };
-        if entry.approved_claim(&s.claim.version()).is_none() {
-            settle_unapproved(path, name, s, mode, rebuilt, term, None)?;
+        let Some(found) = home::resolve(&creds, kind, named, profile)? else { continue };
+        if found.entry.approved_claim(&s.claim.version()).is_none() {
+            settle_unapproved(path, found.name, s, mode, rebuilt, term, None)?;
         }
     }
     Ok(())

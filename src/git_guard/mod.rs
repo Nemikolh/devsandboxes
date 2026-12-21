@@ -76,8 +76,8 @@ fn credential(named: Option<&str>, profile: Option<&str>) -> Option<String> {
     let state = State::path().ok()?;
     let data = state.parent()?;
     let home = home::load(&home::path(data)).ok()?;
-    let (name, _) = home::resolve(&home, GITHUB, named, profile).ok().flatten()?;
-    lookup::token(data, name).map(|_| name.to_string())
+    let key = home::resolve(&home, GITHUB, named, profile).ok().flatten()?.key.to_string();
+    lookup::token(data, &key).map(|_| key)
 }
 
 #[cfg(not(unix))]

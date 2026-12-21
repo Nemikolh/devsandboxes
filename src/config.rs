@@ -1421,6 +1421,12 @@ impl Config {
             let key = crate::credentials::toml_key(kind);
             crate::credentials::claim::check_kind(kind).with_context(|| format!("sandbox `{name}`: `access.{key}`"))?;
             if let Some(c) = &access.credential {
+                if let Some((n, p)) = c.split_once('@') {
+                    bail!(
+                        "sandbox `{name}`: `access.{key}.credential = \"{c}\"`: name the credential, `{n}`: the instance's \
+                         profile picks its secret (`{c}` on profile `{p}`)"
+                    );
+                }
                 crate::credentials::check_name(c).with_context(|| format!("sandbox `{name}`: `access.{key}.credential`"))?;
             }
             if let Some(a) = &access.as_ {
@@ -2368,6 +2374,10 @@ folder = "../web"
             ("[sandbox.s.access.Sentry]\n", "the kind must be"),
             ("[sandbox.s.access.\"foo:bar\"]\n", "the kind must be"),
             ("[sandbox.s.access.sentry]\ncredential = \"a.b\"\n", "credential name"),
+            (
+                "[sandbox.s.access.sentry]\ncredential = \"sentry@work\"\n",
+                "sandbox `s`: `access.sentry.credential = \"sentry@work\"`: name the credential, `sentry`: the instance's profile picks its secret (`sentry@work` on profile `work`)",
+            ),
             ("[sandbox.s.access.github]\nas = \"bot\"\n", "`user` or `app`"),
         ] {
             let err = match Config::parse(bad) {

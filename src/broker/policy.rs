@@ -35,7 +35,7 @@ use crate::credentials::home::{self, Home};
 use crate::credentials::instance::{self, ClaimState, InstanceClaim};
 use crate::credentials::jwt;
 use crate::credentials::store::Record;
-use crate::credentials::toml_key;
+use crate::credentials::{SecretKey, toml_key};
 use crate::devsbd::bridge::Caller;
 use crate::devsbd::proto::ProxyHeader;
 use crate::state::{Instance, State};
@@ -385,7 +385,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     }
     let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
-    let (name, entry) = match resolved(&home, kind, &access, profile)? {
+    let found = match resolved(&home, kind, &access, profile)? {
         None if stands_in(cx) => return Ok(Action::Uninjected { private }),
         None => {
             let to = match (&access.credential, profile) {
@@ -398,7 +398,9 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         }
         Some(found) => found,
     };
-    cx.credential = Some(name.to_string());
+    let (name, entry) = (found.name, found.entry);
+    let secret = found.key.to_string();
+    cx.credential = Some(secret.clone());
 
     let approved = approved_copy(own, Some(entry), name, key)?;
     if approved.refusal.is_some() && !git {
@@ -431,7 +433,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
                 return Err(Refusal::new(400, "refused", "a GraphQL call with a query string, under the repo fence"));
             }
         }
-        let mut fence = approved.fenced().then(|| fence_for(inst, &access, state, sources, &approved, name));
+        let mut fence = approved.fenced().then(|| fence_for(inst, &access, state, sources, &approved, &secret));
         let needed = graphql_scopes(&approved, op, fence.as_mut(), kind, cx, &mut presence_needs)?;
         if let Some(mut f) = fence.filter(|_| upstream == github::API) {
             read_fence = Some(f.pinned_ids());
@@ -486,7 +488,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         let mut repo_less = false;
         let mut repo = None;
         if approved.fenced() {
-            let mut fence = fence_for(inst, &access, state, sources, &approved, name);
+            let mut fence = fence_for(inst, &access, state, sources, &approved, &secret);
             let mut list = None;
             let outside = |repo: String, named: bool, cx: &mut Context| {
                 let write = match call.lfs {
@@ -581,7 +583,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             let allowed = orgs::allowed(&entry.orgs, &access.orgs);
             match route::var_value(rp, path, &org_fence.var) {
                 Some(value) => {
-                    let via = orgs::Via { credential: name, upstream, private: up.private, slot: &slot };
+                    let via = orgs::Via { credential: &secret, upstream, private: up.private, slot: &slot };
                     let id_of = |slug: &str| sources.orgs().and_then(|l| l.id_of(&via, org_fence, slug));
                     check_org(&value, &entry.orgs, &allowed, &id_of, name, kind, &call_route)?;
                 }
@@ -633,14 +635,14 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
     }
     let key_of = |scope: &str, repo: &Option<String>, presence: Option<PresenceAt>| AskKey {
         instance_id: inst.instance_id.clone(),
-        credential: name.to_string(),
+        credential: secret.clone(),
         scope: scope.to_string(),
         repo: repo.clone(),
         presence,
     };
     let mut keys: Vec<AskKey> = needed.iter().filter(|n| asked(n)).map(|n| key_of(&n.scope, &n.repo, None)).collect();
     let api = approved.upstreams.iter().find(|u| u.host == github::API);
-    let lookup = sources.github().zip(api).map(|(l, u)| (l, github::Via { credential: name, private: u.private }));
+    let lookup = sources.github().zip(api).map(|(l, u)| (l, github::Via { credential: &secret, private: u.private }));
     let own_path = route::path_only(renamed.as_deref().unwrap_or(path));
     for p in presence_needs {
         let target = match &p.found.named {
@@ -691,13 +693,14 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
             })));
         }
     }
+    let expires_at = entry.expires_of(found.key.profile.as_deref());
     Ok(Action::Inject(Box::new(Injection {
-        credential: name.to_string(),
+        credential: secret,
         slot,
         private: up.private,
         claim: approved,
         lfs,
-        expires_at: entry.expires(),
+        expires_at,
         path: renamed,
         orgs: org_list,
         read_fence,
@@ -754,10 +757,11 @@ fn revocation_refused(inst: &Instance, own: &InstanceClaim, sources: &dyn Source
         Some(_) => format!("devsandbox access revoke <credential> {ON_PLACER}"),
         None => {
             let found = read_sources(sources, inst, own).ok().and_then(|(access, home)| {
-                Some(resolved(&home, kind, &access, inst.profile.as_deref()).ok()??.0.to_string())
+                let r = resolved(&home, kind, &access, inst.profile.as_deref()).ok()??;
+                Some((r.name.to_string(), r.key.to_string()))
             });
-            cx.credential.clone_from(&found);
-            format!("devsandbox access revoke {}", found.as_deref().unwrap_or("<credential>"))
+            cx.credential = found.as_ref().map(|(_, secret)| secret.clone());
+            format!("devsandbox access revoke {}", found.as_ref().map_or("<credential>", |(name, _)| name.as_str()))
         }
     };
     let why = format!("an agent's logout doesn't revoke the host's `{kind}` login: revoke it {at_provider}, or remove the credential on the host");
@@ -841,8 +845,8 @@ fn on_auth_route(
             };
             let (access, home) = read_sources(sources, inst, own).map_err(unresolved)?;
             let found = resolved(&home, kind, &access, inst.profile.as_deref()).map_err(|r| unresolved(Refusal { status: 400, ..r }))?;
-            if let Some((name, _)) = found {
-                cx.credential = Some(name.to_string());
+            if let Some(r) = found {
+                cx.credential = Some(r.key.to_string());
                 return Err(granted(format!("devsandbox login {kind}")));
             }
         }
@@ -891,7 +895,7 @@ fn read_sources(sources: &dyn Sources, inst: &Instance, own: &InstanceClaim) -> 
     Ok((access, home))
 }
 
-fn resolved<'h>(home: &'h Home, kind: &str, access: &Access, profile: Option<&str>) -> Result<Option<(&'h str, &'h home::Entry)>, Refusal> {
+fn resolved<'h>(home: &'h Home, kind: &str, access: &Access, profile: Option<&str>) -> Result<Option<home::Resolved<'h>>, Refusal> {
     home::resolve(home, kind, access.credential.as_deref(), profile).map_err(|e| Refusal::refused(format!("{e:#}")))
 }
 
@@ -930,8 +934,8 @@ fn exchange(
     cx.scope = Some(exchange::LOGIN_SCOPE.to_string());
     let (access, home) = read_sources(sources, inst, own)?;
     let profile = inst.profile.as_deref();
-    let (name, entry) = match resolved(&home, kind, &access, profile)? {
-        Some((name, entry)) => (name.to_string(), Some(entry)),
+    let (name, target, entry) = match resolved(&home, kind, &access, profile)? {
+        Some(r) => (r.name.to_string(), r.key, Some(r.entry)),
         None => {
             let name = access.credential.clone().unwrap_or_else(|| kind.to_string());
             cx.credential = Some(name.clone());
@@ -951,11 +955,12 @@ fn exchange(
                         toml_key(&name)
                     )));
                 }
-                None => (name, None),
+                None => (name.clone(), SecretKey::shared(&name), None),
             }
         }
     };
-    cx.credential = Some(name.clone());
+    let secret = target.to_string();
+    cx.credential = Some(secret.clone());
     let approved = approved_copy(own, entry, &name, key)?;
     let Some((endpoint, brokered)) = approved.brokered.clone().and_then(|b| Some((b.endpoint(url)?, b))) else {
         return Err(Refusal::new(400, "refused", format!("`{url}` is no login endpoint the approved `{kind}` claim brokers")));
@@ -966,12 +971,12 @@ fn exchange(
     };
     let note = own.builtin.then(|| crate::credentials::builtin::by_kind(kind)).flatten().and_then(|b| b.pinned.note.clone());
     let read_at = Instance::now();
-    let replaces = entry.map(|e| match sources.secret(&name) {
-        Ok(record) => crate::credentials::tokens::replaced(record.as_ref(), e, read_at),
+    let replaces = entry.map(|e| match sources.secret(&secret) {
+        Ok(record) => crate::credentials::tokens::replaced(record.as_ref(), e.expires_of(target.profile.as_deref()), read_at),
         Err(err) => format!("unknown (cannot read the store: {err:#})"),
     });
     Ok(Action::Exchange(Box::new(Exchange {
-        credential: name,
+        credential: secret,
         new: entry.is_none(),
         profiles: entry.is_none().then(|| profile.map(|p| vec![p.to_string()])).flatten(),
         brokered,

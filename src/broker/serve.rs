@@ -44,6 +44,7 @@ use super::packages::{self, Cache, Exchange, Fetch, Peers};
 use super::placed::{self, Placement, Relay, Unrelayed};
 use super::{github, graphql, guard, intercept, lfs, orgs, presence, receive_pack, rewrite, route, websocket};
 use crate::config::{Access, Config};
+use crate::credentials::SecretKey;
 use crate::credentials::answers;
 use crate::credentials::ca::{Leaf, MemberCa};
 use crate::credentials::claim::{self, Endpoint, Refusal as Shape, Slot};
@@ -1089,8 +1090,8 @@ impl Service {
             None => "timeout",
         });
         let requested = |r: Refusal| Refusal { request: Some(id.clone()), ..r };
-        let name = match answer {
-            Some(LoginAnswer::Once { name }) => name.unwrap_or_else(|| x.credential.clone()),
+        let named = match answer {
+            Some(LoginAnswer::Once { name }) => name,
             Some(LoginAnswer::Deny) => {
                 return Err(requested(Refusal {
                     oauth_error: Some("access_denied"),
@@ -1133,7 +1134,12 @@ impl Service {
             approve: x.builtin.as_deref().map_or(home::Approve::Nothing, home::Approve::Builtin),
             confirmed: x.replaces.as_deref().map(|replaces| home::Confirmed { replaces, read_at: x.read_at }),
         };
-        if let Err(e) = home::store_login(&self.data, &name, &record, login) {
+        let key = match named {
+            Some(name) => Ok(SecretKey::shared(&name)),
+            None => SecretKey::parse(&x.credential),
+        };
+        let name = key.as_ref().map_or_else(|_| x.credential.clone(), ToString::to_string);
+        if let Err(e) = key.and_then(|key| home::store_login(&self.data, &key, &record, login)) {
             return Err(requested(Refusal {
                 credential: Some(name),
                 ..Refusal::refused(format!("the login wasn't stored, its tokens dropped: {e:#}"))
@@ -1898,7 +1904,8 @@ impl Service {
         if fresh.pasted {
             let pairs = headers.iter().map(|h| (h.name.as_str(), h.value.as_slice()));
             if let Some(at) = tokens::captured(inj.claim.tokens.as_ref(), pairs, inj.expires_at) {
-                if let Err(e) = home::set_expires_at(&home::path(&self.data), &inj.credential, at) {
+                let set = SecretKey::parse(&inj.credential).and_then(|key| home::set_expires_at(&home::path(&self.data), &key, at));
+                if let Err(e) = set {
                     (self.log)(&format!("broker: cannot record credential `{}`'s expiry: {e:#}", inj.credential));
                 }
                 end = Some(at);

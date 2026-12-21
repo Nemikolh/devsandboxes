@@ -100,7 +100,7 @@ pub fn claim_states(
     let state = |c: &PlacedClaim| {
         let named = access.get(&c.kind).and_then(|a| a.credential.as_deref());
         match home::resolve(home, &c.kind, named, profile) {
-            Ok(Some((_, entry))) if entry.approved_claim(&c.version).is_some() => ClaimState::Granted,
+            Ok(Some(r)) if r.entry.approved_claim(&c.version).is_some() => ClaimState::Granted,
             _ => ClaimState::None,
         }
     };

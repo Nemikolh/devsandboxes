@@ -652,11 +652,58 @@ file beside `member.key`, written as it is. `source` takes only `file`.
   the same bar.
 - Code: `credentials::store::Store`, `credentials::home::Source`
 
+## Secrets per profile
+
+A credential holds a shared secret, under its bare name and reaching the
+profiles in `profiles`, and any number of profile secrets, each keyed
+`<credential>@<profile>`, reaching only that profile and shadowing the
+shared one there. `@` is in neither the credential name grammar nor the
+profile one, so the key parses totally and is what every per-secret
+thing is keyed by: the store's record, the `Renewer`, expiry notices,
+the GitHub and org fence caches, ask keys and `access.log`'s
+`credential`. A secret's own state is per secret (its record,
+`expires_at`, `broken`, the latter two in `[<name>.for.<profile>]` for a
+profile secret, present exactly when the store holds its record, so
+resolution reads only `credentials.toml`); the claim and the grant stay
+on the credential, shared by its secrets (`kind`, `approved`, `pending`,
+`rules`, `max`, `as`, `broad`, `orgs`). Resolution for an instance on
+profile P: a named credential (`access.<kind>.credential`) gives its
+`@P` secret if it has one, else its shared one; else the entries of the
+kind holding an `@P` secret come first, then those whose `profiles`
+grant P, two at one level refused; a profile-less instance only ever
+resolves shared secrets. `access.<kind>.credential = "N@P"` is refused:
+the config names a credential, the instance's profile picks its secret.
+An *always* answer to a request on `N@P` is a rule on N limited to
+profile P: the person approved that account, and a rule without a
+profile would also let the sandbox's calls through on N's other secrets.
+
+- Why: two accounts of one kind (a work and a personal subscription)
+  would otherwise need two credentials named by hand, and a sandbox's
+  login on a profile could replace another profile's token. A profile
+  secret of one credential beating another's shared grant (rather than
+  both refused as ambiguous) is what makes a login for one profile land
+  on that profile by itself. An existing `credentials.toml` means the
+  same: every entry is a shared secret under its bare name.
+- Rejected: auto-named credentials on a collision (`anthropic-personal`:
+  the names multiply, each approves claim versions on its own, and a
+  config can't name "the anthropic one" for every profile); profile
+  secrets only, without the shared secret and `profiles` (one token
+  reaching several profiles would need a login per profile, and every
+  existing `credentials.toml` breaks for no gain); approvals per secret
+  (a claim version is about the claim, not the account behind it);
+  letting a login request's answer pick the profile (the instance's
+  profile is the only one the person can check; any other would let a
+  sandbox plant an account for profiles it isn't in).
+- Code: `credentials::SecretKey`, `credentials::home::ProfileSecret`,
+  `credentials::home::resolve`, `credentials::home::store_login`,
+  `credentials::store::Store::remove_credential`
+
 ## Revoking
 
-`devsandbox access revoke <credential>` removes the secret from the store
-before its entry in `credentials.toml`, so a failure in between leaves an
-entry that serves nothing, never a secret nobody lists. An OAuth credential's
+`devsandbox access revoke <credential>` removes its secrets (the shared one
+and every profile's) from the store before its entry in `credentials.toml`,
+so a failure in between leaves an entry that serves nothing, never a secret
+nobody lists. An OAuth credential's
 token stays valid at the provider until it expires: no claim declares a
 revocation endpoint to call. `access revoke <request id>` drops a kept answer
 or rule without asking: the calls it covered are asked again, nothing is lost.

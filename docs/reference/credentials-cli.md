@@ -538,8 +538,9 @@ seconds; `org_fence`: the latest approved claim has an `orgs` field).
 (`r`), or Drop (`d`) for a version, against Keep (`k`), preselected; a
 cancel keeps; `--yes` revokes; off a terminal without `--yes`, refused):
 
-- Without `--version`: the credential's record leaves the store, then its
-  entry leaves `credentials.toml` (the secret first: a failure in
+- Without `--version`: the credential's records (its shared secret and
+  each profile's, `Store::remove_credential`) leave the store, then its
+  entry leaves `credentials.toml` (the secrets first: a failure in
   between leaves an entry that serves nothing). Shown first: the
   instances that lose it (`access ls`'s, unknown ones as perhaps). For
   an OAuth record the token stays valid at the provider until it
@@ -612,6 +613,13 @@ instance = "web-2"            # the instance's name there
 at = "2026-11-21T10:00:00Z"   # when first marked, RFC 3339 UTC
 reason = "its refresh was refused: invalid_grant (…)"
 
+[sentry-work.for.oss]         # `Entry::for_`: profile `oss`'s own secret, `sentry-work@oss` in the store
+expires_at = "2027-01-15T08:00:00Z"   # that secret's, as the entry's is the shared one's
+
+[sentry-work.for.oss.broken]  # that secret's mark, as `[sentry-work.broken]` is the shared one's
+at = "2026-11-22T10:00:00Z"
+reason = "its `check` route `GET /api/0/` answered 401"
+
 [[sentry-work.rules]]         # an asked scope allowed without asking: an *always* answer
 scope = "releases.write"
 repo = "o/r"                  # these four optional; each set one must equal the call's
@@ -640,9 +648,25 @@ A built-in claim's version goes straight to `approved` instead
 (`home::record_builtin`, through `Entry::approve`, a no-op when it is
 there already), so the list keeps every built-in version an instance
 ran with.
-`home::resolve` picks the credential a claim takes: the one
-`access.<kind>.credential` names, else the one of that kind whose
-`profiles` grant the instance's profile.
+A credential holds a shared secret (the store's record under its bare
+name, reaching the profiles `profiles` grants) and a secret per profile
+in `for` (`ProfileSecret`), keyed by profile name: `[<name>.for.<profile>]`
+is present exactly when the store holds `<name>@<profile>`, and holds
+that secret's own `expires_at` and `broken`, which the entry's fields
+hold for the shared secret. A profile secret reaches only its profile and
+shadows the shared one there. Everything else (`kind`, `approved`,
+`pending`, `rules`, `max`, `as`, `broad`, `orgs`) is the credential's,
+shared by its secrets. A `for` key must be a profile name.
+
+`home::resolve` picks the secret a claim takes (`home::Resolved`: the
+credential's name, its entry and the `credentials::SecretKey`, `<name>`
+or `<name>@<profile>`): the credential `access.<kind>.credential` names,
+its `for.<profile>` secret if it has one, else its shared one; else, for
+an instance on a profile, the one credential of that kind with a
+`for.<profile>` secret, else the one whose `profiles` grant the profile,
+with its shared secret. Two at the same level refuse, naming
+`access.<kind>.credential`. An instance without a profile only ever
+takes shared secrets.
 
 `as` applies to a credential whose claim declares token kinds
 (`tokens.as`, the github claim's `["app", "user"]`); for any other it is
@@ -670,28 +694,33 @@ without a permission request: a rule matches a call of its `scope` when
 each field it sets equals the call's, `repo` (`owner/name`, the repo a
 fenced claim's call names) case-insensitively, `sandbox` the instance's
 sandbox name, `profile` its profile. An *always* answer appends one with
-the request's scope, repo, sandbox and id
+the request's scope, repo, sandbox and id, and its profile when the
+request was on a profile secret (`<name>@<profile>`: the person approved
+that account, not the credential's others)
 ([broker](../architecture/credentials/broker.md#permission-requests));
 an `id` must be a request id, a `profile` a profile name. A deny kept in
 `access.json` beats a rule. No rule answers a presence call
 ([broker](../architecture/credentials/broker.md#presence)).
 
 `expires_at` (RFC 3339, UTC) is written by `login`, from its token
-check, and by the broker: on an injected call with a pasted secret, the response's header the claim's
-`tokens.expiry` names (GitHub's `github-authentication-token-expiration`,
-`2026-12-01 10:00:00 UTC` or with a numeric offset, `tokens::parse_expiry`)
-is recorded when it differs (`home::set_expires_at`). Within 7 days of a
-credential's end (`tokens::NOTICE_DAYS`) the broker's injected calls
-also raise a desktop notice (`devsbd::desktop::notify_desktop`), at most
-once per credential per UTC day (`tokens::Notices`, in the daemon's
-memory: a restarted daemon may repeat it that day).
+check, and by the broker: on an injected call with a pasted secret,
+the response's header the claim's `tokens.expiry` names (GitHub's
+`github-authentication-token-expiration`, `2026-12-01 10:00:00 UTC` or
+with a numeric offset, `tokens::parse_expiry`) is recorded when it
+differs, on the secret the call injected (`home::set_expires_at`).
+Within 7 days of a secret's end (`tokens::NOTICE_DAYS`) the broker's
+injected calls also raise a desktop notice
+(`devsbd::desktop::notify_desktop`), at most once per secret key per
+UTC day (`tokens::Notices`, in the daemon's memory: a restarted daemon
+may repeat it that day).
 
 ## The file store
 
 `credentials-store.toml` beside `member.key`
-(`daemon_config::CREDENTIAL_STORE`), one record per credential name
-(`Record`, a `[secret.<name>]` table, unknown keys refused), for `source =
-"file"`:
+(`daemon_config::CREDENTIAL_STORE`), one record per secret key
+(`Record`, a `[secret.<name>]` table for a credential's shared
+secret, `[secret."<name>@<profile>"]` for a profile's, unknown keys
+refused), for `source = "file"`:
 
 ```toml
 [secret.sentry-work]          # pasted
@@ -715,9 +744,11 @@ body = "json"                 # optional: the refresh's encoding, a form when ab
 The broker injects the static token, or the access token, renewed with
 the refresh token when due (`oauth::refresh::Renewer`, under the store's
 lock: `Store::renew`;
-[broker](../architecture/credentials/broker.md#renewal)). `Store::put` / `get` /
-`remove` read and write it under `credentials-store.lock`, each write to a
-temp file created 0600 and renamed (`serve::locked_file::write_atomic_mode`),
+[broker](../architecture/credentials/broker.md#renewal)). `Store::put`
+/ `get` / `remove_credential` (a credential's records, its `@` ones
+included) read and write it under `credentials-store.lock`, each write
+to a temp file created 0600 and renamed
+(`serve::locked_file::write_atomic_mode`),
 so no secret is ever on disk with wider permissions. A store readable by
 group or others is refused (read and write), and a parse error names the
 file, never its content. `Secret` has no `Display` and a blank `Debug`.
@@ -853,7 +884,7 @@ take the file past 10 MiB. Never a token or a phantom.
 | `time` | RFC 3339, UTC, seconds |
 | `instance`, `instance_id` | the bridge's instance (state key, persistent id); on the member that placed an instance, for its relayed logins and calls, `<machine>/<instance>` and the placement id |
 | `incarnation` | the instance's, when its record has one |
-| `kind`, `credential`, `scope` | as far as policy got (`null` before) |
+| `kind`, `credential`, `scope` | as far as policy got (`null` before); `credential` is the secret key, `<name>@<profile>` for a profile secret |
 | `method`, `route` | the request's, the path before injection, query dropped; empty for an intercepted connection closed before any request |
 | `verdict` | `allow` (injected), `uninjected`, `outside` (sent stripped, outside the repo fence), `refused`, `pending` (held, unanswered, or past the instance's cap of open requests), `denied`, `leak`, `error`, `relayed` (a placed instance's login, or call carrying a `granted` claim's phantom, bare or replaced, answered by the member that placed it) |
 | `reason` | a refusal's or failure's one line; a skipped `rewrite` |

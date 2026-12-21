@@ -327,11 +327,22 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    that member. This host's home is never read for such a claim
    (`policy::read_sources` answers a `500`, which the exchange's path
    keeps too, though a placed instance's logins never reach policy here).
-5. **Credential**: `home::resolve` with `access.<kind>.credential` and the
-   instance's profile; none names `devsandbox login <kind>`, but for a
-   bare or replaced call, which then goes upstream **uninjected**, as it
-   came, so a client's own login (its `401` relayed as is, then its own
-   token) works without one.
+5. **Credential**: `home::resolve` with `access.<kind>.credential` and
+   the instance's profile picks a secret: the named credential's
+   `<name>@<profile>` if it has one, else its shared secret; else the
+   one credential of the kind holding a secret for the profile (its
+   `for.<profile>`), else the one whose `profiles` grant the profile,
+   with its shared secret; two at one level refuse, naming
+   `access.<kind>.credential`; an instance without a profile only
+   takes shared secrets. The secret key (`credentials::SecretKey`,
+   `<name>` or `<name>@<profile>`) is what the call injects, renews,
+   marks broken, records the expiry of, keys its asks and fence caches
+   (`github::Via`, `orgs::Via`) by and logs as `credential`;
+   approvals, `rules`, `max` and `orgs` stay the credential's. None
+   names `devsandbox login <kind>`, but for a bare or replaced call,
+   which then goes upstream **uninjected**, as it came, so a client's
+   own login (its `401` relayed as is, then its own token) works
+   without one.
 6. **Approved version**: the claim's version must be one the credential
    approved (`Entry::approved_claim`), else a refusal naming
    `devsandbox access approve <credential>`. A built-in claim
@@ -1900,8 +1911,9 @@ so the tool never sees the token change:
   401 (another call or a login replaced it), that one is replayed with no
   refresh.
 
-One refresh at a time per credential: a per-name mutex in the process,
-then the store's file lock (`Store::renew`) held across the call, so a
+One refresh at a time per secret: a mutex per secret key in the
+process (`Renewer` is keyed by `<name>` or `<name>@<profile>`), then
+the store's file lock (`Store::renew`) held across the call, so a
 concurrent `login` or a second daemon in a handoff waits instead of
 spending a refresh token GitHub rotates. Under both, the record is re-read
 and renewed only if still wanted. The new record (`refresh::renewed`)
@@ -1924,10 +1936,12 @@ the record's access and refresh tokens and its `client_secret` masked
 | unreachable, `temporarily_unavailable`, `server_error`, `slow_down`, a reply that isn't a token | `503` with `Retry-After: 30` | no |
 | the store can't be read or written | `503` | yes |
 
-`credentials.toml`'s entry carries the mark (`Entry::broken`: `at`, RFC
-3339 UTC, and a one-line `reason`), set by `home::mark_broken` only if
-unset, so the first reason stays; a successful renewal
-(`home::clear_broken`) or a `login` clears it. It refuses no call: it
+`credentials.toml` carries the mark on the renewed secret: the entry's
+`Entry::broken` for a shared secret, its `for.<profile>` table's
+(`ProfileSecret::broken`) for a profile secret (`at`, RFC 3339 UTC,
+and a one-line `reason`), set by `home::mark_broken` only if unset, so
+the first reason stays; a successful renewal (`home::clear_broken`) or
+a `login` of that secret clears it. It refuses no call: it
 is for `access ls`.
 
 ## Expiry
@@ -1936,13 +1950,14 @@ Every injected call that gets an answer goes through
 `Service::track_expiry`. With a pasted secret (`Fresh::pasted`), the
 response header the approved claim's `tokens.expiry` names (GitHub's
 `github-authentication-token-expiration`) is read
-(`tokens::captured`) and, when it differs from the entry's `expires_at`
-(`Injection::expires_at`), recorded there (`home::set_expires_at`; a
-failed write is logged, the call answered either way). The credential's
-end is that, or an OAuth record's refresh token's expiry (`Fresh::ends`,
+(`tokens::captured`) and, when it differs from the injected secret's
+`expires_at` (`Injection::expires_at`: the entry's for a shared secret,
+its `for.<profile>` table's for a profile secret), recorded there
+(`home::set_expires_at`; a failed write is logged, the call answered
+either way). The secret's end is that, or an OAuth record's refresh token's expiry (`Fresh::ends`,
 `tokens::ends_at`). Within 7 days of it the daemon shows a desktop
 notice (`devsbd::desktop::notify_desktop`) naming `devsandbox login
-<credential>`, at most once per credential per UTC day
+<credential>`, at most once per secret key per UTC day
 (`tokens::Notices`, in memory): the broker sees every call a credential
 serves, whichever instance makes it. `access ls` shows the same end and
 warns 14 days ahead ([credentials CLI](../../reference/credentials-cli.md#access-ls)).
@@ -1976,8 +1991,9 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   (`credentials::answers`, one per key: a later answer replaces it),
   `always` as a rule appended to the credential's `rules` in
   `credentials.toml` (`home::Rule`: the key's scope and repo, the
-  instance's sandbox, the request id); a failed write leaves the request
-  unanswered.
+  instance's sandbox, the request id, and the profile when the key is a
+  profile secret's, `<name>@<profile>`); a failed write leaves the
+  request unanswered.
 - **Hold**: `Registry::wait` blocks for the ask's `hold`. Every answer
   but `deny` wakes the waiters through: each decides again (`state.toml`
   reread, the body read before policy reused) with its key answered for

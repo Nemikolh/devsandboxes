@@ -592,6 +592,25 @@ fn credential_resolution() {
 }
 
 #[test]
+fn a_call_injects_the_secret_its_profile_resolves() {
+    let mut c = Case::new();
+    let e = c.src.home.get_mut("sentry-work").unwrap();
+    e.profiles = None;
+    e.expires_at = Some(crate::inbox::rfc3339(1_700_000_000));
+    e.for_.insert("work".into(), home::ProfileSecret { expires_at: Some(crate::inbox::rfc3339(1_800_000_000)), broken: None });
+    let o = c.get("/api/0/", &bearer(OWN));
+    let i = injected(&o);
+    assert_eq!((i.credential.as_str(), i.expires_at), ("sentry-work@work", Some(1_800_000_000)));
+    assert_eq!(o.context.credential.as_deref(), Some("sentry-work@work"));
+
+    c.state.instances.get_mut("web-1").unwrap().profile = Some("oss".into());
+    let o = c.get("/api/0/", &bearer(OWN));
+    let i = injected(&o);
+    assert_eq!((i.credential.as_str(), i.expires_at), ("sentry-work", Some(1_700_000_000)));
+    assert_eq!(o.context.credential.as_deref(), Some("sentry-work"));
+}
+
+#[test]
 fn version_must_be_approved_and_the_homes_copy_rules() {
     let mut c = Case::new();
     c.src.home.get_mut("sentry-work").unwrap().approved.clear();

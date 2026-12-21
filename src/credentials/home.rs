@@ -26,6 +26,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::SecretKey;
 use super::claim::Claim;
 use super::review::View;
 use super::store::{Record, Store};
@@ -62,8 +63,19 @@ pub struct Entry {
     pub broken: Option<Broken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(default, rename = "for", skip_serializing_if = "BTreeMap::is_empty")]
+    pub for_: BTreeMap<String, ProfileSecret>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSecret {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Broken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +125,7 @@ impl Entry {
             pending: Vec::new(),
             broken: None,
             expires_at: None,
+            for_: BTreeMap::new(),
             rules: Vec::new(),
         }
     }
@@ -123,6 +136,21 @@ impl Entry {
 
     pub fn expires(&self) -> Option<u64> {
         self.expires_at.as_deref().and_then(crate::broker::lfs::parse_rfc3339)
+    }
+
+    pub fn expires_of(&self, profile: Option<&str>) -> Option<u64> {
+        let at = match profile {
+            None => self.expires_at.as_deref(),
+            Some(p) => self.for_.get(p)?.expires_at.as_deref(),
+        };
+        at.and_then(crate::broker::lfs::parse_rfc3339)
+    }
+
+    fn secret_mut(&mut self, profile: Option<&str>) -> Option<(&mut Option<String>, &mut Option<Broken>)> {
+        match profile {
+            None => Some((&mut self.expires_at, &mut self.broken)),
+            Some(p) => self.for_.get_mut(p).map(|s| (&mut s.expires_at, &mut s.broken)),
+        }
     }
 
     pub fn approved_claim(&self, version: &str) -> Option<&str> {
@@ -154,6 +182,14 @@ impl Entry {
             && self.expires().is_none()
         {
             bail!("`expires_at`: `{at}` isn't an RFC 3339 date-time");
+        }
+        for (p, secret) in &self.for_ {
+            crate::config::check_profile_name(p).context("`for`")?;
+            if let Some(at) = &secret.expires_at
+                && crate::broker::lfs::parse_rfc3339(at).is_none()
+            {
+                bail!("`for.{p}.expires_at`: `{at}` isn't an RFC 3339 date-time");
+            }
         }
         for r in &self.rules {
             if let Some(id) = &r.id
@@ -340,9 +376,13 @@ pub struct Confirmed<'a> {
     pub read_at: u64,
 }
 
-pub fn store_login(data: &Path, name: &str, record: &Record, login: Login<'_>) -> Result<bool> {
+pub fn store_login(data: &Path, key: &SecretKey, record: &Record, login: Login<'_>) -> Result<bool> {
     let Login { kind, fresh, expect, expires_at, approve, confirmed } = login;
+    let (name, profile) = (key.name.as_str(), key.profile.as_deref());
     super::check_name(name)?;
+    if let Some(p) = profile {
+        crate::config::check_profile_name(p)?;
+    }
     if fresh.kind != kind {
         bail!("a new `{kind}` credential's entry is a `{}` one", fresh.kind);
     }
@@ -355,64 +395,88 @@ pub fn store_login(data: &Path, name: &str, record: &Record, login: Login<'_>) -
         Approve::Builtin(claim) => Some(shipped_version(kind, claim)?),
     };
     update(&path(data), |h| {
-        match (expect, h.get(name)) {
-            (Expect::New, Some(_)) => bail!(
-                "credential `{name}` was made while this login ran, and a new login never overwrites it: nothing stored, \
+        let held = h.get(name).is_some_and(|e| profile.is_none_or(|p| e.for_.contains_key(p)));
+        match (expect, held, h.get(name)) {
+            (Expect::New, true, _) => bail!(
+                "credential `{key}` was made while this login ran, and a new login never overwrites it: nothing stored, \
                  run the login again"
             ),
-            (Expect::Replace, None) => {
-                bail!("credential `{name}` was removed while this login ran: nothing stored, run the login again")
+            (Expect::Replace, false, _) => {
+                bail!("credential `{key}` was removed while this login ran: nothing stored, run the login again")
             }
-            (_, Some(e)) if e.kind != kind => bail!("credential `{name}` is a `{}` credential, not `{kind}`", e.kind),
+            (_, _, Some(e)) if e.kind != kind => bail!("credential `{name}` is a `{}` credential, not `{kind}`", e.kind),
             _ => {}
         }
         let store = Store::in_data(data);
+        let secret = key.to_string();
         match (confirmed, h.get(name)) {
             (Some(c), Some(entry)) => {
-                let stored = store.renew(name, |old| {
-                    let now = super::tokens::replaced(old, entry, c.read_at);
+                let stored = store.renew(&secret, |old| {
+                    let now = super::tokens::replaced(old, entry.expires_of(profile), c.read_at);
                     if now == c.replaces { (Some(record.clone()), None) } else { (None, Some(now)) }
                 })?;
                 if let Some(now) = stored {
                     bail!(
-                        "credential `{name}` changed while the login request was pending (it held {}, now {now}): \
+                        "credential `{key}` changed while the login request was pending (it held {}, now {now}): \
                          nothing stored, log in again",
                         c.replaces
                     );
                 }
             }
-            _ => store.put(name, record)?,
+            _ => store.put(&secret, record)?,
         }
         let entry = h.entry(name.to_string()).or_insert(fresh);
-        entry.broken = None;
-        entry.expires_at = expires_at.map(crate::inbox::rfc3339);
+        let expires_at = expires_at.map(crate::inbox::rfc3339);
+        match profile {
+            None => {
+                entry.broken = None;
+                entry.expires_at = expires_at;
+            }
+            Some(p) => {
+                entry.for_.insert(p.to_string(), ProfileSecret { expires_at, broken: None });
+            }
+        }
         Ok(version.is_some_and(|v| entry.approve(v)))
     })
 }
 
-pub fn resolve<'a>(
-    home: &'a Home,
-    kind: &str,
-    named: Option<&str>,
-    profile: Option<&str>,
-) -> Result<Option<(&'a str, &'a Entry)>> {
+#[derive(Debug)]
+pub struct Resolved<'a> {
+    pub name: &'a str,
+    pub key: SecretKey,
+    pub entry: &'a Entry,
+}
+
+pub fn resolve<'a>(home: &'a Home, kind: &str, named: Option<&str>, profile: Option<&str>) -> Result<Option<Resolved<'a>>> {
+    let resolved = |name: &'a String, entry: &'a Entry| {
+        let key = match profile.filter(|p| entry.for_.contains_key(*p)) {
+            Some(p) => SecretKey::of_profile(name, p),
+            None => SecretKey::shared(name),
+        };
+        Resolved { name: name.as_str(), key, entry }
+    };
     if let Some(name) = named {
         return match home.get_key_value(name) {
             None => Ok(None),
             Some((_, e)) if e.kind != kind => {
                 bail!("`access.{}.credential` names `{name}`, a `{}` credential", super::toml_key(kind), e.kind)
             }
-            Some((n, e)) => Ok(Some((n.as_str(), e))),
+            Some((n, e)) => Ok(Some(resolved(n, e))),
         };
     }
     let granted = |e: &Entry| match &e.profiles {
         None => true,
         Some(list) => profile.is_some_and(|p| list.iter().any(|l| l == p)),
     };
-    let found: Vec<(&String, &Entry)> = home.iter().filter(|(_, e)| e.kind == kind && granted(e)).collect();
+    let of_kind = || home.iter().filter(|(_, e)| e.kind == kind);
+    let own: Vec<(&String, &Entry)> = match profile {
+        Some(p) => of_kind().filter(|(_, e)| e.for_.contains_key(p)).collect(),
+        None => Vec::new(),
+    };
+    let found = if own.is_empty() { of_kind().filter(|(_, e)| granted(e)).collect() } else { own };
     match found[..] {
         [] => Ok(None),
-        [(n, e)] => Ok(Some((n.as_str(), e))),
+        [(n, e)] => Ok(Some(resolved(n, e))),
         _ => {
             let names: Vec<String> = found.iter().map(|(n, _)| format!("`{n}`")).collect();
             bail!(
@@ -459,33 +523,29 @@ pub fn update<T>(path: &Path, f: impl FnOnce(&mut Home) -> Result<T>) -> Result<
     })?
 }
 
-pub fn mark_broken(path: &Path, name: &str, broken: Broken) -> Result<()> {
+fn update_secret(path: &Path, key: &SecretKey, f: impl FnOnce(&mut Option<String>, &mut Option<Broken>)) -> Result<()> {
     update(path, |h| {
-        if let Some(e) = h.get_mut(name)
-            && e.broken.is_none()
-        {
-            e.broken = Some(broken);
+        if let Some((expires_at, broken)) = h.get_mut(&key.name).and_then(|e| e.secret_mut(key.profile.as_deref())) {
+            f(expires_at, broken);
         }
         Ok(())
     })
 }
 
-pub fn set_expires_at(path: &Path, name: &str, at: u64) -> Result<()> {
-    update(path, |h| {
-        if let Some(e) = h.get_mut(name) {
-            e.expires_at = Some(crate::inbox::rfc3339(at));
+pub fn mark_broken(path: &Path, key: &SecretKey, broken: Broken) -> Result<()> {
+    update_secret(path, key, |_, b| {
+        if b.is_none() {
+            *b = Some(broken);
         }
-        Ok(())
     })
 }
 
-pub fn clear_broken(path: &Path, name: &str) -> Result<()> {
-    update(path, |h| {
-        if let Some(e) = h.get_mut(name) {
-            e.broken = None;
-        }
-        Ok(())
-    })
+pub fn set_expires_at(path: &Path, key: &SecretKey, at: u64) -> Result<()> {
+    update_secret(path, key, |e, _| *e = Some(crate::inbox::rfc3339(at)))
+}
+
+pub fn clear_broken(path: &Path, key: &SecretKey) -> Result<()> {
+    update_secret(path, key, |_, b| *b = None)
 }
 
 #[cfg(test)]
@@ -671,7 +731,7 @@ pub(crate) mod tests {
             ("sentry-oss".to_string(), Entry::new("sentry", Some(vec!["oss".into()]))),
             ("gh".to_string(), Entry::new("github", None)),
         ]);
-        let name = |r: Result<Option<(&str, &Entry)>>| r.unwrap().map(|(n, _)| n.to_string());
+        let name = |r: Result<Option<Resolved>>| r.unwrap().map(|r| r.key.to_string());
         assert_eq!(name(resolve(&home, "sentry", None, Some("work"))), Some("sentry-work".into()));
         assert_eq!(name(resolve(&home, "sentry", None, Some("home"))), None);
         assert_eq!(name(resolve(&home, "sentry", None, None)), None);
@@ -688,21 +748,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_profile_secret_is_resolved_before_any_shared_grant() {
+        let mut shared = Entry::new("anthropic", None);
+        shared.for_.insert("personal".into(), ProfileSecret::default());
+        let home = Home::from([
+            ("anthropic".to_string(), shared),
+            ("claude-work".to_string(), Entry::new("anthropic", Some(vec!["work".into(), "personal".into()]))),
+        ]);
+        let key = |h: &Home, named: Option<&str>, profile: Option<&str>| {
+            resolve(h, "anthropic", named, profile).unwrap().map(|r| (r.name.to_string(), r.key.to_string()))
+        };
+        let pair = |n: &str, k: &str| Some((n.to_string(), k.to_string()));
+        assert_eq!(key(&home, None, Some("personal")), pair("anthropic", "anthropic@personal"), "beats `claude-work`'s grant");
+        let err = resolve(&home, "anthropic", None, Some("work")).unwrap_err().to_string();
+        assert!(err.contains("`anthropic`, `claude-work`"), "no `@work` secret: today's rule, {err}");
+        assert_eq!(key(&home, None, None), pair("anthropic", "anthropic"));
+        assert_eq!(key(&home, Some("anthropic"), Some("personal")), pair("anthropic", "anthropic@personal"));
+        assert_eq!(key(&home, Some("anthropic"), Some("work")), pair("anthropic", "anthropic"));
+        assert_eq!(key(&home, Some("anthropic"), None), pair("anthropic", "anthropic"), "a profile-less instance takes the shared secret");
+        assert_eq!(key(&home, Some("claude-work"), Some("personal")), pair("claude-work", "claude-work"));
+
+        let mut only = home.clone();
+        only.get_mut("claude-work").unwrap().profiles = Some(vec!["work".into()]);
+        assert_eq!(key(&only, None, None), pair("anthropic", "anthropic"), "`for` is never read without a profile");
+        assert_eq!(key(&only, None, Some("oss")), pair("anthropic", "anthropic"));
+
+        let mut two = home.clone();
+        two.get_mut("claude-work").unwrap().for_.insert("personal".into(), ProfileSecret::default());
+        let err = resolve(&two, "anthropic", None, Some("personal")).unwrap_err().to_string();
+        assert!(
+            err.contains("credentials `anthropic`, `claude-work` are all `anthropic` credentials granted here: name one in `access.anthropic.credential`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn profile_secrets_round_trip_and_are_checked() {
+        let text = "[anthropic]\nkind = \"anthropic\"\nsource = \"file\"\nprofiles = [\"work\"]\nexpires_at = \"2027-01-15T08:00:00Z\"\n\n\
+                    [anthropic.for.personal]\nexpires_at = \"2027-02-01T00:00:00Z\"\n\n\
+                    [anthropic.for.personal.broken]\nat = \"2026-11-21T10:00:00Z\"\nreason = \"refused\"\n\n\
+                    [anthropic.for.oss]\n";
+        let home = parse(text).unwrap();
+        let e = &home["anthropic"];
+        assert_eq!(e.for_.len(), 2);
+        assert_eq!(e.for_["personal"].broken.as_ref().map(|b| b.reason.as_str()), Some("refused"));
+        assert_eq!(e.for_["oss"], ProfileSecret::default());
+        assert_eq!(e.expires_of(None), Some(1_800_000_000));
+        assert_eq!(e.expires_of(Some("personal")), crate::broker::lfs::parse_rfc3339("2027-02-01T00:00:00Z"));
+        assert_eq!((e.expires_of(Some("oss")), e.expires_of(Some("work"))), (None, None), "a secret's own, never the shared one's");
+        assert_eq!(parse(&serialize(&home).unwrap()).unwrap(), home);
+        assert!(!serialize(&parse("[s]\nkind = \"sentry\"\n").unwrap()).unwrap().contains("for"), "none, not written");
+        for (bad, wants) in [
+            ("[x]\nkind = \"sentry\"\n[x.for.Work]\n", "`for`: profile name `Work`"),
+            ("[x]\nkind = \"sentry\"\n[x.for.work]\nbogus = 1\n", "bogus"),
+            ("[x]\nkind = \"sentry\"\n[x.for.work]\nexpires_at = \"soon\"\n", "`for.work.expires_at`"),
+        ] {
+            let err = format!("{:#}", parse(bad).unwrap_err());
+            assert!(err.contains(wants), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn broken_is_marked_once_and_cleared() {
         let dir = std::env::temp_dir().join(format!("dsv-cred-home-broken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p = path(&dir);
         update(&p, |h| Ok(h.insert("s".into(), Entry::new("sentry", None)))).unwrap();
         let broken = |reason: &str| Broken { at: "2026-11-21T10:00:00Z".into(), reason: reason.into() };
-        mark_broken(&p, "s", broken("refused")).unwrap();
-        mark_broken(&p, "s", broken("later")).unwrap();
-        mark_broken(&p, "nope", broken("x")).unwrap();
+        mark_broken(&p, &SecretKey::shared("s"), broken("refused")).unwrap();
+        mark_broken(&p, &SecretKey::shared("s"), broken("later")).unwrap();
+        mark_broken(&p, &SecretKey::shared("nope"), broken("x")).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("[s.broken]\nat = \"2026-11-21T10:00:00Z\"\nreason = \"refused\"\n"), "{text}");
         assert_eq!(load(&p).unwrap()["s"].broken, Some(broken("refused")));
-        clear_broken(&p, "s").unwrap();
+        clear_broken(&p, &SecretKey::shared("s")).unwrap();
         assert_eq!(load(&p).unwrap()["s"].broken, None);
-        set_expires_at(&p, "s", 1_800_000_000).unwrap();
+        set_expires_at(&p, &SecretKey::shared("s"), 1_800_000_000).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("expires_at = \"2027-01-15T08:00:00Z\""), "{text}");
         assert_eq!(load(&p).unwrap()["s"].expires(), Some(1_800_000_000));
@@ -726,16 +847,16 @@ pub(crate) mod tests {
             confirmed: None,
         };
 
-        let err = store_login(&dir, "claude", &record("t0"), builtin(Expect::Replace)).unwrap_err().to_string();
+        let err = store_login(&dir, &SecretKey::shared("claude"), &record("t0"), builtin(Expect::Replace)).unwrap_err().to_string();
         assert!(err.contains("credential `claude` was removed while this login ran"), "{err}");
         assert_eq!(secret("claude"), None);
-        assert!(store_login(&dir, "claude", &record("t1"), builtin(Expect::New)).unwrap(), "the built-in recorded");
+        assert!(store_login(&dir, &SecretKey::shared("claude"), &record("t1"), builtin(Expect::New)).unwrap(), "the built-in recorded");
         let home = load(&path(&dir)).unwrap();
         assert_eq!(home["claude"].profiles, Some(vec!["work".to_string()]));
         assert_eq!(home["claude"].approved[0].version, shipped.version());
         assert_eq!(secret("claude").as_deref(), Some("t1"));
 
-        let err = store_login(&dir, "claude", &record("t2"), builtin(Expect::New)).unwrap_err().to_string();
+        let err = store_login(&dir, &SecretKey::shared("claude"), &record("t2"), builtin(Expect::New)).unwrap_err().to_string();
         assert!(err.contains("was made while this login ran") && err.contains("run the login again"), "{err}");
         assert_eq!(secret("claude").as_deref(), Some("t1"), "never overwritten unconfirmed");
         update(&path(&dir), |h| {
@@ -743,21 +864,21 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(!store_login(&dir, "claude", &record("t3"), builtin(Expect::Replace)).unwrap(), "recorded once");
+        assert!(!store_login(&dir, &SecretKey::shared("claude"), &record("t3"), builtin(Expect::Replace)).unwrap(), "recorded once");
         assert_eq!((secret("claude").as_deref(), load(&path(&dir)).unwrap()["claude"].broken.clone()), (Some("t3"), None));
 
         update(&path(&dir), |h| Ok(h.insert("s".into(), Entry::new("sentry", None)))).unwrap();
-        let err = store_login(&dir, "s", &record("t4"), builtin(Expect::Replace)).unwrap_err().to_string();
+        let err = store_login(&dir, &SecretKey::shared("s"), &record("t4"), builtin(Expect::Replace)).unwrap_err().to_string();
         assert!(err.contains("a `sentry` credential, not `anthropic`"), "{err}");
         assert_eq!(secret("s"), None);
-        assert!(store_login(&dir, "Bad Name", &record("t5"), builtin(Expect::New)).is_err());
+        assert!(store_login(&dir, &SecretKey::shared("Bad Name"), &record("t5"), builtin(Expect::New)).is_err());
 
         let mut older = shipped.clone();
         older.pinned.other = crate::credentials::claim::Other::Ask;
         let older = older.canonical();
         for (name, expect) in [("claude", Expect::Replace), ("fresh", Expect::New)] {
             let unshipped = Login { approve: Approve::Builtin(&older), ..builtin(expect) };
-            let err = store_login(&dir, name, &record("t6"), unshipped).unwrap_err().to_string();
+            let err = store_login(&dir, &SecretKey::shared(name), &record("t6"), unshipped).unwrap_err().to_string();
             assert!(err.contains("isn't the built-in `anthropic` claim this devsandbox ships"), "{err}");
         }
         assert_eq!((secret("claude").as_deref(), secret("fresh")), (Some("t3"), None), "the store untouched");
@@ -780,17 +901,95 @@ pub(crate) mod tests {
             confirmed: Some(Confirmed { replaces, read_at: 1_800_000_000 }),
         };
         update(&path(&dir), |h| Ok(h.insert("claude".into(), Entry::new("anthropic", None)))).unwrap();
-        let err = store_login(&dir, "claude", &record("t1"), replace("a pasted token")).unwrap_err().to_string();
+        let err = store_login(&dir, &SecretKey::shared("claude"), &record("t1"), replace("a pasted token")).unwrap_err().to_string();
         assert_eq!(
             err,
             "credential `claude` changed while the login request was pending (it held a pasted token, now nothing stored): \
              nothing stored, log in again"
         );
         assert_eq!(secret(), None);
-        assert!(!store_login(&dir, "claude", &record("t1"), replace("nothing stored")).unwrap());
+        assert!(!store_login(&dir, &SecretKey::shared("claude"), &record("t1"), replace("nothing stored")).unwrap());
         assert_eq!(secret().as_deref(), Some("t1"));
-        assert!(!store_login(&dir, "claude", &record("t2"), replace("a pasted token")).unwrap());
+        assert!(!store_login(&dir, &SecretKey::shared("claude"), &record("t2"), replace("a pasted token")).unwrap());
         assert_eq!(secret().as_deref(), Some("t2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_profile_login_is_judged_and_stored_on_its_own_secret() {
+        let dir = std::env::temp_dir().join(format!("dsv-cred-home-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = |t: &str| Record::token(super::super::store::Secret::new(t.into()));
+        let secret = |key: &str| Store::in_data(&dir).token_now(key).unwrap().map(|s| s.expose().to_string());
+        let personal = SecretKey::of_profile("claude", "personal");
+        let login = |expect, expires_at, confirmed| Login {
+            kind: "anthropic",
+            fresh: Entry::new("anthropic", Some(vec!["work".into()])),
+            expect,
+            expires_at,
+            approve: Approve::Nothing,
+            confirmed,
+        };
+
+        let err = store_login(&dir, &personal, &record("t0"), login(Expect::Replace, None, None)).unwrap_err().to_string();
+        assert!(err.contains("credential `claude@personal` was removed while this login ran"), "{err}");
+        assert!(!store_login(&dir, &personal, &record("p1"), login(Expect::New, Some(1_800_000_000), None)).unwrap());
+        let home = load(&path(&dir)).unwrap();
+        let e = &home["claude"];
+        assert_eq!((e.profiles.clone(), e.expires_at.clone()), (Some(vec!["work".to_string()]), None), "the fresh entry, its own fields untouched");
+        assert_eq!(e.for_["personal"], ProfileSecret { expires_at: Some("2027-01-15T08:00:00Z".into()), broken: None });
+        assert_eq!((secret("claude@personal").as_deref(), secret("claude")), (Some("p1"), None));
+
+        let err = store_login(&dir, &personal, &record("p2"), login(Expect::New, None, None)).unwrap_err().to_string();
+        assert!(err.contains("credential `claude@personal` was made while this login ran"), "{err}");
+        let work_secret = SecretKey::shared("claude");
+        assert!(!store_login(&dir, &work_secret, &record("w1"), login(Expect::Replace, Some(1_700_000_000), None)).unwrap());
+        let oss = SecretKey::of_profile("claude", "oss");
+        let err = store_login(&dir, &oss, &record("o1"), login(Expect::Replace, None, None)).unwrap_err().to_string();
+        assert!(err.contains("credential `claude@oss` was removed while this login ran"), "an entry without `for.oss`: {err}");
+        assert!(!store_login(&dir, &oss, &record("o1"), login(Expect::New, None, None)).unwrap(), "added on the existing entry");
+
+        let shared_at = crate::inbox::rfc3339(1_700_000_000);
+        let says = format!("a pasted token, expires {}", crate::inbox::rfc3339(1_800_000_000));
+        let confirmed = |replaces| Some(Confirmed { replaces, read_at: 1_600_000_000 });
+        let stale = format!("a pasted token, expires {shared_at}");
+        let err = store_login(&dir, &personal, &record("p3"), login(Expect::Replace, None, confirmed(&stale)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("credential `claude@personal` changed while the login request was pending") && err.contains(&says), "{err}");
+        update(&path(&dir), |h| {
+            h.get_mut("claude").unwrap().broken = Some(Broken { at: "2026-11-21T10:00:00Z".into(), reason: "shared".into() });
+            h.get_mut("claude").unwrap().for_.get_mut("personal").unwrap().broken = Some(Broken { at: "2026-11-21T10:00:00Z".into(), reason: "own".into() });
+            Ok(())
+        })
+        .unwrap();
+        assert!(!store_login(&dir, &personal, &record("p3"), login(Expect::Replace, None, confirmed(&says))).unwrap());
+        let e = &load(&path(&dir)).unwrap()["claude"];
+        assert_eq!(e.for_["personal"], ProfileSecret::default(), "its own expiry and mark replaced");
+        assert_eq!((e.expires_at.as_deref(), e.broken.as_ref().map(|b| b.reason.as_str())), (Some(shared_at.as_str()), Some("shared")), "the shared secret's untouched");
+        assert_eq!((secret("claude@personal").as_deref(), secret("claude").as_deref(), secret("claude@oss").as_deref()), (Some("p3"), Some("w1"), Some("o1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_on_a_profile_key_touch_only_its_secret() {
+        let dir = std::env::temp_dir().join(format!("dsv-cred-home-profile-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = path(&dir);
+        let mut entry = Entry::new("anthropic", None);
+        entry.for_.insert("personal".into(), ProfileSecret::default());
+        update(&p, |h| Ok(h.insert("claude".into(), entry.clone()))).unwrap();
+        let personal = SecretKey::of_profile("claude", "personal");
+        let broken = Broken { at: "2026-11-21T10:00:00Z".into(), reason: "refused".into() };
+        mark_broken(&p, &personal, broken.clone()).unwrap();
+        set_expires_at(&p, &personal, 1_800_000_000).unwrap();
+        mark_broken(&p, &SecretKey::of_profile("claude", "work"), broken.clone()).unwrap();
+        set_expires_at(&p, &SecretKey::of_profile("claude", "work"), 1_800_000_000).unwrap();
+        let e = &load(&p).unwrap()["claude"];
+        assert_eq!(e.for_["personal"], ProfileSecret { expires_at: Some("2027-01-15T08:00:00Z".into()), broken: Some(broken) });
+        assert_eq!((e.broken.clone(), e.expires_at.clone(), e.for_.len()), (None, None, 1), "no `for.work` made, the shared secret untouched");
+        clear_broken(&p, &personal).unwrap();
+        assert_eq!(load(&p).unwrap()["claude"].for_["personal"].broken, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

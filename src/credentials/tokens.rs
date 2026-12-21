@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use anyhow::{Result, bail};
 
 use super::claim::{TokenKind, Tokens};
-use super::home::Entry;
 use super::store::Record;
 
 pub const WARN_DAYS: u64 = 14;
@@ -129,11 +128,11 @@ pub fn replacing(replaces: &str) -> String {
     if replaces == NOTHING_STORED { "fills an empty credential".into() } else { format!("replaces {replaces}") }
 }
 
-pub fn replaced(record: Option<&Record>, entry: &Entry, now: u64) -> String {
+pub fn replaced(record: Option<&Record>, expires: Option<u64>, now: u64) -> String {
     let at = |what: &str, past: &str, t: u64| format!("{} {}", if t <= now { past } else { what }, crate::inbox::rfc3339(t));
     match record {
         None => NOTHING_STORED.into(),
-        Some(Record::Static { .. }) => match entry.expires() {
+        Some(Record::Static { .. }) => match expires {
             Some(t) => format!("a pasted token, {}", at("expires", "expired", t)),
             None => "a pasted token".into(),
         },
@@ -328,22 +327,20 @@ mod tests {
                 id_claims: None,
             })
         };
-        let bare = Entry::new("anthropic", None);
-        let dated = |t: u64| Entry { expires_at: Some(crate::inbox::rfc3339(t)), ..bare.clone() };
         let pasted = Record::token(Secret::new("sk-ant-oat01-p".into()));
-        for (record, entry, says) in [
-            (None, &bare, "nothing stored".to_string()),
-            (Some(&pasted), &bare, "a pasted token".to_string()),
-            (Some(&pasted), &dated(later), format!("a pasted token, expires {later_at}")),
-            (Some(&pasted), &dated(earlier), format!("a pasted token, expired {earlier_at}")),
-            (Some(&oauth(true, Some(earlier), Some(later))), &dated(earlier), format!("a login, renewable until {later_at}")),
-            (Some(&oauth(true, None, Some(earlier))), &bare, format!("a login, its refresh token expired {earlier_at}")),
-            (Some(&oauth(true, Some(later), None)), &bare, "a login, renewable".to_string()),
-            (Some(&oauth(false, Some(later), Some(later))), &bare, format!("a login, expires {later_at}")),
-            (Some(&oauth(false, Some(earlier), None)), &bare, format!("a login, expired {earlier_at}")),
-            (Some(&oauth(false, None, None)), &bare, "a login, no expiry".to_string()),
+        for (record, expires, says) in [
+            (None, None, "nothing stored".to_string()),
+            (Some(&pasted), None, "a pasted token".to_string()),
+            (Some(&pasted), Some(later), format!("a pasted token, expires {later_at}")),
+            (Some(&pasted), Some(earlier), format!("a pasted token, expired {earlier_at}")),
+            (Some(&oauth(true, Some(earlier), Some(later))), Some(earlier), format!("a login, renewable until {later_at}")),
+            (Some(&oauth(true, None, Some(earlier))), None, format!("a login, its refresh token expired {earlier_at}")),
+            (Some(&oauth(true, Some(later), None)), None, "a login, renewable".to_string()),
+            (Some(&oauth(false, Some(later), Some(later))), None, format!("a login, expires {later_at}")),
+            (Some(&oauth(false, Some(earlier), None)), None, format!("a login, expired {earlier_at}")),
+            (Some(&oauth(false, None, None)), None, "a login, no expiry".to_string()),
         ] {
-            assert_eq!(replaced(record, entry, now), says);
+            assert_eq!(replaced(record, expires, now), says);
         }
     }
 

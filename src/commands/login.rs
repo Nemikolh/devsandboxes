@@ -777,7 +777,7 @@ pub(crate) fn login_at(
     let fresh = Entry { broad: args.broad, orgs: orgs.clone(), ..Entry::new(&kind, profiles) };
     let expect = if existing.is_some() { home::Expect::Replace } else { home::Expect::New };
     let login = home::Login { kind: &kind, fresh, expect, expires_at, approve, confirmed: None };
-    let approved = home::store_login(data, name, &record, login)?;
+    let approved = home::store_login(data, &crate::credentials::SecretKey::shared(name), &record, login)?;
     if existing.as_ref().is_none_or(|e| e.orgs.is_empty()) && orgs.is_empty() && pinned.orgs.is_some() {
         term.show(&format!("note: {}\n", no_orgs_note(name, &path)));
     }
@@ -993,7 +993,7 @@ pub(crate) mod tests {
         assert!(done.ends_with("secret replaced"), "{done}");
         assert!(term.shown.starts_with("warning: cannot check the token, stored unchecked: no network in this test\nnote: `sentry-work` names no orgs"), "{}", term.shown);
         let at = home::Broken { at: "2026-11-21T10:00:00Z".into(), reason: "refused".into() };
-        home::mark_broken(&home::path(&data), "sentry-work", at).unwrap();
+        home::mark_broken(&home::path(&data), &crate::credentials::SecretKey::shared("sentry-work"), at).unwrap();
         let mut term = Script::new(false, &[], Some("tok-3"));
         login_at(&data, &args("sentry-work"), None, &mut term).unwrap();
         assert_eq!(Store::in_data(&data).token_now("sentry-work").unwrap().unwrap().expose(), "tok-3");
@@ -1679,7 +1679,7 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("a `gho_…` token reaches every repo") && err.to_string().contains("--broad"), "{err}");
         assert!(!home::path(&data).exists() && !Store::in_data(&data).path().exists());
         login_at(&data, &yes, Some(vec![github()]), &mut Script::new(false, &[], Some("github_pat_11A\n"))).unwrap();
-        home::set_expires_at(&home::path(&data), "gh", 1_800_000_000).unwrap();
+        home::set_expires_at(&home::path(&data), &crate::credentials::SecretKey::shared("gh"), 1_800_000_000).unwrap();
         login_at(&data, &args("gh"), None, &mut Script::new(false, &[], Some("ghu_x"))).unwrap();
         assert_eq!(home::load(&home::path(&data)).unwrap()["gh"].expires_at, None);
         assert_eq!(Store::in_data(&data).token_now("gh").unwrap().unwrap().expose(), "ghu_x");

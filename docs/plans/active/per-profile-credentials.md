@@ -1,6 +1,6 @@
 # Per-profile credentials: one name, one secret per profile
 
-Status: agreed, not started.
+Status: agreed, in progress.
 
 ## Problem
 
@@ -138,7 +138,7 @@ resolved.
 
 One pending per target secret, not per credential: two profiles may log
 in at once. The request (`asks::LoginAsk`, the popup, `access pending`,
-the dashboard's and web page's renderings) names the profile whose
+the dashboard's rendering) names the profile whose
 secret it writes and whether it adds one (`adds profile personal's
 secret to credential anthropic; profile work keeps its own`).
 `access approve <request> --name` still names a new credential only; it
@@ -162,8 +162,8 @@ is refused on an added profile secret, as on a replace. Wire:
   still recorded on the credential), `git_guard`, `serve::fleet::cred_state`
   and `serve::fleet::wiring` (a placed instance resolves on its placer
   with the placement's profile: same rules, no protocol change).
-- `serve` wire (`AccessLogin`), the TUI's and `web/`'s login request
-  views.
+- `serve` wire (`AccessLogin`), the TUI's login request view (`web/`
+  shows no access requests).
 - Docs: `docs/reference/credentials-cli.md` (`login`, `access`, both
   files), `docs/architecture/credentials/broker.md` (Policy steps 2 and
   5, Brokered login, Device login), `docs/architecture/instances/profiles.md`,
@@ -240,20 +240,29 @@ old meaning, the legacy JSON fields, the upgrade note and its
 
 ## Rollout
 
-1. Data model: the key type, `home` (`for`, resolution, login target,
-   `store_login`, marks by key), the store; unit tests of the resolution
-   and login-target matrix.
-2. Broker: policy, serve, asks, refresh, the login request wire field,
-   d.ts, TUI and web views; tests of a personal login next to a shared
-   work secret, a refresh after it, two profiles' logins pending at once.
-3. Host side: `login N@P`, `--shared`, the profile pick, `access
-   ls`/`revoke` with its pick, `run`, git guard, fleet.
-4. Migration bridges (*Migration* 1 to 4), with tests that an
-   untouched pre-upgrade `credentials.toml` and store resolve, refresh
-   and re-login as before for single-profile credentials, and that
-   `access ls --json` keeps its old fields.
-5. Docs, skills, site, `CHANGELOG.md`, the `docs/status.md` line.
+One commit each. A bridge ships with the behavior it softens, so no
+commit leaves scripts broken.
+
+1. Data model: the key type, `home` (`for`, resolution,
+   `store_login`, marks by key), the store, every caller taking the key
+   for secrets and the name for entries; tests of the resolution matrix,
+   and that an untouched pre-upgrade `credentials.toml` and store
+   resolve as before.
+2. Broker: the login target (`home::login_target`), policy, serve,
+   asks, refresh, the login request wire field, d.ts, the TUI view;
+   tests of the login-target matrix, a personal login next to a shared
+   work secret, a refresh after it, two profiles' logins pending at
+   once, a single-profile re-login replacing in place.
+3. `login N@P`, `--shared`, the profile pick, with *Migration* 1
+   and 2.
+4. `access ls`/`revoke` per secret, with *Migration* 3.
+5. The upgrade note (*Migration* 4), `CHANGELOG.md` (4 and 5), the
+   remaining docs, skills and site.
 6. A few releases later: remove the bridges.
+
+`access.<kind>.credential = "N@P"` is already refused: `config.rs`
+checks it with `credentials::check_name`, which takes no `@`. Step 1
+only words the refusal for that case.
 
 ## Decisions
 

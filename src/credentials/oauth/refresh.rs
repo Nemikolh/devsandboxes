@@ -1,10 +1,11 @@
 //! Renewing an OAuth login's token behind the phantom
 //! (docs/architecture/credentials/broker.md, *Renewal*): RFC 6749 §6's
 //! `refresh_token` grant, ahead of expiry by [`MARGIN`] or after an upstream
-//! 401, one refresh at a time per credential ([`Renewer`]).
+//! 401, one refresh at a time per secret ([`Renewer`], by secret key).
 //!
-//! A refused refresh marks the credential broken in `credentials.toml`
-//! (`home::Entry::broken`); a provider that can't be reached marks nothing.
+//! A refused refresh marks the secret broken in `credentials.toml`
+//! (`home::Entry::broken`, or its profile's `for` table); a provider that
+//! can't be reached marks nothing.
 //!
 //! [`RECENT`]: a 401 right after a refresh is about something else, so it
 //! doesn't refresh again. [`MARGIN`] exceeds the upstream client's idle
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{Http, OAuthError, Reply, TokenSet};
 use crate::broker::redact::Secrets;
+use crate::credentials::SecretKey;
 use crate::credentials::home::{self, Broken};
 use crate::credentials::store::{OAuthToken, Record, Secret, Store};
 
@@ -176,7 +178,7 @@ impl Renewer {
             Err(e) => Err(self.store_failure(name, &e, now)),
             Ok(Ok(Some((rec, true)))) => {
                 *last = Some(now);
-                let _ = home::clear_broken(&home::path(&self.data), name);
+                let _ = SecretKey::parse(name).and_then(|key| home::clear_broken(&home::path(&self.data), &key));
                 Ok(Some((rec, true)))
             }
             Ok(Err(Failure::Refused(why))) => {
@@ -200,7 +202,7 @@ impl Renewer {
 
     pub fn mark_broken(&self, name: &str, reason: String, now: u64) {
         let broken = Broken { at: crate::inbox::rfc3339(now), reason };
-        let _ = home::mark_broken(&home::path(&self.data), name, broken);
+        let _ = SecretKey::parse(name).and_then(|key| home::mark_broken(&home::path(&self.data), &key, broken));
     }
 }
 
@@ -522,6 +524,28 @@ mod tests {
         let calls = AtomicUsize::new(0);
         assert!(rig.renewer.token("gh", UNIX, &counting(&calls)).unwrap().refreshed);
         assert_eq!(rig.broken(), None, "a refresh that works clears it");
+    }
+
+    #[test]
+    fn a_profile_secrets_marks_go_on_its_own_table() {
+        let rig = Rig::new("profile", token("shared", Some("ghr_shared"), Some(UNIX + 28800), "https://x/t"));
+        home::update(&home::path(&rig.dir), |h| {
+            Ok(h.get_mut("gh").unwrap().for_.insert("personal".into(), home::ProfileSecret::default()))
+        })
+        .unwrap();
+        Store::in_data(&rig.dir).put("gh@personal", &Record::OAuth(token("own", Some("ghr_dead"), Some(UNIX), "https://x/t"))).unwrap();
+        let personal = || home::load(&home::path(&rig.dir)).unwrap()["gh"].for_["personal"].broken.clone();
+        let refused = |_: &OAuthToken| Refreshed::Refused("invalid_grant".into());
+        assert_eq!(rig.renewer.token("gh@personal", UNIX, &refused).unwrap_err(), Failure::Refused("invalid_grant".into()));
+        assert_eq!(personal().map(|b| b.reason), Some("its refresh was refused: invalid_grant".into()));
+        assert_eq!(rig.broken(), None, "the shared secret isn't marked");
+
+        rig.renewer.mark_broken("gh", "shared".into(), UNIX);
+        let calls = AtomicUsize::new(0);
+        assert!(rig.renewer.token("gh@personal", UNIX, &counting(&calls)).unwrap().refreshed);
+        assert_eq!(personal(), None, "a refresh that works clears its own mark");
+        assert_eq!(rig.broken().map(|b| b.reason), Some("shared".into()), "and only its own");
+        assert_eq!(rig.stored().access_token.expose(), "shared", "the shared record untouched");
     }
 
     #[test]
