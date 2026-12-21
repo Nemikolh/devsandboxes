@@ -42,7 +42,7 @@ devsandbox              # the dashboard
 | `done` / `undone <name>`                   | Mark an instance done (kept as is, shown dimmed) / clear the mark         |
 | `port <name> [--service s] <port…>`        | Forward a container/service port to the host until exited                 |
 | `inbox ls\|show\|reply\|act\|submit\|done\|reopen` | Read and answer Inbox threads (docs/reference/inbox-cli.md)         |
-| `login <credential> [--feature <ref>] [--profile p]` | Store a credential on this host and approve the feature claim it serves |
+| `login <credential>[@<profile>] [--feature <ref>] [--shared]` | Store a credential (one profile's secret with `@<profile>`, the shared one with `--shared`) on this host and approve the feature claim it serves |
 | `access ls\|approve\|revoke\|forget`       | List, approve claim versions of, or revoke this host's credentials; drop a repo from a folder's fence |
 | `update <name> [version]`                  | Run a feature's update now (its tool into the dir sandboxes mount read-only) |
 | `serve install` / `serve uninstall`        | Run the host daemon from login (it otherwise starts on demand; docs/architecture/daemon/role.md) |

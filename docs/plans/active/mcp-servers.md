@@ -163,7 +163,7 @@ step 4).
 
 ## Login on the host
 
-`devsandbox login mcp:<server> [--profile p]`, following the MCP
+`devsandbox login mcp:<server>[@<profile>]`, following the MCP
 authorization spec (revision 2026-07-28): protected resource metadata
 (RFC 9728), authorization server metadata (RFC 8414), registration
 (pre-registered, then Client ID Metadata Documents, then dynamic client

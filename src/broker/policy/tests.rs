@@ -945,8 +945,32 @@ fn an_exchange_refreshes_what_its_profile_resolves_and_logs_into_the_secret_only
     let shared = || Home::from([("claude".to_string(), claude(None))]);
     assert_eq!(
         token(&state, &stored(shared())),
+        ("claude".into(), Some("claude".into()), home::Expect::Replace, Some("nothing stored".into())),
+        "a single-profile host: the shared secret granted to all is replaced in place"
+    );
+    let beside = |profile: Option<&str>| {
+        let mut beside = anthropic_state();
+        let web = state.instances["web-1"].clone();
+        beside.instances.insert("web-1".into(), web.clone());
+        beside.instances.insert("web-2".into(), Instance { instance_id: "web-2".into(), profile: profile.map(String::from), ..web });
+        beside
+    };
+    assert_eq!(
+        token(&beside(Some("work")), &stored(shared())),
         ("claude@personal".into(), Some("claude".into()), home::Expect::Add, None),
-        "a shared secret granted to all: `personal`'s added, the refresh renews the shared one"
+        "`work` uses the shared secret too: `personal`'s added, the refresh renews the shared one"
+    );
+    assert_eq!(
+        token(&beside(None), &stored(shared())),
+        ("claude@personal".into(), Some("claude".into()), home::Expect::Add, None),
+        "a profile-less instance uses the shared secret too"
+    );
+    let mut work_owns = claude(None);
+    work_owns.for_.insert("work".into(), Default::default());
+    assert_eq!(
+        token(&beside(Some("work")), &stored(Home::from([("claude".to_string(), work_owns)]))),
+        ("claude".into(), Some("claude".into()), home::Expect::Replace, Some("nothing stored".into())),
+        "`work` holds its own: only `personal` uses the shared secret"
     );
     let mut own = claude(None);
     own.for_.insert("personal".into(), Default::default());
@@ -965,6 +989,43 @@ fn an_exchange_refreshes_what_its_profile_resolves_and_logs_into_the_secret_only
     let mut bare = anthropic_state();
     bare.instances.get_mut("web-1").unwrap().profile = None;
     assert_eq!(token(&bare, &stored(shared())), ("claude".into(), Some("claude".into()), home::Expect::Replace, Some("nothing stored".into())), "profile-less: today's");
+}
+
+struct Declaring(Stored, Vec<String>);
+
+impl Sources for Declaring {
+    fn home(&self) -> Result<Home> {
+        self.0.home()
+    }
+    fn access(&self, inst: &Instance, kind: &str) -> Result<Option<Access>> {
+        self.0.access(inst, kind)
+    }
+    fn declared_profiles(&self, _: &Instance) -> Vec<String> {
+        self.1.clone()
+    }
+    fn secret(&self, name: &str) -> Result<Option<Record>> {
+        self.0.secret(name)
+    }
+}
+
+#[test]
+fn a_profile_the_config_declares_or_one_picked_before_keeps_the_shared_secret_from_a_login_on_another() {
+    let mut state = anthropic_state();
+    state.instances.get_mut("web-1").unwrap().profile = Some("personal".into());
+    let shared = || Stored(Logins(Home::from([("claude".to_string(), claude(None))]), None), Ok(None));
+    let token = |state: &State, src: &dyn Sources| {
+        exchanged(&exchange_at(state, src, "POST", "platform.claude.com", "/v1/oauth/token", "")).clone_targets()
+    };
+    let replaced = ("claude".to_string(), Some("claude".to_string()), home::Expect::Replace, Some("nothing stored".to_string()));
+    let added = ("claude@personal".to_string(), Some("claude".to_string()), home::Expect::Add, None);
+
+    assert_eq!(token(&state, &shared()), replaced, "nothing says another profile exists");
+    let declared = Declaring(shared(), vec!["personal".into(), "work".into()]);
+    assert_eq!(token(&state, &declared), added, "the config declares `work`, with no instance of it here");
+    assert_eq!(token(&state, &Declaring(shared(), vec!["personal".into()])), replaced);
+
+    state.last_profile.insert("proj".into(), std::collections::BTreeMap::from([("api".to_string(), "work".to_string())]));
+    assert_eq!(token(&state, &shared()), added, "`work` was picked for a sandbox before");
 }
 
 impl Exchange {

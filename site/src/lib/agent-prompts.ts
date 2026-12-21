@@ -63,7 +63,7 @@ export const AGENT_PROMPTS = {
     goal: 'Give the devsandbox sandbox of the repo you are in gh and git push, with the GitHub token kept on my host.',
     steps: [
       'Add the feature `ghcr.io/devsandboxes/features/gh:1` to that sandbox, replacing `ghcr.io/devcontainers/features/github-cli` if it has it. Add no token, env var or mount for it. If the repo works across other repos of mine, ask me which before listing them in `access.github.repos`.',
-      "Do not run `devsandbox login` yourself: ask me to run `devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1` on the host, adding `--profile` with the sandbox's profile if it has `profiles`, and wait until I have.",
+      "Do not run `devsandbox login` yourself: ask me to run `devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1` on the host (with `github@<profile>` instead of `github` when the sandbox's instances run in a profile, to log in that profile's own account), and wait until I have.",
     ],
     verify: [
       'Start an instance with `devsandbox run`; if it asks to approve a claim, let me answer. Check `gh pr list` works in it through `devsandbox exec`. Push only when I ask.',

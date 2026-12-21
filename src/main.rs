@@ -1529,7 +1529,7 @@ fn dispatch(
             if commands::access::revoke_route(&credential, version.as_deref(), shared_secret)? {
                 commands::access::revoke_answer(&credential)
             } else {
-                commands::access::revoke(&credential, version.as_deref(), shared_secret, yes)
+                commands::access::revoke(dir, &credential, version.as_deref(), shared_secret, yes)
             }
         }
     }

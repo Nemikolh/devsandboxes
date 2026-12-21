@@ -872,6 +872,43 @@ fn approve_pending(
     Ok(())
 }
 
+#[cfg(unix)]
+pub(super) fn profile_secrets_upgrade_note(config: &crate::config::Config) {
+    let declared: Vec<&str> = config.profiles.keys().map(String::as_str).collect();
+    if let (Ok(data), Ok(state)) = (data_dir(), crate::state::State::path()) {
+        profile_secrets_upgrade_note_at(&crate::credentials::home::path(&data), &state, &declared);
+    }
+}
+
+#[cfg(unix)]
+fn profile_secrets_upgrade_note_at(home: &Path, state: &Path, declared: &[&str]) {
+    let Ok(creds) = crate::credentials::home::load(home) else { return };
+    let lines = crate::state::State::update_at(state, |s| {
+        let mut known = crate::credentials::home::Known::of_host(state.parent().unwrap_or(state), s);
+        known.profiles.extend(declared.iter().map(|p| p.to_string()));
+        let mut lines = Vec::new();
+        for (name, entry) in &creds {
+            let users = known.shared_users(entry);
+            let profileless = known.shared_by_profileless(entry);
+            if users.is_empty() || users.len() + usize::from(profileless) < 2 || s.profile_secrets_upgrade_noted.contains(name) {
+                continue;
+            }
+            s.profile_secrets_upgrade_noted.insert(name.clone());
+            let also = if profileless { " and instances without a profile" } else { "" };
+            lines.push(format!(
+                "note: credential `{name}`'s shared secret serves profiles {}{also}: a login from a sandbox on one of \
+                 those profiles now adds that profile's own secret (`{name}@<profile>`) instead of replacing the shared \
+                 one; `devsandbox login {name} --shared` replaces the shared one",
+                users.join(", ")
+            ));
+        }
+        Ok(lines)
+    });
+    for line in lines.unwrap_or_default() {
+        super::notes::noted!("{line}");
+    }
+}
+
 #[cfg(not(unix))]
 fn check_credentials(
     _: &SandboxProperties,
@@ -1109,6 +1146,116 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn natives_only() -> Vec<Selected> {
         instance::select(add_native(Vec::new(), test_native())).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn upgrade_note_fixture(tag: &str, entries: Vec<(&str, crate::credentials::home::Entry)>) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use crate::credentials::home;
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-upgrade-note-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = home::path(&dir);
+        home::update(&path, |h: &mut home::Home| {
+            h.extend(entries.into_iter().map(|(n, e)| (n.to_string(), e)));
+            Ok(())
+        })
+        .unwrap();
+        let state = dir.join("state.toml");
+        (dir, path, state)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_profile_secrets_upgrade_note_shows_once_per_credential_several_known_profiles_share() {
+        use crate::credentials::home::{Entry, ProfileSecret};
+        let mut own = Entry::new("chatgpt", None);
+        own.for_.insert("personal".into(), ProfileSecret::default());
+        own.for_.insert("oss".into(), ProfileSecret::default());
+        let entries = vec![("anthropic", Entry::new("anthropic", None)), ("solo", Entry::new("sentry", Some(vec!["work".into()]))), ("chatgpt", own)];
+        let (dir, path, state) = upgrade_note_fixture("once", entries);
+        let note = |declared: &[&str]| {
+            crate::commands::run::notes::capture(|| profile_secrets_upgrade_note_at(&path, &state, declared)).1
+        };
+
+        assert!(note(&["work"]).is_empty(), "one known profile: a login there replaces in place");
+        assert!(note(&[]).is_empty());
+        assert!(!state.exists(), "nothing noted: state.toml isn't written");
+        let lines = note(&["oss", "personal", "work"]);
+        assert_eq!(lines.len(), 1, "`chatgpt`'s other profiles hold their own, `solo` serves one: {lines:?}");
+        assert!(lines[0].starts_with("note: credential `anthropic`'s shared secret serves profiles oss, personal, work: "));
+        assert!(lines[0].contains("adds that profile's own secret (`anthropic@<profile>`)"));
+        assert!(lines[0].ends_with("`devsandbox login anthropic --shared` replaces the shared one"));
+        assert!(note(&["oss", "personal", "work"]).is_empty(), "shown once ever per credential");
+        let noted = crate::state::State::load_at(&state).unwrap().profile_secrets_upgrade_noted;
+        assert_eq!(noted.into_iter().collect::<Vec<_>>(), ["anthropic"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_profile_secrets_upgrade_note_counts_the_instances_and_the_credentials_own_profiles() {
+        use crate::credentials::home::Entry;
+        let entries = vec![("anthropic", Entry::new("anthropic", None)), ("gh", Entry::new("gh", Some(vec!["work".into(), "oss".into()])))];
+        let (dir, path, state) = upgrade_note_fixture("known", entries);
+        let note = || crate::commands::run::notes::capture(|| profile_secrets_upgrade_note_at(&path, &state, &[])).1;
+
+        let lines = note();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("note: credential `gh`'s shared secret serves profiles oss, work: "), "{lines:?}");
+
+        crate::state::State::update_at(&state, |s| {
+            let on = |name: &str, profile: Option<&str>| crate::state::Instance {
+                profile: profile.map(String::from),
+                ..crate::commands::run::tests::instance(name)
+            };
+            s.instances.insert("p".into(), on("p", Some("personal")));
+            s.instances.insert("b".into(), on("b", None));
+            Ok(())
+        })
+        .unwrap();
+        let lines = note();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("note: credential `anthropic`'s shared secret serves profiles personal and instances without a profile: "),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_profile_secrets_upgrade_note_counts_the_profiles_picked_before() {
+        use crate::credentials::home::Entry;
+        let (dir, path, state) = upgrade_note_fixture("picked", vec![("anthropic", Entry::new("anthropic", None))]);
+        let note = || crate::commands::run::notes::capture(|| profile_secrets_upgrade_note_at(&path, &state, &["work"])).1;
+        assert!(note().is_empty());
+        crate::state::State::update_at(&state, |s| {
+            s.last_profile.insert("proj".into(), std::collections::BTreeMap::from([("api".to_string(), "personal".to_string())]));
+            Ok(())
+        })
+        .unwrap();
+        let lines = note();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("note: credential `anthropic`'s shared secret serves profiles personal, work: "), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_profile_secrets_upgrade_note_never_fails_on_an_unreadable_home_or_state() {
+        let dir = std::env::temp_dir().join(format!("dsv-run-claims-upgrade-note-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = crate::credentials::home::path(&dir);
+        std::fs::write(&home, "[anthropic]\nkind = \"anthropic\"\n").unwrap();
+        let state = dir.join("state.toml");
+        std::fs::write(&state, "not toml [").unwrap();
+        let lines = crate::commands::run::notes::capture(|| profile_secrets_upgrade_note_at(&home, &state, &["a", "b"])).1;
+        assert!(lines.is_empty());
+        std::fs::write(&home, "not toml [").unwrap();
+        std::fs::remove_file(&state).unwrap();
+        let lines = crate::commands::run::notes::capture(|| profile_secrets_upgrade_note_at(&home, &state, &["a", "b"])).1;
+        assert!(lines.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

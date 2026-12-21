@@ -216,10 +216,16 @@ fn login_profile(reach: Option<&[String]>) -> Option<String> {
     }
 }
 
-fn known_profiles(config: Option<&crate::config::Config>, state: &crate::state::State, entry: Option<&Entry>) -> Vec<String> {
-    let mut known = std::collections::BTreeSet::new();
-    known.extend(config.into_iter().flat_map(|c| c.profiles.keys().cloned()));
-    known.extend(state.instances.values().filter_map(|i| i.profile.clone()));
+pub(crate) fn known_at(data: &Path, state: &crate::state::State, dir: &Path) -> home::Known {
+    let mut known = home::Known::of_host(data, state);
+    if let Ok(config) = crate::config::Config::load(dir) {
+        known.profiles.extend(config.profiles.into_keys());
+    }
+    known
+}
+
+fn known_profiles(host: &home::Known, entry: Option<&Entry>) -> Vec<String> {
+    let mut known = host.profiles.clone();
     if let Some(e) = entry {
         known.extend(e.profiles.iter().flatten().cloned());
         known.extend(e.for_.keys().cloned());
@@ -810,10 +816,11 @@ pub(crate) fn login_at(
     }
 
     let state = crate::state::State::load_at(&data.join("state.toml")).unwrap_or_default();
-    let config = crate::config::Config::load(&args.dir).ok();
-    let known = known_profiles(config.as_ref(), &state, existing.as_ref());
+    let host = known_at(data, &state, &args.dir);
+    let known = known_profiles(&host, existing.as_ref());
+    let in_use = home::Known { profiles: known.iter().cloned().collect(), profileless: host.profileless };
     let target = match secret_profile(term, args, &key, existing.as_ref(), known, &path)? {
-        Some(p) => home::login_target(&home_now, &kind, Some(name), Some(&p))?,
+        Some(p) => home::login_target(&home_now, &kind, Some(name), Some(&p), &in_use)?,
         None => home::Target {
             key: SecretKey::shared(name),
             expect: if existing.is_some() { home::Expect::Replace } else { home::Expect::New },
@@ -2489,6 +2496,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_login_for_the_only_known_profile_replaces_the_shared_secret_in_place() {
+        let data = temp("at-alone");
+        login_at(&data, &args("anthropic"), None, &mut Script::new(false, &[], Some(OAT))).unwrap();
+        assert_eq!(entry(&data, "anthropic").unwrap().profiles, None);
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-work"));
+        let done = login_at(&data, &args("anthropic@work"), None, &mut term).unwrap();
+        assert_eq!(done, "logged in `anthropic` (anthropic): secret replaced", "no other profile uses the shared secret");
+        assert!(entry(&data, "anthropic").unwrap().for_.is_empty());
+        assert_eq!(token(&data, "anthropic").as_deref(), Some("sk-ant-oat01-work"));
+
+        let dir = profiled("at-alone", &["work", "personal"]);
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-work-2"));
+        let done = login_at(&data, &Args { dir: dir.clone(), ..args("anthropic@work") }, None, &mut term).unwrap();
+        assert_eq!(done, "logged in `anthropic@work` (anthropic): profile secret added", "`personal` is declared: it may use the shared one");
+        assert_eq!(token(&data, "anthropic").as_deref(), Some("sk-ant-oat01-work"), "kept");
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn shared_writes_the_shared_secret_and_names_the_profiles_keeping_their_own() {
         let data = temp("shared-secret");
         let dir = profiled("shared-secret", &["work", "personal"]);
@@ -2498,7 +2525,8 @@ pub(crate) mod tests {
         assert!(term.asked.is_empty(), "nothing asked");
         assert_eq!(entry(&data, "anthropic").unwrap().profiles, None, "a new credential: every profile");
 
-        login_at(&data, &args("anthropic@personal"), None, &mut Script::new(false, &[], Some("sk-ant-oat01-personal"))).unwrap();
+        let personal = Args { dir: dir.clone(), ..args("anthropic@personal") };
+        login_at(&data, &personal, None, &mut Script::new(false, &[], Some("sk-ant-oat01-personal"))).unwrap();
         let mut term = Script::new(true, &[], Some("sk-ant-oat01-shared"));
         let done = login_at(&data, &all, None, &mut term).unwrap();
         assert_eq!(done, "logged in `anthropic` (anthropic): secret replaced");
@@ -2509,25 +2537,81 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn the_known_profiles_are_the_configs_the_instances_and_the_credentials() {
-        let data = temp("known");
-        std::fs::create_dir_all(&data).unwrap();
+    fn instance_on(data: &Path, profile: Option<&str>) {
+        std::fs::create_dir_all(data).unwrap();
+        let profile = profile.map(|p| format!("profile = \"{p}\"\n")).unwrap_or_default();
         std::fs::write(
             data.join("state.toml"),
-            "[instance.web]\nsandbox = \"web\"\ninstance_id = \"web-id\"\ncontainer = \"devsandbox-web\"\nfolder = \"/src/web\"\n\
-             workspace = \"/workspaces/web\"\ncreated_unix = 1\nprofile = \"oss\"\n",
+            format!(
+                "[instance.web]\nsandbox = \"web\"\ninstance_id = \"web-id\"\ncontainer = \"devsandbox-web\"\nfolder = \"/src/web\"\n\
+                 workspace = \"/workspaces/web\"\ncreated_unix = 1\n{profile}"
+            ),
         )
         .unwrap();
+    }
+
+    fn placed_on(data: &Path, placed: &[(&str, &str, bool)]) {
+        let claim = r#"{"kind":"anthropic","features":[],"version":"v","claim":"","phantom":"p"}"#;
+        let entries: Vec<String> = placed
+            .iter()
+            .map(|(instance, profile, claims)| {
+                let claims = if *claims { claim } else { "" };
+                format!(
+                    r#"{{"id":"P-{instance}","machine":"box","instance":"{instance}","sandbox":"web","root":"/w","profile":{profile},"claims":[{claims}]}}"#
+                )
+            })
+            .collect();
+        let text = format!(r#"{{"version":{},"placements":[{}]}}"#, crate::serve::fleet::placements::VERSION, entries.join(","));
+        std::fs::write(data.join("placements.json"), text).unwrap();
+    }
+
+    #[test]
+    fn the_known_profiles_are_the_configs_the_instances_the_placed_ones_the_ones_picked_before_and_the_credentials() {
+        let data = temp("known");
+        instance_on(&data, Some("oss"));
         let state = crate::state::State::load_at(&data.join("state.toml")).unwrap();
         let dir = profiled("known", &["work", "oss"]);
-        let config = crate::config::Config::load(&dir).unwrap();
         let mut e = Entry::new("anthropic", strings(&["team"]));
         e.for_.insert("personal".into(), home::ProfileSecret::default());
-        assert_eq!(known_profiles(Some(&config), &state, Some(&e)), ["oss", "personal", "team", "work"]);
-        assert_eq!(known_profiles(None, &crate::state::State::default(), None), Vec::<String>::new());
+        assert_eq!(known_profiles(&known_at(&data, &state, &dir), Some(&e)), ["oss", "personal", "team", "work"]);
+        assert_eq!(known_profiles(&home::Known::default(), None), Vec::<String>::new());
+        let mut picked = crate::state::State::default();
+        picked.last_profile.insert("proj".into(), std::collections::BTreeMap::from([("api".to_string(), "client".to_string())]));
+        assert_eq!(known_profiles(&known_at(&data, &picked, &data), None), ["client"], "a profile picked for a sandbox before");
+
+        placed_on(&data, &[("web-2", "\"box-work\"", true), ("idle", "\"box-idle\"", false), ("bare", "null", true)]);
+        let host = known_at(&data, &crate::state::State::default(), &data);
+        assert_eq!(known_profiles(&host, None), ["box-work"], "a placement holding claims, never one without");
+        assert!(host.profileless, "a profile-less placement holding claims");
+        std::fs::write(data.join("placements.json"), "not json").unwrap();
+        assert_eq!(known_at(&data, &crate::state::State::default(), &data), home::Known::default(), "unreadable: nothing");
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_profile_less_instance_keeps_the_shared_secret_from_a_profiles_login() {
+        let data = temp("at-profileless");
+        login_at(&data, &args("anthropic"), None, &mut Script::new(false, &[], Some(OAT))).unwrap();
+        instance_on(&data, None);
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-work"));
+        let done = login_at(&data, &args("anthropic@work"), None, &mut term).unwrap();
+        assert_eq!(done, "logged in `anthropic@work` (anthropic): profile secret added", "the profile-less instance uses the shared one");
+        assert_eq!(token(&data, "anthropic").as_deref(), Some(OAT), "kept");
+        assert_eq!(token(&data, "anthropic@work").as_deref(), Some("sk-ant-oat01-work"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_placed_instance_keeps_the_shared_secret_from_another_profiles_login() {
+        let data = temp("at-placed");
+        login_at(&data, &args("anthropic"), None, &mut Script::new(false, &[], Some(OAT))).unwrap();
+        placed_on(&data, &[("web-2", "\"work\"", true)]);
+        let mut term = Script::new(false, &[], Some("sk-ant-oat01-personal"));
+        let done = login_at(&data, &args("anthropic@personal"), None, &mut term).unwrap();
+        assert_eq!(done, "logged in `anthropic@personal` (anthropic): profile secret added", "`work`'s placed instance uses the shared one");
+        assert_eq!(token(&data, "anthropic").as_deref(), Some(OAT), "kept");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -2549,7 +2633,10 @@ pub(crate) mod tests {
         assert_eq!(login_at(&one, &only, None, &mut term).unwrap(), "logged in `anthropic` (anthropic): secret replaced");
         assert!(entry(&one, "anthropic").unwrap().for_.is_empty(), "replaced in place, no `@` secret");
         assert_eq!(token(&one, "anthropic").as_deref(), Some("sk-ant-oat01-again"));
-        login_at(&one, &args("anthropic@work"), None, &mut Script::new(false, &[], Some("sk-ant-oat01-work"))).unwrap();
+        let two_dir = profiled("pick-one-two", &["work", "personal"]);
+        let at_work = Args { dir: two_dir.clone(), ..args("anthropic@work") };
+        login_at(&one, &at_work, None, &mut Script::new(false, &[], Some("sk-ant-oat01-work"))).unwrap();
+        let _ = std::fs::remove_dir_all(&two_dir);
         let mut term = Script::new(false, &[], Some("sk-ant-oat01-work-2"));
         assert_eq!(login_at(&one, &only, None, &mut term).unwrap(), "logged in `anthropic@work` (anthropic): secret replaced");
         assert_eq!(token(&one, "anthropic@work").as_deref(), Some("sk-ant-oat01-work-2"), "the profile's own secret");
@@ -2694,7 +2781,10 @@ pub(crate) mod tests {
         };
         let all = Args { shared_secret: true, ..args("anthropic") };
         assert_eq!(opened_for(&all), [None], "a new credential for every profile");
-        assert_eq!(opened_for(&args("anthropic@personal")), [Some("personal".to_string())], "the profile's own secret");
+        let dir = profiled("opener", &["work", "personal"]);
+        let personal = Args { dir: dir.clone(), ..args("anthropic@personal") };
+        assert_eq!(opened_for(&personal), [Some("personal".to_string())], "the profile's own secret");
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(opened_for(&all), [None], "the shared secret, `profiles` unset");
         home::update(&home::path(&data), |h: &mut Home| {
             h.get_mut("anthropic").unwrap().profiles = strings(&["work"]);

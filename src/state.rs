@@ -276,6 +276,8 @@ pub struct State {
     pub github_ids: BTreeMap<String, GithubPin>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updates: BTreeMap<String, BTreeMap<String, UpdateRecord>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub profile_secrets_upgrade_noted: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

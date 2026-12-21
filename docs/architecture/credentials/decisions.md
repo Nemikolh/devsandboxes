@@ -677,30 +677,41 @@ An *always* answer to a request on `N@P` is a rule on N limited to
 profile P: the person approved that account, and a rule without a
 profile would also let the sandbox's calls through on N's other secrets.
 A login for profile P (a sandbox's brokered login) never touches a
-secret another profile reaches through `profiles` or `for`: it
-replaces what P resolves to when that is `N@P` or a shared secret
-whose `profiles` is exactly `["P"]`, else adds a new `N@P` on the
-credential that resolved (its shared secret reaches other profiles
-too) or on the credential named `access.<kind>.credential` (else the
-kind) when it exists but isn't granted to P; nothing of that name
-makes a new credential with `profiles = ["P"]` and the shared secret.
-A config naming a credential (`access.<kind>.credential`) takes its
-shared secret on any profile, past `profiles`, so a P login replacing a
-`profiles = ["P"]` shared secret changes it for those instances too;
-its login request says so as a replace, as any replace does. A
-profile-less login replaces the resolved shared secret. A refresh keeps
-renewing what P resolves to: the exchange carries both targets, decided
-before the body says which grant it is. On the CLI, `N@P` is the one
-spelling of a profile's secret, in `login`, `access revoke` and every
-hint naming a secret (a hint naming only a kind stays `devsandbox login <kind>`),
-and `devsandbox login N@P` is a login for P by the same rules;
-`--shared` names the shared secret at login, as `--broad` names a
-broad token. A bare `login N` with one known profile P logs in `N@P`
-when N has it, else N's shared secret: a login for P there would add
-`N@P` next to a shared secret reaching every profile, so a
-single-profile host's re-login (scripted ones included) would stop
-replacing the secret its instances use. With several known profiles it
-asks the profile on a terminal and is refused off one.
+secret another known profile uses: it replaces what P resolves to when
+that is `N@P`, or a shared secret whose grant reaches P and that every
+known profile but P its grant reaches shadows with its own `for`
+secret, no profile-less instance using it (`profiles` unset); else it
+adds a new `N@P` on the credential that resolved or on the credential
+named `access.<kind>.credential` (else the kind) when it exists but
+isn't granted to P; nothing of that name makes a new credential with
+`profiles = ["P"]` and the shared secret. The known profiles are those
+of the instances in `state.toml`, the ones picked for a sandbox before
+(`State::last_profile`), those of this host's placements holding
+claims, the credential's own `profiles` and `for` keys, and P, plus a
+config's `[profiles.*]`: the instance's own for a sandbox's login (a
+placed instance's login runs on its placer, so the placer's config;
+none when it can't be read), the one `run` would find from here for
+`devsandbox login` and `access revoke`, the run's for the upgrade note
+(`credentials::home::Known`, `Known::of_host`,
+`broker::policy::Sources::declared_profiles`). A config naming a
+credential (`access.<kind>.credential`) takes its shared secret on any
+profile, past `profiles`, so a P login replacing that shared secret
+changes it for those instances too; its login request says so as a
+replace, as any replace does. A profile-less login replaces the resolved shared
+secret. A refresh keeps renewing what P resolves to: the exchange
+carries both targets, decided before the body says which grant it is.
+On the CLI, `N@P` is the one spelling of a profile's secret, in
+`login`, `access revoke` and every hint naming a secret (a hint naming
+only a kind stays `devsandbox login <kind>`), and `devsandbox login
+N@P` is a login for P by the same rules; `access revoke N@P` names the
+same secret a login for P writes (`N@P` when N holds it, else N's
+shared secret when no other known profile uses it, else refused).
+`--shared` names the shared secret at login, as `--broad` names
+a broad token. A bare `login N` with one known profile P logs in `N@P`
+when N has it, else N's shared secret, a new credential getting
+`profiles` unset so a profile added later inherits it. With several
+known profiles it asks the profile on a terminal and is refused off
+one.
 
 - Why: two accounts of one kind (a work and a personal subscription)
   would otherwise need two credentials named by hand, and a sandbox's
@@ -711,10 +722,18 @@ asks the profile on a terminal and is refused off one.
   same: every entry is a shared secret under its bare name. A login
   replacing a shared secret other profiles use would hand them the
   new account (a personal login replacing the work token). A
-  single-profile credential re-logs in place, as the hand-made pair
-  per profile (the workaround before profile secrets) must keep doing
-  after an upgrade, even though a config naming it shares that secret
-  past `profiles`: the replace is asked as one; refusing
+  single-profile host re-logs in place, its shared secret with
+  `profiles` unset included, as does the hand-made pair per profile
+  (the workaround before profile secrets): adding `N@P` there would
+  leave the shared secret stale behind every re-login. The known
+  profiles are the ones in use (here or placed elsewhere from here),
+  used before or declared, not every profile there could ever be; the
+  declared and earlier-picked ones count so a host whose instances of
+  one profile were all removed still keeps that profile's shared
+  account from another profile's login. A profile added later still
+  inherits a shared secret with `profiles` unset, as unset always
+  meant; a config naming the credential shares that secret past
+  `profiles`, and the replace is asked as one; refusing
   the login when the kind's name exists ungranted left no way to add
   a second account from a sandbox.
 - Rejected: auto-named credentials on a collision (`anthropic-personal`:
@@ -729,6 +748,7 @@ asks the profile on a terminal and is refused off one.
   sandbox plant an account for profiles it isn't in).
 - Code: `credentials::SecretKey`, `credentials::home::ProfileSecret`,
   `credentials::home::resolve`, `credentials::home::login_target`,
+  `credentials::home::Known`,
   `commands::login::secret_profile`,
   `credentials::home::store_login`, `broker::policy::Exchange`,
   `credentials::store::Store::remove_credential`

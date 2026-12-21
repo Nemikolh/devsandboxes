@@ -68,8 +68,9 @@ limitation means editing this file in the same commit.
   broker's login target (a sandbox's login lands on the secret only its
   profile uses, adding one when needed), login requests per secret;
   `devsandbox login N@P`, `--shared` and the profile pick;
-  `access ls` and `access revoke` per secret. Next: the upgrade note,
-  `CHANGELOG.md` and the remaining docs, skills and site (step 5).
+  `access ls` and `access revoke` per secret; the upgrade note, the
+  changelog, docs, skills and site. Next: closing the plan (its content
+  into the living docs), then removing the bridges a few releases on.
   → [plan](plans/active/per-profile-credentials.md)
 - **credentials** (per profile, transition bridges, removed in a future
   release): `devsandbox login --profile` still works, with a warning
@@ -78,9 +79,15 @@ limitation means editing this file in the same commit.
   known profiles writes N's shared secret with a warning instead of
   being refused; `access ls --json` keeps each credential's `token`,
   `broken` and `expires` (its shared secret's) and `instances` and
-  `answers` (all its secrets') beside the per-secret `secrets`.
+  `answers` (all its secrets') beside the per-secret `secrets`; `run`
+  and `rebuild` note once per credential whose shared secret serves
+  several known profiles (or one and profile-less instances) that a
+  sandbox's login on a profile now adds a profile secret where the
+  shared one serves others (recorded in `state.toml`'s
+  `profile_secrets_upgrade_noted`).
   `commands::login::legacy_profile`,
-  `commands::login::unpicked_shared`, `commands::access::ls_json_legacy`
+  `commands::login::unpicked_shared`, `commands::access::ls_json_legacy`,
+  `commands::run::claims::profile_secrets_upgrade_note`
   → [plan](plans/active/per-profile-credentials.md#migration)
 
 ## Planned
@@ -592,8 +599,16 @@ is frozen: no new work on it.
   writes the recorded copy again, its JWT phantoms' `exp` from `run`
   (Codex refreshes once that passes, and the broker answers). After a
   brokered login in the sandbox, the record drops it: Codex keeps its
-  own until the next rebuild renders it from the new login.
+  own until the next rebuild renders it from the new login. After
+  `devsandbox profile` switches an instance to a profile holding its
+  own secret, such a file keeps the old secret's account (its id
+  claims) until a rebuild, while the instance's calls use the new
+  secret at once.
   → [images and features](architecture/instances/images-and-features.md#credential-claims); `credentials::instance::render_files`
+- A profile renamed or dropped from the config leaves its
+  `<credential>@<profile>` secrets in the store and `credentials.toml`,
+  unused, until `devsandbox access revoke <credential>@<profile>`.
+  → [profiles](architecture/instances/profiles.md#credentials); `credentials::home::resolve`
 - Two claims of different kinds (a built-in's wiring and another feature's
   claim, or two feature claims) setting the same env var or phantom file
   aren't refused: both are applied and the last one wins. Only wirings of

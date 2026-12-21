@@ -665,8 +665,8 @@ fn rule_fields(r: &Rule) -> String {
     out
 }
 
-pub fn revoke(credential: &str, version: Option<&str>, shared_secret: bool, yes: bool) -> Result<()> {
-    let done = revoke_at(&data_dir()?, &State::load()?, credential, version, shared_secret, yes, &mut Stdio, &mut config_access)?;
+pub fn revoke(dir: &Path, credential: &str, version: Option<&str>, shared_secret: bool, yes: bool) -> Result<()> {
+    let done = revoke_at(&data_dir()?, &State::load()?, dir, credential, version, shared_secret, yes, &mut Stdio, &mut config_access)?;
     println!("{}", Style::stdout().ok(&done));
     Ok(())
 }
@@ -731,6 +731,7 @@ fn instance_list(uses: &[&Use]) -> String {
 pub(crate) fn revoke_at(
     data: &Path,
     state: &State,
+    dir: &Path,
     arg: &str,
     version: Option<&str>,
     shared_secret: bool,
@@ -756,6 +757,15 @@ pub(crate) fn revoke_at(
     let store = Store::in_data(data);
     let kept = answers::load(&answers::path(data))?;
     let held = held(&store, name, entry)?;
+    let known = crate::commands::login::known_at(data, state, dir);
+    let (key, shared_secret) = match only_profiles_shared(&known, entry, &key, &held) {
+        Some(shared) => {
+            term.show(&format!("`{key}` is `{}`'s shared secret: no other profile here uses it\n", key.name));
+            (shared, true)
+        }
+        None => (key, shared_secret),
+    };
+    let name = key.name.as_str();
     if key.profile.is_none() && !shared_secret {
         let losing = uses_of(&all, name);
         let mut text = format!("credential `{name}` (`{}`)", entry.kind);
@@ -838,6 +848,13 @@ pub(crate) fn revoke_route(arg: &str, version: Option<&str>, shared_secret: bool
         bail!("`--shared` names a credential's shared secret, not a request");
     }
     Ok(true)
+}
+
+fn only_profiles_shared(known: &home::Known, entry: &Entry, key: &SecretKey, held: &[SecretKey]) -> Option<SecretKey> {
+    let p = key.profile.as_deref()?;
+    let shared = SecretKey::shared(&key.name);
+    let alias = !held.contains(key) && held.contains(&shared) && known.shared_only_by(entry, p);
+    alias.then_some(shared)
 }
 
 fn held(store: &Store, name: &str, entry: &Entry) -> Result<Vec<SecretKey>> {
@@ -1915,7 +1932,7 @@ mod tests {
         store.put("sentry-work", &Record::token(Secret::new(STATIC.into()))).unwrap();
         store.put("gh", &oauth_record()).unwrap();
         let state = state_fixture();
-        let revoke = |name, yes, term: &mut Script| revoke_at(&data, &state, name, None, false, yes, term, &mut access_fixture);
+        let revoke = |name, yes, term: &mut Script| revoke_at(&data, &state, &data, name, None, false, yes, term, &mut access_fixture);
 
         let err = revoke("sentry-work", false, &mut Script::new(false, &[], None)).unwrap_err().to_string();
         assert!(err.contains("pass --yes to revoke"), "{err}");
@@ -1954,7 +1971,7 @@ mod tests {
         let path = home::path(&data);
         let (v0, v1, v2) = (trimmed(0).version(), trimmed(1).version(), trimmed(2).version());
         let revoke = |v: &str, yes, term: &mut Script| {
-            revoke_at(&data, &state, "sentry-work", Some(v), false, yes, term, &mut access_fixture)
+            revoke_at(&data, &state, &data, "sentry-work", Some(v), false, yes, term, &mut access_fixture)
         };
 
         assert!(revoke("", true, &mut Script::new(false, &[], None)).unwrap_err().to_string().contains("no claim version"));
@@ -2038,7 +2055,7 @@ mod tests {
 
         let data = data_fixture("revoke-latest");
         let mut term = Script::new(false, &[], None);
-        revoke_at(&data, &State::default(), "sentry-work", Some(&v1), false, true, &mut term, &mut access_fixture).unwrap();
+        revoke_at(&data, &State::default(), &data, "sentry-work", Some(&v1), false, true, &mut term, &mut access_fixture).unwrap();
         assert!(term.shown.contains(&format!("the latest approved version becomes {}\n", &v0[..12])), "{}", term.shown);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -2161,7 +2178,7 @@ mod tests {
     fn revokes_one_profile_secret_and_names_where_its_instances_fall_back() {
         let data = profiles_fixture("revoke-secret");
         let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
-        let revoke = |arg: &str, all: bool, yes, term: &mut Script| revoke_at(&data, &state, arg, None, all, yes, term, &mut access_fixture);
+        let revoke = |arg: &str, all: bool, yes, term: &mut Script| revoke_at(&data, &state, &data, arg, None, all, yes, term, &mut access_fixture);
 
         let err = revoke("s@personal", false, false, &mut Script::new(false, &[], None)).unwrap_err().to_string();
         assert!(err.contains("pass --yes to revoke"), "{err}");
@@ -2185,7 +2202,7 @@ mod tests {
         let err = revoke("s@personal", true, true, &mut Script::new(false, &[], None)).unwrap_err().to_string();
         assert_eq!(err, "`s@personal` names profile `personal`'s secret, --shared the shared one: pass one");
         for (arg, all) in [("s@personal", false), ("s", true)] {
-            let err = revoke_at(&data, &state, arg, Some("abc"), all, true, &mut Script::new(false, &[], None), &mut access_fixture)
+            let err = revoke_at(&data, &state, &data, arg, Some("abc"), all, true, &mut Script::new(false, &[], None), &mut access_fixture)
                 .unwrap_err()
                 .to_string();
             assert!(err.starts_with("`--version` names a claim version of credential `s`, which all its secrets share"), "{err}");
@@ -2225,7 +2242,7 @@ mod tests {
         let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
         home::set_expires_at(&path, &SecretKey::shared("s"), 1_900_000_000).unwrap();
         home::mark_broken(&path, &SecretKey::shared("s"), Broken { at: "2026-11-21T10:00:00Z".into(), reason: "x".into() }).unwrap();
-        let revoke = |yes, term: &mut Script| revoke_at(&data, &state, "s", None, true, yes, term, &mut access_fixture);
+        let revoke = |yes, term: &mut Script| revoke_at(&data, &state, &data, "s", None, true, yes, term, &mut access_fixture);
 
         let mut term = Script::new(true, &["Revoke"], None);
         let done = revoke(false, &mut term).unwrap();
@@ -2253,7 +2270,7 @@ mod tests {
     fn revoking_a_credential_of_several_secrets_picks_what_goes() {
         let data = profiles_fixture("revoke-pick");
         let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
-        let revoke = |yes, term: &mut Script| revoke_at(&data, &state, "s", None, false, yes, term, &mut access_fixture);
+        let revoke = |yes, term: &mut Script| revoke_at(&data, &state, &data, "s", None, false, yes, term, &mut access_fixture);
 
         let err = revoke(false, &mut Script::new(false, &[], None)).unwrap_err().to_string();
         assert_eq!(
@@ -2288,7 +2305,7 @@ mod tests {
 
         let data = profiles_fixture("revoke-pick-whole");
         let store = Store::in_data(&data);
-        let done = revoke_at(&data, &state, "s", None, false, false, &mut Script::new(true, &["Whole credential"], None), &mut access_fixture).unwrap();
+        let done = revoke_at(&data, &state, &data, "s", None, false, false, &mut Script::new(true, &["Whole credential"], None), &mut access_fixture).unwrap();
         assert_eq!(done, "revoked `s`: its OAuth token stays valid at the provider until it expires (revoke the app's access there)");
         assert!(!home::load(&home::path(&data)).unwrap().contains_key("s"));
         assert_eq!((store.get("s").unwrap(), store.get("s@personal").unwrap()), (None, None));
@@ -2297,7 +2314,7 @@ mod tests {
         let data = profiles_fixture("revoke-yes-whole");
         let store = Store::in_data(&data);
         store.put("s", &oauth_record()).unwrap();
-        let done = revoke_at(&data, &state, "s", None, false, true, &mut Script::new(false, &[], None), &mut access_fixture).unwrap();
+        let done = revoke_at(&data, &state, &data, "s", None, false, true, &mut Script::new(false, &[], None), &mut access_fixture).unwrap();
         assert_eq!(
             done,
             "revoked `s`: the OAuth tokens of `s`, `s@personal` stay valid at the provider until they expire (revoke the app's access there)"
@@ -2308,10 +2325,54 @@ mod tests {
     }
 
     #[test]
+    fn a_profiles_secret_is_the_shared_one_when_no_other_profile_uses_it() {
+        let data = profiles_fixture("revoke-alias");
+        let (store, path) = (Store::in_data(&data), home::path(&data));
+        let mut oss = profiles_state();
+        oss.instances.insert("o0".into(), with_claim("o0", &trimmed(0), Some("oss")));
+        let mut bare = profiles_state();
+        bare.instances.insert("b0".into(), with_claim("b0", &trimmed(0), None));
+        let mut picked = profiles_state();
+        picked.last_profile.insert("proj".into(), BTreeMap::from([("api".to_string(), "oss".to_string())]));
+        for state in [&oss, &bare, &picked] {
+            let err = revoke_at(&data, state, &data, "s@work", None, false, true, &mut Script::new(false, &[], None), &mut access_fixture)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, "credential `s` holds no secret for profile `work` (its secrets: `s`, `s@personal`)", "another user of `s`");
+        }
+        let config = data.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(crate::config::CONFIG_FILE), "[profiles.work]\n[profiles.oss]\n").unwrap();
+        let err = revoke_at(&data, &profiles_state(), &config, "s@work", None, false, true, &mut Script::new(false, &[], None), &mut access_fixture)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "credential `s` holds no secret for profile `work` (its secrets: `s`, `s@personal`)", "`oss` is declared, as at login");
+
+        let mut term = Script::new(false, &[], None);
+        let done = revoke_at(&data, &profiles_state(), &data, "s@work", None, false, true, &mut term, &mut access_fixture).unwrap();
+        assert_eq!(done, "revoked `s`'s shared secret", "`personal` holds its own: only `work` uses `s`");
+        assert!(term.shown.starts_with("`s@work` is `s`'s shared secret: no other profile here uses it\n`s`'s shared secret goes"), "{}", term.shown);
+        assert_eq!(store.get("s").unwrap(), None);
+        assert!(store.get("s@personal").unwrap().is_some());
+        assert_eq!(home::load(&path).unwrap()["s"].for_.len(), 1);
+
+        let err = revoke_at(&data, &profiles_state(), &data, "s@work", None, false, true, &mut Script::new(false, &[], None), &mut access_fixture)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "credential `s` holds no secret for profile `work` (its secrets: `s@personal`)", "nothing shared left");
+
+        home::update(&path, |h| Ok(h.insert("g".into(), Entry::new("sentry", Some(vec!["work".into()]))))).unwrap();
+        store.put("g", &Record::token(Secret::new(STATIC.into()))).unwrap();
+        let done = revoke_at(&data, &profiles_state(), &data, "g@work", None, false, true, &mut Script::new(false, &[], None), &mut access_fixture);
+        assert_eq!(done.unwrap(), "revoked `g`'s shared secret", "what `login g@work` made on a fresh host");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn a_secret_held_on_one_side_only_is_revoked() {
         let data = profiles_fixture("revoke-half");
         let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
-        let revoke = |arg: &str| revoke_at(&data, &state, arg, None, false, true, &mut Script::new(false, &[], None), &mut access_fixture);
+        let revoke = |arg: &str| revoke_at(&data, &state, &data, arg, None, false, true, &mut Script::new(false, &[], None), &mut access_fixture);
         store.put("s@oss", &Record::token(Secret::new(STATIC.into()))).unwrap();
         assert_eq!(revoke("s@oss").unwrap(), "revoked `s@oss`");
         assert_eq!(store.get("s@oss").unwrap(), None, "a record with no `for` table");
@@ -2332,7 +2393,7 @@ mod tests {
         let data = profiles_fixture("revoke-pick-shared");
         let (state, store, path) = (profiles_state(), Store::in_data(&data), home::path(&data));
         home::set_expires_at(&path, &SecretKey::shared("s"), 1_900_000_000).unwrap();
-        let done = revoke_at(&data, &state, "s", None, false, false, &mut Script::new(true, &["s"], None), &mut access_fixture).unwrap();
+        let done = revoke_at(&data, &state, &data, "s", None, false, false, &mut Script::new(true, &["s"], None), &mut access_fixture).unwrap();
         assert_eq!(done, "revoked `s`'s shared secret");
         assert_eq!(store.get("s").unwrap(), None);
         let e = &home::load(&path).unwrap()["s"];
@@ -2344,7 +2405,7 @@ mod tests {
     fn yes_on_a_terminal_revokes_the_whole_credential_without_a_pick() {
         let data = profiles_fixture("revoke-yes-tty");
         let mut term = Script::new(true, &[], None);
-        let done = revoke_at(&data, &profiles_state(), "s", None, false, true, &mut term, &mut access_fixture).unwrap();
+        let done = revoke_at(&data, &profiles_state(), &data, "s", None, false, true, &mut term, &mut access_fixture).unwrap();
         assert!(done.starts_with("revoked `s`:"), "{done}");
         assert!(term.asked.is_empty(), "nothing asked");
         assert!(!home::load(&home::path(&data)).unwrap().contains_key("s"));
@@ -2362,7 +2423,7 @@ mod tests {
         })
         .unwrap();
         let mut term = Script::new(true, &["Cancel"], None);
-        assert!(revoke_at(&data, &state, "s", None, false, false, &mut term, &mut access_fixture).is_err());
+        assert!(revoke_at(&data, &state, &data, "s", None, false, false, &mut term, &mut access_fixture).is_err());
         assert!(term.shown.contains("\nsecret `s` (holds no secret): instances w0\nsecret `s@oss`: no instance here takes it\n"), "{}", term.shown);
         assert!(
             term.shown.contains("instances p0 (falls back to `s`, which holds no secret), p1 (falls back to `s`, which holds no secret)"),

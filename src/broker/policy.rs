@@ -46,6 +46,12 @@ const DENIED_OTHER: &str = "and the claim denies every route it doesn't name";
 pub trait Sources {
     fn home(&self) -> Result<Home>;
     fn access(&self, instance: &Instance, kind: &str) -> Result<Option<Access>>;
+    fn declared_profiles(&self, _instance: &Instance) -> Vec<String> {
+        Vec::new()
+    }
+    fn known(&self, state: &State) -> home::Known {
+        home::Known::of_state(state)
+    }
     fn github(&self) -> Option<&dyn github::Lookup> {
         None
     }
@@ -345,7 +351,7 @@ fn steps(call: &Call<'_>, state: &State, sources: &dyn Sources, cx: &mut Context
         let brokers = |b: &Brokered| head.method == "POST" && !path.contains('?') && b.endpoint(&url).is_some();
         if own_claim.brokered.as_ref().is_some_and(brokers) {
             let device = own_claim.brokered.as_ref().and_then(|b| b.endpoint(&url)).is_some_and(|e| e != claim::Endpoint::Token);
-            return exchange(inst, key, own, &url, sources, cx).map_err(|r| match device && matches!(r.status, 403 | 404) {
+            return exchange(inst, key, own, &url, state, sources, cx).map_err(|r| match device && matches!(r.status, 403 | 404) {
                 true => Refusal { status: 400, ..r },
                 false => r,
             });
@@ -828,7 +834,7 @@ fn on_auth_route(
         return Ok(Action::Register(Box::new(Register { phantom: own.phantom.clone(), prefix: own_claim.prefix.clone() })));
     }
     if exchanges(own_claim, upstream, head) {
-        return exchange(inst, key, own, &format!("https://{upstream}{path}"), sources, cx);
+        return exchange(inst, key, own, &format!("https://{upstream}{path}"), state, sources, cx);
     }
     let refused = |why: String| Refusal::new(400, "refused", format!("`{call_route}` on `{upstream}` is an auth route of the `{kind}` claim: {why}"));
     let granted = |todo: String| {
@@ -927,6 +933,7 @@ fn exchange(
     key: &str,
     own: &InstanceClaim,
     url: &str,
+    state: &State,
     sources: &dyn Sources,
     cx: &mut Context,
 ) -> Result<Action, Refusal> {
@@ -938,7 +945,9 @@ fn exchange(
     if refresh.is_none() {
         cx.credential = Some(access.credential.clone().unwrap_or_else(|| kind.to_string()));
     }
-    let target = home::login_target(&home, kind, access.credential.as_deref(), profile).map_err(|e| Refusal::refused(format!("{e:#}")))?;
+    let mut known = sources.known(state);
+    known.profiles.extend(sources.declared_profiles(inst));
+    let target = home::login_target(&home, kind, access.credential.as_deref(), profile, &known).map_err(|e| Refusal::refused(format!("{e:#}")))?;
     let (name, secret) = (target.key.name.as_str(), target.key.to_string());
     cx.credential = Some(secret.clone());
     let entry = home.get(name);

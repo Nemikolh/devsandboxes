@@ -27,7 +27,7 @@ Log in once, on the host:
 devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1
 ```
 
-It opens GitHub's fine-grained token page with the permissions gh needs filled in. Pick the repos, create the token and paste it back. Before storing it, devsandbox shows what the feature may do with it and whose account it is. `--profile work` grants it to that [profile](/docs/profiles)'s instances only. Classic `ghp_` tokens are refused.
+It opens GitHub's fine-grained token page with the permissions gh needs filled in. Pick the repos, create the token and paste it back. Before storing it, devsandbox shows what the feature may do with it and whose account it is. `devsandbox login github@work` stores it as that [profile](/docs/profiles)'s account: its own when other profiles share the credential. Classic `ghp_` tokens are refused.
 
 ```bash
 devsandbox run web --name fix-login

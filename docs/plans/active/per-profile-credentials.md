@@ -50,16 +50,27 @@ claim state), for an instance on profile P:
 **A login for P** (a sandbox's brokered code exchange, or
 `devsandbox login N@P`) writes the secret only P uses:
 
-1. What P resolves to, when no other profile reaches it through
-   `profiles` or `for`: `N@P`, or N's shared secret when `profiles =
-   ["P"]`. Replaced (the login request says what it replaces, as
-   today). A config naming N (`access.<kind>.credential`) takes its
-   shared secret on any profile, past `profiles`, so replacing a
-   `profiles = ["P"]` shared secret changes it for those instances
-   too; the request says so as a replace.
-2. Else, when an entry resolved (the shared secret reaches other
-   profiles too): a new `N@P` on it. This is the user's case: the work
-   `anthropic` keeps its token, `anthropic@personal` is added.
+1. What P resolves to, when no other known profile uses it: `N@P`, or
+   N's shared secret when its grant reaches P, every known profile but
+   P that its grant reaches holds its own `for` secret and no
+   profile-less instance uses it (`profiles` unset). The **known
+   profiles** are those of the instances in `state.toml`, the ones
+   picked for a sandbox before (`State::last_profile`), those of this
+   host's placements holding claims, N's own `profiles` and `for` keys,
+   and P, plus a config's `[profiles.*]`: the instance's own for a
+   sandbox's login (a placed instance's login runs on its placer, so
+   the placer's config; none when it can't be read), the one `run`
+   would find from here for `devsandbox login` and `access revoke`. So
+   `profiles = ["P"]` replaces in place, and so does a single-profile
+   host's shared secret with `profiles` unset. Replaced (the login
+   request says what it replaces, as today). A config naming N
+   (`access.<kind>.credential`) takes its shared secret on any
+   profile, past `profiles`, so replacing it changes it for those
+   instances too; the request says so as a replace.
+2. Else, when an entry resolved (another known profile, or a
+   profile-less instance, uses the shared secret): a new `N@P` on it.
+   This is the user's case: the work `anthropic` keeps its token,
+   `anthropic@personal` is added.
 3. Nothing resolved: N is `access.<kind>.credential`, else the kind. N
    exists with another kind: refused, as today. N exists, same kind, not
    reaching P: a new `N@P` (today's "exists and isn't granted" refusal
@@ -112,7 +123,8 @@ resolved.
 - `devsandbox login N`, with neither: the profile is asked. The known
   profiles are the `[profiles.*]` of the config `run` would find from
   here (`-C` included), the profiles of the instances in `state.toml`,
-  and N's own `profiles` and `for` keys.
+  the ones picked for a sandbox before, and N's own `profiles` and
+  `for` keys.
   - None known: the shared secret, as with `--shared` (a host
     without profiles has nothing to pick).
   - One, P: N's `N@P` when it has one (replaced), else N's shared
@@ -131,8 +143,11 @@ resolved.
 - `devsandbox access ls [N]`: each credential lists its secrets (the
   shared one with its reach, then each `@P`), each with its own state
   and the instances using it (`access::uses` resolves per instance).
-- `devsandbox access revoke N@P` drops that secret (its record, then
-  its `for.P` table). `revoke N --shared` drops the shared secret
+- `devsandbox access revoke N@P` drops the secret only P uses, as a
+  login for P writes it: `N@P` (its record, then its `for.P` table)
+  when N holds one, else N's shared secret when no other known profile
+  uses it (as `--shared` would), else refused naming N's
+  secrets. `revoke N --shared` drops the shared secret
   and keeps the profile secrets. `revoke N` names the whole credential,
   as today. When N holds more than one secret, the terminal's
   confirmation becomes a pick: Cancel (preselected), the whole
@@ -196,7 +211,9 @@ short-lived: `docs/status.md` lists it under in progress with the
 release that drops it, and the code lives in named places
 (`commands::login::legacy_profile` for item 1,
 `commands::login::unpicked_shared` for item 2,
-`commands::access::ls_json_legacy` for item 3) so the removal is a
+`commands::access::ls_json_legacy` for item 3,
+`commands::run::claims::profile_secrets_upgrade_note` and
+`State::profile_secrets_upgrade_noted` for item 4) so the removal is a
 deletion.
 
 Compatible by design, nothing to migrate:
@@ -230,15 +247,17 @@ What would break, and the bridge:
 3. **`access ls --json`** only gains fields: each credential's existing
    ones stay, `token`, `broken` and `expires` describing its shared
    secret and `instances` and `answers` covering all its secrets, and
-   a `secrets` array is added. The reshaped document waits for the removal release.
+   a `secrets` array is added. The reshaped document waits for the
+   removal release.
 4. **A sandbox re-login that now adds `N@P`** instead of replacing a
    shared secret reaching several profiles: the login request says
    it plainly ("adds profile `personal`'s secret: `anthropic` keeps its
    token for profile `work`"), and the first `run` after the upgrade
-   on a host where some credential's shared secret reaches more than
-   one declared profile prints one `note:` per credential explaining the
-   new rule, recorded in `state.toml` so it shows once. `CHANGELOG.md`
-   gets a note (asked for here, against the usual pre-1.0 rule).
+   prints one `note:` per credential whose shared secret serves two or
+   more known profiles (the run's config's declared ones counted), or
+   one and a profile-less instance, explaining the new rule, recorded
+   in `state.toml` so it shows once. `CHANGELOG.md` gets a note (asked
+   for here, against the usual pre-1.0 rule).
 5. **Downgrades**: an older binary refuses a `credentials.toml` with a
    `for` table (`deny_unknown_fields`). Not bridged (old binaries
    can't learn); `for` is written only when a login needs it, and the

@@ -1197,7 +1197,7 @@ the official registry doesn't:
 | keep `registry.npmjs.org` out of `fallback` once claimed (the earlier draft) | no: every wired sandbox's npm would break with the daemon down, and the direct path carries only a phantom |
 | change the helper's fallback once a credential resolves | no: the broker file is written at `start` (`devsbd::prepare`), so it couldn't follow a login without a restart, and the phantom makes it unneeded |
 | a no-credential sandbox without the proxy env, added by `start` after a login | no: container env is fixed at create, and VS Code terminals and `docker exec` must see it |
-| a new verb (`devsandbox npm login`) or new `login` flags | no: `devsandbox login npm` works through `builtin::by_kind` once `npm` is a built-in; `--profile` scopes it |
+| a new verb (`devsandbox npm login`) or new `login` flags | no: `devsandbox login npm` works through `builtin::by_kind` once `npm` is a built-in; `npm@<profile>` scopes it |
 | broker `npm login` (web login through the broker, keep the session token at home) | no: two-hour tokens nothing can renew; a pasted granular token lasts up to 90 days for writes |
 | auth only for scoped packages via `@scope:registry=` to a base-URL listener | no: rewrites the user's scopes into config and loses `replace-registry-host` behavior on lockfile URLs; the strip rule gets the same split on one host |
 | `NPM_TOKEN` as an env phantom | no (the earlier draft): written after the config's own `-e`s, it replaces a real `NPM_TOKEN` other registries' `.npmrc` lines use |

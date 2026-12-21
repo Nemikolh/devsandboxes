@@ -54,14 +54,19 @@ open = ["firefox"]
 
 ### Credentials
 
-`--profile` on [`devsandbox login`](/docs/features#credential-claims) grants a credential to that profile's instances only. Without it, every profile gets it. One credential per profile:
+A credential can hold one account per profile, besides a shared one. Name the profile after an `@` on [`devsandbox login`](/docs/features#credential-claims) to log in the account that profile uses: its own, which other profiles never see, when other profiles share the credential; the shared one when it is the only profile on your host:
 
 ```bash
-devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1 --profile work
-devsandbox login github-personal --feature ghcr.io/devsandboxes/features/gh:1 --profile personal
+devsandbox login github@work --feature ghcr.io/devsandboxes/features/gh:1
+devsandbox login github@personal --feature ghcr.io/devsandboxes/features/gh:1
+devsandbox login anthropic --shared    # the shared account: every profile without its own
 ```
 
-[`access.<kind>.credential`](/docs/config#credentials-and-keys) pins a sandbox to one credential, whatever its profile.
+A plain `devsandbox login github` asks which profile when you have several, with "shared" (the account for profiles without their own) among the choices. A login made in a sandbox (Claude Code's `/login`) lands on that sandbox's profile by itself and doesn't replace an account another profile uses, unless the sandbox's config names the credential with `access.<kind>.credential`. With a single profile, it just replaces the shared account. A sandbox without a profile always logs in the shared account.
+
+`devsandbox access ls` lists each credential's accounts and which instances use each. `devsandbox access revoke github@personal` drops one profile's account. After [switching an instance's profile](#what-profiles-are-for), its calls use the new profile's account at once. A file filled from a login, like Codex's `auth.json`, catches up at the next rebuild.
+
+[`access.<kind>.credential`](/docs/config#credentials-and-keys) pins a sandbox to one credential, whatever its profile; the profile still picks which of its accounts.
 
 ## Links open on your desktop
 

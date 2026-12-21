@@ -12,9 +12,18 @@
   devsandbox login mcp:linear   # opens Linear's login in your browser
   ```
 
+- **One credential, one account per profile.** A credential can now hold a secret per profile besides its shared one, so your work and personal Claude subscriptions live under one `anthropic` credential instead of two you name by hand. `devsandbox login anthropic --shared` logs in the shared secret, which reaches the profiles the credential's `profiles` lists (every profile unless you limit it) and that hold no secret of their own; `devsandbox login anthropic@personal` logs in the secret profile `personal` uses: its own (`anthropic@personal`, used there instead of the shared one) when other profiles share the credential, else, `personal` being the only profile here, the shared one. A plain `devsandbox login anthropic` asks which profile, "shared" among the choices, when several exist, and just logs in when there is one or none. A `/login` from a sandbox on a profile lands on that profile's secret by itself and doesn't replace an account another profile uses, unless the sandbox's config names the credential (`access.<kind>.credential`); a login from a sandbox without a profile replaces the shared secret. `devsandbox access ls` lists each credential's secrets, with what each one reaches and the instances using it, and `devsandbox access revoke anthropic@personal` drops profile `personal`'s secret (the shared one, if `personal` is the only profile using it), `--shared` the shared one; a plain `access revoke anthropic` on a credential with several secrets asks whether to drop one secret or all of them.
+
+  ```bash
+  devsandbox login anthropic --shared   # one account for every profile
+  devsandbox login anthropic@personal         # personal's own; work keeps the shared one
+  ```
+
 ### Changed
 
 - **devsandbox asks whether a change to your checkout's git was yours.** When a sandbox changes something your own git would run or follow, devsandbox still sets it aside. It now asks you about it in plain words: after the command, on a terminal, and as an Inbox item the dashboard answers with `1` (keep it, I made this change) or `2` (leave it set aside). `devsandbox guard keep|dismiss <id>` stay for scripts. Switching a remote between https and ssh (`https://host/o/r.git` ↔ `git@host:o/r`) is no longer flagged at all. The host's fetch of `origin` now trusts what the guard trusts, so `devsandbox trust-origin` is gone: a changed origin is just another change you're asked about.
+
+- **A sandbox's login no longer replaces an account other profiles use.** When a credential's shared secret is used by several profiles (the profiles of your instances, those placed on other machines from here included, those your config declares, and those the credential lists), a login from a sandbox on one of them now adds that profile's own secret (`anthropic@personal`) instead of replacing the shared one, so the other profiles keep their account. On a host with a single profile, a login still replaces the shared secret in place. The login request says which it does, and the first `run` or `rebuild` after the upgrade notes, once, each credential whose shared secret serves several of those profiles (or one profile and instances without a profile), explaining the new rule. `devsandbox login anthropic --shared` still replaces the shared secret. `devsandbox login --profile` and a `devsandbox login anthropic` with no terminal on a host with several profiles still work, with a warning naming the new spelling, and will be refused in a future release. Going back to an older devsandbox after a profile secret exists needs `devsandbox access revoke anthropic@personal` (for each one) first: older versions refuse a `credentials.toml` holding one.
 
 ### Fixed
 

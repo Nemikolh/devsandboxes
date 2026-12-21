@@ -91,18 +91,25 @@ decided once the kind is known (`secret_profile`, then
 `home::login_target`):
 
 - `<credential>@<profile>`: a login for that profile, the secret only
-  it uses. Its own `@<profile>` secret, or the shared secret when the
-  credential's `profiles` is exactly that profile, is replaced; else a
-  new `@<profile>` secret is added (its `for.<profile>` table); no such
+  it uses (`home::login_target`). Its own `@<profile>` secret is
+  replaced, and so is the shared secret when its `profiles` grant the
+  profile and no other known profile (below, `known_profiles`) uses
+  it: every other one the credential's `profiles` grants holds its own
+  `@` secret and, with `profiles` unset, no instance in `state.toml`
+  nor placement holding claims is profile-less. Else a new
+  `@<profile>` secret is added (its `for.<profile>` table); no such
   credential makes it, with `profiles = ["<profile>"]` and the shared
   secret. The profile is checked as a profile name, not against any
   config: login works anywhere.
 - `--shared`: the shared secret, reaching what `profiles` grants
   (a new credential: `profiles` unset, every profile). Refused with
   `@<profile>`.
-- Neither: the known profiles decide (`known_profiles`: the
-  `[profiles.*]` of the config in the dir `-C` names, one that doesn't
-  load counting none, the profiles of the instances in `state.toml`, and
+- Neither: the known profiles decide (`known_profiles` over
+  `known_at`: the `[profiles.*]` of the config in the dir `-C` names,
+  one that doesn't load counting none, the profiles of the instances in
+  `state.toml`, the ones picked for a sandbox before (`state.toml`'s
+  `last_profile`), those of this host's placements holding claims
+  (`placements.json`, `home::Known::of_host`; unreadable, none), and
   the credential's own `profiles` and `for` keys). None known: the
   shared secret, as `--shared`. One, `<p>`: the credential's
   `<credential>@<p>` when it has one (replaced), else its shared secret
@@ -673,22 +680,32 @@ cancel keeps; `--yes` revokes; off a terminal without `--yes`, refused):
   with no record) and what dropping it alone drops, and the question
   is a pick instead (`pick_revoke`): Cancel (preselected), Whole
   credential (every secret, its approvals and rules), or one secret
-  held, by its key, revoked as below without asking again. Off a terminal `--yes` revokes the
-  whole credential; without it the refusal names each secret's
-  spelling (`devsandbox access revoke <credential>@<profile>`,
+  held, by its key, revoked as below without asking again. Off a
+  terminal `--yes` revokes the whole credential; without it the
+  refusal names each secret's spelling (`devsandbox access revoke <credential>@<profile>`,
   `devsandbox access revoke <credential> --shared`) and `--yes`.
 - `<credential>@<profile>`: that secret's record leaves the store, then
   its `for.<profile>` table leaves the entry (`drop_secret`), with
   what was approved for that account (`approvals_of`): the rules on
   the credential with that `profile` and a request `id` (an *always*
   answer's; hand-written ones stay) and the answers `access.json`
-  keeps on that secret. The rest of the credential stays. Refused when
-  the credential holds no such secret, naming those it holds. Shown
-  first: those approvals and the instances that lose it, each with
-  what it falls back to (`taking`: its claim resolved again without
-  that secret, so the credential's shared secret when it reaches the
-  profile, another credential, or nothing; a secret with no record is
-  said to hold none).
+  keeps on that secret. The rest of the credential stays. With no such
+  secret, it names the secret a login for that profile writes
+  (`only_profiles_shared`): the credential's shared secret when the
+  store holds it, its `profiles` grant the profile, no profile-less
+  instance uses it (`profiles` unset) and no other known profile uses
+  it: those of an instance in `state.toml`, picked for a sandbox
+  before, of this host's placements holding claims, of the config
+  `run` would find from here (`-C` included) and of the credential's
+  own `profiles` (`commands::login::known_at`, the same set as at
+  login); then it is revoked as `--shared` revokes it, after a
+  line saying so (`` `github@work` is `github`'s shared secret: no
+  other profile here uses it ``). Else refused, naming the secrets the
+  credential holds. Shown first: those approvals and the instances
+  that lose it, each with what it falls back to (`taking`: its claim
+  resolved again without that secret, so the credential's shared
+  secret when it reaches the profile, another credential, or nothing;
+  a secret with no record is said to hold none).
 - Records leave the store inside the update of `credentials.toml`,
   under its lock, as a login writes them.
 - `<credential> --shared`: the shared secret's record leaves the

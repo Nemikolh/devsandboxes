@@ -2757,7 +2757,7 @@ fn confirm_logins(service: Arc<Service>, n: usize) -> thread::JoinHandle<Vec<ask
 #[test]
 fn a_personal_login_next_to_a_shared_work_secret_adds_its_own_and_its_refresh_renews_that_one() {
     let (port, seen) = upstream_server(renewing_endpoint);
-    let (rig, shown) = login_rig_on("login-profile-add", port, shared_anthropic(), &[("web-1", "personal", CLAUDE_PHANTOM)]);
+    let (rig, shown) = login_rig_on("login-profile-add", port, shared_anthropic(), &[("web-1", "personal", CLAUDE_PHANTOM), ("web-2", "work", WEB_2_PHANTOM)]);
     let data = rig.dir.join("data");
     let store = Store::in_data(&data);
     store.put("anthropic", &Record::token(Secret::new("sk-ant-oat01-work".into()))).unwrap();
@@ -6150,6 +6150,51 @@ fn a_placed_instance_reads_the_access_table_its_placer_sent_over_its_copys() {
     assert_eq!(files.access(&inst, "github").unwrap(), None, "a kind the placer's table leaves out has none");
     inst.config_dir = None;
     assert!(files.access(&inst, "sentry").is_ok(), "the copy isn't read");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn an_instances_declared_profiles_come_from_its_config_never_a_placed_ones_nor_an_unreadable_one() {
+    let data = std::env::temp_dir().join(format!("dsv-broker-declared-profiles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let root = data.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("devsandboxes.toml"), "[profiles.work]\n[profiles.personal]\n[sandbox.web]\nimage = \"x\"\n").unwrap();
+    let registry = asks::Registry::new(data.clone());
+    let grants = Grants::new(&registry);
+    let files = Files { data: &data, github: None, orgs: None, grants: &grants, placement: false };
+    let mut inst = crate::broker::policy::tests::instance("web-1", Vec::new());
+    inst.config_dir = Some(root.clone());
+    assert_eq!(files.declared_profiles(&inst), ["personal", "work"]);
+    inst.placer_access = Some(BTreeMap::new());
+    assert!(files.declared_profiles(&inst).is_empty(), "the worker's record of a placed instance: its config is the placer's");
+    inst.placer_access = None;
+    std::fs::write(root.join("devsandboxes.toml"), "not = [toml").unwrap();
+    assert!(files.declared_profiles(&inst).is_empty());
+    inst.config_dir = None;
+    assert!(files.declared_profiles(&inst).is_empty());
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn the_known_profiles_count_this_hosts_placements_holding_claims() {
+    let data = std::env::temp_dir().join(format!("dsv-broker-known-placed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let registry = asks::Registry::new(data.clone());
+    let grants = Grants::new(&registry);
+    let files = Files { data: &data, github: None, orgs: None, grants: &grants, placement: false };
+    assert_eq!(files.known(&State::default()), home::Known::default());
+    let placed = r#"{"version":VERSION,"placements":[{"id":"P-1","machine":"box","instance":"web-2","sandbox":"web","root":"/w","profile":"work",
+        "claims":[{"kind":"anthropic","features":[],"version":"v","claim":"","phantom":"p"}]}]}"#;
+    let placed = placed.replace("VERSION", &crate::serve::fleet::placements::VERSION.to_string());
+    std::fs::write(data.join("placements.json"), placed).unwrap();
+    let known = files.known(&State::default());
+    assert_eq!(known.profiles.into_iter().collect::<Vec<_>>(), ["work"]);
+    let shared = home::Home::from([("anthropic".to_string(), home::Entry::new("anthropic", None))]);
+    let known = files.known(&State::default());
+    let target = home::login_target(&shared, "anthropic", None, Some("personal"), &known).unwrap();
+    assert_eq!(target.key.to_string(), "anthropic@personal", "a local personal login leaves the placed `work` instance's secret");
     let _ = std::fs::remove_dir_all(&data);
 }
 

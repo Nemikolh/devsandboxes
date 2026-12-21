@@ -11,9 +11,13 @@ profile. Field reference:
 Code: `src/config.rs` (`Config::profiles`, `Profile`, `check_profile_name`,
 `Config::validate`, `SandboxProperties::profiles`, `Config::resolve_sandbox`,
 `Config::allowed_profiles`, `sandbox_hash`); `src/state.rs`
-(`Instance::profile`, `State::last_profile`), `src/commands/run/profile.rs`
+(`Instance::profile`, `State::last_profile`,
+`State::profile_secrets_upgrade_noted`), `src/commands/run/profile.rs`
 (`choose_profile`, `profile_note`), `src/commands/run/mod.rs` (`run`,
-`materialize`, `RunExtras::profile`), `src/commands/profile.rs`
+`materialize`, `RunExtras::profile`), `src/commands/run/claims.rs`
+(`profile_secrets_upgrade_note`), `src/credentials/home.rs` (`resolve`,
+`Entry::for_`, `Known`), `src/commands/login.rs` (`known_at`),
+`src/commands/profile.rs`
 (`profile`, `set_profile_at`, `Refused`, `profile_line`, `show_lines`),
 `src/serve/api.rs` (`instances_set_profile`, `ProfileSet`),
 `src/serve/daemon.rs` (`placed_run`; `profile::choose_at`, `remember`),
@@ -148,6 +152,65 @@ one ([On the opening host](#on-the-opening-host)).
   ([tabs-and-actions](../dashboard/tabs-and-actions.md#one-key-actions-and-the-pending-queue)).
 - **Only the user**: nothing a container sends reaches it; no control
   request names a profile.
+
+## Credentials
+
+An instance's profile picks which secret of a credential it uses
+(`credentials::home::resolve`,
+[why](../credentials/decisions.md#secrets-per-profile)). A credential
+holds a shared secret, under its bare name, reaching the profiles in
+its `profiles` (unset: every profile), and any number of profile
+secrets, `<credential>@<profile>` (a
+`[<credential>.for.<profile>]` table in `credentials.toml`), each
+reaching only its profile and shadowing the shared one there. For an
+instance on profile P, a credential the config names
+(`access.<kind>.credential`) gives its `@P` secret when it has one,
+else its shared one; otherwise the credentials of the kind holding an
+`@P` secret come first, then those whose `profiles` grant P. A
+profile-less instance only ever resolves shared secrets.
+`access.<kind>.credential = "N@P"` is refused: the config names a
+credential, the profile picks its secret.
+
+Every call, refresh and claim check resolves when it happens, from the
+instance's `Instance::profile`, so a switch ([Switching](#switching))
+moves the instance's calls onto the new profile's secret at once. A
+phantom file filled from a login (`credentials::instance::render_files`)
+is rendered at `run` and `rebuild` only, so it keeps the old secret's
+account until a rebuild.
+
+A login for P writes the secret only P uses, judged over the **known
+profiles** (`credentials::home::Known`): those of the instances in
+`state.toml`, the ones picked for a sandbox before
+(`State::last_profile`), those of this host's placements holding
+claims (`placements.json`; `Known::of_host`), the credential's own
+`profiles` and `for` keys, and a config's `[profiles.*]`. For a
+sandbox's login that config is its instance's
+(`broker::policy::Sources::declared_profiles`): a placed instance's
+login runs on its placer, whose record of it carries the placement's
+root, so the placer's config; none when it can't be read. For
+`devsandbox login` and `devsandbox access revoke` it is the one `run`
+would find from here, `-C` included (`commands::login::known_at`). A
+login replaces `<credential>@P`, or the shared secret when its grant
+reaches P, every other known profile its grant reaches holds its own
+secret and no profile-less instance uses it; else it adds
+`<credential>@P` ([broker](../credentials/broker.md#policy), step 2;
+[credentials-cli](../../reference/credentials-cli.md#login)). So a
+single-profile host keeps re-logging its shared secret in place, while
+a profile declared or in use later still inherits a shared secret with
+`profiles` unset. `devsandbox access revoke <credential>@P` names the
+same secret.
+
+`run` and `rebuild` (`materialize`) print a `note:` once per
+credential whose shared secret serves two or more known profiles (the
+config's declared ones counted) without their own secret, or one and a
+profile-less instance, explaining that a sandbox's login on a profile
+now adds a profile secret where the shared one serves others, and that
+`devsandbox login N --shared` replaces the shared one
+(`claims::profile_secrets_upgrade_note`). The credentials noted are
+kept in `State::profile_secrets_upgrade_noted`, written in the state's
+locked update, which writes nothing when none is noted; an unreadable
+`credentials.toml` or `state.toml` skips the note and never fails the
+run.
 
 ## Shown
 

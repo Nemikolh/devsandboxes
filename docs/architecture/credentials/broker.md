@@ -199,18 +199,30 @@ only for a call carrying the phantom, a bare or a replaced one, step 4). First r
    target** (`Exchange::refresh`) is the secret step 5 resolves, none
    when nothing does. The **login target** (`Exchange::credential`,
    `Exchange::expect`, `home::login_target`) never touches a secret
-   another profile reaches through `profiles` or `for`: the resolved
-   secret when it is the instance's profile P's (`<credential>@P`, or a
-   shared secret whose `profiles` is exactly `["P"]`, or any shared
-   secret for a profile-less instance), replaced (`Expect::Replace`,
-   `Exchange::replaces`); else, a shared secret reaching other profiles
-   too, a new `<credential>@P` on that credential (`Expect::Add`). A
-   config naming a credential (`access.<kind>.credential`) takes its
-   shared secret on any profile, past `profiles`, so a replace of a
-   `profiles = ["P"]` shared secret changes it for those instances too,
-   which its login request says as a replace. Nothing resolved names
-   `access.<kind>.credential` or else the kind: another kind's
-   credential of that name is refused, naming
+   another known profile uses, the known profiles being those of the
+   instances in `state.toml`, the ones picked for a sandbox before
+   (`State::last_profile`), those of this host's placements holding
+   claims (`placements.json`, `home::Known::of_host`, through
+   `Sources::known`), the `[profiles.*]` the instance's config declares
+   (`Sources::declared_profiles`; a placed instance's login runs on its
+   placer, whose record of it carries the placement's root as
+   `config_dir`, so that is the placer's config; none when the config
+   can't be read, never failing the login) and the credential's own
+   `profiles` and `for` keys (`home::Known`): the resolved secret when
+   it is the instance's profile P's (`<credential>@P`, or a shared
+   secret whose grant reaches P, every other known profile its grant
+   reaches shadows with its own `for` secret and, its `profiles` unset,
+   no profile-less instance uses, or any shared secret for a
+   profile-less instance), replaced (`Expect::Replace`,
+   `Exchange::replaces`); else, a shared secret another known profile
+   or a profile-less instance uses, or one a config naming the
+   credential reaches past a grant that leaves P out, a new
+   `<credential>@P` on that credential (`Expect::Add`). A config
+   naming a credential (`access.<kind>.credential`) takes its shared
+   secret on any profile, past `profiles`, so replacing it changes it
+   for those instances too, which its login request says as a replace.
+   Nothing resolved names `access.<kind>.credential` or else the kind:
+   another kind's credential of that name is refused, naming
    `access.<kind>.credential`; one of the kind not granted to P gets a
    new `<name>@P`, and for a profile-less instance is refused, naming
    `profiles` and `access.<kind>.credential`; an absent name is a new

@@ -3221,6 +3221,17 @@ impl Sources for Files<'_> {
         Ok(resolved.properties.access.and_then(|mut a| a.remove(kind)))
     }
 
+    fn declared_profiles(&self, inst: &Instance) -> Vec<String> {
+        match (&inst.placer_access, &inst.config_dir) {
+            (None, Some(dir)) => Config::load(dir).map(|c| c.profiles.into_keys().collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn known(&self, state: &State) -> home::Known {
+        home::Known::of_host(self.data, state)
+    }
+
     fn github(&self) -> Option<&dyn github::Lookup> {
         self.github.as_ref().map(|l| l as &dyn github::Lookup)
     }

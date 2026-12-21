@@ -495,6 +495,61 @@ pub fn resolve<'a>(home: &'a Home, kind: &str, named: Option<&str>, profile: Opt
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Known {
+    pub profiles: std::collections::BTreeSet<String>,
+    pub profileless: bool,
+}
+
+impl Known {
+    pub fn of_instances<'a>(profiles: impl IntoIterator<Item = Option<&'a str>>) -> Known {
+        let mut known = Known::default();
+        for p in profiles {
+            match p {
+                Some(p) => {
+                    known.profiles.insert(p.to_string());
+                }
+                None => known.profileless = true,
+            }
+        }
+        known
+    }
+
+    pub fn of_state(state: &crate::state::State) -> Known {
+        let mut known = Known::of_instances(state.instances.values().map(|i| i.profile.as_deref()));
+        known.profiles.extend(state.last_profile.values().flat_map(|by_sandbox| by_sandbox.values().cloned()));
+        known
+    }
+
+    pub fn of_host(data: &Path, state: &crate::state::State) -> Known {
+        use crate::serve::fleet::{cred_state, placements};
+        let mut known = Known::of_state(state);
+        let placed = placements::load(&placements::path_next_to(&data.join("state.toml"))).unwrap_or_default();
+        let placed = Known::of_instances(cred_state::settled_with_claims(&placed).map(|e| e.profile.as_deref()));
+        known.profiles.extend(placed.profiles);
+        known.profileless |= placed.profileless;
+        known
+    }
+
+    pub fn shared_users(&self, entry: &Entry) -> Vec<String> {
+        let mut all = self.profiles.clone();
+        all.extend(entry.profiles.iter().flatten().cloned());
+        all.into_iter()
+            .filter(|p| entry.profiles.as_ref().is_none_or(|l| l.contains(p)) && !entry.for_.contains_key(p))
+            .collect()
+    }
+
+    pub fn shared_by_profileless(&self, entry: &Entry) -> bool {
+        self.profileless && entry.profiles.is_none()
+    }
+
+    pub fn shared_only_by(&self, entry: &Entry, profile: &str) -> bool {
+        entry.profiles.as_ref().is_none_or(|l| l.iter().any(|l| l == profile))
+            && !self.shared_by_profileless(entry)
+            && self.shared_users(entry).iter().all(|p| p == profile)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub key: SecretKey,
@@ -502,12 +557,12 @@ pub struct Target {
     pub profiles: Option<Vec<String>>,
 }
 
-pub fn login_target(home: &Home, kind: &str, named: Option<&str>, profile: Option<&str>) -> Result<Target> {
+pub fn login_target(home: &Home, kind: &str, named: Option<&str>, profile: Option<&str>, known: &Known) -> Result<Target> {
     let target = |key: SecretKey, expect: Expect| Target { key, expect, profiles: None };
     if let Some(r) = resolve(home, kind, named, profile)? {
         return Ok(match (r.key.profile.as_deref(), profile) {
             (Some(_), _) | (None, None) => target(r.key, Expect::Replace),
-            (None, Some(p)) if r.entry.profiles.as_deref().is_some_and(|l| l == [p]) => target(r.key, Expect::Replace),
+            (None, Some(p)) if known.shared_only_by(r.entry, p) => target(r.key, Expect::Replace),
             (None, Some(p)) => target(SecretKey::of_profile(r.name, p), Expect::Add),
         });
     }
@@ -828,10 +883,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_login_writes_the_secret_only_its_profile_uses() {
-        let t = |home: &Home, named: Option<&str>, profile: Option<&str>| {
-            let t = login_target(home, "anthropic", named, profile).unwrap();
+        let tk = |home: &Home, named: Option<&str>, profile: Option<&str>, known: &Known| {
+            let t = login_target(home, "anthropic", named, profile, known).unwrap();
             (t.key.to_string(), t.expect, t.profiles)
         };
+        let t = |home: &Home, named: Option<&str>, profile: Option<&str>| tk(home, named, profile, &Known::default());
+        let work_in_use = Known::of_instances([Some("work")]);
+        let profileless = Known::of_instances([None]);
         let new = |key: &str, profile: Option<&str>| (key.to_string(), Expect::New, profile.map(|p| vec![p.to_string()]));
         let add = |key: &str| (key.to_string(), Expect::Add, None);
         let replace = |key: &str| (key.to_string(), Expect::Replace, None);
@@ -846,13 +904,19 @@ pub(crate) mod tests {
         assert_eq!(t(&one(granted(&["work"])), Some("claude"), Some("work")), new("claude", Some("work")), "the named one, absent");
 
         let shared = one(Entry::new("anthropic", None));
-        assert_eq!(t(&shared, None, Some("personal")), add("anthropic@personal"), "the shared secret reaches every profile");
-        assert_eq!(t(&shared, Some("anthropic"), Some("personal")), add("anthropic@personal"));
+        assert_eq!(t(&shared, None, Some("personal")), replace("anthropic"), "no other profile known: a single-profile re-login");
+        assert_eq!(t(&shared, Some("anthropic"), Some("personal")), replace("anthropic"));
+        assert_eq!(tk(&shared, None, Some("personal"), &work_in_use), add("anthropic@personal"), "`work` uses the shared secret");
+        assert_eq!(tk(&shared, Some("anthropic"), Some("personal"), &work_in_use), add("anthropic@personal"));
+        assert_eq!(tk(&shared, None, Some("personal"), &profileless), add("anthropic@personal"), "a profile-less instance uses it");
+        assert_eq!(tk(&shared, None, None, &work_in_use), replace("anthropic"), "a profile-less login replaces the shared secret");
         assert_eq!(t(&shared, None, None), replace("anthropic"), "a profile-less login replaces the shared secret");
         assert_eq!(t(&shared, Some("anthropic"), None), replace("anthropic"));
 
         let work = one(granted(&["work"]));
         assert_eq!(t(&work, None, Some("work")), replace("anthropic"), "only `work` uses it");
+        assert_eq!(tk(&work, None, Some("work"), &profileless), replace("anthropic"), "a profile-less instance isn't granted it");
+        assert_eq!(tk(&work, None, Some("work"), &Known::of_instances([Some("personal")])), replace("anthropic"));
         assert_eq!(
             t(&work, Some("anthropic"), Some("work")),
             replace("anthropic"),
@@ -861,6 +925,18 @@ pub(crate) mod tests {
         assert_eq!(t(&work, None, Some("personal")), add("anthropic@personal"), "exists, not granted to `personal`");
         assert_eq!(t(&work, Some("anthropic"), Some("personal")), add("anthropic@personal"), "named, its shared secret is `work`'s");
         assert_eq!(t(&one(granted(&["work", "personal"])), None, Some("work")), add("anthropic@work"));
+        let mut work_own = granted(&["work"]);
+        work_own.for_.insert("work".into(), ProfileSecret::default());
+        let work_own = one(work_own);
+        assert_eq!(
+            t(&work_own, Some("anthropic"), Some("personal")),
+            add("anthropic@personal"),
+            "named, its shared secret reaches no profile but isn't `personal`'s: replacing it would lose the login"
+        );
+        assert_eq!(t(&work_own, None, Some("personal")), add("anthropic@personal"));
+        let nobody = one(granted(&[]));
+        assert_eq!(t(&nobody, Some("anthropic"), Some("personal")), add("anthropic@personal"), "`profiles = []` reaches no profile");
+        assert_eq!(t(&nobody, None, Some("personal")), add("anthropic@personal"));
 
         let mut own = Entry::new("anthropic", None);
         own.for_.insert("personal".into(), ProfileSecret::default());
@@ -868,11 +944,15 @@ pub(crate) mod tests {
         assert_eq!(t(&own, None, Some("personal")), replace("anthropic@personal"), "before `claude`'s grant");
         assert_eq!(t(&own, Some("anthropic"), Some("personal")), replace("anthropic@personal"));
         assert_eq!(t(&own, Some("claude"), Some("personal")), replace("claude"));
-        assert_eq!(t(&own, None, Some("work")), add("anthropic@work"));
+        assert_eq!(t(&own, None, Some("work")), replace("anthropic"), "`personal` holds its own: only `work` uses the shared secret");
+        let both = Known::of_instances([Some("work"), Some("personal")]);
+        assert_eq!(tk(&own, None, Some("work"), &both), replace("anthropic"));
+        assert_eq!(tk(&own, None, Some("work"), &Known::of_instances([Some("oss")])), add("anthropic@work"));
+        assert_eq!(tk(&own, None, Some("work"), &profileless), add("anthropic@work"));
         assert_eq!(t(&own, None, None), replace("anthropic"), "`for` is never read without a profile");
 
         let err = |home: &Home, named: Option<&str>, profile: Option<&str>| {
-            login_target(home, "anthropic", named, profile).unwrap_err().to_string()
+            login_target(home, "anthropic", named, profile, &Known::default()).unwrap_err().to_string()
         };
         let sentry = one(Entry::new("sentry", None));
         for profile in [Some("work"), None] {

@@ -649,6 +649,8 @@ pub(crate) fn materialize(
         notes::warn(warning);
     }
 
+    #[cfg(unix)]
+    claims::profile_secrets_upgrade_note(config);
     let rebuilt = state.instances.get(instance).map(|_| instance);
     claims::approve_before_build(dir, props, profile.as_deref(), rebuilt, extras.unapproved)?;
 

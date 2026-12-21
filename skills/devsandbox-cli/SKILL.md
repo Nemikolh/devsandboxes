@@ -303,7 +303,9 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      `<credential>@<profile>`) with its token state, expiry and the
      instances using it. **`access revoke <credential>[@<profile>]
      [--shared] [--version <v>] [--yes]`** (the user's to run)
-     drops one profile's secret (`@<profile>`), the shared secret
+     drops one profile's secret (`@<profile>`; the shared secret when
+     no other profile uses it, as a login for that profile would
+     replace it), the shared secret
      (`--shared`), one claim version, or the whole credential (a
      bare name; asks which on a terminal when it holds several secrets,
      `--yes` for the whole credential off one).
