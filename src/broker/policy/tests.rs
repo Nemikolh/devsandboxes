@@ -150,7 +150,7 @@ impl Sources for Src {
         Ok(self.home.clone())
     }
     fn access(&self, _: &Instance, kind: &str) -> Result<Option<Access>> {
-        assert!(["sentry", "github", "mcp:example", "mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare"].contains(&kind), "{kind}");
+        assert!(["sentry", "github", "mcp:example", "mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu"].contains(&kind), "{kind}");
         Ok(self.access.clone())
     }
 }
@@ -2716,11 +2716,15 @@ fn the_shipped_mcp_claims_inject_bare_calls_capture_an_agents_login_and_pass_the
         ("DELETE", "/mcp/acme/web"),
     ];
     let cloudflare: &[(&str, &str)] = &[("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("POST", "/mcp?codemode=false")];
+    let intercom: &[(&str, &str)] =
+        &[("POST", "/mcp"), ("GET", "/mcp"), ("DELETE", "/mcp"), ("GET", "/sse"), ("POST", "/sse/message?sessionId=x")];
     for (kind, host, auth, resource) in [
         ("mcp:linear", "mcp.linear.app", "", linear),
         ("mcp:notion", "mcp.notion.com", "", notion),
         ("mcp:sentry", "mcp.sentry.dev", "/oauth", sentry),
         ("mcp:cloudflare", "mcp.cloudflare.com", "", cloudflare),
+        ("mcp:intercom", "mcp.intercom.com", "", intercom),
+        ("mcp:intercom-eu", "mcp.eu.intercom.com", "", intercom),
     ] {
         let claim = crate::credentials::builtin::by_kind(kind).unwrap().clone();
         let name = format!("{}-work", kind.replace(':', "-"));

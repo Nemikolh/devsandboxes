@@ -26,9 +26,11 @@ const SOURCES: &[(&str, &str)] = &[
     ("mcp:notion", include_str!("builtin/mcp-notion.json")),
     ("mcp:sentry", include_str!("builtin/mcp-sentry.json")),
     ("mcp:cloudflare", include_str!("builtin/mcp-cloudflare.json")),
+    ("mcp:intercom", include_str!("builtin/mcp-intercom.json")),
+    ("mcp:intercom-eu", include_str!("builtin/mcp-intercom-eu.json")),
 ];
 
-const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare"];
+const NATIVE: &[&str] = &["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu"];
 
 #[cfg(not(test))]
 const TEST_SOURCES: &[(&str, &str)] = &[];
@@ -115,7 +117,7 @@ pub(crate) mod tests {
         }
         assert_eq!(native().count(), NATIVE.len() + TEST_NATIVE.len(), "every native kind is a built-in that parses");
         let n = native_claim();
-        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", NATIVE_KIND]);
+        assert_eq!(native().map(|c| c.kind.as_str()).collect::<Vec<_>>(), ["mcp:linear", "mcp:notion", "mcp:sentry", "mcp:cloudflare", "mcp:intercom", "mcp:intercom-eu", NATIVE_KIND]);
         assert_eq!((n.pinned.mode, n.pinned.upstreams[0].host.as_str()), (claim::Mode::Intercept, "native.example.com"));
         assert_eq!(n.pinned.bare.len(), 3);
         assert_eq!(n.wiring, claim::Wiring::default(), "a built-in holds no wiring");
@@ -310,6 +312,32 @@ pub(crate) mod tests {
         assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Cloudflare: ")), "{:?}", p.revoke);
     }
 
+    #[track_caller]
+    fn mcp_intercom_claim(kind: &str, host: &str) {
+        let resource = ["DELETE /mcp", "GET /mcp", "GET /sse", "POST /mcp", "POST /sse/message"];
+        let p = &mcp_claim(kind, host, "", "mcp operator", &resource).pinned;
+        assert_eq!(p.login.len(), 2);
+        assert!(
+            p.login.iter().any(|l| matches!(l, claim::Login::Paste { hint: Some(h), create: None } if h.contains("Intercom access token"))),
+            "{:?}",
+            p.login
+        );
+        assert_eq!(p.tokens, None, "`tokens.accept` would refuse the browser login's OAuth token too");
+        assert!(p.revoke.as_deref().is_some_and(|r| r.starts_with("Intercom: ")), "{:?}", p.revoke);
+    }
+
+    #[test]
+    fn mcp_intercom_injects_on_its_us_servers_paths_and_takes_a_browser_login_or_an_access_token() {
+        mcp_intercom_claim("mcp:intercom", "mcp.intercom.com");
+    }
+
+    #[test]
+    fn mcp_intercom_eu_is_the_same_claim_on_the_eu_server_its_own_oauth_server() {
+        mcp_intercom_claim("mcp:intercom-eu", "mcp.eu.intercom.com");
+        let (us, eu) = (by_kind("mcp:intercom").unwrap(), by_kind("mcp:intercom-eu").unwrap());
+        assert!(!eu.pinned.prefix.as_deref().unwrap().starts_with(us.pinned.prefix.as_deref().unwrap()), "one phantom prefix never covers the other");
+    }
+
     #[test]
     fn the_mcp_claims_versions_are_pinned() {
         for (kind, version) in [
@@ -317,6 +345,8 @@ pub(crate) mod tests {
             ("mcp:notion", "1564796807b00eb40ebe1fe972801fce861be0410b56f325d50e526e606ad484"),
             ("mcp:sentry", "2e6cfaa54c3fd96234d71de7cb57fde9e444f8cf3ad6bbd51ea16c65a51afc6c"),
             ("mcp:cloudflare", "1cd313b64c2716932efae339d16727152475a91b166313b902fd312dfe022e3d"),
+            ("mcp:intercom", "7933025a43386e3937fe4c96c0510406bf4c034751645dbf9865e4c0e700008f"),
+            ("mcp:intercom-eu", "a8c0ad45b216e30ef936039493c62794494f18fb6060a0aa81f0bd7650479c70"),
         ] {
             assert_eq!(
                 by_kind(kind).unwrap().version(),
@@ -366,5 +396,15 @@ pub(crate) mod tests {
     #[test]
     fn mcp_cloudflares_endpoints_match_the_live_server_when_it_is_reachable() {
         live_metadata_names_the_pinned_endpoints("mcp:cloudflare");
+    }
+
+    #[test]
+    fn mcp_intercoms_endpoints_match_the_live_server_when_it_is_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:intercom");
+    }
+
+    #[test]
+    fn mcp_intercom_eus_endpoints_match_the_live_server_when_it_is_reachable() {
+        live_metadata_names_the_pinned_endpoints("mcp:intercom-eu");
     }
 }

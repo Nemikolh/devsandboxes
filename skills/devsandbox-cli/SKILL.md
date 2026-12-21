@@ -274,9 +274,10 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      `--kind` (`devsandbox login anthropic`, a pasted `claude setup-token`
      token; `devsandbox login chatgpt`, a code entered at
      `https://auth.openai.com/codex/device`; `devsandbox login mcp:linear`
-     (or `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`), a browser login to
-     that MCP server (Linear's and Cloudflare's also take a pasted API key
-     or token), which every sandbox's agents then use with no MCP auth
+     (or `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`,
+     `mcp:intercom-eu` for an EU-hosted Intercom workspace), a browser
+     login to that MCP server (Linear's, Cloudflare's and Intercom's also
+     take a pasted API key or token), which every sandbox's agents then use with no MCP auth
      config) logs in with no
      approval question; otherwise `--feature` names
      the feature whose claim it is for (docs/reference/credentials-cli.md).

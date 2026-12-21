@@ -242,7 +242,7 @@ unconfirmed.
 | `mcp:atlassian` | `mcp.atlassian.com` `/v2/mcp` | `auth.atlassian.com` | DCR | service key, API token (Basic) |
 | `mcp:cloudflare` | `mcp.cloudflare.com` `/mcp` (the per-product `*.mcp.cloudflare.com` servers parked) | same host | DCR, CIMD | API token |
 | `mcp:stripe` | `mcp.stripe.com` | `access.stripe.com` | DCR | API key |
-| `mcp:intercom` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp` | same host | DCR | token |
+| `mcp:intercom`, `mcp:intercom-eu` | `mcp.intercom.com`, `mcp.eu.intercom.com` `/mcp`, `/sse` (each its own OAuth server, so one kind per region; no AU server) | same host | DCR | access token |
 | `mcp:paypal` | `mcp.paypal.com` `/http` | same host | DCR | token |
 | `mcp:slack` | `mcp.slack.com` `/mcp` | `slack.com` | registered app, confidential | ? |
 | `mcp:github` | `api.githubcopilot.com` `/mcp/` | `github.com/login/oauth` | registered app | PAT |

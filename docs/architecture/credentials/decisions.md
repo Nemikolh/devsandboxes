@@ -12,9 +12,10 @@ which of its calls that member decides, how
 permission requests outlive their daemon, where a secret is stored,
 which WebSockets the broker switches, how a push's refs are asked
 and refused, which calls carrying no phantom are injected, which
-names are devsandbox's own, how a login with no client registers
-one, and why a login checks its pinned endpoints rather than
-discovering them, each with why and what was rejected.
+names are devsandbox's own, how a vendor's several OAuth servers map
+to kinds, how a login with no client registers one, and why a login
+checks its pinned endpoints rather than discovering them, each with
+why and what was rejected.
 
 The aim: for a developer working locally, a supply-chain attack in a
 sandbox can't destroy them. Some leakage and bounded damage are
@@ -270,7 +271,7 @@ granted.
   ever holds phantom handles, codes and verifiers. A revoke from the
   sandbox has no such pair and stays closed, as does whatever a provider
   adds.
-- Why auth routes: Linear, Notion, Sentry, Cloudflare and other MCP
+- Why auth routes: Linear, Notion, Sentry, Cloudflare, Intercom and other MCP
   servers serve their authorize, token and registration endpoints on
   the MCP host itself, so
   marking the host `auth` would refuse the resource routes too. While
@@ -293,8 +294,8 @@ granted.
   the credential only once the home confirms it, as on an auth host.
   The code it carries is bound to the host's verifier, so nothing is
   redeemable from the sandbox either way.
-- Why refuse a logout (Linear, Notion, Sentry and Cloudflare serve
-  RFC 7009 on their token endpoint):
+- Why refuse a logout (Linear, Notion, Sentry, Cloudflare and Intercom
+  serve RFC 7009 on their token endpoint):
   forwarded, a phantom's revocation means nothing upstream and a real
   token's would revoke the login every sandbox shares; answered `200`
   (RFC 7009's answer to any token it doesn't know), the agent would
@@ -381,8 +382,9 @@ Some claims ship in devsandbox, as data in the feature-claim format
 (`credentials::builtin`), parsed by the same rules a feature's claim
 takes (`claim::parse_builtin`) but with no wiring: one per model
 provider (`anthropic`, `chatgpt`), which agent features wire, and one
-per hosted MCP server (`mcp:linear`, `mcp:notion`, `mcp:sentry`,
-`mcp:cloudflare`), which `run` wires itself ([Native claims](#native-claims)). Each is an intercept claim on
+per hosted MCP server and region (`mcp:linear`, `mcp:notion`,
+`mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`),
+which `run` wires itself ([Native claims](#native-claims)). Each is an intercept claim on
 the provider's own hosts, every route its scope table doesn't name
 denied. A model provider's is OAuth only, its auth hosts refused but a
 brokered login's code exchange; an MCP server's injects calls carrying
@@ -467,6 +469,8 @@ endpoints from one copy.
   `src/credentials/builtin/chatgpt.json`, `src/credentials/builtin/mcp-linear.json`,
   `src/credentials/builtin/mcp-notion.json`, `src/credentials/builtin/mcp-sentry.json`,
   `src/credentials/builtin/mcp-cloudflare.json`,
+  `src/credentials/builtin/mcp-intercom.json`,
+  `src/credentials/builtin/mcp-intercom-eu.json`,
   `credentials::oauth::openai_device`,
   `credentials::claim::parse`, `credentials::instance::select`,
   `credentials::home::record_builtin`, `broker::policy::steps`,
@@ -1452,6 +1456,23 @@ back.
 - Code: `credentials::claim::check_kind`, `credentials::claim::MCP_NAMESPACE`,
   `credentials::check_name`, `credentials::check_name_of`,
   `credentials::toml_key`, `credentials::instance::looks_like_phantom`
+
+## One kind per OAuth server
+
+An MCP vendor running a separate OAuth server per region or product
+(Intercom's `mcp.intercom.com` and `mcp.eu.intercom.com`) ships one
+built-in claim per server, its kind named after the region
+(`mcp:intercom-eu`).
+
+- Why: a claim pins one `resource` and one login, and a token from one
+  server is no token at the other, so each server is its own
+  credential and login either way; one kind each keeps the claim
+  contract, `access.<kind>` and the replaced-token record as they are.
+- Rejected: one claim with both hosts and a login per host (a claim's
+  login, `resource` and `brokered` endpoints would each become a list
+  keyed by host, and one credential would hold two unrelated grants).
+- Code: `src/credentials/builtin/mcp-intercom.json`,
+  `src/credentials/builtin/mcp-intercom-eu.json`
 
 ## A client registered per login
 

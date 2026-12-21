@@ -18,9 +18,10 @@ route checks, test-only), `tests/fixtures/agents/claude-code-calls.json`,
 
 ## The registry
 
-Six ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
-model access, `mcp:linear`, `mcp:notion`, `mcp:sentry` and
-`mcp:cloudflare` for those hosted MCP servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
+Eight ship: `anthropic` (Claude Code's) and `chatgpt` (Codex's) for
+model access, `mcp:linear`, `mcp:notion`, `mcp:sentry`,
+`mcp:cloudflare`, `mcp:intercom` and `mcp:intercom-eu` for those
+hosted MCP servers (*The MCP claims*). Each built-in claim is a JSON file under `src/credentials/builtin/`,
 embedded with `include_str!`, in exactly the format of a feature's
 `customizations.devsandbox.credentials.<kind>`. `builtin::all` parses
 every file once (a `LazyLock`) through `claim::parse_builtin`, so a
@@ -35,10 +36,10 @@ never ships. `is_builtin` answers from the file list, parsed or not.
 `builtin::NATIVE` lists the built-ins `run` wires itself in every
 sandbox it can, with no feature (`builtin::native`; *How a claim reaches an
 instance* in [claims](claims.md#how-a-claim-reaches-an-instance)):
-`mcp:linear`, `mcp:notion`, `mcp:sentry` and `mcp:cloudflare`. A
-test build adds one test-only kind to both lists (`TEST_SOURCES`,
-`TEST_NATIVE`), `native-test`, an intercept claim on `native.example.com` with `bare`
-routes.
+`mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`,
+`mcp:intercom` and `mcp:intercom-eu`. A test build adds one test-only
+kind to both lists (`TEST_SOURCES`, `TEST_NATIVE`), `native-test`, an
+intercept claim on `native.example.com` with `bare` routes.
 
 ## The fields a built-in uses
 
@@ -235,15 +236,23 @@ a warning), so the feature mounting it keys that mount per instance
 
 `mcp:linear` (`src/credentials/builtin/mcp-linear.json`),
 `mcp:notion` (`src/credentials/builtin/mcp-notion.json`),
-`mcp:sentry` (`src/credentials/builtin/mcp-sentry.json`) and
+`mcp:sentry` (`src/credentials/builtin/mcp-sentry.json`),
 `mcp:cloudflare` (`src/credentials/builtin/mcp-cloudflare.json`),
+`mcp:intercom` (`src/credentials/builtin/mcp-intercom.json`) and
+`mcp:intercom-eu` (`src/credentials/builtin/mcp-intercom-eu.json`),
 native: `run`
 wires each in every sandbox it can, credential or not
 ([decisions](decisions.md#native-claims)), so a host login reaches
 every agent in every sandbox the credential's profiles grant, with no
 rebuild and no MCP config in the agent. Each pins the same shape on its
-one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` or
-`mcp.cloudflare.com`:
+one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
+`mcp.cloudflare.com`, `mcp.intercom.com` or `mcp.eu.intercom.com`.
+Intercom serves a US-hosted workspace on `mcp.intercom.com` and an
+EU-hosted one on `mcp.eu.intercom.com`, each region's metadata naming
+its own authorization server and resource, and a claim pins one
+resource and one login, so each region is its own kind
+([decisions](decisions.md#one-kind-per-oauth-server)); a user of both
+logs in to each.
 
 - **Resource routes**, the scope `mcp`, each path the server serves an
   MCP transport on:
@@ -261,7 +270,9 @@ one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` or
     `/sse` is gone, a `404`), `?codemode=false` included, a query the
     route ignores. Cloudflare's per-product servers on
     `*.mcp.cloudflare.com` each run their own OAuth server and aren't
-    this claim's hosts.
+    this claim's hosts;
+  - Intercom (both regions): `GET /sse` and `POST /sse/message`, its
+    deprecated legacy SSE transport, as Notion's.
 
   `other: deny` refuses any other route called with the phantom. A path
   off the list goes uninjected as it came, so the server's `401` reaches
@@ -285,7 +296,8 @@ one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` or
   menu → Disconnect`; `Sentry: Settings → Account → Authorized
   Applications, then revoke the Sentry MCP app`; `Cloudflare: My
   Profile → Access Management → Connected Applications, then Revoke the
-  MCP server's access`.
+  MCP server's access`; `Intercom: Settings → Integrations → App
+  Store, then Uninstall the Intercom MCP app` (both regions).
 - **`authRoutes`**: `GET /authorize`, `POST /token`, `POST /register`
   (Sentry's under `/oauth`: `GET /oauth/authorize`, `POST /oauth/token`,
   `POST /oauth/register`) on the resource host itself, where every
@@ -313,18 +325,20 @@ one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` or
   the instance's profile, when none is); the agent gets phantoms and
   its refreshes are answered by the broker. Like `devsandbox login`,
   the captured login asks for the `/mcp` resource, whichever path the
-  agent calls (Linear's `/mcp/readonly`, Notion's `/sse`, Sentry's
-  `/mcp/{org}`). An agent's logout, a revocation on the token URL, is
+  agent calls (Linear's `/mcp/readonly`, Notion's and Intercom's
+  `/sse`, Sentry's `/mcp/{org}`). An agent's logout, a revocation on the token URL, is
   refused, never forwarded,
   naming the claim's `revoke` text ([brokered
   login](broker.md#brokered-login)).
 - **Slot**: `Authorization: Bearer {token}`; the phantom's prefix is
-  `dsbx_mcp_linear_`, `dsbx_mcp_notion_`, `dsbx_mcp_sentry_` or
-  `dsbx_mcp_cloudflare_`, the
-  default start with the
-  `:` as `_`. No feature needs the phantom: a bare call stands for it.
+  `dsbx_mcp_linear_`, `dsbx_mcp_notion_`, `dsbx_mcp_sentry_`,
+  `dsbx_mcp_cloudflare_`, `dsbx_mcp_intercom_` or
+  `dsbx_mcp_intercom-eu_`, the default start with the `:` as `_` and the
+  kind's `-` kept. No
+  feature needs the phantom: a bare call stands for it.
 - **Login**: `devsandbox login mcp:linear` (or `mcp:notion`,
-  `mcp:sentry`, `mcp:cloudflare`) on the host, a `browser` login with
+  `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`)
+  on the host, a `browser` login with
   no client of devsandbox's: it registers one per login at the registration
   endpoint, sends `resource` (`https://<host>/mcp`)
   on the authorize, token and refresh requests, and first checks the
@@ -332,8 +346,8 @@ one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` or
   `/.well-known/oauth-protected-resource/mcp`
   ([login](login.md#browser), [decisions](decisions.md#endpoints-pinned-checked-against-the-server)).
   Its `scope` is what the server's `401` challenge asks: `read write`
-  for Linear, `default` for Notion, `user:read account:read` for
-  Cloudflare, whose server adds `offline_access` (its refresh token)
+  for Linear, `default` for Notion, `mcp operator` for Intercom,
+  `user:read account:read` for Cloudflare, whose server adds `offline_access` (its refresh token)
   to every request itself and, for a request asking only the
   challenge's scopes, offers its least-access preset on its consent
   page, where the user can pick broader permissions. A call needing
@@ -348,9 +362,11 @@ one host, `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` or
   team:write event:write alerts:write dashboard:read dashboard:write
   saved_query:read saved_query:write`). Sentry's remote server takes
   OAuth only, so its claim has no `paste`. Linear also takes a `paste` of a
-  personal API key (`lin_api_…`), and Cloudflare one of a Cloudflare API
+  personal API key (`lin_api_…`), Cloudflare one of a Cloudflare API
   token (a user or an account token, which Cloudflare's docs name for
-  its server), sent as the same bearer, for a key narrower than an
+  its server), and Intercom one of an Intercom access token (a
+  Developer Hub app's, which Intercom's docs name for its server), sent
+  as the same bearer, for a key narrower than an
   OAuth grant; no `tokens.accept` holds a paste to a prefix, since
   `accept` applies to every login's token and the OAuth one has no
   prefix to name. The claim's `note`, shown before the
@@ -384,7 +400,8 @@ model calls (*How a feature wires a built-in*).
   Notion's, Sentry's and Cloudflare's do: its authorize URL names Codex's CIMD client id
   (`https://chatgpt.com/oauth/codex/client.json`), which the broker
   accepts as the agent's client ([brokered login](broker.md#brokered-login)).
-  Its callback is a loopback `127.0.0.1:<port>/callback`; its refresh
+  Intercom's metadata takes none, so there Codex registers, answered
+  with a phantom client as any agent's registration is. Its callback is a loopback `127.0.0.1:<port>/callback`; its refresh
   sends that client id and `resource`, answered by the broker. It keeps
   the phantoms in the keyring or `~/.codex/.credentials.json`.
 - **Logout**: `codex mcp logout` deletes its own store and revokes

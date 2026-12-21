@@ -24,7 +24,8 @@ limitation means editing this file in the same commit.
   and `pip` (files.pythonhosted.org), so those caches start warm too.
   → [plan](plans/active/package-cache-go-pip.md)
 - **credentials**: hosted MCP servers on a list devsandbox ships
-  (Linear, Notion, Sentry, Cloudflare so far), their tokens on the host
+  (Linear, Notion, Sentry, Cloudflare, Intercom so far), their tokens
+  on the host
   and spent by the broker for every agent, with no agent config. Built:
   the claim contract (`bare` routes, replaced tokens, `authRoutes`,
   `insufficient_scope` refusals) and the host login (`mcp:` names,
@@ -51,8 +52,11 @@ limitation means editing this file in the same commit.
   endpoints checked against Sentry's live metadata, not yet checked
   live with an agent; `mcp:cloudflare` built the same way (with a
   pasted Cloudflare API token too), checked against Cloudflare's live
-  metadata, not yet live with an agent; next, Atlassian, Stripe,
-  Intercom and PayPal.
+  metadata, not yet live with an agent; `mcp:intercom` and
+  `mcp:intercom-eu`, one per region, built the same way (with a
+  pasted Intercom access token too), checked against each region's
+  live metadata, not yet live with an agent; next, Atlassian, Stripe
+  and PayPal.
   → [plan](plans/active/mcp-servers.md)
 
 ## Planned
@@ -607,15 +611,17 @@ is frozen: no new work on it.
   security setup notice.
   → [providers](architecture/credentials/providers.md#chatgpt)
 - MCP servers off devsandbox's list (any but the hosted Linear,
-  Notion, Sentry and Cloudflare API servers) keep an agent's own login
+  Notion, Sentry, Cloudflare API and Intercom servers) keep an agent's
+  own login
   in the sandbox, and so do those on the list with no host login.
   → [plan](plans/active/mcp-servers.md)
-- On `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev` and
-  `mcp.cloudflare.com`, a path off the claim's resource routes
-  (Linear's `/mcp` and `/mcp/readonly`, Notion's `/mcp`, `GET /sse`
-  and `POST /sse/message`, Sentry's `/mcp`, `/mcp/{org}` and
-  `/mcp/{org}/{project}`, Cloudflare's `/mcp`) goes uninjected: the server's
-  `401` reaches the agent, and while a host login exists the agent
+- On `mcp.linear.app`, `mcp.notion.com`, `mcp.sentry.dev`,
+  `mcp.cloudflare.com`, `mcp.intercom.com` and `mcp.eu.intercom.com`,
+  a path off the claim's resource routes (Linear's `/mcp` and
+  `/mcp/readonly`, Notion's and Intercom's `/mcp`, `GET /sse` and
+  `POST /sse/message`, Sentry's `/mcp`, `/mcp/{org}` and
+  `/mcp/{org}/{project}`, Cloudflare's `/mcp`) goes uninjected: the
+  server's `401` reaches the agent, and while a host login exists the agent
   can't log in itself there, the auth routes refused.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - Sentry serves each of its MCP paths as its own protected resource,
@@ -623,6 +629,26 @@ is frozen: no new work on it.
   `/mcp`, whichever path the agent called: whether Sentry accepts a
   `/mcp` token on `/mcp/{org}` and `/mcp/{org}/{project}` is to be
   checked live.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Intercom serves its legacy `/sse` as its own protected resource
+  (`https://<host>/sse`), while both Intercom logins ask for `/mcp`:
+  whether Intercom accepts a `/mcp` token on `/sse` is to be checked
+  live.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Intercom's MCP server answers any bearer at the transport level
+  (`initialize`, the SSE stream) and checks the token only on a tool
+  call, so a revoked or wrong host credential (a US login on an EU
+  workspace) never gets the `401` that renews it or refuses it naming
+  `devsandbox login`: the agent sees tool errors instead.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Intercom's MCP server doesn't serve AU-hosted workspaces yet, so
+  devsandbox ships no AU kind.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- Intercom's MCP docs name no page where an MCP grant is revoked: the
+  `revoke` text names Intercom's App Store, where a workspace's apps are
+  uninstalled; whether the MCP server's grant is listed there, and
+  whether uninstalling it ends the host's Intercom login too, is
+  unconfirmed.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - Sentry's MCP server reaches Sentry through one OAuth app for every
   client, so revoking that app in Sentry's Authorized Applications, as
@@ -642,6 +668,11 @@ is frozen: no new work on it.
   the host credential, a `403` for a token lacking access is reported
   as a missing OAuth scope.
   → [providers](architecture/credentials/providers.md#the-mcp-claims)
+- An Intercom access token set in an agent's own MCP config is
+  replaced by the host's `mcp:intercom` or `mcp:intercom-eu` credential
+  while one is granted, and `run`'s warning about it names the App
+  Store, not the Developer Hub where an access token is regenerated.
+  → [providers](architecture/credentials/providers.md#the-mcp-claims)
 - `devsandbox login mcp:cloudflare` after an `insufficient_scope`
   refusal asks for the same baseline scopes; whether Cloudflare's
   consent page then offers broader permissions while the earlier grant
@@ -651,7 +682,8 @@ is frozen: no new work on it.
   whose host login Codex uses: Codex reads the status from its own
   store and the server's metadata, whatever its `GET /mcp` answers.
   → [providers](architecture/credentials/providers.md#codex)
-- An MCP listening stream (`GET /mcp`, Notion's `GET /sse`) silent for
+- An MCP listening stream (`GET /mcp`, Notion's and Intercom's
+  `GET /sse`) silent for
   5 minutes is cut by the broker (`broker::upstream::IDLE`), in every
   sandbox wired for the MCP claims, logged in or not; whether each
   client reconnects is to be checked per client.
