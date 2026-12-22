@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
 
 A web dashboard, run by the daemon, drives every sandbox from a browser or a phone, reached on this machine, your network or your tailnet as its own Tailscale device, with devices paired by a typed code. Linear's, Notion's, Sentry's, Cloudflare's, Intercom's, PayPal's, Stripe's and Atlassian's MCP servers work in every sandbox with the host's login, an agent's own MCP login included, and one credential can hold an account per profile. Permission requests, pairing requests and new claim versions are answered in the Inbox instead of modals, and a new Credentials tab shows what access exists.
 

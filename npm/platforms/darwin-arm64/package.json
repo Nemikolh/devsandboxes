@@ -1,6 +1,6 @@
 {
   "name": "@devsandboxes/darwin-arm64",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "devsandbox native binary for darwin arm64. Install `devsandboxes` instead.",
   "license": "MIT",
   "repository": {
