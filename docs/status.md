@@ -12,6 +12,10 @@ limitation means editing this file in the same commit.
 
 ## In progress
 
+- **dashboard** (inbox): permission requests, web pairing requests and
+  pending claim versions answered in the Inbox as host-written threads
+  instead of modals, and a Credentials tab showing what access exists.
+  → [plan](plans/active/inbox-asks.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
