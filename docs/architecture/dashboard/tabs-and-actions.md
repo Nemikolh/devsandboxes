@@ -216,7 +216,7 @@ Credentials are always listed. Each keeps its own selected row.
 - **Credentials**: this host's credentials as `devsandbox access ls`
   lists them, from the daemon's `access.ls`
   ([../../reference/credentials-cli.md](../../reference/credentials-cli.md#access-ls)),
-  a tree as the Instances tab's. `credential_nodes` flattens them into
+  a tree as the Instances tab's, in `access.ls`'s order. `credential_nodes` flattens them into
   `CredNode`s: a `Credential` row each (NAME `▸`/`▾` and its name, KIND,
   SOURCE, TOKEN, EXPIRES, INSTANCES), expanded by `→`/`space` into a
   `Secret` row per secret (`shared`, `@<profile>`: its token and expiry,

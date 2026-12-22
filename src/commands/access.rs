@@ -479,11 +479,17 @@ fn ls_json_at(
     let mut uses = uses(&home, state, access_of);
     let store = Store::in_data(data);
     let kept = answers::load(&answers::path(data))?;
-    Ok(home
-        .iter()
+    Ok(listing_order(&home)
+        .into_iter()
         .filter(|(n, _)| only.is_none_or(|o| o == n.as_str()))
         .map(|(n, e)| credential(n, e, &store, &mut uses, &kept, now))
         .collect())
+}
+
+fn listing_order(home: &home::Home) -> Vec<(&String, &Entry)> {
+    let mut list: Vec<(&String, &Entry)> = home.iter().collect();
+    list.sort_by_key(|(_, e)| e.kind.starts_with(crate::credentials::claim::MCP_NAMESPACE));
+    list
 }
 
 pub(crate) fn render_token(token: &Token, login: &str, now: u64) -> String {
@@ -1822,6 +1828,18 @@ mod tests {
         assert_eq!(oss, [("lost".into(), false, false, true), ("named".into(), false, false, false)]);
         assert!(uses["sentry-work"][0].unknown.as_ref().unwrap().contains("cannot read its config: no devsandboxes.toml"));
         assert!(!uses.contains_key("gh"));
+    }
+
+    #[test]
+    fn mcp_credentials_are_listed_last_each_group_by_name() {
+        let data = data_fixture("ls-order");
+        let one = home::load(&home::path(&data)).unwrap().into_values().next().unwrap();
+        let home: home::Home = [("mcp:notion", "mcp:notion"), ("sentry", "sentry"), ("mcp:linear", "mcp:linear"), ("linear-acme", "mcp:linear"), ("gh", "github")]
+            .into_iter()
+            .map(|(name, kind)| (name.to_string(), Entry { kind: kind.into(), ..one.clone() }))
+            .collect();
+        let names: Vec<&str> = listing_order(&home).into_iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["gh", "sentry", "linear-acme", "mcp:linear", "mcp:notion"], "by kind: an MCP credential under another name goes last too");
     }
 
     #[test]

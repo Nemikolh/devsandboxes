@@ -546,7 +546,8 @@ expired)".
 ## `access ls`
 
 `list_at`: every credential in `credentials.toml` (or the one named),
-by name, never a secret. Each lists its secrets (`credential`,
+by name, those of an `mcp:` kind after the others (`listing_order`),
+never a secret. Each lists its secrets (`credential`,
 `secret_row`): the shared one under the bare name, then each
 profile's (`<credential>@<profile>`), those with a `for` table and
 those the store holds a record for (`listed_profiles`,
