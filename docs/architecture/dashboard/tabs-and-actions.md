@@ -217,7 +217,7 @@ Credentials are always listed. Each keeps its own selected row.
   lists them, from the daemon's `access.ls`
   ([../../reference/credentials-cli.md](../../reference/credentials-cli.md#access-ls)),
   a tree as the Instances tab's. `credential_nodes` flattens them into
-  `CredNode`s: a `Credential` row each (TREE `▸`/`▾` and its name, KIND,
+  `CredNode`s: a `Credential` row each (NAME `▸`/`▾` and its name, KIND,
   SOURCE, TOKEN, EXPIRES, INSTANCES), expanded by `→`/`space` into a
   `Secret` row per secret (`shared`, `@<profile>`: its token and expiry,
   how many instances take it), each followed by its `Rule` rows (`rule
@@ -232,18 +232,33 @@ Credentials are always listed. Each keeps its own selected row.
   `-` when unknown; INSTANCES the distinct instances taking any of its
   secrets. `←` collapses a credential and jumps from a child to its
   credential; which credentials are expanded (by name) survives every
-  refresh. Detail (`App::credential_detail`, `DetailLine`s drawn by
-  `ui.rs` `credential_detail_line`, `fit_detail` growing the panel): a
-  credential's kind and source, profiles, the shared secret's reach and
+  refresh. Rows and Detail lines carry `Shade`d segments (`App` names
+  the meaning, `ui.rs` `shade_style` the colour), styled as the
+  Instances tab and `devsandbox access ls`: a credential's marker and
+  name in `ACCENT` bold like a sandbox row, its SOURCE dim, INSTANCES
+  green above 0 and dim at 0; `shared` italic and `@<profile>` with a
+  dim `@` and a cyan profile, so the two never look alike; a rule's
+  `rule` and `(<request id>|by hand)` dim; a kept answer's `this
+  instance` green or `deny` red, its instance bold cyan and request id
+  dim. Detail (`App::credential_detail`, `DetailLine`s drawn by
+  `ui.rs` `credential_detail_line`, `fit_detail` growing the panel)
+  pads its dim labels to the widest one so every value starts in one
+  column, a continuation line under a blank label as wide; it holds a
+  credential's name (`ACCENT` bold), kind and source, profiles, the shared secret's reach and
   the profiles holding their own, `max`, `members`/`approvers`/
   `delegate`/`as`, broad and orgs, then a line per approved and pending
-  claim version (`<short> (latest) · <instances running it>`, pending
-  yellow) and its instances; a secret's reach, token
-  (`commands::access::render_token`), broken mark, expiry and each
-  instance taking it (version, approved, why its credential can't be
-  told); a rule's scope and repo, sandbox, profile and request id (or
-  `written by hand in credentials.toml`); a kept answer's answer, scope,
-  presence target and call, instance, secret, request id and since when.
+  claim version (`<short> (latest) · <instances running it>`: the short
+  hash dim, `(latest)` green, the instances bold cyan; a pending one all
+  yellow) and its instances (bold cyan); a secret's key (shared italic,
+  profile cyan), reach, token (`commands::access::render_token`), broken
+  mark, expiry and each instance taking it, one per line as
+  `commands::access::render_secret_state` prints them (the name padded
+  to the widest, bold cyan; the short version dim; `approved` green or
+  `not approved` yellow; why its credential can't be told dim); a rule's
+  scope and repo, credential (`ACCENT` bold), sandbox, profile and
+  request id (dim, or `written by hand in credentials.toml`); a kept
+  answer's answer (green or red), scope, presence target and call,
+  instance (bold cyan), secret, request id (dim) and since when.
   Every cell and line is plain text through `inbox::sanitize` (rule
   repos, instance names and targets come from configs and sandboxes).
 

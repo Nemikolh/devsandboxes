@@ -51,27 +51,61 @@ pub enum Shade {
     Dim,
     Warn,
     Danger,
+    Accent,
+    Name,
+    Ok,
+    Shared,
+    Profile,
 }
+
+pub type Segments = Vec<(String, Shade)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredRow {
-    pub tree: String,
+    pub name: Segments,
     pub kind: String,
     pub source: String,
     pub token: (String, Shade),
     pub expires: (String, Shade),
-    pub instances: String,
+    pub instances: (String, Shade),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetailLine {
     pub label: String,
-    pub value: String,
-    pub shade: Shade,
+    pub value: Segments,
+}
+
+fn seg(text: impl Into<String>, shade: Shade) -> (String, Shade) {
+    (text.into(), shade)
+}
+
+fn styled(label: &str, value: Segments) -> DetailLine {
+    DetailLine { label: label.to_string(), value }
 }
 
 fn line(label: &str, value: impl Into<String>, shade: Shade) -> DetailLine {
-    DetailLine { label: label.to_string(), value: value.into(), shade }
+    styled(label, vec![seg(value, shade)])
+}
+
+fn aligned(lines: Vec<DetailLine>) -> Vec<DetailLine> {
+    let width = lines.iter().map(|l| l.label.chars().count()).max().unwrap_or(0);
+    lines.into_iter().map(|l| DetailLine { label: format!("{:<width$}  ", l.label), ..l }).collect()
+}
+
+fn joined(parts: impl IntoIterator<Item = Segments>) -> Segments {
+    let mut out = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push(seg(", ", Shade::Plain));
+        }
+        out.extend(part);
+    }
+    out
+}
+
+fn names<'a>(list: impl IntoIterator<Item = &'a str>) -> Segments {
+    joined(list.into_iter().map(|n| vec![seg(plain(n), Shade::Name)]))
 }
 
 fn plain(s: &str) -> String {
@@ -131,9 +165,9 @@ fn expires_cell(e: Option<&access::Expires>) -> (String, Shade) {
 fn worst(a: Shade, b: Shade) -> Shade {
     let rank = |s: Shade| match s {
         Shade::Dim => 0,
-        Shade::Plain => 1,
         Shade::Warn => 2,
         Shade::Danger => 3,
+        _ => 1,
     };
     if rank(b) > rank(a) { b } else { a }
 }
@@ -149,6 +183,35 @@ fn answer_word(a: &Remembered) -> &'static str {
     match a.answer {
         Kind::Instance => "this instance",
         Kind::Deny => "deny",
+    }
+}
+
+fn answer_seg(a: &Remembered) -> (String, Shade) {
+    let shade = match a.answer {
+        Kind::Instance => Shade::Ok,
+        Kind::Deny => Shade::Danger,
+    };
+    seg(answer_word(a), shade)
+}
+
+fn count_cell(n: usize) -> (String, Shade) {
+    (n.to_string(), if n > 0 { Shade::Ok } else { Shade::Dim })
+}
+
+fn secret_name(s: &SecretRow) -> Segments {
+    match &s.profile {
+        None => vec![seg("shared", Shade::Shared)],
+        Some(p) => vec![seg("@", Shade::Dim), seg(plain(p), Shade::Profile)],
+    }
+}
+
+fn secret_key(s: &SecretRow) -> Segments {
+    let key = plain(&s.key);
+    let Some(p) = &s.profile else { return vec![seg(key, Shade::Shared)] };
+    let p = plain(p);
+    match key.strip_suffix(&format!("@{p}")) {
+        Some(head) => vec![seg(head, Shade::Plain), seg("@", Shade::Dim), seg(p, Shade::Profile)],
+        None => vec![seg(key, Shade::Plain)],
     }
 }
 
@@ -174,53 +237,63 @@ fn credential_row(c: &Credential, expanded: bool) -> CredRow {
     };
     let soonest = c.secrets.iter().filter_map(|s| s.expires.as_ref()).min_by_key(|e| e.at);
     CredRow {
-        tree: format!("{} {}", if expanded { "▾" } else { "▸" }, plain(&c.name)),
+        name: vec![seg(format!("{} {}", if expanded { "▾" } else { "▸" }, plain(&c.name)), Shade::Accent)],
         kind: plain(&c.kind),
         source: plain(&c.source),
         token,
         expires: expires_cell(soonest),
-        instances: users(c).len().to_string(),
+        instances: count_cell(users(c).len()),
     }
 }
 
 fn secret_row(s: &SecretRow) -> CredRow {
-    let name = match &s.profile {
-        None => "shared".to_string(),
-        Some(p) => format!("@{}", plain(p)),
-    };
     let mut instances: Vec<&str> = s.instances.iter().map(|u| u.instance.as_str()).collect();
     instances.dedup();
+    let mut name = vec![seg("  ", Shade::Plain)];
+    name.extend(secret_name(s));
     CredRow {
-        tree: format!("  {name}"),
+        name,
         kind: String::new(),
         source: String::new(),
         token: token_cell(s),
         expires: expires_cell(s.expires.as_ref()),
-        instances: instances.len().to_string(),
+        instances: count_cell(instances.len()),
     }
 }
 
-fn child_row(tree: String) -> CredRow {
+fn child_row(name: Segments) -> CredRow {
     CredRow {
-        tree,
+        name,
         kind: String::new(),
         source: String::new(),
         token: (String::new(), Shade::Plain),
         expires: (String::new(), Shade::Plain),
-        instances: String::new(),
+        instances: (String::new(), Shade::Plain),
     }
 }
 
 fn rule_row(r: &Rule) -> CredRow {
     let id = r.id.as_deref().unwrap_or("by hand");
-    child_row(format!("    rule {} ({id})", plain(&access::rule_fields(r))))
+    child_row(vec![
+        seg("    ", Shade::Plain),
+        seg("rule", Shade::Dim),
+        seg(format!(" {} ", plain(&access::rule_fields(r))), Shade::Plain),
+        seg(format!("({id})"), Shade::Dim),
+    ])
 }
 
 fn answer_row(a: &Remembered) -> CredRow {
-    child_row(format!("    {} {} · {} ({})", answer_word(a), answer_scope(a), plain(&a.instance), a.id))
+    child_row(vec![
+        seg("    ", Shade::Plain),
+        answer_seg(a),
+        seg(format!(" {} · ", answer_scope(a)), Shade::Plain),
+        seg(plain(&a.instance), Shade::Name),
+        seg(" ", Shade::Plain),
+        seg(format!("({})", a.id), Shade::Dim),
+    ])
 }
 
-fn version_lines(c: &Credential, label: &str, rows: &[access::VersionRow], shade: Shade) -> Vec<DetailLine> {
+fn version_lines(c: &Credential, label: &str, rows: &[access::VersionRow], pending: bool) -> Vec<DetailLine> {
     rows.iter()
         .map(|v| {
             let mut using: Vec<&str> = c
@@ -232,16 +305,22 @@ fn version_lines(c: &Credential, label: &str, rows: &[access::VersionRow], shade
                 .collect();
             using.sort();
             using.dedup();
-            let mut text = access::short(&v.version).to_string();
+            let mut value = vec![seg(access::short(&v.version), Shade::Dim)];
             if v.latest {
-                text.push_str(" (latest)");
+                value.extend([seg(" ", Shade::Plain), seg("(latest)", Shade::Ok)]);
             }
-            text.push_str(&match (using.is_empty(), v.unused) {
-                (true, true) => " · unused".to_string(),
-                (true, false) => " · no instance here".to_string(),
-                (false, _) => format!(" · {}", plain(&using.join(", "))),
-            });
-            line(label, text, shade)
+            match (using.is_empty(), v.unused) {
+                (true, true) => value.push(seg(" · unused", Shade::Plain)),
+                (true, false) => value.push(seg(" · no instance here", Shade::Plain)),
+                (false, _) => {
+                    value.push(seg(" · ", Shade::Plain));
+                    value.extend(names(using));
+                }
+            }
+            if pending {
+                value.iter_mut().for_each(|s| s.1 = Shade::Warn);
+            }
+            styled(label, value)
         })
         .collect()
 }
@@ -249,15 +328,18 @@ fn version_lines(c: &Credential, label: &str, rows: &[access::VersionRow], shade
 fn credential_detail(c: &Credential) -> Vec<DetailLine> {
     let all = |l: &Option<Vec<String>>, every: &str| l.as_ref().map_or(every.to_string(), |l| plain(&l.join(", ")));
     let mut out = vec![
-        line("credential", format!("{}: {}, source {}", plain(&c.name), plain(&c.kind), plain(&c.source)), Shade::Plain),
+        styled(
+            "credential",
+            vec![seg(plain(&c.name), Shade::Accent), seg(format!(": {}, source {}", plain(&c.kind), plain(&c.source)), Shade::Plain)],
+        ),
         line("profiles", all(&c.profiles, "every profile"), Shade::Plain),
     ];
     if let Some(r) = c.secrets.iter().find(|s| s.profile.is_none()).and_then(|s| s.reach.as_ref()) {
         out.push(line("reach", plain(&access::reach_text(r)), Shade::Plain));
     }
-    let own: Vec<String> = c.secrets.iter().filter_map(|s| s.profile.as_deref()).map(|p| format!("@{}", plain(p))).collect();
+    let own = joined(c.secrets.iter().filter(|s| s.profile.is_some()).map(secret_name));
     if !own.is_empty() {
-        out.push(line("own secrets", own.join(", "), Shade::Plain));
+        out.push(styled("own secrets", own));
     }
     if c.max.is_some() {
         out.push(line("max", all(&c.max, "every scope"), Shade::Plain));
@@ -277,17 +359,20 @@ fn credential_detail(c: &Credential) -> Vec<DetailLine> {
     }
     match c.approved.as_slice() {
         [] => out.push(line("approved", "none", Shade::Plain)),
-        rows => out.extend(version_lines(c, "approved", rows, Shade::Plain)),
+        rows => out.extend(version_lines(c, "approved", rows, false)),
     }
-    out.extend(version_lines(c, "pending", &c.pending, Shade::Warn));
+    out.extend(version_lines(c, "pending", &c.pending, true));
     let users = users(c);
-    out.push(line("instances", if users.is_empty() { "none here".to_string() } else { plain(&users.join(", ")) }, Shade::Plain));
+    out.push(match users.is_empty() {
+        true => line("instances", "none here", Shade::Plain),
+        false => styled("instances", names(users)),
+    });
     out
 }
 
 fn secret_detail(c: &Credential, s: &SecretRow, now: u64) -> Vec<DetailLine> {
     let login = access::login_spelling(c, s);
-    let mut out = vec![line("secret", plain(&s.key), Shade::Plain)];
+    let mut out = vec![styled("secret", secret_key(s))];
     if let Some(r) = &s.reach {
         out.push(line("reach", plain(&access::reach_text(r)), Shade::Plain));
     }
@@ -311,13 +396,16 @@ fn secret_detail(c: &Credential, s: &SecretRow, now: u64) -> Vec<DetailLine> {
     if s.instances.is_empty() {
         out.push(line("instances", "none here", Shade::Plain));
     }
+    let width = s.instances.iter().map(|u| plain(&u.instance).chars().count()).max().unwrap_or(0);
     for (i, u) in s.instances.iter().enumerate() {
-        let mut text = format!("{}  {}  {}", plain(&u.instance), access::short(&u.version), if u.approved { "approved" } else { "not approved" });
+        let name = plain(&u.instance);
+        let pad = " ".repeat(width - name.chars().count() + 2);
+        let approved = if u.approved { seg("approved", Shade::Ok) } else { seg("not approved", Shade::Warn) };
+        let mut value = vec![seg(name, Shade::Name), seg(pad, Shade::Plain), seg(access::short(&u.version), Shade::Dim), seg("  ", Shade::Plain), approved];
         if let Some(why) = &u.unknown {
-            text.push_str(&format!(" (may take another credential: {})", plain(why)));
+            value.push(seg(format!("  (may take another credential: {})", plain(why)), Shade::Dim));
         }
-        let shade = if u.approved { Shade::Plain } else { Shade::Warn };
-        out.push(line(if i == 0 { "instances" } else { "" }, text, shade));
+        out.push(styled(if i == 0 { "instances" } else { "" }, value));
     }
     out
 }
@@ -326,13 +414,13 @@ fn rule_detail(c: &Credential, r: &Rule) -> Vec<DetailLine> {
     let any = |v: &Option<String>| v.as_deref().map_or("any".to_string(), plain);
     let mut out = vec![
         line("rule", plain(&access::on_repo(&r.scope, r.repo.as_deref())), Shade::Plain),
-        line("credential", plain(&c.name), Shade::Plain),
+        line("credential", plain(&c.name), Shade::Accent),
         line("sandbox", any(&r.sandbox), Shade::Plain),
         line("profile", any(&r.profile), Shade::Plain),
     ];
     match &r.id {
         Some(id) => {
-            out.push(line("request", id.clone(), Shade::Plain));
+            out.push(line("request", id.clone(), Shade::Dim));
             out.push(line("", "d revokes it: its calls are asked again", Shade::Dim));
         }
         None => out.push(line("request", "none: written by hand in credentials.toml (edit it there)", Shade::Dim)),
@@ -342,7 +430,7 @@ fn rule_detail(c: &Credential, r: &Rule) -> Vec<DetailLine> {
 
 fn answer_detail(a: &Remembered) -> Vec<DetailLine> {
     let mut out = vec![
-        line("kept answer", answer_word(a), Shade::Plain),
+        styled("kept answer", vec![answer_seg(a)]),
         line("scope", plain(&access::on_repo(&a.scope, a.repo.as_deref())), Shade::Plain),
     ];
     if let Some(p) = &a.presence {
@@ -350,9 +438,9 @@ fn answer_detail(a: &Remembered) -> Vec<DetailLine> {
         out.push(line("call", plain(&p.route), Shade::Plain));
     }
     out.extend([
-        line("instance", plain(&a.instance), Shade::Plain),
+        line("instance", plain(&a.instance), Shade::Name),
         line("secret", plain(&a.credential), Shade::Plain),
-        line("request", a.id.clone(), Shade::Plain),
+        line("request", a.id.clone(), Shade::Dim),
         line("since", plain(&a.at), Shade::Plain),
         line("", "d revokes it: its calls are asked again", Shade::Dim),
     ]);
@@ -383,13 +471,13 @@ impl App {
 
     pub fn credential_detail(&self, now: u64) -> Vec<DetailLine> {
         let list = &self.credentials;
-        match self.selected_credential_node() {
+        aligned(match self.selected_credential_node() {
             None => Vec::new(),
             Some(CredNode::Credential(c)) => credential_detail(&list[c]),
             Some(CredNode::Secret { credential, secret }) => secret_detail(&list[credential], &list[credential].secrets[secret], now),
             Some(CredNode::Rule { credential, rule, .. }) => rule_detail(&list[credential], &list[credential].rules[rule]),
             Some(CredNode::Answer { credential, secret, answer }) => answer_detail(&list[credential].secrets[secret].answers[answer]),
-        }
+        })
     }
 
     pub fn credentials_empty_line(&self) -> String {
@@ -601,8 +689,16 @@ mod tests {
         app
     }
 
+    fn text(segments: &[(String, Shade)]) -> String {
+        segments.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    fn shade_of(segments: &[(String, Shade)], needle: &str) -> Shade {
+        segments.iter().find(|(t, _)| t.trim() == needle).unwrap_or_else(|| panic!("{needle} in {segments:?}")).1
+    }
+
     fn trees(app: &App) -> Vec<String> {
-        app.credential_rows().into_iter().map(|r| r.tree).collect()
+        app.credential_rows().into_iter().map(|r| text(&r.name)).collect()
     }
 
     #[test]
@@ -703,13 +799,16 @@ mod tests {
         app.on_key(key(KeyCode::Right));
         let rows = app.credential_rows();
         let gh = &rows[0];
-        assert_eq!((gh.kind.as_str(), gh.source.as_str(), gh.instances.as_str()), ("github", "file", "2"));
+        assert_eq!((gh.kind.as_str(), gh.source.as_str(), gh.instances.clone()), ("github", "file", ("2".into(), Shade::Ok)));
         assert_eq!(gh.token, ("2 secrets".into(), Shade::Warn), "the worst of its secrets");
         assert_eq!(gh.expires, ("in 3 days".into(), Shade::Warn), "within the warn window: yellow");
         assert_eq!((rows[1].token.clone(), rows[1].expires.clone()), (("static".into(), Shade::Plain), ("-".into(), Shade::Dim)));
         assert_eq!(rows[4].token, ("none stored".into(), Shade::Warn));
         let s = rows.last().unwrap();
-        assert_eq!((s.token.clone(), s.expires.clone(), s.instances.as_str()), (("oauth".into(), Shade::Plain), ("expired".into(), Shade::Danger), "0"));
+        assert_eq!(
+            (s.token.clone(), s.expires.clone(), s.instances.clone()),
+            (("oauth".into(), Shade::Plain), ("expired".into(), Shade::Danger), ("0".into(), Shade::Dim))
+        );
         let mut broken = fixture();
         broken[1].secrets[0].broken = Some(Broken { at: "2026-11-21T10:00:00Z".into(), reason: "refused".into() });
         broken[1].secrets[0].token = Token::Unreadable { error: "e".into() };
@@ -720,7 +819,7 @@ mod tests {
     #[test]
     fn detail_describes_the_selected_row_in_plain_text() {
         let mut app = shown(fixture());
-        let labels = |lines: &[DetailLine]| lines.iter().map(|l| format!("{}: {}", l.label, l.value)).collect::<Vec<_>>();
+        let labels = |lines: &[DetailLine]| lines.iter().map(|l| format!("{}: {}", l.label.trim_end(), text(&l.value))).collect::<Vec<_>>();
         let gh = labels(&app.credential_detail(0));
         assert_eq!(
             gh,
@@ -734,7 +833,7 @@ mod tests {
                 "instances: api, web-1",
             ]
         );
-        assert_eq!(app.credential_detail(0)[5].shade, Shade::Warn, "a pending version stands out");
+        assert!(app.credential_detail(0)[5].value.iter().all(|s| s.1 == Shade::Warn), "a pending version stands out");
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Down));
         let shared = labels(&app.credential_detail(0));
@@ -760,15 +859,72 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         let work = app.credential_detail(0);
         assert_eq!(labels(&work)[1], "token: none stored: `devsandbox login gh@work`");
-        assert_eq!(work[1].shade, Shade::Warn);
-        assert_eq!((work[2].value.as_str(), work[2].shade), ("in 3 days (2030-03-17T17:46:40Z)", Shade::Warn));
-        assert_eq!(labels(&work)[3], "instances: api  fedcba987654  not approved (may take another credential: cannot read its config)");
+        assert_eq!(work[1].value[0].1, Shade::Warn);
+        assert_eq!(work[2].value, [("in 3 days (2030-03-17T17:46:40Z)".to_string(), Shade::Warn)]);
+        assert_eq!(labels(&work)[3], "instances: api  fedcba987654  not approved  (may take another credential: cannot read its config)");
         app.on_key(key(KeyCode::Down));
         let by_hand = labels(&app.credential_detail(0));
         assert_eq!(by_hand[4], "request: none: written by hand in credentials.toml (edit it there)");
         for l in [gh, shared, rule, answer, by_hand].concat() {
             assert!(!l.chars().any(|c| c.is_control()), "{l:?}");
         }
+    }
+
+    #[test]
+    fn rows_colour_names_secrets_rules_and_answers_as_the_instances_tab_and_the_cli() {
+        let mut app = shown(fixture());
+        app.on_key(key(KeyCode::Right));
+        let rows = app.credential_rows();
+        assert_eq!(rows[0].name, [("▾ gh".to_string(), Shade::Accent)]);
+        assert_eq!(rows[1].name, [("  ".to_string(), Shade::Plain), ("shared".to_string(), Shade::Shared)]);
+        assert_eq!(rows[1].instances, ("1".into(), Shade::Ok));
+        let rule = &rows[2].name;
+        assert_eq!((shade_of(rule, "rule"), shade_of(rule, "(R-AAAAAAAAAAAA)")), (Shade::Dim, Shade::Dim));
+        assert_eq!(shade_of(rule, "pr.read on o/r, sandbox web"), Shade::Plain);
+        let answer = &rows[3].name;
+        assert_eq!((shade_of(answer, "deny"), shade_of(answer, "web-1"), shade_of(answer, "(R-BBBBBBBBBBBB)")), (Shade::Danger, Shade::Name, Shade::Dim));
+        assert_eq!(rows[4].name, [("  ".to_string(), Shade::Plain), ("@".to_string(), Shade::Dim), ("work".to_string(), Shade::Profile)]);
+        assert_eq!(shade_of(&rows[5].name, "(by hand)"), Shade::Dim);
+        let yes = kept("R-CCCCCCCCCCCC", "gh", "web-1", Kind::Instance);
+        assert_eq!(answer_seg(&yes), ("this instance".into(), Shade::Ok));
+    }
+
+    #[test]
+    fn detail_aligns_its_values_and_colours_them_as_the_cli() {
+        let mut list = fixture();
+        list[0].secrets[0].instances.push(Use { instance: "web-10".into(), version: V1.into(), approved: false, unknown: None });
+        let mut app = shown(list);
+        let gh = app.credential_detail(0);
+        assert!(gh.iter().all(|l| l.label == format!("{:<11}  ", l.label.trim_end())), "padded to own secrets: {gh:?}");
+        assert_eq!(gh[0].value[0], ("gh".to_string(), Shade::Accent));
+        assert_eq!((shade_of(&gh[3].value, "@"), shade_of(&gh[3].value, "work")), (Shade::Dim, Shade::Profile));
+        let approved = &gh[4].value;
+        assert_eq!((shade_of(approved, "0123456789ab"), shade_of(approved, "(latest)"), shade_of(approved, "web-1")), (Shade::Dim, Shade::Ok, Shade::Name));
+        assert_eq!(text(&gh[6].value), "api, web-1, web-10");
+        assert_eq!((shade_of(&gh[6].value, "api"), shade_of(&gh[6].value, ",")), (Shade::Name, Shade::Plain));
+
+        app.on_key(key(KeyCode::Right));
+        app.on_key(key(KeyCode::Down));
+        let shared = app.credential_detail(0);
+        assert_eq!(shared[0].value, [("gh".to_string(), Shade::Shared)]);
+        let (one, two) = (&shared[3], &shared[4]);
+        assert_eq!((one.label.as_str(), two.label.as_str()), ("instances  ", "           "), "a continuation line: a blank label as wide");
+        assert_eq!(text(&one.value), "web-1   0123456789ab  approved");
+        assert_eq!(text(&two.value), "web-10  fedcba987654  not approved");
+        assert_eq!((shade_of(&one.value, "web-1"), shade_of(&one.value, "0123456789ab"), shade_of(&one.value, "approved")), (Shade::Name, Shade::Dim, Shade::Ok));
+        assert_eq!(shade_of(&two.value, "not approved"), Shade::Warn);
+
+        app.on_key(key(KeyCode::Down));
+        let rule = app.credential_detail(0);
+        assert_eq!((rule[1].value[0].1, rule[4].value[0].1), (Shade::Accent, Shade::Dim), "the credential name, the request id");
+        app.on_key(key(KeyCode::Down));
+        let answer = app.credential_detail(0);
+        assert_eq!((answer[0].value[0].1, answer[2].value[0].1, answer[4].value[0].1), (Shade::Danger, Shade::Name, Shade::Dim));
+
+        app.on_key(key(KeyCode::Down));
+        let work = app.credential_detail(0);
+        assert_eq!(work[0].value, [("gh".to_string(), Shade::Plain), ("@".to_string(), Shade::Dim), ("work".to_string(), Shade::Profile)]);
+        assert_eq!(shade_of(&work[3].value, "(may take another credential: cannot read its config)"), Shade::Dim);
     }
 
     #[test]
