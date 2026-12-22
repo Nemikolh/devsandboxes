@@ -235,6 +235,9 @@ fn ask_how(ask: &HostAsk, key: &str) -> String {
         HostAsk::Access { answers: AccessAnswers::Scope } => " (`--for instance` or `--for always` keeps it)",
         HostAsk::Access { answers: AccessAnswers::Presence } => " (`--for instance` keeps it for this target)",
         HostAsk::Access { answers: AccessAnswers::Login } => " (stores the tokens)",
+        HostAsk::Pairing => {
+            return format!("`devsandbox web approve <code>` with the code the device shows, or `devsandbox web deny {key}`, or in the dashboard");
+        }
     };
     format!("`devsandbox access approve {key}`{keep} or `devsandbox access deny {key}`, or in the dashboard")
 }
@@ -848,5 +851,11 @@ mod tests {
         inbox.ask_sync(Source::Access, 2, &[], &|_| AskEnd::Expired);
         let out = render_detail(Style { on: false }, &ThreadDetail::of(&inbox.threads[0]), 10, 0);
         assert!(out.contains("· expired unanswered: nothing left to answer\n") && !out.contains("answer:"), "{out}");
+
+        let pairing = AskPut { key: "P-1".into(), owner: crate::inbox::HOST_OWNER.into(), owner_name: "devsandbox".into(), ask: HostAsk::Pairing, ..put };
+        inbox.ask_sync(Source::Pairing, 3, &[pairing], &|_| AskEnd::Expired);
+        let out = render_detail(Style { on: false }, &ThreadDetail::of(&inbox.threads[0]), 10, 0);
+        let want = "answer: `devsandbox web approve <code>` with the code the device shows, or `devsandbox web deny P-1`, or in the dashboard\n";
+        assert!(out.contains(want) && out.contains("devsandbox  (thread "), "{out}");
     }
 }

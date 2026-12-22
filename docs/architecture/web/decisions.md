@@ -202,7 +202,7 @@ page.
 
 Every browser is a device of the daemon's. A new one opens the plain
 address and shows a 6-digit code; it is let in once someone types that
-code on this machine (the dashboard's pairing modal, or `devsandbox web approve <code>`). The browser then holds its own device token, as a
+code on this machine (the dashboard's pairing modal, opened from the request's Inbox thread or the Web UI tab, or `devsandbox web approve <code>`). The browser then holds its own device token, as a
 cookie, until that device is revoked.
 
 - Why: no secret is ever in a URL, a QR code or terminal scrollback, so
@@ -228,14 +228,23 @@ cookie, until that device is revoked.
 
 Pending pairing requests live in `Pairings`, a small registry modelled
 on the credential broker's asks (an id, a notification, pending then
-decided), not as one more kind of permission request.
+decided), not as one more kind of permission request. The Inbox mirrors
+it as ask threads of their own kind (`HostAsk::Pairing`, owned by
+`inbox::HOST_OWNER`): the registry stays the truth and `Pairings::decide`
+the one answer path; a thread's buttons open the code field or deny.
 
 - Why: a permission request is built around an instance, a credential
   and a scope, none of which a pairing has; and a pairing is decided by
-  a typed code, not a yes/no.
+  a typed code, not a yes/no. Mirroring it in the Inbox puts it where the
+  user answers the host's other questions, seen by every client, while
+  the code is still typed on this machine.
 - Rejected: a new `AskKey` kind (every ask field would be empty or
-  bent, and the Inbox and access flows would have to skip it).
-- Code: `src/web_devices/pairing.rs` `Pairings`, `Pairings::decide`
+  bent, and the Inbox and access flows would have to skip it); a
+  dashboard modal that opens by itself when a request arrives (it takes
+  over whatever the user is doing, and a keystroke meant for something
+  else can land in the code field).
+- Code: `src/web_devices/pairing.rs` `Pairings`, `Pairings::decide`,
+  `Pairings::listing`, `src/serve/daemon.rs` `Shared::sync_pairing_asks`
 
 ## The daemon serves the web dashboard
 

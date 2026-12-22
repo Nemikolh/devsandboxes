@@ -41,6 +41,23 @@ pub(super) fn access_asks(keys: &[&str]) -> crate::inbox::Inbox {
     inbox
 }
 
+pub(super) fn pairing_ask(key: &str) -> crate::inbox::AskPut {
+    crate::inbox::AskPut {
+        key: key.into(),
+        owner: crate::inbox::HOST_OWNER.into(),
+        owner_name: "devsandbox".into(),
+        title: format!("A device wants into devsandbox web: iPhone · Safari ({key})"),
+        message: Vec::new(),
+        ask: crate::inbox::HostAsk::Pairing,
+    }
+}
+
+pub(super) fn pairing_asks(inbox: &mut crate::inbox::Inbox, keys: &[&str]) {
+    use crate::inbox::{ask::Source, AskEnd};
+    let live: Vec<_> = keys.iter().map(|k| pairing_ask(k)).collect();
+    inbox.ask_sync(Source::Pairing, 10, &live, &|_| AskEnd::Expired);
+}
+
 pub(super) fn port_rows(n: usize) -> Vec<PortRow> {
     (0..n)
         .map(|i| PortRow {

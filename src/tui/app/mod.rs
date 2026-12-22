@@ -139,7 +139,6 @@ pub struct App {
     identity_note: Option<String>,
     pending_decide: Option<(String, crate::broker::asks::Answer)>,
     access_in_flight: BTreeSet<String>,
-    clock: Option<std::time::Instant>,
     pub code_note: Option<String>,
     pub stopping: BTreeSet<String>,
     pub starting: BTreeSet<String>,
@@ -163,8 +162,6 @@ pub struct App {
     pub web_server: Option<crate::serve::api::WebStatus>,
     pub web_boot_start: bool,
     pending_web: Option<WebPower>,
-    pairing_quiet: BTreeSet<String>,
-    pairing_guard: Option<std::time::Instant>,
     pairing_in_flight: BTreeSet<String>,
     pending_pairing: Option<(String, String, PairingAnswer)>,
     pub inbox: InboxView,
@@ -221,7 +218,6 @@ impl App {
             identity_note: None,
             pending_decide: None,
             access_in_flight: BTreeSet::new(),
-            clock: None,
             code_note: None,
             stopping: BTreeSet::new(),
             starting: BTreeSet::new(),
@@ -245,8 +241,6 @@ impl App {
             web_server: None,
             web_boot_start: true,
             pending_web: None,
-            pairing_quiet: BTreeSet::new(),
-            pairing_guard: None,
             pairing_in_flight: BTreeSet::new(),
             pending_pairing: None,
             inbox: InboxView::default(),
@@ -390,7 +384,6 @@ impl App {
         let modal = std::mem::discriminant(&self.modal);
         let term = (self.terms.active(), self.terms.sessions().len());
         self.dispatch_key(key);
-        self.open_pairing();
         if std::mem::discriminant(&self.modal) != modal || (self.terms.active(), self.terms.sessions().len()) != term {
             self.clear_selection();
         }
@@ -543,7 +536,6 @@ impl App {
                 self.selection_press(ev);
             }
         }
-        self.open_pairing();
         if std::mem::discriminant(&self.modal) != modal {
             self.clear_selection();
         }

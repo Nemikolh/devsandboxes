@@ -119,6 +119,9 @@ impl App {
     }
 
     pub(super) fn thread_target(&self, t: &Thread) -> Result<String, String> {
+        if t.owner == crate::inbox::HOST_OWNER {
+            return Err("devsandbox asks this: no instance to open".into());
+        }
         if t.archived {
             return Err(format!("archived: `{}` was removed", t.owner_name));
         }
@@ -140,6 +143,10 @@ impl App {
     pub(super) fn run_thread_action(&mut self, t: &Thread, n: usize) {
         if t.kind == Kind::Guard {
             self.answer_guard(t, n);
+            return;
+        }
+        if t.asks_from(crate::inbox::ask::Source::Pairing) {
+            self.answer_pairing_ask(t, n);
             return;
         }
         if t.kind == Kind::Ask {

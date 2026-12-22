@@ -13,7 +13,9 @@
 //! registry's lock released but under the hook's own read lock: it must not
 //! call `on_change`. `Debug` never prints a request secret or a token.
 //! [`Pairings::drain`] (the daemon exiting) answers every waiter `Pending`
-//! and refuses every open: no wait holds the exit.
+//! and refuses every open: no wait holds the exit. [`Pairings::listing`]
+//! gives the pending requests and, for [`KEEP_ENDED`], how each ended one
+//! ended, even once its waiter took the outcome.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -55,6 +57,20 @@ pub struct PendingView {
     pub name: String,
     pub address: String,
     pub age_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Approved,
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub pending: Vec<PendingView>,
+    pub ended: Vec<(String, Ended)>,
+    pub next_expiry: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,9 +147,21 @@ struct Request {
     state: State,
 }
 
+impl Request {
+    fn view(&self, now: Instant) -> PendingView {
+        PendingView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            address: self.address.clone(),
+            age_secs: now.saturating_duration_since(self.opened).as_secs(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     requests: Vec<Request>,
+    ended: Vec<(String, Ended, Instant)>,
     last_open: Vec<(String, Instant)>,
     draining: bool,
 }
@@ -208,12 +236,15 @@ impl Pairings {
     fn lock(&self, now: Instant) -> (MutexGuard<'_, Inner>, bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut expired = false;
-        for r in g.requests.iter_mut().filter(|r| r.state == State::Pending && now >= r.until) {
+        let inner = &mut *g;
+        for r in inner.requests.iter_mut().filter(|r| r.state == State::Pending && now >= r.until) {
             r.state = State::Expired;
             r.until = now + KEEP_ENDED;
+            inner.ended.push((r.id.clone(), Ended::Expired, r.until));
             expired = true;
         }
         g.requests.retain(|r| now < r.until);
+        g.ended.retain(|(_, _, until)| now < *until);
         g.last_open.retain(|(_, at)| now < *at + OPEN_EVERY);
         if expired {
             self.ended.notify_all();
@@ -292,20 +323,26 @@ impl Pairings {
     pub fn pending(&self) -> Vec<PendingView> {
         let now = (self.clock)();
         let (g, expired) = self.lock(now);
-        let views = g
-            .requests
-            .iter()
-            .filter(|r| r.state == State::Pending)
-            .map(|r| PendingView {
-                id: r.id.clone(),
-                name: r.name.clone(),
-                address: r.address.clone(),
-                age_secs: now.saturating_duration_since(r.opened).as_secs(),
-            })
-            .collect();
+        let views = g.requests.iter().filter(|r| r.state == State::Pending).map(|r| r.view(now)).collect();
         drop(g);
         self.changed_if(expired);
         views
+    }
+
+    pub fn listing(&self) -> Option<Listing> {
+        let now = (self.clock)();
+        let (g, expired) = self.lock(now);
+        let listing = (!g.draining).then(|| {
+            let pending: Vec<&Request> = g.requests.iter().filter(|r| r.state == State::Pending).collect();
+            Listing {
+                pending: pending.iter().map(|r| r.view(now)).collect(),
+                ended: g.ended.iter().map(|(id, ended, _)| (id.clone(), *ended)).collect(),
+                next_expiry: (!pending.is_empty()).then(|| first_end(&pending, now)),
+            }
+        });
+        drop(g);
+        self.changed_if(expired);
+        listing
     }
 
     pub fn lookup_by_code(&self, code: &str) -> Option<String> {
@@ -334,16 +371,17 @@ impl Pairings {
             return Err(DecideError::NotFound);
         }
         let request = g.requests.iter_mut().find(|r| r.id == id && r.state == State::Pending).ok_or(DecideError::NotFound)?;
-        let (state, outcome) = match decision {
-            Decision::Deny => (State::Denied, DecideOutcome::Denied),
+        let (state, outcome, ended) = match decision {
+            Decision::Deny => (State::Denied, DecideOutcome::Denied, Ended::Denied),
             Decision::Approve { code } if !same(&code, &request.code) => return Err(DecideError::WrongCode),
             Decision::Approve { .. } => {
                 let (device, token) = devices.mint(&request.name, super::unix_now()).map_err(DecideError::Store)?;
-                (State::Approved { token, device_id: device.id.clone() }, DecideOutcome::Approved(device))
+                (State::Approved { token, device_id: device.id.clone() }, DecideOutcome::Approved(device), Ended::Approved)
             }
         };
         request.state = state;
         request.until = now + KEEP_ENDED;
+        g.ended.push((id.to_string(), ended, now + KEEP_ENDED));
         Ok(outcome)
     }
 
@@ -696,6 +734,38 @@ mod tests {
         rig.pairings.decide(&opened.id, Decision::Deny).unwrap();
         rig.advance(KEEP_ENDED);
         assert_eq!(rig.pairings.wait(&opened.id, &opened.secret, Duration::ZERO), WaitOutcome::Unknown);
+    }
+
+    #[test]
+    fn the_listing_keeps_how_each_request_ended_even_once_its_waiter_took_it() {
+        let rig = Rig::new("listing");
+        let approved = rig.pairings.open("a", "10.0.0.1").unwrap();
+        let denied = rig.pairings.open("b", "10.0.0.2").unwrap();
+        rig.advance(Duration::from_secs(60));
+        let expiring = rig.pairings.open("c", "10.0.0.3").unwrap();
+        let listing = rig.pairings.listing().unwrap();
+        assert_eq!(listing.pending.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [&approved.id, &denied.id, &expiring.id]);
+        assert_eq!((listing.ended, listing.next_expiry), (vec![], Some(TTL - Duration::from_secs(60))));
+
+        rig.pairings.decide(&approved.id, approve(&approved.code)).unwrap();
+        rig.pairings.decide(&denied.id, Decision::Deny).unwrap();
+        assert!(matches!(rig.pairings.wait(&approved.id, &approved.secret, Duration::ZERO), WaitOutcome::Approved { .. }));
+        let listing = rig.pairings.listing().unwrap();
+        assert_eq!(listing.pending.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [&expiring.id]);
+        assert_eq!(listing.ended, [(approved.id.clone(), Ended::Approved), (denied.id.clone(), Ended::Denied)], "the waiter took its outcome, the listing keeps it");
+        assert_eq!(listing.next_expiry, Some(TTL));
+
+        rig.advance(TTL);
+        let before = rig.changes();
+        let listing = rig.pairings.listing().unwrap();
+        assert_eq!(rig.changes(), before + 1, "an expiry it notices is a change");
+        assert_eq!((listing.pending, listing.next_expiry), (vec![], None));
+        assert_eq!(listing.ended, [(expiring.id.clone(), Ended::Expired)], "the others ended more than KEEP_ENDED ago");
+        rig.advance(KEEP_ENDED);
+        assert_eq!(rig.pairings.listing().unwrap().ended, []);
+
+        rig.pairings.drain();
+        assert_eq!(rig.pairings.listing(), None, "a draining registry lists nothing to mirror");
     }
 
     #[test]

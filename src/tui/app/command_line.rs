@@ -226,7 +226,7 @@ impl App {
                     }
                     if action == PromptAction::Pair {
                         self.prompt = None;
-                        self.reopen_pairing();
+                        self.open_oldest_pairing();
                         return;
                     }
                     let action = match action {

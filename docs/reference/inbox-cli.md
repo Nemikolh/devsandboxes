@@ -58,8 +58,9 @@ commands that answer it on the host: for an ask thread still open,
 `devsandbox access approve <id>` (`--for instance` or `--for always`
 keeps a scope request's answer, `--for instance` a presence request's for
 its target; a login's stores the tokens) or `devsandbox access deny
-<id>`, or the dashboard. Then a notification's notes, then the feed
-newest first:
+<id>`, or the dashboard; for a pairing request's, `devsandbox web
+approve <code>` with the code the device shows, or `devsandbox web deny
+<id>`. Then a notification's notes, then the feed newest first:
 
 - message: `<age>  <owner>  message <id>` (`devsandbox` for a guard or
   ask thread; `(edited)`, `(withdrawn)`: a
@@ -102,8 +103,10 @@ it set aside) `invalid`, naming `devsandbox guard keep <id>` and
 `devsandbox guard dismiss <id>`, which answer it (the overflow thread,
 counting the items past 10 that wait, says the next command on a terminal
 asks about each and names `devsandbox guard ls`). An ask thread (the
-host mirroring a permission request) is `invalid` too, naming
-`devsandbox access approve <id>` and `devsandbox access deny <id>`.
+host mirroring a permission request or a web pairing request) is
+`invalid` too, naming `devsandbox access approve <id>` and `devsandbox
+access deny <id>`, or for a pairing request `devsandbox web approve
+<code>` and `devsandbox web deny <id>`.
 
 - `reply`: `-` reads all of stdin, one trailing newline (`\n` or `\r\n`)
   dropped. Blank text is `invalid` (`empty reply`); a thread without

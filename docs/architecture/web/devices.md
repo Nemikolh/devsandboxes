@@ -8,8 +8,10 @@ covers. The web dashboard: [overview](overview.md).
 Code: `src/web_devices/devices.rs` (`Devices`, `Device`, `device_name`,
 `InvalidName`, `LAST_SEEN_EVERY`), `src/web_devices/pairing.rs`
 (`Pairings`, `Opened`, `Refused`, `PendingView`, `Decision`,
-`DecideOutcome`, `DecideError`, `WaitOutcome`, `TTL`, `MAX_PENDING`,
-`MAX_PENDING_PER_ADDRESS`, `OPEN_EVERY`, `KEEP_ENDED`).
+`DecideOutcome`, `DecideError`, `WaitOutcome`, `Listing`, `Ended`, `TTL`,
+`MAX_PENDING`, `MAX_PENDING_PER_ADDRESS`, `OPEN_EVERY`, `KEEP_ENDED`),
+`src/serve/daemon.rs` (`publish_web_pairing`, `mirror_asks`,
+`Shared::sync_pairing_asks`, `pairing_ask`, `pairing_popup`).
 
 ## Devices
 
@@ -91,6 +93,11 @@ them, and the page opens a new one.
 - **List.** `Pairings::pending` gives each pending request's id, name,
   address and age (`PendingView`), never its code or secret;
   `Pairings::lookup_by_code` finds a pending request's id by its code.
+  `Pairings::listing` gives, in one lock, the pending requests, how each
+  request that ended within `KEEP_ENDED` ended (`Ended`: approved,
+  denied, expired; recorded apart from the requests, so a waiter taking
+  its outcome doesn't erase it) and when the first pending one expires
+  (`next_expiry`); `None` once draining. The Inbox mirror reads it.
 - **Changes.** `Pairings::on_change` sets a hook called when the pending
   set changes: an open, a decision, an expiry noticed by any call. It
   runs with the registry unlocked, so it may read the registry, but must
@@ -115,15 +122,37 @@ through the `WebPairing` trait on its `Ctx`, answering wire views
 daemon.
 
 - **Topic `web`.** `Pairings::on_change` publishes `webPairing.changed`
-  (`publish_web_pairing`); the API publishes `webDevices.changed` after an
+  (`publish_web_pairing`) and wakes the Inbox mirror (below); the API publishes `webDevices.changed` after an
   approval, a rename or a revoke (`WebPairing::devices_changed`), never
   after a verify: the web server drops its cached verifies on it, so a
   verify's `last_seen` write announcing itself would flush them over and
   over.
 - **A desktop notification** per opened request
-  (`WebPairing::opened`, `desktop::notify_desktop`, as fleet notices do,
-  only on a host daemon): the device's name and address and where to
-  type its code, never the code, which only the device shows.
+  (`WebPairing::opened`, `pairing_popup`, `desktop::notify_desktop`, as
+  fleet notices do, only on a host daemon): the device's name and
+  address, and that it is approved in devsandbox's Inbox or with
+  `devsandbox web approve` and the code it shows, never the code, which
+  only the device shows.
+- **The Inbox mirror.** Each pending request is an ask thread
+  ([Inbox model](../inbox/model.md#threads)): the hook wakes the daemon's
+  `serve-asks` thread (`mirror_asks`, shared with the permission
+  requests' mirror, a wake naming its source), which runs
+  `Shared::sync_pairing_asks` off the hook's caller: `Pairings::listing`
+  (the pending requests and the outcomes of those ended within
+  `KEEP_ENDED`, in one lock, kept even once a waiter took its outcome),
+  then `ops::ask_sync` with source `Pairing`. Each thread (`pairing_ask`)
+  is keyed by the request's id, owned by `inbox::HOST_OWNER`
+  (`owner_name` `devsandbox`), titled `A device wants into devsandbox
+  web: <name>`, its message the `address` and when it `opened`, plain
+  text with `open::printable`'s escapes; never the code. A request gone
+  from the list closes its thread with `approve`, `deny` or `expired`.
+  Expiry is noticed when the registry is read, so while a request is
+  pending the mirror thread wakes on its own when the first one is due
+  (`Listing::next_expiry`). `publish_web_pairing` wakes the mirror once
+  when it sets the hook, so a restarted daemon's first sync closes the
+  threads of requests it no longer holds `expired` (requests are memory
+  only). Neither a draining daemon nor a draining registry syncs
+  (`listing` is `None` once `Pairings::drain` ran).
 - **Local only.** `lent::admit` refuses `webPairing.*`, `webDevices.*`
   and a `subscribe` to `web` to every fleet peer, under either trust, and
   none of them takes a `machine`: the devices are this host's.
@@ -135,8 +164,12 @@ machine, never from a paired browser. `devsandbox web approve <code>`
 (`src/commands/web.rs`) does it from the CLI, which also lists pending
 requests, denies them, and lists, renames and revokes devices
 ([`devsandbox web` CLI](../../reference/web-cli.md)). The dashboard
-does the same: a request opens a modal by itself where the code is
-typed (`:pair` reopens it), and the Web UI tab lists the pending
-requests and the devices, denies requests, and renames and revokes
+does the same: a request's Inbox ask thread opens the modal where the
+code is typed (`1`) or denies it (`2`), `:pair` opens the oldest such
+thread, and the Web UI tab lists the pending requests and the devices,
+opens a request's modal, denies requests, and renames and revokes
 devices, all through the same methods
 ([pairing requests](../dashboard/tabs-and-actions.md#pairing-requests)).
+`devsandbox inbox` and the API's `inbox.*` show the thread and refuse to
+answer it, naming `devsandbox web approve <code>` and `devsandbox web
+deny <id>` (`inbox::ask::refusal`).

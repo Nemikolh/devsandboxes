@@ -3,13 +3,12 @@
 //! requests*): open pairing requests first, they want an answer, then the
 //! paired web devices, under a panel for the web server the daemon runs.
 //!
-//! A pairing request opens its modal by itself once no other modal, the
-//! prompt, a terminal or a text input takes keys, and keys typed within
-//! [`ANSWER_GUARD`] of it opening are dropped, so a keystroke meant for
-//! something else never lands in the code field. Approving takes
-//! the 6 digits the device shows, never a yes, and at most one answer per
-//! request is in flight. A lost daemon ([`App::pairings_lost`]) empties the
-//! list without saying requests ended.
+//! The host mirrors each pending request as an Inbox ask thread: its `1`
+//! opens the request's modal, `2` denies it, and the tab bar counts and
+//! `:pair` opens those threads, so nothing opens by itself over what the
+//! user is doing. Approving takes the 6 digits the device shows, never a
+//! yes, and at most one answer per request is in flight. A lost daemon
+//! ([`App::pairings_lost`]) empties the list without saying requests ended.
 //!
 //! I/O-free: the lists and the web server's status come in through
 //! [`App::set_web_devices`], [`App::set_pairings`] and
@@ -20,6 +19,8 @@
 use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::daemon_config::{WebReach, WebReaches, reach_names};
+use crate::inbox::ask::Source;
+use crate::inbox::Thread;
 use crate::serve::api::{PairingRequest, WebDevice, WebReachChoice, WebStatus};
 use crate::tui::prompt::Prompt;
 
@@ -27,8 +28,6 @@ use super::view::{ConfirmModal, Confirmed};
 use super::{App, Modal, Tab};
 
 pub const CODE_LEN: usize = 6;
-
-pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
 
 pub enum DeviceRow<'a> {
     Pairing(&'a PairingRequest),
@@ -65,6 +64,10 @@ pub const BOOT_NOTE: &str =
 pub const NO_LAN: &str = "no network address a phone could reach";
 
 pub const NODE_PENDING: &str = "on your tailnet once its node is ready";
+
+fn pending_pairing(t: &Thread) -> bool {
+    t.asks_from(Source::Pairing) && t.needs_you()
+}
 
 fn reach_label(reach: &str) -> Option<&'static str> {
     match reach.parse::<WebReach>().ok()? {
@@ -145,7 +148,6 @@ impl App {
     }
 
     pub fn set_pairings(&mut self, pairings: Vec<PairingRequest>) {
-        self.pairing_quiet.retain(|id| pairings.iter().any(|p| &p.id == id));
         self.pairing_in_flight.retain(|id| pairings.iter().any(|p| &p.id == id));
         self.pairings = pairings;
         self.clamp_selection();
@@ -157,7 +159,6 @@ impl App {
             }
             self.modal = Modal::None;
         }
-        self.open_pairing();
     }
 
     pub fn set_web_server(&mut self, status: Option<WebStatus>, boot_start: bool) {
@@ -174,7 +175,6 @@ impl App {
             && matches!(view.action, Confirmed::WebReach { .. } | Confirmed::WebStart { .. })
         {
             self.modal = Modal::None;
-            self.open_pairing();
         }
     }
 
@@ -201,7 +201,6 @@ impl App {
         if stale {
             self.modal = Modal::None;
             self.status = Some("the web dashboard changed: pick again".into());
-            self.open_pairing();
         }
     }
 
@@ -210,10 +209,7 @@ impl App {
             match self.web_qr_url().map(String::from) {
                 Some(url) if &url != shown => self.modal = Modal::Qr(url),
                 Some(_) => {}
-                None => {
-                    self.modal = Modal::None;
-                    self.open_pairing();
-                }
+                None => self.modal = Modal::None,
             }
         }
     }
@@ -420,49 +416,38 @@ impl App {
     pub(super) fn pair_selected_request(&mut self) {
         if let Some(DeviceRow::Pairing(p)) = self.selected_device_row() {
             let p = p.clone();
-            self.pairing_quiet.remove(&p.id);
             self.show_pairing(&p);
         }
     }
 
-    fn oldest_pairing(&self, quiet_too: bool) -> Option<PairingRequest> {
-        self.pairings
-            .iter()
-            .filter(|p| quiet_too || !self.pairing_quiet.contains(&p.id))
-            .min_by_key(|p| std::cmp::Reverse(p.age))
-            .cloned()
-    }
-
-    pub fn set_clock(&mut self, now: std::time::Instant) {
-        self.clock = Some(now);
-    }
-
-    pub(super) fn open_pairing(&mut self) {
-        if !matches!(self.modal, Modal::None)
-            || self.prompt.is_some()
-            || self.focus == super::Focus::Terminal
-            || self.takes_raw_keys()
-        {
+    pub(super) fn answer_pairing_ask(&mut self, t: &Thread, n: usize) {
+        let id = t.key.clone().unwrap_or_default();
+        if !t.awaits_answer() {
+            self.status = Some(format!("pairing request {id}: no longer pending"));
             return;
         }
-        if let Some(p) = self.oldest_pairing(false) {
-            self.show_pairing(&p);
-            self.pairing_guard = self.clock.map(|now| now + ANSWER_GUARD);
+        let Some((answer, _)) = super::inbox::ask_answers(t).get(n).copied() else {
+            self.status = Some(format!("no action {}", n + 1));
+            return;
+        };
+        let Some(p) = self.pairings.iter().find(|p| p.id == id).cloned() else {
+            self.status = Some(format!("pairing request {id} isn't listed: it ended, or the daemon is unreachable"));
+            return;
+        };
+        match answer {
+            "approve" => self.show_pairing(&p),
+            _ => self.deny_pairing(p.id, p.name),
         }
     }
 
-    pub(super) fn reopen_pairing(&mut self) {
-        match self.oldest_pairing(true) {
-            Some(p) => {
-                self.pairing_quiet.remove(&p.id);
-                self.show_pairing(&p);
-            }
+    pub(super) fn open_oldest_pairing(&mut self) {
+        match self.inbox.threads().iter().filter(|t| pending_pairing(t)).map(|t| t.id).min() {
+            Some(id) => self.open_inbox_thread(id),
             None => self.status = Some("no device is asking to pair".into()),
         }
     }
 
     fn show_pairing(&mut self, p: &PairingRequest) {
-        self.pairing_guard = None;
         self.modal = Modal::Pairing(PairingModal {
             id: p.id.clone(),
             name: p.name.clone(),
@@ -473,22 +458,13 @@ impl App {
         });
     }
 
-    fn pairing_guarded(&self) -> bool {
-        matches!((self.pairing_guard, self.clock), (Some(until), Some(now)) if now < until)
-    }
-
     pub(super) fn on_key_pairing(&mut self, key: KeyEvent) {
-        let guarded = self.pairing_guarded();
         let Modal::Pairing(m) = &mut self.modal else { return };
         if key.code == KeyCode::Esc {
-            let (id, name) = (m.id.clone(), m.name.clone());
             self.modal = Modal::None;
-            self.pairing_quiet.insert(id);
-            self.status = Some(format!("{name} put off: :pair reopens it"));
-            self.open_pairing();
             return;
         }
-        if m.checking || guarded {
+        if m.checking {
             return;
         }
         match key.code {
@@ -504,7 +480,6 @@ impl App {
             KeyCode::Enter if m.digits.len() == CODE_LEN => {
                 m.checking = true;
                 m.error = None;
-                self.pairing_quiet.insert(m.id.clone());
                 self.pairing_in_flight.insert(m.id.clone());
                 self.pending_pairing = Some((m.id.clone(), m.name.clone(), PairingAnswer::Approve(m.digits.clone())));
             }
@@ -513,7 +488,6 @@ impl App {
                 let (id, name) = (m.id.clone(), m.name.clone());
                 self.modal = Modal::None;
                 self.deny_pairing(id, name);
-                self.open_pairing();
             }
             _ => {}
         }
@@ -525,7 +499,6 @@ impl App {
             return;
         }
         self.status = Some(format!("denying {name}…"));
-        self.pairing_quiet.insert(id.clone());
         self.pairing_in_flight.insert(id.clone());
         self.pending_pairing = Some((id, name, PairingAnswer::Deny));
     }
@@ -554,7 +527,6 @@ impl App {
                 m.checking = false;
                 m.digits.clear();
                 m.error = Some(why);
-                self.pairing_quiet.remove(id);
                 return;
             }
             (PairingOutcome::Failed(why), Some(m)) => {
@@ -562,28 +534,20 @@ impl App {
                 m.error = Some(why);
                 return;
             }
-            (PairingOutcome::WrongCode(why), None) => self.status = Some(format!("{why}: :pair to try again")),
-            (PairingOutcome::Failed(line), _) => self.status = Some(line),
-            (PairingOutcome::Decided(line), _) => {
-                self.pairing_quiet.insert(id.to_string());
-                self.status = Some(line);
-            }
-            (PairingOutcome::Gone, _) => {
-                self.pairing_quiet.insert(id.to_string());
-                self.status = Some("that pairing request ended".into());
-            }
+            (PairingOutcome::WrongCode(why), None) => self.status = Some(format!("{why}: its Inbox thread's [1] tries again")),
+            (PairingOutcome::Failed(line) | PairingOutcome::Decided(line), _) => self.status = Some(line),
+            (PairingOutcome::Gone, _) => self.status = Some("that pairing request ended".into()),
         }
         if matches!(&self.modal, Modal::Pairing(m) if m.id == id) {
             self.modal = Modal::None;
         }
-        self.open_pairing();
     }
 
     pub fn pairing_note(&self) -> Option<String> {
-        match self.pairings.len() {
+        match self.inbox.threads().iter().filter(|t| pending_pairing(t)).count() {
             0 => None,
-            1 => Some("1 device asking to pair (:pair)".into()),
-            n => Some(format!("{n} devices asking to pair (:pair)")),
+            1 => Some("1 device asking to pair (Inbox)".into()),
+            n => Some(format!("{n} devices asking to pair (Inbox)")),
         }
     }
 
@@ -598,7 +562,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crate::daemon_config::{WebReach, WebReaches};
+    use crate::inbox::Inbox;
     use crate::serve::api::{PairingRequest, WebDevice, WebReachChoice, WebStatus};
+    use crate::tui::app::inbox::{pane_header, HeaderRow, InboxFocus};
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
     use crate::tui::prompt::PromptAction;
@@ -614,7 +580,6 @@ mod tests {
     fn devices_app() -> App {
         let mut app = new_app();
         app.set_pairings(vec![pairing("P-1")]);
-        app.on_key(key(KeyCode::Esc));
         app.set_web_devices(vec![device("D-1", "Mac · Firefox"), device("D-2", "iPad")]);
         app.on_key(key(KeyCode::Char('6')));
         app
@@ -642,6 +607,40 @@ mod tests {
         for c in text.chars() {
             app.on_key(key(KeyCode::Char(c)));
         }
+    }
+
+    fn type_command(app: &mut App, line: &str) {
+        app.on_key(key(KeyCode::Char(':')));
+        type_line(app, line);
+        app.on_key(key(KeyCode::Enter));
+    }
+
+    fn opened(pairings: Vec<PairingRequest>) -> App {
+        let mut app = new_app();
+        app.set_pairings(pairings);
+        app.on_key(key(KeyCode::Char('6')));
+        app.on_key(key(KeyCode::Enter));
+        assert!(pairing_open(&app).is_some(), "enter on the first request opens its modal");
+        app
+    }
+
+    fn with_pairing_threads(app: &mut App, keys: &[&str]) -> Inbox {
+        let mut inbox = Inbox::default();
+        pairing_asks(&mut inbox, keys);
+        app.set_inbox(inbox.clone());
+        inbox
+    }
+
+    fn buttons(app: &App) -> Vec<String> {
+        pane_header(app.selected_inbox_thread().unwrap(), None, false, 0)
+            .into_iter()
+            .filter_map(|row| match row {
+                HeaderRow::Buttons(b) => Some(b),
+                _ => None,
+            })
+            .flatten()
+            .map(|b| b.into_iter().map(|(_, s)| s).collect())
+            .collect()
     }
 
     #[test]
@@ -726,7 +725,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('r')));
         assert!(app.prompt.is_none(), "a request has no name to change");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(pairing_open(&app), Some("P-1"), "enter opens it, put off or not");
+        assert_eq!(pairing_open(&app), Some("P-1"));
         app.on_key(key(KeyCode::Esc));
         app.on_key(key(KeyCode::Char('d')));
         assert!(matches!(app.modal, Modal::None));
@@ -736,55 +735,23 @@ mod tests {
     }
 
     #[test]
-    fn a_request_opens_its_modal_when_idle_only() {
+    fn nothing_opens_by_itself() {
         let mut app = new_app();
         app.set_pairings(vec![pairing("P-1")]);
-        assert_eq!(pairing_open(&app), Some("P-1"));
-
-        let mut app = new_app();
-        app.on_key(key(KeyCode::Char(':')));
-        app.set_pairings(vec![pairing("P-1")]);
-        assert!(matches!(app.modal, Modal::None), "not over the prompt");
-        app.on_key(key(KeyCode::Esc));
-        assert_eq!(pairing_open(&app), Some("P-1"), "once the prompt closes");
-
-        let mut app = new_app();
-        app.on_key(key(KeyCode::Char('?')));
-        app.set_pairings(vec![pairing("P-1")]);
-        assert!(matches!(app.modal, Modal::Help(_)), "not over another modal");
-
-        let mut app = new_app();
-        open_test_term(&mut app, "t", "devsandbox-t");
-        app.set_pairings(vec![pairing("P-1")]);
-        assert!(matches!(app.modal, Modal::None), "not over a focused terminal");
-    }
-
-    #[test]
-    fn keys_right_after_it_opens_by_itself_are_dropped() {
-        let mut app = new_app();
-        let t0 = std::time::Instant::now();
-        app.set_clock(t0);
-        app.set_pairings(vec![pairing("P-1")]);
-        type_line(&mut app, "12d");
+        with_pairing_threads(&mut app, &["P-1"]);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char('6')));
+        app.on_key(key(KeyCode::Char('4')));
+        app.set_pairings(vec![pairing("P-1"), pairing("P-2")]);
+        assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.take_pending_pairing(), None);
-        assert_eq!(modal(&app).digits, "");
-        app.set_clock(t0 + super::ANSWER_GUARD);
-        type_line(&mut app, "12");
-        assert_eq!(modal(&app).digits, "12");
-        app.on_key(key(KeyCode::Esc));
-        app.on_key(key(KeyCode::Char(':')));
-        type_line(&mut app, "pair");
-        app.on_key(key(KeyCode::Enter));
-        type_line(&mut app, "3");
-        assert_eq!(modal(&app).digits, "3", ":pair isn't guarded");
     }
 
     #[test]
     fn the_field_takes_six_digits_only() {
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
+        let mut app = opened(vec![pairing("P-1")]);
         type_line(&mut app, "48 2-9x");
-        assert_eq!(modal(&app).digits, "4829");
+        assert_eq!(modal(&app).digits, "4829", "no key is dropped: the user opened it");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_pairing(), None, "fewer than 6: nothing sent");
         assert_eq!(modal(&app).error.as_deref(), Some("type the 6 digits the device shows"));
@@ -796,8 +763,7 @@ mod tests {
 
     #[test]
     fn enter_approves_with_the_code_and_a_wrong_one_keeps_the_modal() {
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
+        let mut app = opened(vec![pairing("P-1")]);
         type_line(&mut app, "482913");
         app.on_key(key(KeyCode::Enter));
         let sent = ("P-1".to_string(), "iPhone · Safari".to_string(), PairingAnswer::Approve("482913".into()));
@@ -819,80 +785,63 @@ mod tests {
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.status.as_deref(), Some("paired iPhone · Safari as D-1"));
         app.set_pairings(vec![pairing("P-1")]);
-        assert!(matches!(app.modal, Modal::None), "answered: not reopened before the list drops it");
+        assert!(matches!(app.modal, Modal::None), "nothing reopens it");
     }
 
     #[test]
     fn a_request_gone_or_vanishing_closes_the_modal() {
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
+        let mut app = opened(vec![pairing("P-1")]);
         type_line(&mut app, "482913");
         app.on_key(key(KeyCode::Enter));
         app.pairing_answered("P-1", PairingOutcome::Gone);
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.status.as_deref(), Some("that pairing request ended"));
 
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
+        let mut app = opened(vec![pairing("P-1")]);
         app.set_pairings(Vec::new());
         assert!(matches!(app.modal, Modal::None));
         assert_eq!(app.status.as_deref(), Some("pairing request from iPhone · Safari ended"));
     }
 
     #[test]
-    fn d_denies_from_the_modal_and_the_next_one_opens() {
-        let mut app = new_app();
-        app.set_pairings(vec![asking("P-2", "iPad", 3), asking("P-1", "iPhone", 9)]);
-        assert_eq!(pairing_open(&app), Some("P-1"), "oldest first");
+    fn d_denies_from_the_modal_and_nothing_else_opens() {
+        let mut app = opened(vec![asking("P-1", "iPhone", 9), asking("P-2", "iPad", 3)]);
+        assert_eq!(pairing_open(&app), Some("P-1"));
         app.on_key(key(KeyCode::Char('d')));
         assert_eq!(app.take_pending_pairing(), Some(("P-1".into(), "iPhone".into(), PairingAnswer::Deny)));
-        assert_eq!(pairing_open(&app), Some("P-2"), "one at a time");
+        assert_eq!(pairing_open(&app), None, "P-2 waits for the user");
         app.pairing_answered("P-1", PairingOutcome::Decided("denied iPhone".into()));
-        assert_eq!((pairing_open(&app), app.status.as_deref()), (Some("P-2"), Some("denied iPhone")));
+        assert_eq!((pairing_open(&app), app.status.as_deref()), (None, Some("denied iPhone")));
     }
 
     #[test]
-    fn esc_puts_it_off_until_pair() {
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
+    fn esc_closes_the_modal_and_the_request_stays_pending() {
+        let mut app = opened(vec![pairing("P-1")]);
+        type_line(&mut app, "48");
         app.on_key(key(KeyCode::Esc));
         assert!(matches!(app.modal, Modal::None));
-        assert_eq!(app.status.as_deref(), Some("iPhone · Safari put off: :pair reopens it"));
+        assert_eq!(app.take_pending_pairing(), None);
+        assert_eq!(app.pairings.len(), 1, "still listed");
         app.set_pairings(vec![pairing("P-1")]);
         app.on_key(key(KeyCode::Char('j')));
-        assert!(matches!(app.modal, Modal::None), "stays put off");
-
-        app.on_key(key(KeyCode::Char(':')));
-        type_line(&mut app, "pair");
+        assert!(matches!(app.modal, Modal::None), "stays closed");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(pairing_open(&app), Some("P-1"));
-        app.on_key(key(KeyCode::Esc));
-
-        app.set_pairings(Vec::new());
-        app.on_key(key(KeyCode::Char(':')));
-        type_line(&mut app, "pair");
-        app.on_key(key(KeyCode::Enter));
-        assert!(matches!(app.modal, Modal::None));
-        assert_eq!(app.status.as_deref(), Some("no device is asking to pair"));
+        assert_eq!(modal(&app).digits, "", "reopened empty");
     }
 
     #[test]
     fn a_reopened_request_still_waits_for_its_answer_and_sends_no_second() {
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
+        let mut app = opened(vec![pairing("P-1")]);
         type_line(&mut app, "482913");
         app.on_key(key(KeyCode::Enter));
         assert!(app.take_pending_pairing().is_some());
         app.on_key(key(KeyCode::Esc));
-        app.on_key(key(KeyCode::Char(':')));
-        type_line(&mut app, "pair");
         app.on_key(key(KeyCode::Enter));
         assert!(modal(&app).checking, "reopened while its answer is out");
         type_line(&mut app, "111111d");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_pairing(), None);
         app.on_key(key(KeyCode::Esc));
-        app.on_key(key(KeyCode::Char('6')));
         app.on_key(key(KeyCode::Char('d')));
         assert_eq!(app.take_pending_pairing(), None, "no deny either");
         assert_eq!(app.status.as_deref(), Some("iPhone · Safari: already being answered"));
@@ -906,28 +855,8 @@ mod tests {
     }
 
     #[test]
-    fn a_request_answered_while_reopened_doesnt_come_back_before_the_refetch() {
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
-        type_line(&mut app, "482913");
-        app.on_key(key(KeyCode::Enter));
-        assert!(app.take_pending_pairing().is_some());
-        app.on_key(key(KeyCode::Esc));
-        app.on_key(key(KeyCode::Char(':')));
-        type_line(&mut app, "pair");
-        app.on_key(key(KeyCode::Enter));
-        app.pairing_answered("P-1", PairingOutcome::Decided("paired iPhone · Safari as D-1".into()));
-        assert!(matches!(app.modal, Modal::None), "not reopened while P-1 is still listed");
-        app.set_pairings(vec![]);
-        assert_eq!(app.status.as_deref(), Some("paired iPhone · Safari as D-1"));
-    }
-
-    #[test]
-    fn a_lost_daemon_closes_quietly_and_keeps_put_off_requests_put_off() {
-        let mut app = new_app();
-        app.set_pairings(vec![asking("P-1", "iPhone", 9), asking("P-2", "iPad", 3)]);
-        app.on_key(key(KeyCode::Esc));
-        assert_eq!(pairing_open(&app), Some("P-2"));
+    fn a_lost_daemon_closes_the_modal_quietly_and_forgets_the_answer_in_flight() {
+        let mut app = opened(vec![asking("P-1", "iPhone", 9), asking("P-2", "iPad", 3)]);
         type_line(&mut app, "482913");
         app.on_key(key(KeyCode::Enter));
         assert!(app.take_pending_pairing().is_some());
@@ -938,19 +867,93 @@ mod tests {
         assert_eq!(app.status, None, "no request ended: the connection did");
 
         app.set_pairings(vec![asking("P-1", "iPhone", 20), asking("P-2", "iPad", 14)]);
-        assert_eq!(pairing_open(&app), None, "P-1 stays put off, P-2 was answered here");
-        app.on_key(key(KeyCode::Char(':')));
-        type_line(&mut app, "pair");
+        assert_eq!(pairing_open(&app), None, "nothing opens by itself after the reconnect");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(pairing_open(&app), Some("P-1"));
-        app.on_key(key(KeyCode::Esc));
-        app.on_key(key(KeyCode::Char('6')));
-        app.on_key(key(KeyCode::Down));
-        app.on_key(key(KeyCode::Enter));
         assert!(!modal(&app).checking, "the lost answer isn't waited for");
         type_line(&mut app, "482913");
         app.on_key(key(KeyCode::Enter));
         assert!(app.take_pending_pairing().is_some());
+    }
+
+    #[test]
+    fn a_pairing_threads_1_opens_its_modal_and_2_denies_it() {
+        let mut app = new_app();
+        app.set_pairings(vec![pairing("P-1")]);
+        with_pairing_threads(&mut app, &["P-1"]);
+        type_command(&mut app, "pair");
+        assert_eq!((app.tab, app.inbox.focus), (Tab::Inbox, InboxFocus::Thread));
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("P-1"));
+        assert_eq!(buttons(&app), ["[1] Approve: type the code it shows ⌂", "[2] Deny ⌂"]);
+        app.take_pending_inbox();
+
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(pairing_open(&app), Some("P-1"));
+        type_line(&mut app, "482913");
+        assert_eq!(modal(&app).digits, "482913", "opened by the user: no key dropped");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.take_pending_pairing(), Some(("P-1".into(), "iPhone · Safari".into(), PairingAnswer::Approve("482913".into()))));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!((app.tab, app.inbox.focus), (Tab::Inbox, InboxFocus::Thread), "back on the thread");
+
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(app.take_pending_pairing(), None);
+        assert_eq!(app.status.as_deref(), Some("iPhone · Safari: already being answered"));
+        app.pairing_answered("P-1", PairingOutcome::WrongCode("the code doesn't match".into()));
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(app.take_pending_pairing(), Some(("P-1".into(), "iPhone · Safari".into(), PairingAnswer::Deny)));
+        assert_eq!(app.status.as_deref(), Some("denying iPhone · Safari…"));
+        assert_eq!(app.take_pending_inbox(), [], "no op on the thread");
+
+        for (code, why) in [(KeyCode::Enter, "answer it with [1] or [2]"), (KeyCode::Char('o'), "devsandbox asks this: no instance to open")] {
+            app.on_key(key(code));
+            assert_eq!(app.status.as_deref(), Some(why), "{code:?}");
+        }
+        app.on_key(key(KeyCode::Char('3')));
+        assert_eq!(app.status.as_deref(), Some("no action 3"));
+    }
+
+    #[test]
+    fn a_pairing_thread_the_daemon_no_longer_lists_or_closed_says_so() {
+        let mut app = new_app();
+        let mut inbox = with_pairing_threads(&mut app, &["P-1"]);
+        type_command(&mut app, "pair");
+        for c in ['1', '2'] {
+            app.on_key(key(KeyCode::Char(c)));
+            assert_eq!(app.status.as_deref(), Some("pairing request P-1 isn't listed: it ended, or the daemon is unreachable"));
+        }
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.take_pending_pairing(), None);
+
+        app.set_pairings(vec![pairing("P-1")]);
+        inbox.ask_sync(crate::inbox::ask::Source::Pairing, 20, &[], &|_| crate::inbox::AskEnd::Answered("deny".into()));
+        app.set_inbox(inbox);
+        assert!(buttons(&app).is_empty(), "{:?}", buttons(&app));
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.status.as_deref(), Some("pairing request P-1: no longer pending"));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.pairing_note(), None);
+    }
+
+    #[test]
+    fn pair_opens_the_oldest_pending_pairing_thread_in_the_inbox() {
+        let mut app = new_app();
+        app.set_pairings(vec![pairing("P-1")]);
+        type_command(&mut app, "pair");
+        assert_eq!(app.status.as_deref(), Some("no device is asking to pair"), "the list isn't what it opens: the Inbox is");
+        assert_eq!((app.tab, pairing_open(&app)), (Tab::Instances, None));
+
+        let mut inbox = access_asks(&["R-1"]);
+        pairing_asks(&mut inbox, &["P-1", "P-2", "P-3"]);
+        inbox.ask_sync(crate::inbox::ask::Source::Pairing, 20, &[pairing_ask("P-2"), pairing_ask("P-3")], &|_| crate::inbox::AskEnd::Expired);
+        app.set_inbox(inbox);
+        type_command(&mut app, "pair");
+        assert_eq!(app.tab, Tab::Inbox);
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("P-2"), "the oldest still pending, not an access ask");
+        assert_eq!(app.inbox.focus, InboxFocus::Thread);
+        assert!(matches!(app.modal, Modal::None), "the thread opens, not the modal");
+        let read: Vec<u64> = app.take_pending_inbox().into_iter().filter_map(|op| if let crate::inbox::Op::MarkRead(id) = op { Some(id) } else { None }).collect();
+        assert_eq!(read, [app.selected_inbox_thread().unwrap().id], "no other thread is marked read on the way");
     }
 
     #[test]
@@ -1527,17 +1530,19 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_counts_pairing_requests_after_permission_ones() {
+    fn the_bar_counts_the_inboxs_pairing_threads_after_permission_requests() {
         let mut app = new_app();
         assert_eq!(app.attention_note(), None);
         app.set_pairings(vec![pairing("P-1")]);
-        assert_eq!(app.attention_note().as_deref(), Some("1 device asking to pair (:pair)"));
-        app.set_pairings(vec![pairing("P-1"), pairing("P-2")]);
-        assert_eq!(app.attention_note().as_deref(), Some("2 devices asking to pair (:pair)"));
-        app.set_inbox(access_asks(&["R-1"]));
+        assert_eq!(app.attention_note(), None, "the Inbox is the one source, not the Web UI list");
+        with_pairing_threads(&mut app, &["P-1"]);
+        assert_eq!(app.attention_note().as_deref(), Some("1 device asking to pair (Inbox)"));
+        let mut inbox = access_asks(&["R-1"]);
+        pairing_asks(&mut inbox, &["P-1", "P-2"]);
+        app.set_inbox(inbox);
         assert_eq!(
             app.attention_note().as_deref(),
-            Some("1 permission request (Inbox) · 2 devices asking to pair (:pair)")
+            Some("1 permission request (Inbox) · 2 devices asking to pair (Inbox)")
         );
     }
 }

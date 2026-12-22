@@ -3599,6 +3599,8 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         app.set_web_devices(vec![WebDevice { id: "D-1".into(), name: "Mac · Firefox".into(), paired: now - 3 * 3600, last_seen: now - 120 }]);
         app.set_pairings(vec![PairingRequest { id: "P-1".into(), name: "iPhone · Safari".into(), address: "10.0.0.2".into(), age: 5 }]);
+        assert!(matches!(app.modal, Modal::None), "a request opens nothing by itself");
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
         let with_modal = render(&app, 160, 20);
         assert!(with_modal.contains("Pair a device") && with_modal.contains("iPhone · Safari (10.0.0.2) asks to use the web dashboard."), "{with_modal}");
         assert!(with_modal.contains("___ ___") && with_modal.contains("Type the code it shows."), "{with_modal}");
@@ -3610,7 +3612,20 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(device.contains("D-1") && device.contains(" 3h ") && device.contains(" 2m"), "{screen}");
         assert!(screen.find("iPhone").unwrap() < screen.find("Mac · Firefox").unwrap(), "{screen}");
         let bar = screen.lines().next().unwrap();
-        assert!(bar.contains("Web UI") && bar.contains("1 device asking to pair (:pair)"), "{bar}");
+        assert!(bar.contains("Web UI") && !bar.contains("asking to pair"), "the bar counts the Inbox's threads: {bar}");
+        let put = crate::inbox::AskPut {
+            key: "P-1".into(),
+            owner: crate::inbox::HOST_OWNER.into(),
+            owner_name: "devsandbox".into(),
+            title: "A device wants into devsandbox web: iPhone · Safari".into(),
+            message: Vec::new(),
+            ask: crate::inbox::HostAsk::Pairing,
+        };
+        let mut inbox = crate::inbox::Inbox::default();
+        inbox.ask_sync(crate::inbox::ask::Source::Pairing, now, &[put], &|_| crate::inbox::AskEnd::Expired);
+        app.set_inbox(inbox);
+        let bar = render(&app, 160, 20).lines().next().unwrap().to_string();
+        assert!(bar.contains("1 device asking to pair (Inbox)"), "{bar}");
     }
 
     #[test]

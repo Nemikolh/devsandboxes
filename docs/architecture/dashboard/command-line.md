@@ -51,8 +51,9 @@ parser pure: `rebuild` on the Services tab becomes
 `pending_action`. `access` reaches no event loop either: it opens the
 oldest pending permission request's ask thread in the Inbox tab
 ([tabs-and-actions.md](tabs-and-actions.md#permission-requests)), and
-`pair` the oldest pairing request's modal
-([tabs-and-actions.md](tabs-and-actions.md#pairing-requests)).
+`pair` the oldest pending pairing request's ask thread there
+([tabs-and-actions.md](tabs-and-actions.md#pairing-requests)), whose
+`1` opens the modal that takes the code.
 
 `port`'s names resolve together (`resolve_port`): the instance names the
 machine and a bare `--service` is that machine's (`port box/web --service

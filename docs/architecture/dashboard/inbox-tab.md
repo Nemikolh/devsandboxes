@@ -168,14 +168,20 @@ question and `guard keep` agree. A pending guard thread outlives its
 owner (`rm` leaves it live) and is answered the same way: the answer is
 the host user's, not the removed owner's.
 
-An ask thread (a permission request the host mirrors,
-[model](../inbox/model.md#threads)) shows like a guard thread: its title
-and message from `devsandbox` as plain text, never markdown, no target
-keys, no reply box. Until its source closes it, its buttons are the
-answers its `HostAsk` fixes (`HostAsk::answers`), never anything a
-container wrote; a number sends that answer through the registry's own
-decide, at most one in flight per request, and neither `enter` nor `d`
-answers it ([Permission requests](tabs-and-actions.md#permission-requests)).
-A closed one has no buttons: the source's next sync records how it ended.
+An ask thread (a permission request or a web pairing request the host
+mirrors, [model](../inbox/model.md#threads)) shows like a guard thread:
+its title and message from `devsandbox` as plain text, never markdown,
+no target keys, no reply box. Until its source closes it, its buttons
+are the answers its `HostAsk` fixes (`HostAsk::answers`), never anything
+a container or a browser wrote, at most one answer in flight per
+request, and neither `enter` nor `d` answers it. A permission request's
+number sends that answer through the registry's own decide
+([Permission requests](tabs-and-actions.md#permission-requests)); a
+pairing request's `1` opens the modal where the device's code is typed
+and `2` denies it ([Pairing requests](tabs-and-actions.md#pairing-requests)).
+A pairing thread's owner is `inbox::HOST_OWNER`, no instance, so its
+`from` is `devsandbox` and the target keys say there is no instance to
+open. A closed one has no buttons: the source's next sync records how it
+ended.
 
 Limitations: [status.md](../../status.md#dashboard)

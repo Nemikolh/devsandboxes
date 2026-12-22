@@ -15,7 +15,8 @@ limitation means editing this file in the same commit.
 - **dashboard** (inbox): permission requests, web pairing requests and
   pending claim versions answered in the Inbox as host-written threads
   instead of modals, and a Credentials tab showing what access exists.
-  Built: permission requests answered in the Inbox.
+  Built: permission requests and web pairing requests answered in the
+  Inbox.
   → [plan](plans/active/inbox-asks.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints

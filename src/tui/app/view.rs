@@ -78,7 +78,7 @@ Web UI tab (the web dashboard's server and the browsers paired with it)
   c           its QR code, full size (esc/q/enter close)
   click       an address: open it in the browser (copied where there is
               no desktop to open it on)
-  enter       on a request: its pairing modal (as :pair)
+  enter       on a request: its pairing modal
   r           rename the selected device (prefills :device-rename)
   d           revoke the selected device, after a y/n; on a request:
               deny it
@@ -105,7 +105,9 @@ Inbox thread (shadows the dashboard keys while focused)
   enter       open the thread's link (↗)
   1-9         run an action: host verbs (⌂) run now; the rest is an
               event the dispatcher pulls with `devsbd events` (✓ = done);
-              on a git guard or permission request thread, answer it
+              on a git guard or permission request thread, answer it;
+              on a pairing request thread, 1 opens its pairing modal,
+              2 denies it
   r / i       focus the reply input
   tab         focus the open forms (pinned under the header), else the
               reply input
@@ -171,9 +173,9 @@ Command prompt (:)
                naming any instance that references it)
   access      open the oldest pending permission request in the Inbox
               (the header counts them); its numbered buttons answer it
-  pair        the oldest device asking to pair (opens by itself):
-              type the 6 digits it shows, enter pairs · d deny ·
-              esc later (it stays pending, :pair reopens it)
+  pair        open the oldest device asking to pair in the Inbox (the
+              header counts them); 1 opens its pairing modal: type the
+              6 digits it shows, enter pairs · d deny · esc later
   device-rename <device> <name…>
               rename a paired web device
   tab         complete / cycle
@@ -551,7 +553,6 @@ impl App {
             Modal::Qr(_) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'c') | KeyCode::Enter) {
                     self.modal = Modal::None;
-                    self.open_pairing();
                 }
             }
             Modal::Config(view) => match key.code {

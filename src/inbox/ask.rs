@@ -1,18 +1,20 @@
 //! Host ask threads ([`Kind::Ask`], docs/architecture/inbox/model.md,
 //! *Threads*): a question the host puts to the user for a registry that
-//! owns it (a permission request in `broker::asks::Registry`), keyed by
-//! the source's id. The registry is the truth, the Inbox a mirror:
+//! owns it (a permission request in `broker::asks::Registry`, a web
+//! pairing request in `web_devices::pairing::Pairings`), keyed by the
+//! source's id. The registry is the truth, the Inbox a mirror:
 //! [`Inbox::ask_sync`] recomputes one source's threads from its pending
 //! list, opening a thread for a new id and closing one whose id left with
-//! the outcome the source reports ([`AskEnd`]). A sync that changes nothing
-//! writes nothing, so it can run on every change of the registry.
+//! the outcome the source reports ([`AskEnd`]), never another source's. A
+//! sync that changes nothing writes nothing, so it can run on every change.
 //!
 //! Only the host writes them and owners never see them (every owner read
-//! matches [`Kind::Thread`]). No user op changes one: an answer goes
-//! through the source's own decide, and its answers come from [`HostAsk`],
-//! never from anything a container wrote. One awaiting its answer is
-//! exempt from caps and retention ([`Thread::awaits_answer`]): the source
-//! bounds how many are open. Ids are never reused, so a key already
+//! matches [`Kind::Thread`]); a question no instance asks is owned by
+//! [`super::HOST_OWNER`]. No user op changes one: an answer goes through
+//! the source's own decide, and its answers come from [`HostAsk`], never
+//! from anything a container or a browser wrote. One awaiting its answer
+//! is exempt from caps and retention ([`Thread::awaits_answer`]): the
+//! source bounds how many are open. Ids are never reused, so a key already
 //! threaded, open or closed, is never threaded again.
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,10 @@ pub enum HostAsk {
     /// A credential permission request (key `R-…`), answered on the host
     /// (`devsandbox access approve|deny <id>`).
     Access { answers: AccessAnswers },
+    /// A web pairing request (key `P-…`, owner `host:`), approved on the
+    /// host with the code its device shows (`devsandbox web approve
+    /// <code>`, `devsandbox web deny <id>`).
+    Pairing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,12 +47,14 @@ pub enum AccessAnswers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Access,
+    Pairing,
 }
 
 impl HostAsk {
     pub fn source(&self) -> Source {
         match self {
             HostAsk::Access { .. } => Source::Access,
+            HostAsk::Pairing => Source::Pairing,
         }
     }
 
@@ -59,10 +67,14 @@ impl HostAsk {
                 vec![("once", "Once"), ("instance", "This instance (this target)"), ("deny", "Deny")]
             }
             HostAsk::Access { answers: AccessAnswers::Login } => vec![("once", "Confirm (store the tokens)"), ("deny", "Deny")],
+            HostAsk::Pairing => vec![("approve", "Approve: type the code it shows"), ("deny", "Deny")],
         }
     }
 
     fn label(&self, answer: &str) -> String {
+        if let (HostAsk::Pairing, "approve") = (self, answer) {
+            return "Approve".into();
+        }
         self.answers().into_iter().find(|(id, _)| *id == answer).map_or_else(|| answer.to_string(), |(_, label)| label.to_string())
     }
 }
@@ -73,6 +85,11 @@ pub fn refusal(t: &Thread) -> String {
         Some(HostAsk::Access { .. }) | None => format!(
             "thread {} is permission request {id}, answered on the host: answer it in the dashboard, or with \
              `devsandbox access approve {id}` or `devsandbox access deny {id}`",
+            t.id
+        ),
+        Some(HostAsk::Pairing) => format!(
+            "thread {} is web pairing request {id}, answered on the host: approve it in the dashboard, or with \
+             `devsandbox web approve <code>` and the code the device shows; deny it with `devsandbox web deny {id}`",
             t.id
         ),
     }
@@ -172,7 +189,7 @@ impl Inbox {
 mod tests {
     use super::*;
     use crate::inbox::wire::{self, ThreadAddress};
-    use crate::inbox::{ops, Field, Op, SinkAction, ThreadPut, RETENTION, THREADS_PER_OWNER};
+    use crate::inbox::{ops, Field, Op, SinkAction, ThreadPut, HOST_OWNER, RETENTION, THREADS_PER_OWNER};
 
     fn put(key: &str, answers: AccessAnswers) -> AskPut {
         AskPut {
@@ -187,6 +204,17 @@ mod tests {
 
     fn scope(key: &str) -> AskPut {
         put(key, AccessAnswers::Scope)
+    }
+
+    fn pairing(key: &str) -> AskPut {
+        AskPut {
+            key: key.into(),
+            owner: HOST_OWNER.into(),
+            owner_name: "devsandbox".into(),
+            title: "A device wants into devsandbox web: iPhone · Safari".into(),
+            message: vec![Block::Fields { items: vec![Field { label: "address".into(), value: "10.0.0.2".into() }] }],
+            ask: HostAsk::Pairing,
+        }
     }
 
     fn ask(inbox: &Inbox, key: &str) -> Option<Thread> {
@@ -339,5 +367,53 @@ mod tests {
         }
         let wire = serde_json::to_value(HostAsk::Access { answers: AccessAnswers::Presence }).unwrap();
         assert_eq!(wire, serde_json::json!({"type": "access", "answers": "presence"}));
+    }
+
+    #[test]
+    fn the_two_sources_never_open_or_close_each_others_threads() {
+        let mut inbox = Inbox::default();
+        assert_eq!(sync(&mut inbox, 1, &[scope("R-1")], AskEnd::Expired), ["R-1"]);
+        assert!(inbox.ask_sync(Source::Pairing, 2, &[scope("R-2")], &|_| AskEnd::Expired).is_empty(), "an access put on the pairing sync");
+        assert_eq!(inbox.ask_sync(Source::Pairing, 3, &[pairing("P-1")], &|_| AskEnd::Expired), ["P-1"]);
+
+        sync(&mut inbox, 4, &[], AskEnd::Expired);
+        assert_eq!(feed_of(&ask(&inbox, "R-1").unwrap()), ["message", "expired"]);
+        let p = ask(&inbox, "P-1").unwrap();
+        assert!(p.awaits_answer() && p.feed.len() == 1, "the access sync leaves the pairing thread alone");
+
+        assert_eq!(sync(&mut inbox, 5, &[scope("R-3")], AskEnd::Expired), ["R-3"]);
+        inbox.ask_sync(Source::Pairing, 6, &[], &|_| AskEnd::Answered("approve".into()));
+        assert!(ask(&inbox, "R-3").unwrap().awaits_answer(), "the pairing sync leaves the access thread alone");
+        let p = ask(&inbox, "P-1").unwrap();
+        assert_eq!(feed_of(&p), ["message", "approve: Approve [host]", "done [host]"]);
+        assert_eq!(p.state, Some(State::Done));
+    }
+
+    #[test]
+    fn a_pairing_thread_is_the_hosts_and_takes_approve_or_deny() {
+        let mut inbox = Inbox::default();
+        let end_of = |key: &str| match key {
+            "P-2" => AskEnd::Answered("deny".into()),
+            _ => AskEnd::Expired,
+        };
+        inbox.ask_sync(Source::Pairing, 1, &[pairing("P-1"), pairing("P-2"), pairing("P-3")], &end_of);
+        let t = ask(&inbox, "P-1").unwrap();
+        assert_eq!((t.owner.as_str(), t.owner_name.as_str(), t.needs_you(), t.unread), (HOST_OWNER, "devsandbox", true, true));
+        assert!(inbox.threads_for(HOST_OWNER).is_empty() && inbox.events_for(HOST_OWNER).is_empty());
+        assert_eq!(ops::thread_id(&inbox, HOST_OWNER, "P-1"), None, "no owner address reaches it");
+        assert_eq!(ops::thread_id(&inbox, "devsandbox", "P-1"), None);
+        assert_eq!(HostAsk::Pairing.answers().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), ["approve", "deny"]);
+        assert_eq!(serde_json::to_value(HostAsk::Pairing).unwrap(), serde_json::json!({"type": "pairing"}));
+
+        let detail = wire::ThreadDetail::of(&t);
+        let actions: Vec<(String, Option<&str>, bool, bool)> = detail.actions.iter().map(|a| (a.id.clone(), a.host, a.done, a.sends_event)).collect();
+        assert_eq!(actions, [("approve".to_string(), Some("pairing"), true, false), ("deny".to_string(), Some("pairing"), true, false)]);
+        let e = wire::decide_act(&inbox, &ThreadAddress::id(t.id), "approve").unwrap_err();
+        assert!(e.message.contains("`devsandbox web approve <code>`") && e.message.contains("`devsandbox web deny P-1`"), "{}", e.message);
+
+        inbox.ask_sync(Source::Pairing, 2, &[pairing("P-1")], &end_of);
+        assert_eq!(feed_of(&ask(&inbox, "P-2").unwrap()), ["message", "deny: Deny [host]", "done [host]"]);
+        assert_eq!(feed_of(&ask(&inbox, "P-3").unwrap()), ["message", "expired"]);
+        assert!(ask(&inbox, "P-1").unwrap().awaits_answer());
     }
 }

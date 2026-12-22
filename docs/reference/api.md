@@ -246,10 +246,10 @@ What `inbox.threads.list` returns per thread, and the top of
 | field | |
 |---|---|
 | `id` | store id (u64) |
-| `owner` | owner's `instance_id` |
-| `owner_name` | owner's instance name when it last wrote |
+| `owner` | owner's `instance_id`; `host:` on an ask thread no instance makes (a pairing request) |
+| `owner_name` | owner's instance name when it last wrote; `devsandbox` for `host:` |
 | `key` | thread key, or `null` (an unkeyed notification) |
-| `kind` | `thread` (`devsbd thread put`), `notify` (`devsbd notify` records), `guard` (the host asking about an item the git guard set aside, or the one per instance counting the items past 10 that wait) or `ask` (the host asking for a registry, `ask` says which: a permission request, key its `R-…` id, owner the requesting instance); a guard or ask thread is addressed by id and answered on the host only |
+| `kind` | `thread` (`devsbd thread put`), `notify` (`devsbd notify` records), `guard` (the host asking about an item the git guard set aside, or the one per instance counting the items past 10 that wait) or `ask` (the host asking for a registry, `ask` says which: a permission request, key its `R-…` id, owner the requesting instance; or a web pairing request, key its `P-…` id, owner `host:`); a guard or ask thread is addressed by id and answered on the host only |
 | `state` | `needs-you` \| `active` \| `done`; `null` on a notification |
 | `status` | the owner's status line, or `null` |
 | `title` | a thread's, guard or ask thread's title; a notification's newest message, first line |
@@ -258,7 +258,7 @@ What `inbox.threads.list` returns per thread, and the top of
 | `archived` | the owner was removed: read-only history |
 | `needs_you` | in the `needs-you` view (what badges count) |
 | `changed_at` | unix secs of the last change |
-| `ask` | an `ask` thread's question, by `type`: `{"type": "access", "answers": "scope" \| "presence" \| "login"}` (which answers it takes: once, this instance, always or deny; no always; once or deny); `null` on every other kind |
+| `ask` | an `ask` thread's question, by `type`: `{"type": "access", "answers": "scope" \| "presence" \| "login"}` (which answers it takes: once, this instance, always or deny; no always; once or deny), or `{"type": "pairing"}` (approve, with the code the device shows, or deny); `null` on every other kind |
 
 ### `inbox.threads.list`
 
@@ -281,7 +281,7 @@ Params: a thread address. Result: the summary's fields plus
 | `link` | `http(s)` link (a notification's: its newest record's), or `null` |
 | `child` | the key, among the owner's dispatcher children, of the child it's about (host actions target it), or `null`: the thread is about the owner itself |
 | `compose` | `{"placeholder": …, "hint": …}` when it takes replies, else `null`; `hint` is one line saying what sending does now |
-| `actions` | `[{"id","label","done","host","sends_event"}]`: `host` is the host verb (`vscode`, `terminal`, `logs`, `forward`, `open`, `rm`, `guard`: a guard thread's `keep`/`dismiss`, or `access`: an ask thread's `once`/`instance`/`always`/`deny`, answered with [`access.decide`](#accessdecide)) or `null`; `sends_event: false` means host-only |
+| `actions` | `[{"id","label","done","host","sends_event"}]`: `host` is the host verb (`vscode`, `terminal`, `logs`, `forward`, `open`, `rm`, `guard`: a guard thread's `keep`/`dismiss`, `access`: an ask thread's `once`/`instance`/`always`/`deny`, answered with [`access.decide`](#accessdecide), or `pairing`: a pairing ask thread's `approve`/`deny`, answered with [`webPairing.decide`](#webpairingdecide)) or `null`; `sends_event: false` means host-only |
 | `feed` | an owner thread's feed, oldest first (first-insert order); see *Feed items* |
 | `notes` | a notification's records, newest first: `[{"id","level","msg","link","at"}]` |
 | `events_pending` | events the owner hasn't acked yet |
@@ -363,7 +363,9 @@ answer it on the host (as the dashboard's buttons do); for the overflow
 thread, which counts the items past 10 that wait, it says the next
 command on a terminal asks about each and names `devsandbox guard ls`.
 An ask thread takes none either: the error names `devsandbox access
-approve <id>` and `devsandbox access deny <id>`; [`access.decide`](#accessdecide)
+approve <id>` and `devsandbox access deny <id>`, or for a pairing request
+`devsandbox web approve <code>` and `devsandbox web deny <id>`;
+[`access.decide`](#accessdecide) or [`webPairing.decide`](#webpairingdecide)
 answers it, and the thread closes once the request leaves the pending
 list.
 
@@ -1218,8 +1220,9 @@ Params: `{"name": "iPhone · Safari", "address": "192.168.1.23"}`, the
 device's name and where it connected from. Result: `{"id": "P-…",
 "code": "482913", "secret": "<64 hex>"}`. The secret goes to the
 requesting browser only; the code is what it shows. Raises a desktop
-notification naming the device and its address, never the code. A
-request expires 5 min after it opened.
+notification naming the device and its address, never the code, and
+the daemon mirrors the pending request as an Inbox ask thread (*Inbox
+threads*). A request expires 5 min after it opened.
 
 Errors: `invalid` (an empty name, one over 64 characters or holding a
 control or invisible formatting character), `busy` (5 requests already

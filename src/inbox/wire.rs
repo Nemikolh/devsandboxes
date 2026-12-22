@@ -93,7 +93,8 @@ impl ApiError {
 pub struct ThreadSummary {
     /// Store id: stable for the thread's life, what `{"thread": id}` takes.
     pub id: u64,
-    /// The owner's `instance_id`.
+    /// The owner's `instance_id`, or `host:` on an ask thread no instance
+    /// makes (a pairing request).
     pub owner: String,
     /// The owner's instance name when it last wrote (display; kept after
     /// `devsandbox rm`).
@@ -159,7 +160,8 @@ pub struct ThreadAction {
     /// The host verb it runs (`vscode`, `terminal`, `logs`, `forward`,
     /// `open`, `rm`; `guard`: a guard thread's answer, `devsandbox guard
     /// keep|dismiss`; `access`: a permission request's answer, `devsandbox
-    /// access approve|deny`), or `null` for a dispatcher-only action.
+    /// access approve|deny`; `pairing`: a web pairing request's answer,
+    /// `devsandbox web approve|deny`), or `null` for a dispatcher-only action.
     pub host: Option<&'static str>,
     /// Pressing it sends the owner an event: what `inbox.thread.act` does.
     /// `false` means host-only, which the API refuses.
@@ -392,6 +394,13 @@ fn host_verb_str(verb: &HostVerb) -> &'static str {
     }
 }
 
+fn ask_host(ask: &HostAsk) -> &'static str {
+    match ask {
+        HostAsk::Access { .. } => "access",
+        HostAsk::Pairing => "pairing",
+    }
+}
+
 impl ThreadSummary {
     pub fn of(t: &Thread) -> Self {
         let title = match t.kind {
@@ -442,12 +451,12 @@ impl ThreadDetail {
                 Kind::Ask => t
                     .ask
                     .iter()
-                    .flat_map(HostAsk::answers)
-                    .map(|(id, label)| ThreadAction {
+                    .flat_map(|ask| ask.answers().into_iter().map(move |answer| (ask_host(ask), answer)))
+                    .map(|(host, (id, label))| ThreadAction {
                         id: id.into(),
                         label: label.into(),
                         done: true,
-                        host: Some("access"),
+                        host: Some(host),
                         sends_event: false,
                     })
                     .collect(),

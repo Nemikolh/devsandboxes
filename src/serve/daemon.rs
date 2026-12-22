@@ -801,6 +801,7 @@ struct Shared {
     pin: OnceLock<Mutex<std::sync::mpsc::Sender<PinTrigger>>>,
     pin_skipped: Mutex<Option<String>>,
     asks: Arc<crate::broker::asks::Registry>,
+    asks_mirror: OnceLock<std::sync::mpsc::Sender<crate::inbox::ask::Source>>,
     broker: OnceLock<Arc<crate::broker::serve::Service>>,
     web_devices: Arc<crate::web_devices::devices::Devices>,
     pairings: Arc<crate::web_devices::pairing::Pairings>,
@@ -866,6 +867,7 @@ impl Shared {
             pin: OnceLock::new(),
             pin_skipped: Mutex::default(),
             asks: Arc::new(crate::broker::asks::Registry::new(data)),
+            asks_mirror: OnceLock::new(),
             broker: OnceLock::new(),
             pairings: Arc::new(crate::web_devices::pairing::Pairings::new(Arc::clone(&web_devices))),
             web_devices,
@@ -890,6 +892,24 @@ impl Shared {
         if let Err(e) = ops::ask_sync(&self.inbox, crate::inbox::ask::Source::Access, &live, &end_of, &current) {
             log(&format!("broker: permission requests not mirrored in the Inbox: {e:#}"));
         }
+    }
+
+    fn sync_pairing_asks(&self) -> Option<Duration> {
+        use crate::inbox::AskEnd;
+        use crate::web_devices::pairing::Ended;
+        let listing = self.pairings.listing()?;
+        let now = crate::web_devices::unix_now();
+        let live: Vec<crate::inbox::AskPut> = listing.pending.iter().map(|p| pairing_ask(p, now)).collect();
+        let end_of = |id: &str| match listing.ended.iter().find(|(ended, _)| ended == id) {
+            Some((_, Ended::Approved)) => AskEnd::Answered("approve".into()),
+            Some((_, Ended::Denied)) => AskEnd::Answered("deny".into()),
+            Some((_, Ended::Expired)) | None => AskEnd::Expired,
+        };
+        let current = || !self.draining.load(Ordering::SeqCst);
+        if let Err(e) = ops::ask_sync(&self.inbox, crate::inbox::ask::Source::Pairing, &live, &end_of, &current) {
+            log(&format!("web: pairing requests not mirrored in the Inbox: {e:#}"));
+        }
+        listing.next_expiry
     }
 
     fn pin_build(&self, trigger: PinTrigger) {
@@ -1576,24 +1596,49 @@ fn publish_access(shared: &Arc<Shared>) {
         if let Some(shared) = weak.upgrade() {
             shared.publish(Topic::Access, |p| p.access = true);
         }
-        let _ = mirror.send(());
+        let _ = mirror.send(crate::inbox::ask::Source::Access);
     }));
 }
 
-fn mirror_asks(shared: &Arc<Shared>) -> std::sync::mpsc::Sender<()> {
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+fn mirror_asks(shared: &Arc<Shared>) -> std::sync::mpsc::Sender<crate::inbox::ask::Source> {
+    shared.asks_mirror.get_or_init(|| spawn_mirror(shared)).clone()
+}
+
+fn spawn_mirror(shared: &Arc<Shared>) -> std::sync::mpsc::Sender<crate::inbox::ask::Source> {
+    use crate::inbox::ask::Source;
+    let (tx, rx) = std::sync::mpsc::channel::<Source>();
     let weak = Arc::downgrade(shared);
     let spawned = std::thread::Builder::new().name("serve-asks".into()).spawn(move || {
-        while rx.recv().is_ok() {
-            while rx.try_recv().is_ok() {}
+        let mut recheck: Option<Instant> = None;
+        while let Some(first) = next_mirror_wake(&rx, recheck) {
+            let mut sources = vec![first];
+            sources.extend(rx.try_iter());
             let Some(shared) = weak.upgrade() else { return };
-            shared.sync_asks();
+            if sources.contains(&Source::Access) {
+                shared.sync_asks();
+            }
+            if sources.contains(&Source::Pairing) {
+                recheck = shared.sync_pairing_asks().map(|left| Instant::now() + left);
+            }
         }
     });
     if let Err(e) = spawned {
-        log(&format!("broker: cannot start the thread mirroring permission requests in the Inbox: {e}"));
+        log(&format!("serve: cannot start the thread mirroring host asks in the Inbox: {e}"));
     }
     tx
+}
+
+fn next_mirror_wake(
+    rx: &std::sync::mpsc::Receiver<crate::inbox::ask::Source>,
+    recheck: Option<Instant>,
+) -> Option<crate::inbox::ask::Source> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let Some(at) = recheck else { return rx.recv().ok() };
+    match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+        Ok(source) => Some(source),
+        Err(RecvTimeoutError::Timeout) => Some(crate::inbox::ask::Source::Pairing),
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
 }
 
 fn access_ask(r: &api::AccessRequest) -> crate::inbox::AskPut {
@@ -1616,12 +1661,32 @@ fn access_ask(r: &api::AccessRequest) -> crate::inbox::AskPut {
 }
 
 fn publish_web_pairing(shared: &Arc<Shared>) {
+    use crate::inbox::ask::Source;
     let weak = Arc::downgrade(shared);
+    let mirror = mirror_asks(shared);
+    let _ = mirror.send(Source::Pairing);
     shared.pairings.on_change(Box::new(move || {
         if let Some(shared) = weak.upgrade() {
             shared.publish(Topic::Web, |p| p.web_pairing = true);
         }
+        let _ = mirror.send(Source::Pairing);
     }));
+}
+
+fn pairing_ask(p: &crate::web_devices::pairing::PendingView, now: u64) -> crate::inbox::AskPut {
+    use crate::inbox::{Block, Field, HostAsk};
+    let items = vec![
+        Field { label: "address".into(), value: crate::open::printable(&p.address) },
+        Field { label: "opened".into(), value: crate::inbox::rfc3339(now.saturating_sub(p.age_secs)) },
+    ];
+    crate::inbox::AskPut {
+        key: p.id.clone(),
+        owner: crate::inbox::HOST_OWNER.into(),
+        owner_name: "devsandbox".into(),
+        title: format!("A device wants into devsandbox web: {}", crate::open::printable(&p.name)),
+        message: vec![Block::Fields { items }],
+        ask: HostAsk::Pairing,
+    }
 }
 
 fn start_web(shared: &Arc<Shared>, opts: &Options) {
@@ -1699,7 +1764,7 @@ impl api::WebServing for Shared {
 
 pub(crate) fn pairing_popup(name: &str, address: &str) -> String {
     format!(
-        "A device wants into devsandbox web: {name} ({}). Approve it in devsandbox's dashboard (:pair) or with `devsandbox web approve` and the code it shows.",
+        "A device wants into devsandbox web: {name} ({}). Approve it in devsandbox's Inbox or with `devsandbox web approve` and the code it shows.",
         crate::open::printable(address)
     )
 }
@@ -4728,6 +4793,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_mirror_wakes_for_a_pairing_expiry_with_nothing_else_happening() {
+        use crate::inbox::ask::Source;
+        let (tx, rx) = std::sync::mpsc::channel::<Source>();
+        let past = Instant::now() - Duration::from_millis(1);
+        assert_eq!(next_mirror_wake(&rx, Some(past)), Some(Source::Pairing), "a due recheck");
+        assert_eq!(next_mirror_wake(&rx, Some(Instant::now() + Duration::from_millis(20))), Some(Source::Pairing), "a recheck coming due");
+        tx.send(Source::Access).unwrap();
+        assert_eq!(next_mirror_wake(&rx, Some(Instant::now() + Duration::from_secs(60))), Some(Source::Access), "a wake before it");
+        tx.send(Source::Access).unwrap();
+        assert_eq!(next_mirror_wake(&rx, None), Some(Source::Access));
+        drop(tx);
+        assert_eq!(next_mirror_wake(&rx, Some(Instant::now() + Duration::from_secs(60))), None, "the daemon is gone");
+        assert_eq!(next_mirror_wake(&rx, None), None);
+    }
+
+    #[test]
     fn a_draining_registry_leaves_the_inbox_alone() {
         let shared = bare_shared("access-mirror-drain");
         shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap();
@@ -4750,6 +4831,90 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(ask_threads(&shared).first().and_then(|t| t.key.clone()), Some(id));
+    }
+
+    fn pairing_thread(shared: &Shared, id: &str) -> Option<crate::inbox::Thread> {
+        ask_threads(shared).into_iter().find(|t| t.key.as_deref() == Some(id))
+    }
+
+    #[test]
+    fn pairing_requests_are_mirrored_into_ask_threads() {
+        use crate::inbox::{Block, HostAsk, ItemKind, Marker, State, HOST_OWNER};
+        use crate::web_devices::pairing::{Decision, TTL};
+        let shared = bare_shared("pairing-mirror");
+        let approved = shared.pairings.open("iPhone · Safari", "10.0.0.1\t\u{1b}[31m").unwrap();
+        let left = shared.sync_pairing_asks().expect("one pending: a recheck when it expires");
+        assert!(left <= TTL && left > TTL - Duration::from_secs(5), "{left:?}");
+        let t = pairing_thread(&shared, &approved.id).unwrap();
+        assert_eq!((t.owner.as_str(), t.owner_name.as_str()), (HOST_OWNER, "devsandbox"));
+        assert_eq!(t.title, "A device wants into devsandbox web: iPhone · Safari");
+        assert_eq!((t.state, t.unread, t.ask.clone()), (Some(State::NeedsYou), true, Some(HostAsk::Pairing)));
+        let ItemKind::Message { blocks, .. } = &t.feed[0].kind else { panic!("{:?}", t.feed) };
+        let Block::Fields { items } = &blocks[0] else { panic!("{blocks:?}") };
+        let labels: Vec<&str> = items.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["address", "opened"]);
+        assert!(!items[0].value.contains('\u{1b}') && !items[0].value.contains('\t') && items[0].value.starts_with("10.0.0.1"), "{:?}", items[0]);
+        assert!(items[1].value.ends_with('Z'), "{:?}", items[1]);
+        assert!(!format!("{t:?}").contains(&approved.code), "never the code");
+
+        let stamp = ops::stamp(&shared.inbox);
+        shared.sync_pairing_asks();
+        assert_eq!(ops::stamp(&shared.inbox), stamp, "nothing changed: nothing written");
+
+        let denied = shared.pairings.open("iPad", "10.0.0.2").unwrap();
+        let kept = shared.pairings.open("Mac", "10.0.0.3").unwrap();
+        shared.sync_pairing_asks();
+        shared.pairings.decide(&approved.id, Decision::Approve { code: approved.code.clone() }).unwrap();
+        shared.pairings.decide(&denied.id, Decision::Deny).unwrap();
+        let taken = shared.pairings.wait(&approved.id, &approved.secret, Duration::ZERO);
+        assert!(matches!(taken, crate::web_devices::pairing::WaitOutcome::Approved { .. }), "{taken:?}");
+        shared.sync_pairing_asks();
+        let answer = |id: &str| match pairing_thread(&shared, id).unwrap().feed.get(1).map(|i| i.kind.clone()) {
+            Some(ItemKind::Action { action, .. }) => action,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(answer(&approved.id), "approve", "approved, though the browser took its outcome already");
+        assert_eq!(answer(&denied.id), "deny");
+        assert_eq!(pairing_thread(&shared, &kept.id).unwrap().state, Some(State::NeedsYou));
+
+        let state = shared.inbox.with_file_name("state.toml");
+        let restarted = Shared::new(v(1), shared.inbox.clone(), state, fake_join());
+        assert_eq!(restarted.sync_pairing_asks(), None, "no pending request: nothing to recheck");
+        let t = pairing_thread(&restarted, &kept.id).unwrap();
+        assert_eq!((t.state, t.feed.last().map(|i| i.kind.clone())), (Some(State::Done), Some(ItemKind::Marker(Marker::Expired))), "pairing requests are memory only");
+    }
+
+    #[test]
+    fn a_draining_daemon_leaves_the_pairing_threads_alone() {
+        let shared = bare_shared("pairing-mirror-drain");
+        shared.pairings.open("d", "10.0.0.1").unwrap();
+        shared.draining.store(true, Ordering::SeqCst);
+        shared.sync_pairing_asks();
+        assert_eq!(ops::stamp(&shared.inbox), None, "a daemon draining, its registry not yet: not written");
+        shared.pairings.drain();
+        assert_eq!(shared.sync_pairing_asks(), None);
+        assert_eq!(ops::stamp(&shared.inbox), None, "not even written");
+    }
+
+    #[test]
+    fn a_pairing_change_syncs_the_inbox_on_its_own_thread_and_the_first_sync_runs_at_start() {
+        let stale = bare_shared("pairing-mirror-hook");
+        let gone = stale.pairings.open("d", "10.0.0.1").unwrap();
+        stale.sync_pairing_asks();
+        let shared = Arc::new(Shared::new(v(1), stale.inbox.clone(), stale.inbox.with_file_name("state.toml"), fake_join()));
+        publish_web_pairing(&shared);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let closed = |shared: &Shared| pairing_thread(shared, &gone.id).is_some_and(|t| !t.awaits_answer());
+        while !closed(&shared) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(closed(&shared), "a restarted daemon's first sync closes what it no longer holds");
+
+        let opened = shared.pairings.open("d", "10.0.0.2").unwrap();
+        while pairing_thread(&shared, &opened.id).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pairing_thread(&shared, &opened.id).is_some_and(|t| t.awaits_answer()));
     }
 
     #[test]

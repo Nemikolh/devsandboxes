@@ -73,16 +73,19 @@ pending by a race resolves on the next attempt. Until answered it is never prune
 evicted.
 
 The host writes questions a host registry owns as ask threads
-(`Kind::Ask`), the first being permission requests: owned by the
-requesting instance, so the cap counts them and `rm` archives them,
-pending or not (the question is moot without the sandbox, and nothing of
-the host waits on it). The registry is the truth and the Inbox a mirror,
-recomputed from its pending list at every change; the owner never sees
-one, its answers come from its typed payload (`HostAsk`), and no `inbox.*`
-op answers it: `devsandbox inbox` and the API refuse it naming
-`devsandbox access approve|deny <id>`, the registry's own decide. Until
-its source closes it, it is never pruned or evicted; the source's caps,
-over how long a request stays listed, bound how many are open.
+(`Kind::Ask`): permission requests, owned by the requesting instance, so
+the cap counts them and `rm` archives them, pending or not (the question
+is moot without the sandbox, and nothing of the host waits on it); and
+web pairing requests, which no instance asks, owned by the reserved
+`inbox::HOST_OWNER` (`host:`, `owner_name` `devsandbox`). The registry
+is the truth and the Inbox a mirror, recomputed from its pending list at
+every change, one source never touching another's threads; the owner
+never sees one, its answers come from its typed payload (`HostAsk`), and
+no `inbox.*` op answers it: `devsandbox inbox` and the API refuse it
+naming the source's own decide (`devsandbox access approve|deny <id>`,
+`devsandbox web approve <code>` / `web deny <id>`). Until its source
+closes it, it is never pruned or evicted; the source's caps, over how
+long a request stays listed, bound how many are open.
 
 - Why: threads carry the user's answers, so a compromised sandbox must not
   read another's; threads outlive the owner's restarts, rebuilds and
@@ -100,7 +103,10 @@ over how long a request stays listed, bound how many are open.
   questions in the one place the user already answers what needs them,
   and every client (dashboard, CLI, API) sees it; mirroring keeps one
   answer path, the registry's, so no thread and registry can disagree
-  for long.
+  for long. A question no instance asks still needs an owner: a reserved
+  one no instance id can hold (instance ids never contain `:`) keeps
+  every owner path, `rm` and per-instance count off it with no special
+  case, and gives it a cap of its own.
 - Rejected: shared or grantable thread access (a compromised sandbox reads
   what the user told another); `dispatcher` implying thread ownership (a
   dispatcher that only spawns children shouldn't; it declares both when it
@@ -116,7 +122,9 @@ over how long a request stays listed, bound how many are open.
   lie); for the host's questions, dashboard-only rows (the CLI and the
   API wouldn't see them) and a modal that opens by itself over whatever
   the user is doing; answering an ask thread through `Inbox::apply` (a
-  second answer path the registry wouldn't hear).
+  second answer path the registry wouldn't hear); an empty owner or
+  `Option` owner for host questions (every owner path would need a case
+  for it).
 - Code: `inbox::ops::thread_id`, `commands::dispatch::is_inbox_owner`,
-  `inbox::Inbox::archive_owner`, `inbox::Inbox::enforce_cap`,
+  `inbox::HOST_OWNER`, `inbox::Inbox::archive_owner`, `inbox::Inbox::enforce_cap`,
   `inbox::guard`, `inbox::ask`, `inbox::wire::user_target`

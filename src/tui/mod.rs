@@ -196,9 +196,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
             TERM_POLL_INTERVAL
         };
         if event::poll(poll)? {
-            let read = event::read()?;
-            app.set_clock(Instant::now());
-            match read {
+            match event::read()? {
                 Event::Key(key) if key.kind == event::KeyEventKind::Press => app.on_key(key),
                 Event::Mouse(ev) => app.on_mouse(&ev, area),
                 Event::Resize(..) => app.set_cell_aspect(cell_aspect()),
@@ -311,7 +309,6 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
         if let Some(power) = app.take_pending_web() {
             daemon.web(power);
         }
-        app.set_clock(Instant::now());
         while let Some(update) = daemon.try_recv() {
             match update {
                 daemon::DaemonUpdate::InboxChanged => reload_inbox = true,

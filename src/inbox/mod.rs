@@ -5,12 +5,12 @@
 //! while any number of dashboards and API clients read it ([`store`]); a
 //! client keeps only its view state.
 //!
-//! `owner` is the sending instance's `instance_id`, never reused, so a
-//! rename or rebuild keeps the thread and `devsandbox rm` archives a gone
-//! instance's threads instead of deleting them. An owner thread's pending
-//! [`Event`]s are delivery state the owner pulls and acks, never naming the
-//! client that made them; a thread holding unacked ones is never evicted or
-//! aged out, unless its owner is archived.
+//! `owner` is the sending instance's `instance_id` (or [`HOST_OWNER`]),
+//! never reused, so a rename or rebuild keeps the thread and `devsandbox
+//! rm` archives a gone instance's threads instead of deleting them. An
+//! owner thread's pending [`Event`]s are delivery state the owner pulls and
+//! acks, never naming the client that made them; a thread holding unacked
+//! ones is never evicted or aged out, unless its owner is archived.
 //!
 //! `apply_sink` is the one write path every container message takes, so
 //! caps, retention and [`sanitize`] run there before text is stored or
@@ -94,6 +94,8 @@ impl Kind {
 }
 
 const UNRESOLVED_OWNER: &str = "name:";
+
+pub const HOST_OWNER: &str = "host:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -573,7 +573,7 @@ export type ApiTopic = 'inbox' | 'instances' | 'forwards' | 'opens' | 'roots' | 
 export interface ThreadSummary {
   /** Store id, stable for the thread's life: what `{ thread: id }` takes. */
   id: number;
-  /** Owner's `instance_id`. */
+  /** Owner's `instance_id`, or `host:` on an ask thread no instance makes (a pairing request). */
   owner: string;
   /** Owner's instance name when it last wrote. */
   owner_name: string;
@@ -606,7 +606,7 @@ export interface ThreadSummary {
 }
 
 /** What an `ask` thread asks, by `type`. */
-export type HostAsk = AccessAsk;
+export type HostAsk = AccessAsk | PairingAsk;
 
 /**
  * A credential permission request (key `R-…`), answered on the host (`devsandbox access approve|deny <id>`, or
@@ -616,6 +616,14 @@ export interface AccessAsk {
   type: 'access';
   /** `scope`: once, this instance, always or deny; `presence`: never always; `login`: once (store the tokens) or deny. */
   answers: 'scope' | 'presence' | 'login';
+}
+
+/**
+ * A web pairing request (key `P-…`, owner `host:`), approved on the host with the code its device shows
+ * (`devsandbox web approve <code>`, `devsandbox web deny <id>`, or `webPairing.decide`): approve or deny.
+ */
+export interface PairingAsk {
+  type: 'pairing';
 }
 
 /** A thread with everything the dashboard's pane shows (`inbox.get()`). */
@@ -650,9 +658,10 @@ export interface ThreadAction {
   done: boolean;
   /**
    * The host verb it runs in the client that shows it; the API runs none. `guard`: a guard thread's answer
-   * (`devsandbox guard keep|dismiss`); `access`: an ask thread's answer to a permission request (`access.decide`).
+   * (`devsandbox guard keep|dismiss`); `access`: an ask thread's answer to a permission request (`access.decide`);
+   * `pairing`: an ask thread's answer to a web pairing request (`webPairing.decide`).
    */
-  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | 'guard' | 'access' | null;
+  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | 'guard' | 'access' | 'pairing' | null;
   /** `false`: host-only, which `inbox.act()` refuses. */
   sends_event: boolean;
 }

@@ -17,8 +17,9 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 `refresh_build_log`), `src/tui/app/identity.rs` (`identity_gate`,
 `IdentityReq`, `IdentityOn`, `offer_routes`, `App::identity_offer`,
 `App::identity_answered`), `src/tui/app/web_ui.rs` (`DeviceRow`,
-`App::device_rows`, `App::attention_note`, `PairingModal`,
+`App::device_rows`, `App::attention_note`, `App::pairing_note`, `PairingModal`,
 `PairingAnswer`, `PairingOutcome`, `App::pairing_answered`,
+`App::answer_pairing_ask`, `App::open_oldest_pairing`,
 `App::set_web_server`, `App::web_server_lines`, `App::web_login_url`, `WebPower`),
 `src/tui/qr.rs` (`cells`, `lines`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
 `spawn_verb`, `verb_call`, `verb_status`), `src/tui/daemon.rs` (`Cmd`,
@@ -119,10 +120,10 @@ always listed. Each keeps its own selected row.
   ([command-line.md](command-line.md)), sent as `webDevices.rename`. Both
   answer with a status line worded as `devsandbox web revoke|rename`'s.
   On a request, `enter` opens its pairing modal and `d` denies it
-  ([Pairing requests](#pairing-requests)). While any request is open,
-  the tab bar's right side counts them, after the permission requests:
-  `N device(s) asking to pair (:pair)` (`App::pairing_note`,
-  `App::attention_note`).
+  ([Pairing requests](#pairing-requests)). While any request's Inbox
+  thread is pending, the tab bar's right side counts them, after the
+  permission requests: `N device(s) asking to pair (Inbox)`
+  (`App::pairing_note`, `App::attention_note`).
 
   Above the list, a "Web dashboard" panel shows the web server the
   daemon runs ([../web/server.md](../web/server.md)). The worker fetches
@@ -321,10 +322,10 @@ copy key over a selection, plain ctrl-c over a dashboard selection (a
 legacy terminal sends ctrl+shift+c as it; a focused shell keeps its
 SIGINT), the prompt, a stray chord (dropped), the modal, a focused
 terminal, a focused Inbox thread zone, then the dashboard bindings. After
-every key `App::on_key` opens a waiting pairing request, clears the
-selection when a modal opened or closed or the terminal tab changed (it
-would read another screen's rows), and brings the Inbox pane in line with
-the cursor.
+every key `App::on_key` clears the selection when a modal opened or
+closed or the terminal tab changed (it would read another screen's rows),
+and brings the Inbox pane in line with the cursor. No modal opens by
+itself.
 
 A letter or symbol key fires bare or with shift only: `App::stray_chord`
 drops it with ctrl, alt or super ahead of the modals, the Inbox thread
@@ -477,7 +478,7 @@ over what the user is doing (`app/access.rs`).
 - **Count.** While any is pending, the tab bar's right side leads with
   `N permission request(s) (Inbox)` (`App::access_note`: the Inbox's
   access ask threads needing the user, so not an archived one, whose
-  sandbox is gone; joined with the open pairing requests' count by
+  sandbox is gone; joined with the pending pairing requests' count by
   `App::attention_note`), alone when the totals don't fit beside it.
 - **`:access`** opens the oldest pending one (`App::open_oldest_access`,
   the lowest thread id): the Inbox tab, the Needs you view when the
@@ -487,11 +488,26 @@ over what the user is doing (`app/access.rs`).
 ## Pairing requests
 
 The dashboard approves the web dashboard's devices
-([../web/devices.md](../web/devices.md)) by the code each one shows,
-through the daemon worker: the Web UI tab's `webPairing.pending` list
-(`App::set_pairings`, `app/web_ui.rs`) drives a `Modal::Pairing`
-(`PairingModal`).
+([../web/devices.md](../web/devices.md)) by the code each one shows, in
+the Inbox: the daemon mirrors each pending request as an ask thread
+([../web/devices.md](../web/devices.md#in-the-daemon)), and the
+dashboard reads it from the store like any thread
+([inbox-tab.md](inbox-tab.md#thread-actions)). The code is typed in a
+`Modal::Pairing` (`PairingModal`, `app/web_ui.rs`), which only the user
+opens; nothing opens by itself over what the user is doing.
 
+- **Buttons.** While the thread awaits its answer, its pane shows the
+  answers `HostAsk::Pairing` fixes: `1` "Approve: type the code it
+  shows", `2` "Deny" (`App::answer_pairing_ask`). Both need the request
+  in the Web UI tab's `webPairing.pending` list (`App::pairings`, by
+  the thread's key): without it (ended, or the daemon unreachable) a
+  number says `pairing request <id> isn't listed: it ended, or the daemon
+  is unreachable`. `1` opens the request's modal; `2` denies it as `d`
+  on its row does. A number past the buttons says `no action N`; neither
+  `enter` nor `d` answers; the target keys say `devsandbox asks this: no
+  instance to open` (`thread_target`: the owner is `inbox::HOST_OWNER`).
+  A closed thread has no buttons and a number says `pairing request
+  <id>: no longer pending`.
 - **Modal.** "Pair a device": `<name> (<address>) asks to use the web
   dashboard. Type the code it shows.`, then the code field (`482 9__`,
   `ui.rs` `pairing_field`). Digits fill it, up to `CODE_LEN` (6); other
@@ -501,35 +517,35 @@ through the daemon worker: the Web UI tab's `webPairing.pending` list
   says `checking…`, ignoring every key but `esc` until the answer
   (`DaemonUpdate::PairingDecided`, `App::pairing_answered`); with fewer,
   it says how many to type. `d` denies (`{id, deny: true}`) and closes,
-  no confirm: a denied device can ask again. `esc` puts it off: it stays
-  pending and listed.
+  no confirm: a denied device can ask again. `esc` closes it: the
+  request stays pending and listed. The Web UI tab's `enter` on a
+  request row opens it too (`App::pair_selected_request`).
 - **Answers** (`PairingOutcome`, from the error code in
   `daemon.rs` `pairing_outcome`): a decision closes the modal with a
   status line (`paired <name> as <id>`, `denied <name>`); `invalid` (the
   code doesn't match) keeps it open with the daemon's message and the
   field cleared; `not-found` (decided elsewhere, expired) closes it with
-  `that pairing request ended`; any other failure stays in the modal.
-- **Opening by itself**: `App::open_pairing`, run after every key and
-  mouse event, opens the oldest pairing request not answered or put off
-  here (`pairing_quiet`), one at a time, only with no other modal, no
-  prompt and keys not going to a terminal or a text input, so typing
-  never lands on the modal. One that opens by itself drops every key but
-  `esc` for `ANSWER_GUARD` (400 ms, on the clock the event loop passes
-  in, `App::set_clock`), so a keystroke typed for something else (`a`
-  attach, `o` VS Code) never lands in the field. A request gone from
-  the list closes its modal with a status line, unless it was being
-  checked (the answer says what happened).
+  `that pairing request ended`; any other failure stays in the modal. A
+  request gone from the list closes its modal with a status line, unless
+  it was being checked (the answer says what happened). However it is
+  answered (here, the CLI) or when it expires, the daemon's next sync
+  closes the thread.
 - **One answer at a time.** A request whose answer is out
   (`pairing_in_flight`, apart from the modal) reopens showing
-  `checking…` and takes only `esc`, and `d` on its row says it is
-  already being answered: no second `webPairing.decide` goes out for it.
+  `checking…` and takes only `esc`, and `2` on its thread or `d` on its
+  row says it is already being answered: no second `webPairing.decide`
+  goes out for it.
 - **A lost daemon.** The worker's lost connection doesn't empty the
   pairing list (it does the others); the event loop's
   `DaemonUpdate::Down` does, through `App::pairings_lost`: the modal
-  closes without a status line, answers in flight are forgotten, and
-  the put-off requests stay put off, so after the reconnect they don't
-  open by themselves.
-- **`:pair`**, or `enter` on a request row, opens the oldest pending
-  request, put off or not, unguarded; with none, a status line.
+  closes without a status line and answers in flight are forgotten.
+- **Count.** While any is pending, the tab bar counts the Inbox's
+  pairing ask threads needing the user, `N device(s) asking to pair
+  (Inbox)` (`App::pairing_note`), after the permission requests: the
+  Inbox is the one source the note and `:pair` share, not the Web UI
+  list.
+- **`:pair`** opens the oldest pending one (`App::open_oldest_pairing`,
+  the lowest thread id) as `:access` does; with none, `no device is
+  asking to pair`.
 
 Limitations: [status.md](../../status.md#dashboard)

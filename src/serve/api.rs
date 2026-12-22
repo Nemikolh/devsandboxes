@@ -3572,7 +3572,7 @@ mod tests {
         assert_matches("ThreadAction", &asked["actions"][0]);
         assert!(union("ThreadSummary", "kind").contains(&format!("'{}'", asked["kind"].as_str().unwrap())));
         assert!(union("ThreadAction", "host").contains(&format!("'{}'", asked["actions"][0]["host"].as_str().unwrap())));
-        assert_eq!(union_members("HostAsk"), ["AccessAsk"]);
+        assert_eq!(union_members("HostAsk"), ["AccessAsk", "PairingAsk"]);
         assert_variant("AccessAsk", &asked["ask"]);
         assert_eq!(union("AccessAsk", "answers"), "'scope' | 'presence' | 'login'");
         assert_eq!(union("ThreadSummary", "ask"), "HostAsk | null");
@@ -3581,5 +3581,20 @@ mod tests {
         let marker = expired["feed"].as_array().unwrap().last().unwrap()["marker"].as_str().unwrap().to_string();
         assert_eq!(marker, "expired");
         assert!(union("FeedMarker", "marker").contains(&format!("'{marker}'")));
+
+        let put = crate::inbox::AskPut {
+            key: "P-1".into(),
+            owner: crate::inbox::HOST_OWNER.into(),
+            owner_name: "devsandbox".into(),
+            title: "t".into(),
+            message: vec![],
+            ask: crate::inbox::HostAsk::Pairing,
+        };
+        let mut inbox = Inbox::default();
+        inbox.ask_sync(crate::inbox::ask::Source::Pairing, 1, &[put], &|_| crate::inbox::AskEnd::Expired);
+        let paired = v(&ThreadDetail::of(&inbox.threads[0]));
+        assert_matches("ThreadDetail", &paired);
+        assert_variant("PairingAsk", &paired["ask"]);
+        assert!(union("ThreadAction", "host").contains(&format!("'{}'", paired["actions"][0]["host"].as_str().unwrap())));
     }
 }
