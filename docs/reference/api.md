@@ -12,7 +12,8 @@ method), `src/inbox/wire.rs` (Inbox views, `ApiError`, `decide_*`),
 `src/serve/verbs.rs` (verbs), `src/serve/helper.rs` (`helper.call`),
 `src/serve/endpoint_open.rs` (`endpoint.open`),
 `src/serve/forwards.rs` (`forwards.*`),
-`src/broker/asks.rs` (`access.*`),
+`src/broker/asks.rs` (`access.*`), `src/commands/access.rs`
+(`claim_decide`: `access.claimDecide`),
 `src/serve/machines/api.rs` (`machines.*`), `src/serve/machines/forward.rs`
 (`QUICK`, federation), `src/serve/fleet/member.rs` (`member.*`),
 `src/serve/fleet/membership_api.rs` (`membership.*`),
@@ -35,7 +36,7 @@ checks the typings against the wire structs).
 | | `roots.list` | no |
 | bridges, forwards | `bridges.ensure`, `helper.call`, `forwards.list\|add\|rm` | no |
 | endpoints | `endpoint.open` (local clients only) | its own (a fleet `ENDPOINT` stream, never forwarded) |
-| access | `access.pending\|decide` (local only) | no |
+| access | `access.pending\|decide\|claimDecide` (local only) | no |
 | web | `web.status\|start\|stop`, `webPairing.open\|wait\|pending\|decide`, `webDevices.list\|rename\|revoke\|verify` (local only) | no |
 | verbs | `run`, `rebuild`, `start`, `stop`, `rm`, `services.rebuild`, `gc` | yes (own `API` stream) |
 | machines | `machines.probe\|add\|list\|get\|rm`, `member.get\|set`, `membership.get\|adopt\|sign\|propose\|pending\|approve\|deny\|rotate\|controlPlane`, `graph.get`, `capacity.get`, `code.haves`, `instances.fetch` and `open.deliver` (peers only), `mesh.folders`, `placements.fetch` (local only) | no (`placements.fetch` names the machine it fetches from) |
@@ -246,10 +247,10 @@ What `inbox.threads.list` returns per thread, and the top of
 | field | |
 |---|---|
 | `id` | store id (u64) |
-| `owner` | owner's `instance_id`; `host:` on an ask thread no instance makes (a pairing request) |
+| `owner` | owner's `instance_id`; `host:` on an ask thread no instance makes (a pairing request, a pending claim version) |
 | `owner_name` | owner's instance name when it last wrote; `devsandbox` for `host:` |
 | `key` | thread key, or `null` (an unkeyed notification) |
-| `kind` | `thread` (`devsbd thread put`), `notify` (`devsbd notify` records), `guard` (the host asking about an item the git guard set aside, or the one per instance counting the items past 10 that wait) or `ask` (the host asking for a registry, `ask` says which: a permission request, key its `R-…` id, owner the requesting instance; or a web pairing request, key its `P-…` id, owner `host:`); a guard or ask thread is addressed by id and answered on the host only |
+| `kind` | `thread` (`devsbd thread put`), `notify` (`devsbd notify` records), `guard` (the host asking about an item the git guard set aside, or the one per instance counting the items past 10 that wait) or `ask` (the host asking for a registry, `ask` says which: a permission request, key its `R-…` id, owner the requesting instance; a web pairing request, key its `P-…` id, owner `host:`; or a credential's pending claim version, key `<credential>:<version>` (the full hash), owner `host:`); a guard or ask thread is addressed by id and answered on the host only |
 | `state` | `needs-you` \| `active` \| `done`; `null` on a notification |
 | `status` | the owner's status line, or `null` |
 | `title` | a thread's, guard or ask thread's title; a notification's newest message, first line |
@@ -258,7 +259,7 @@ What `inbox.threads.list` returns per thread, and the top of
 | `archived` | the owner was removed: read-only history |
 | `needs_you` | in the `needs-you` view (what badges count) |
 | `changed_at` | unix secs of the last change |
-| `ask` | an `ask` thread's question, by `type`: `{"type": "access", "answers": "scope" \| "presence" \| "login"}` (which answers it takes: once, this instance, always or deny; no always; once or deny), or `{"type": "pairing"}` (approve, with the code the device shows, or deny); `null` on every other kind |
+| `ask` | an `ask` thread's question, by `type`: `{"type": "access", "answers": "scope" \| "presence" \| "login"}` (which answers it takes: once, this instance, always or deny; no always; once or deny), `{"type": "pairing"}` (approve, with the code the device shows, or deny), or `{"type": "claim", "credential", "version"}` (approve or drop; `version` the full hash); `null` on every other kind |
 
 ### `inbox.threads.list`
 
@@ -281,7 +282,7 @@ Params: a thread address. Result: the summary's fields plus
 | `link` | `http(s)` link (a notification's: its newest record's), or `null` |
 | `child` | the key, among the owner's dispatcher children, of the child it's about (host actions target it), or `null`: the thread is about the owner itself |
 | `compose` | `{"placeholder": …, "hint": …}` when it takes replies, else `null`; `hint` is one line saying what sending does now |
-| `actions` | `[{"id","label","done","host","sends_event"}]`: `host` is the host verb (`vscode`, `terminal`, `logs`, `forward`, `open`, `rm`, `guard`: a guard thread's `keep`/`dismiss`, `access`: an ask thread's `once`/`instance`/`always`/`deny`, answered with [`access.decide`](#accessdecide), or `pairing`: a pairing ask thread's `approve`/`deny`, answered with [`webPairing.decide`](#webpairingdecide)) or `null`; `sends_event: false` means host-only |
+| `actions` | `[{"id","label","done","host","sends_event"}]`: `host` is the host verb (`vscode`, `terminal`, `logs`, `forward`, `open`, `rm`, `guard`: a guard thread's `keep`/`dismiss`, `access`: an ask thread's `once`/`instance`/`always`/`deny`, answered with [`access.decide`](#accessdecide), `pairing`: a pairing ask thread's `approve`/`deny`, answered with [`webPairing.decide`](#webpairingdecide), or `claim`: a claim ask thread's `approve`/`drop`, answered with [`access.claimDecide`](#accessclaimdecide)) or `null`; `sends_event: false` means host-only |
 | `feed` | an owner thread's feed, oldest first (first-insert order); see *Feed items* |
 | `notes` | a notification's records, newest first: `[{"id","level","msg","link","at"}]` |
 | `events_pending` | events the owner hasn't acked yet |
@@ -295,7 +296,7 @@ Each item has `type`, `seq` (arrival order across the whole Inbox) and `at`
 
 | `type` | fields | |
 |---|---|---|
-| `message` | `id`, `blocks`, `edited`, `withdrawn` | from the owner (`devsbd thread send`); `blocks`, by `type`: `{"type":"markdown","text"}`, or `{"type":"fields","items":[{"label","value"}]}` (a key/value list, in order; clients show aligned `label  value` rows), or `{"type":"form",…}` (see *Forms*). `edited`: replaced in place since first sent; `withdrawn`: the owner took it back |
+| `message` | `id`, `blocks`, `edited`, `withdrawn` | from the owner (`devsbd thread send`); `blocks`, by `type`: `{"type":"markdown","text"}` (on a `guard` or `ask` thread, plain text the host wrote from sandbox- and feature-written values: shown verbatim, never rendered as markdown), or `{"type":"fields","items":[{"label","value"}]}` (a key/value list, in order; clients show aligned `label  value` rows), or `{"type":"form",…}` (see *Forms*). `edited`: replaced in place since first sent; `withdrawn`: the owner took it back |
 | `reply` | `text` | the user's reply |
 | `submission` | `message`, `form`, `answers` | the user submitted form `form` of message `message`: every question's answer (see *Forms*). Clients show the answers here, with the outcome that follows, not only under the older message |
 | `action` | `action`, `label` | the user pressed an action (its id, its label then) |
@@ -363,11 +364,13 @@ answer it on the host (as the dashboard's buttons do); for the overflow
 thread, which counts the items past 10 that wait, it says the next
 command on a terminal asks about each and names `devsandbox guard ls`.
 An ask thread takes none either: the error names `devsandbox access
-approve <id>` and `devsandbox access deny <id>`, or for a pairing request
-`devsandbox web approve <code>` and `devsandbox web deny <id>`;
-[`access.decide`](#accessdecide) or [`webPairing.decide`](#webpairingdecide)
-answers it, and the thread closes once the request leaves the pending
-list.
+approve <id>` and `devsandbox access deny <id>`, for a pairing request
+`devsandbox web approve <code>` and `devsandbox web deny <id>`, for a
+pending claim version `devsandbox access approve <credential> --version
+<short>` and `devsandbox access revoke <credential> --version <short>`;
+[`access.decide`](#accessdecide), [`webPairing.decide`](#webpairingdecide)
+or [`access.claimDecide`](#accessclaimdecide) answers it, and the thread
+closes once the request or version leaves the pending list.
 
 ## Instances
 
@@ -1147,6 +1150,30 @@ goes with another answer or request: it stays pending), `not-found` (``no pendin
 request `R-…` ``: answered meanwhile, past its late window, or never
 raised), `internal` (the answer couldn't be written: the request stays
 pending).
+
+### `access.claimDecide`
+
+A credential's pending claim version, as `credentials.toml` keeps it
+(the claim ask thread's `ask`). Params: `{"credential": "<name>",
+"version": "<full hash>", "answer": "approve" | "drop"}`: approve moves
+the version to the end of `approved`, as `devsandbox access approve
+<credential> --version <v>` does once its review is accepted; drop
+deletes it from `pending`, as `devsandbox access revoke <credential>
+--version <v>` does (a sandbox that asks for it again records it pending
+again). Result: `{"line", "note"}`: `line` what was done, as the CLI
+says it (``approved claim version <short> for `<credential>` ``,
+``dropped pending claim version <short> of `<credential>` ``), `note` the no-orgs
+note `access approve` prints when the version fences org routes and the
+credential names no orgs, else `null`. The daemon checks
+`credentials.toml`'s stamp right after, so the claim ask thread closes
+at once.
+
+Errors: `invalid` (an unknown `answer`), `not-found` (no such
+credential, or no pending version with that exact hash: approved or
+dropped meanwhile, or never recorded), `conflict` (drop of a version
+that is approved: dropping an approved version, which instances may pin,
+stays the CLI's `access revoke --version`), `internal`
+(`credentials.toml` doesn't read or write).
 
 ## Web server
 
@@ -1995,7 +2022,7 @@ between.
 | `forwards.status` | `forwards` | `{"line": "…"}` | a one-line status: a configured forward started (`forwarding 127.0.0.1:3000 -> api:3000`) or failed, a connection note (`3000: connection refused`). Latest only, like `inbox.shown` |
 | `opens.done` | `opens` | `{"instance": "<name>", "url": "…", "profile": "<p>" \| null, "outcome": "opened" \| "refused" \| "failed", "why": "…" \| null, "line": "…"}` | what became of one URL a container opened ([bridges](../architecture/helper/bridges.md#opening-urls-kind-open)), from the host that knows: the instance's host for a refusal at intake (control characters, scheme, too old, rate limit; `profile` `null`), a brokered login's authorize URL it refused ([broker](../architecture/credentials/broker.md#brokered-login); `profile` `null`) or a failed delivery to a fleet member (the member's refusal included), the opening host when it opened it or couldn't (no display, the URL's own loopback port not forwarded, no opener, a failed spawn). `instance` is `machine/name` for an open delivered from another member; `url` the one opened (rewritten to a forward's port), else the one given; `why` the refusal or failure, or for `opened` the callback ports that couldn't be forwarded (`cannot forward callback port 8085`). `line` is the dashboard's status-line text (`web: opened https://… (work)`, `web: open refused: rate limit (5 per 10s)`, `web: open failed: no display on this host`; a URL past 120 characters is cut there with `…`). Every open is its own: up to the last 8 unwritten are kept |
 | `roots.changed` | `roots` | `{}` | what `roots.list` lists here moved (checked every 0.5 s, on a write of `state.toml`, `member.toml` or the signed copies' `installed.toml`, or `~/.devsandboxes` appearing or going): an instance's root recorded or its last instance removed, a root picked or dropped (`machine roots add\|rm`), a signed copy installed. A write that leaves the set as it was isn't one |
-| `access.changed` | `access` (local only) | `{}` | what `access.pending` lists changed: a request opened, a call joined or left it (answered, its hold ended), it was answered, or it left past its late window (seen within a container poll, at most 60 s) |
+| `access.changed` | `access` (local only) | `{}` | what `access.pending` lists changed: a request opened, a call joined or left it (answered, its hold ended), it was answered, or it left past its late window (seen within a container poll, at most 60 s); or `credentials.toml` changed (its mtime or size, seen within 500 ms, [host poll](../architecture/daemon/host-poll.md)) |
 | `web.changed` | `web` (local only) | web status | the web server started, was spawned, began listening, died, or stopped (wanted or not) |
 | `webPairing.changed` | `web` (local only) | `{}` | what `webPairing.pending` lists changed: a request opened, was decided, or expired (noticed by the next call on the requests) |
 | `webDevices.changed` | `web` (local only) | `{}` | a web device was paired (an approval), renamed or revoked; a `webDevices.verify` is none |

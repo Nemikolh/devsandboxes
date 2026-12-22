@@ -13,7 +13,7 @@ Code: `src/main.rs` (`Command::Login`, `AccessCommand`),
 `src/commands/login.rs` (`login_at`, `secret_profile`,
 `legacy_profile`, `unpicked_shared`, `known_profiles`, `kept_note`,
 `login_profile`, `check_flags_fit`, `pick`, `pending_one`, `choose`,
-`obtain`, `create_url`, `check_request`, `read_check`, `check_token`, `Flows`, `Term`, `Stdio`, `styled`, `EchoOff`, `approve_or_refuse`, `approved`), `src/commands/access.rs` (`approve_at`, `ask_approve`, `show_origin`, `review_pending`, `confirm_revoke`,
+`obtain`, `create_url`, `check_request`, `read_check`, `check_token`, `Flows`, `Term`, `Stdio`, `styled`, `EchoOff`, `approve_or_refuse`, `approved`), `src/commands/access.rs` (`approve_at`, `ask_approve`, `show_origin`, `review_pending`, `review_tree`, `pending_review_text`, `claim_decide`, `confirm_revoke`,
 `pick_pending`, `approve_route`, `deny_route`, `pending_text`, `decide_with`, `list_at`, `uses`, `render`, `fences`, `render_fences`, `revoke_at`, `pick_any`,
 `revoke_answer_at`, `forget_at`), `src/credentials/home.rs` (`Entry`, `Rule`, `Source`, `Version`, `Origin`,
 `record_pending_from`, `MAX_WIRED_PENDING`, `TooManyPending`, `update`), `src/credentials/answers.rs` (`Answers`,
@@ -407,6 +407,21 @@ without its origin; older approved versions stay (instances pinned to
 them keep working). The secret is untouched. Claim versions are the
 credential's, shared by its secrets: a `<credential>@<profile>` is
 refused, naming `devsandbox access approve <credential>`.
+
+The Inbox offers each pending version too: the daemon mirrors it as an
+ask thread from `devsandbox` (`` `<credential>` has a new claim version
+to approve (<kind>) ``) whose message is what this command prints off a
+terminal, the origin line then the review tree
+(`pending_review_text`), and whose answers are approve and drop
+([inbox model](../architecture/inbox/model.md#threads)). The dashboard
+sends them through the daemon's `access.claimDecide` (`claim_decide`):
+approve is this command's approval past its question, the same
+``approved claim version <short> for `<credential>` `` line and no-orgs
+note; drop is `access revoke <credential> --version <v>` on a pending
+version (``dropped pending claim version <short> of `<credential>` ``),
+and an approved one is refused there, its drop staying this CLI's. The
+thread closes once the version leaves `pending`, however it left: by
+the Inbox, this command or `revoke`.
 
 ### At `run`
 

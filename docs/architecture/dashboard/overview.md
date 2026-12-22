@@ -79,10 +79,10 @@ changed or not, so that age means collection is slow or failing.
   to the `Down` (`App::pairings_lost`), so the dashboard can tell a lost
   connection from requests that ended. Relays pushes as `DaemonUpdate`s
   (`Snapshot`, `Down`, `InboxChanged`, `InstancesChanged`, `Shown`,
-  `Ports`, `AccessDecided`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
+  `Ports`, `AccessDecided`, `ClaimDecided`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
   `line_update`) and carries the one-shot `Cmd`s: `Fetch` (logs, config,
   inspect), `BuildLog`, `Signal`, `Rename`, `Done`, `Cancel`, `Inbox`
-  ops, `ForwardAdd`/`ForwardRm`, `AccessDecide`,
+  ops, `ForwardAdd`/`ForwardRm`, `AccessDecide`, `ClaimDecide`,
   `DeviceRevoke`/`DeviceRename`, `PairingDecide`. Disconnected, each answers with a
   "needs devsandbox serve" line. Its `Drop` closes the command channel,
   which ends the worker within `tui::daemon::POLL` (the latency of a

@@ -165,6 +165,7 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "forwards.rm" => forwards_rm(parse(params)?, ctx),
         "access.pending" => access_pending(ctx),
         "access.decide" => access_decide(parse(params)?, ctx),
+        "access.claimDecide" => access_claim_decide(parse(params)?, ctx),
         "web.status" => to_value(web_server(ctx)?.status()),
         "web.start" => web_start(parse(params)?, ctx),
         "web.stop" => to_value(web_server(ctx)?.stop().map_err(ApiError::internal)?),
@@ -1249,6 +1250,42 @@ fn access_decide(p: DecideParams, ctx: &Ctx) -> Answer {
         })?
         .ok_or_else(|| ApiError::not_found(format!("no pending request `{}`", crate::open::printable(&p.request))))?;
     Ok(json!({ "request": AccessRequest::new(&request) }))
+}
+
+#[derive(Deserialize)]
+struct ClaimDecideParams {
+    credential: String,
+    version: String,
+    answer: String,
+}
+
+/// `access.claimDecide`'s answer: what was done, as `devsandbox access
+/// approve` says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimDecided {
+    /// `approved claim version <short> for …` or `dropped pending claim
+    /// version <short> of …`, naming the credential.
+    pub line: String,
+    /// An approved version fencing org routes on a credential naming no
+    /// orgs: the broker refuses those routes until `orgs` is set.
+    pub note: Option<String>,
+}
+
+fn access_claim_decide(p: ClaimDecideParams, ctx: &Ctx) -> Answer {
+    use crate::commands::access::{self, ClaimAnswer, ClaimApproved, ClaimNotPending};
+    let data = asking(ctx)?.data();
+    let answer = ClaimAnswer::parse(&p.answer)
+        .ok_or_else(|| ApiError::invalid(format!("unknown answer `{}` (approve, drop)", crate::open::printable(&p.answer))))?;
+    let (line, note) = access::claim_decide(data, &p.credential, &p.version, answer).map_err(|e| {
+        if e.downcast_ref::<ClaimNotPending>().is_some() {
+            ApiError::not_found(crate::open::printable(&e.to_string()))
+        } else if e.downcast_ref::<ClaimApproved>().is_some() {
+            ApiError::conflict(e.to_string())
+        } else {
+            ApiError::internal(e)
+        }
+    })?;
+    to_value(ClaimDecided { line, note })
 }
 
 /// The web dashboard's server, as `web.*` answer and `web.changed` carries.
@@ -2833,6 +2870,7 @@ mod tests {
             ("webDevices.rename", "WebDevice"),
             ("webDevices.revoke", "OkResult"),
             ("webDevices.verify", "WebDeviceVerified"),
+            ("access.claimDecide", "ClaimDecided"),
         ] {
             let ty = prop_type("ApiMethods", method).unwrap_or_else(|| panic!("ApiMethods lacks `{method}`"));
             assert!(ty.contains(&format!("result: {result} ")), "{method}: {ty}");
@@ -3129,6 +3167,67 @@ mod tests {
         assert_eq!(e.code, "invalid");
 
         assert_eq!(code(run(&path, "access.pending", json!({}))), "internal");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn access_claim_decide_approves_or_drops_a_pending_claim_version() {
+        use crate::credentials::home::{self, tests::sentry, Entry, Version};
+        let path = store_path("claim-decide");
+        let data = path.parent().unwrap().join("data");
+        let registry = Registry::new(data.clone());
+        let home_path = home::path(&data);
+        let fenced = crate::broker::policy::tests::org_fenced();
+        let mut newer = sentry();
+        newer.pinned.never.pop();
+        home::update(&home_path, |h| {
+            let mut e = Entry::new("sentry", None);
+            e.orgs = vec!["acme".into()];
+            e.approve(Version::of(&sentry()));
+            h.insert("s".into(), e);
+            h.insert("t".into(), Entry::new("sentry", None));
+            home::record_pending(h, "s", &newer.canonical())?;
+            home::record_pending(h, "s", &fenced.canonical())
+        })
+        .unwrap();
+        let decide = |credential: &str, version: &str, answer: &str| {
+            let ctx = Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: None };
+            call("access.claimDecide", json!({"credential": credential, "version": version, "answer": answer}), &ctx)
+        };
+        let (newer_v, fenced_v, approved_v) = (newer.version(), fenced.version(), sentry().version());
+        let short = |v: &str| v[..12].to_string();
+
+        let e = decide("s", &newer_v, "yes").unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("invalid", "unknown answer `yes` (approve, drop)"));
+        assert_eq!(code(decide("s", &newer_v, "")), "invalid");
+        let e = decide("s", &approved_v, "drop").unwrap_err();
+        assert_eq!(e.code, "conflict", "dropping an approved version stays the CLI's");
+        assert!(e.message.contains(&format!("`devsandbox access revoke s --version {}`", short(&approved_v))), "{}", e.message);
+        assert_eq!(code(decide("s", &approved_v, "approve")), "not-found", "approved: not pending");
+        assert_eq!(code(decide("s", &newer_v[..12], "approve")), "not-found", "the full version, never a prefix");
+        assert_eq!(code(decide("gone", &newer_v, "approve")), "not-found");
+        assert_eq!(code(decide("gone", &newer_v, "drop")), "not-found");
+
+        let approved = decide("s", &newer_v, "approve").unwrap();
+        assert_eq!(approved, json!({"line": format!("approved claim version {} for `s`", short(&newer_v)), "note": null}));
+        crate::serve::dts::assert_matches("ClaimDecided", &approved);
+        let e = &home::load(&home_path).unwrap()["s"];
+        assert_eq!(e.latest_approved().map(|v| v.version.clone()), Some(newer_v.clone()));
+        assert_eq!(e.pending.iter().map(|v| v.version.clone()).collect::<Vec<_>>(), std::slice::from_ref(&fenced_v));
+        assert_eq!(code(decide("s", &newer_v, "approve")), "not-found", "approved meanwhile");
+
+        let dropped = decide("s", &fenced_v, "drop").unwrap();
+        assert_eq!(dropped, json!({"line": format!("dropped pending claim version {} of `s`", short(&fenced_v)), "note": null}));
+        let e = &home::load(&home_path).unwrap()["s"];
+        assert!(e.pending.is_empty() && e.approved.len() == 2, "only the pending version went");
+        assert_eq!(code(decide("s", &fenced_v, "drop")), "not-found", "dropped meanwhile");
+
+        home::update(&home_path, |h| home::record_pending(h, "t", &fenced.canonical())).unwrap();
+        let noted = decide("t", &fenced_v, "approve").unwrap();
+        assert!(noted["note"].as_str().is_some_and(|n| n.starts_with("`t` names no orgs")), "{noted}");
+        crate::serve::dts::assert_matches("ClaimDecided", &noted);
+
+        assert_eq!(code(run(&path, "access.claimDecide", json!({"credential": "s", "version": fenced_v, "answer": "drop"}))), "internal");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -3572,7 +3671,7 @@ mod tests {
         assert_matches("ThreadAction", &asked["actions"][0]);
         assert!(union("ThreadSummary", "kind").contains(&format!("'{}'", asked["kind"].as_str().unwrap())));
         assert!(union("ThreadAction", "host").contains(&format!("'{}'", asked["actions"][0]["host"].as_str().unwrap())));
-        assert_eq!(union_members("HostAsk"), ["AccessAsk", "PairingAsk"]);
+        assert_eq!(union_members("HostAsk"), ["AccessAsk", "PairingAsk", "ClaimAsk"]);
         assert_variant("AccessAsk", &asked["ask"]);
         assert_eq!(union("AccessAsk", "answers"), "'scope' | 'presence' | 'login'");
         assert_eq!(union("ThreadSummary", "ask"), "HostAsk | null");
@@ -3596,5 +3695,22 @@ mod tests {
         assert_matches("ThreadDetail", &paired);
         assert_variant("PairingAsk", &paired["ask"]);
         assert!(union("ThreadAction", "host").contains(&format!("'{}'", paired["actions"][0]["host"].as_str().unwrap())));
+
+        let version = "0123456789abcdef".repeat(4);
+        let put = crate::inbox::AskPut {
+            key: format!("s:{version}"),
+            owner: crate::inbox::HOST_OWNER.into(),
+            owner_name: "devsandbox".into(),
+            title: "t".into(),
+            message: vec![],
+            ask: crate::inbox::HostAsk::Claim { credential: "s".into(), version },
+        };
+        let mut inbox = Inbox::default();
+        inbox.ask_sync(crate::inbox::ask::Source::Claim, 1, &[put], &|_| crate::inbox::AskEnd::Expired);
+        let claimed = v(&ThreadDetail::of(&inbox.threads[0]));
+        assert_matches("ThreadDetail", &claimed);
+        assert_variant("ClaimAsk", &claimed["ask"]);
+        assert!(union("ThreadAction", "host").contains(&format!("'{}'", claimed["actions"][0]["host"].as_str().unwrap())));
+        assert_eq!(union_members("ClaimAnswer"), ["'approve'", "'drop'"]);
     }
 }

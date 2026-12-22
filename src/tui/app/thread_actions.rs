@@ -149,6 +149,10 @@ impl App {
             self.answer_pairing_ask(t, n);
             return;
         }
+        if t.asks_from(crate::inbox::ask::Source::Claim) {
+            self.answer_claim_ask(t, n);
+            return;
+        }
         if t.kind == Kind::Ask {
             self.answer_ask(t, n);
             return;

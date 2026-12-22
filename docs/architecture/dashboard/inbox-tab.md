@@ -12,11 +12,14 @@ bits, `set_inbox`, `request_inbox`, `sync_inbox_selection`, `set_tab`,
 `src/tui/app/thread_actions.rs` (`Deferred`, `starts_target`,
 `thread_target`, `run_thread_action`, `run_after_start`,
 `start_answered`, `answer_guard`, `take_pending_guard`,
-`guard_answered`), `src/tui/markdown.rs` (`render`, `inline_spans`,
+`guard_answered`), `src/tui/app/claims.rs` (`answer_claim_ask`,
+`claim_drop_confirmed`, `take_pending_claim`, `claim_answered`),
+`src/tui/markdown.rs` (`render`, `inline_spans`,
 `wrap`; input passed through `inbox::sanitize`), `src/tui/textarea.rs` (`TextArea`),
 `src/tui/mod.rs` (store load/apply/reload, `open_link`,
 `spawn_guard_answer`),
-`src/tui/daemon.rs` (`op_call`, `DaemonUpdate::InboxChanged`/`Shown`),
+`src/tui/daemon.rs` (`op_call`, `DaemonUpdate::InboxChanged`/`Shown`,
+`Cmd::ClaimDecide`, `DaemonUpdate::ClaimDecided`),
 `src/inbox/view.rs` (`View`), `src/inbox/clock.rs`.
 
 ## Data flow
@@ -168,8 +171,9 @@ question and `guard keep` agree. A pending guard thread outlives its
 owner (`rm` leaves it live) and is answered the same way: the answer is
 the host user's, not the removed owner's.
 
-An ask thread (a permission request or a web pairing request the host
-mirrors, [model](../inbox/model.md#threads)) shows like a guard thread:
+An ask thread (a permission request, a web pairing request or a pending
+claim version the host mirrors, [model](../inbox/model.md#threads)) shows
+like a guard thread:
 its title and message from `devsandbox` as plain text, never markdown,
 no target keys, no reply box. Until its source closes it, its buttons
 are the answers its `HostAsk` fixes (`HostAsk::answers`), never anything
@@ -179,7 +183,15 @@ number sends that answer through the registry's own decide
 ([Permission requests](tabs-and-actions.md#permission-requests)); a
 pairing request's `1` opens the modal where the device's code is typed
 and `2` denies it ([Pairing requests](tabs-and-actions.md#pairing-requests)).
-A pairing thread's owner is `inbox::HOST_OWNER`, no instance, so its
+A claim version's message is its review tree as `devsandbox access
+approve` prints it off a terminal; its `1` approves it and `2`, once a
+`Drop pending claim version <short> of <credential>?` confirm is
+answered yes, drops it (it is deleted), both sent as `Cmd::ClaimDecide`
+to the daemon's `access.claimDecide`, whose reply line (the CLI's
+`approved claim version …`, a no-orgs note after `; note:`, or the
+refusal; `claim: needs devsandbox serve` disconnected) is the status line
+(`DaemonUpdate::ClaimDecided`) and frees the version for another answer.
+A pairing or claim thread's owner is `inbox::HOST_OWNER`, no instance, so its
 `from` is `devsandbox` and the target keys say there is no instance to
 open. A closed one has no buttons: the source's next sync records how it
 ended.

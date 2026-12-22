@@ -264,6 +264,9 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
         if let Some((request, answer)) = app.take_pending_decide() {
             daemon.access_decide(request, answer);
         }
+        if let Some((credential, version, answer)) = app.take_pending_claim() {
+            daemon.claim_decide(credential, version, answer);
+        }
         for fetch in app.take_pending_fetch() {
             let route = app.snapshot.as_ref().map(|s| fetch_route(s, &fetch)).unwrap_or_default();
             daemon.fetch(fetch, route);
@@ -351,6 +354,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 daemon::DaemonUpdate::IdentityOffer { groups, asked } => app.identity_offer(groups, asked),
                 daemon::DaemonUpdate::Identity { outcome, then } => app.identity_answered(outcome, then),
                 daemon::DaemonUpdate::AccessDecided { request, line } => app.access_answered(&request, line),
+                daemon::DaemonUpdate::ClaimDecided { key, line } => app.claim_answered(&key, line),
                 daemon::DaemonUpdate::WebDevices(list) => app.set_web_devices(list),
                 daemon::DaemonUpdate::Pairings(list) => app.set_pairings(list),
                 daemon::DaemonUpdate::PairingDecided { id, outcome } => app.pairing_answered(&id, outcome),

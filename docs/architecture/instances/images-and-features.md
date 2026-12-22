@@ -366,7 +366,8 @@ known (`claims::wire`, the pure parts in `credentials::instance`):
   (docs/architecture/daemon/verbs.md, *The CLI side*). A no, or no
   terminal (`--json`, the dashboard, `rebuild`, a machine's run), refuses
   the run (`claims::Refused`), naming `devsandbox access approve
-  <credential>`. Either stop rolls a fresh `run` back
+  <credential>`; the pending version also shows in the Inbox, to approve
+  or drop ([inbox model](../inbox/model.md#threads)). Either stop rolls a fresh `run` back
   (`progress::on_failure`, `claims::unapproved_stop`): nothing is left
   but the pending version, so trying again is another `run`. A `rebuild`
   keeps its instance as `failed`, and its refusal (`claims::refusal`)

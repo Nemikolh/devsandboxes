@@ -38,7 +38,8 @@ use crate::build_log::Tail;
 use crate::config::SandboxText;
 use crate::inbox::{self, Op};
 use crate::broker::asks;
-use crate::serve::api::{AccessRequest, InstancesList, PairingDecided, PairingRequest, WebDevice, WebStatus};
+use crate::commands::access::ClaimAnswer;
+use crate::serve::api::{AccessRequest, ClaimDecided, InstancesList, PairingDecided, PairingRequest, WebDevice, WebStatus};
 use crate::serve::client::{self, Conn};
 use crate::serve::forwards::{Added, ForwardRow};
 use crate::serve::endpoint;
@@ -70,6 +71,7 @@ pub enum DaemonUpdate {
     IdentityOffer { groups: Vec<Group>, asked: bool },
     Identity { outcome: Result<String, String>, then: Option<PromptAction> },
     AccessDecided { request: String, line: String },
+    ClaimDecided { key: String, line: String },
     WebDevices(Vec<WebDevice>),
     Pairings(Vec<PairingRequest>),
     PairingDecided { id: String, outcome: PairingOutcome },
@@ -92,6 +94,7 @@ enum Cmd {
     Done(PendingDone),
     Identity(IdentityReq),
     AccessDecide { request: String, answer: asks::Answer },
+    ClaimDecide { credential: String, version: String, answer: ClaimAnswer },
     DeviceRevoke { id: String, name: String },
     DeviceRename { id: String, name: String },
     PairingDecide { id: String, name: String, answer: PairingAnswer },
@@ -176,6 +179,10 @@ impl DaemonWorker {
 
     pub fn access_decide(&self, request: String, answer: asks::Answer) {
         self.send(Cmd::AccessDecide { request, answer });
+    }
+
+    pub fn claim_decide(&self, credential: String, version: String, answer: ClaimAnswer) {
+        self.send(Cmd::ClaimDecide { credential, version, answer });
     }
 
     pub fn device_revoke(&self, id: String, name: String) {
@@ -514,6 +521,18 @@ fn access_decide_status(request: &str, answer: asks::Answer, reply: Answer) -> S
     }
 }
 
+fn claim_decide_call(credential: &str, version: &str, answer: ClaimAnswer) -> (&'static str, Value) {
+    ("access.claimDecide", json!({ "credential": credential, "version": version, "answer": answer.marker() }))
+}
+
+fn claim_decide_status(reply: Answer) -> String {
+    match reply.parse::<ClaimDecided>("claim") {
+        Ok(ClaimDecided { line, note: Some(note) }) => format!("{line}; note: {note}"),
+        Ok(ClaimDecided { line, note: None }) => line,
+        Err(line) => line,
+    }
+}
+
 fn web_devices(reply: Answer) -> Result<Vec<WebDevice>, String> {
     #[derive(serde::Deserialize)]
     struct Listed {
@@ -794,6 +813,7 @@ fn run(dir: &Path, connector: &Connector, rx: Receiver<Cmd>, utx: Sender<DaemonU
             Ok(Cmd::Done(req)) => w.set_done(req),
             Ok(Cmd::Identity(req)) => w.identity(req),
             Ok(Cmd::AccessDecide { request, answer }) => w.access_decide(&request, answer),
+            Ok(Cmd::ClaimDecide { credential, version, answer }) => w.claim_decide(&credential, &version, answer),
             Ok(Cmd::DeviceRevoke { id, name }) => w.device_revoke(&id, &name),
             Ok(Cmd::DeviceRename { id, name }) => w.device_rename(&id, &name),
             Ok(Cmd::PairingDecide { id, name, answer }) => w.pairing_decide(id, &name, &answer),
@@ -964,6 +984,11 @@ impl Worker<'_> {
         let reply = self.one_shot("access", access_decide_call(request, answer));
         let line = access_decide_status(request, answer, reply);
         self.send(DaemonUpdate::AccessDecided { request: request.to_string(), line });
+    }
+
+    fn claim_decide(&mut self, credential: &str, version: &str, answer: ClaimAnswer) {
+        let line = claim_decide_status(self.one_shot("claim", claim_decide_call(credential, version, answer)));
+        self.send(DaemonUpdate::ClaimDecided { key: super::app::claim_key(credential, version), line });
     }
 
     fn forward_add(&mut self, req: &PortRequest) {
@@ -1618,6 +1643,7 @@ mod tests {
         worker.rename("a".into(), "b".into());
         worker.set_profile("box/a".into(), "work".into());
         worker.set_done(done.clone());
+        worker.claim_decide("s".into(), "abc".into(), ClaimAnswer::Drop);
         assert_eq!(rx.try_recv().unwrap(), Cmd::Fetch(logs, Route::default()));
         assert_eq!(rx.try_recv().unwrap(), Cmd::BuildLog("id0".into()));
         assert_eq!(rx.try_recv().unwrap(), Cmd::Signal(sig("42")));
@@ -1625,6 +1651,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), Cmd::Rename { instance: "a".into(), new_name: "b".into() });
         assert_eq!(rx.try_recv().unwrap(), Cmd::SetProfile { instance: "box/a".into(), profile: "work".into() });
         assert_eq!(rx.try_recv().unwrap(), Cmd::Done(done));
+        assert_eq!(rx.try_recv().unwrap(), Cmd::ClaimDecide { credential: "s".into(), version: "abc".into(), answer: ClaimAnswer::Drop });
     }
 
     #[test]
@@ -1861,6 +1888,46 @@ mod tests {
         assert_eq!(line, "denied R-1: `web-1` `github-work` pr.write, kept until `devsandbox access revoke R-1`");
         assert_eq!(access_decide_status("R-1", asks::Answer::Once, Answer::Refused("no pending request `R-1`".into())), "R-1: no pending request `R-1`");
         assert_eq!(access_decide_status("R-1", asks::Answer::Once, Answer::Unreachable("access: needs devsandbox serve".into())), "access: needs devsandbox serve");
+    }
+
+    #[test]
+    fn claim_calls_and_their_lines() {
+        assert_eq!(
+            claim_decide_call("s", "abc", ClaimAnswer::Drop),
+            ("access.claimDecide", json!({"credential": "s", "version": "abc", "answer": "drop"}))
+        );
+        assert_eq!(claim_decide_call("s", "abc", ClaimAnswer::Approve).1["answer"], "approve");
+        let line = |note: Value| claim_decide_status(Answer::Ok(json!({"line": "approved claim version abc for `s`", "note": note})));
+        assert_eq!(line(Value::Null), "approved claim version abc for `s`");
+        assert_eq!(line(json!("`s` names no orgs")), "approved claim version abc for `s`; note: `s` names no orgs");
+        assert_eq!(claim_decide_status(Answer::Refused("no pending claim version abc of `s`".into())), "no pending claim version abc of `s`");
+        assert_eq!(claim_decide_status(Answer::Unreachable(needs_serve("claim", Some("down")))), "claim: needs devsandbox serve (down)");
+    }
+
+    #[test]
+    fn a_claim_answer_disconnected_still_comes_back_for_its_key() {
+        let (utx, updates) = mpsc::channel();
+        let connected = AtomicBool::new(false);
+        let connector: &Connector = &|_: bool| Err(anyhow::anyhow!("down"));
+        let mut w = Worker {
+            dir: Path::new("/cfg"),
+            connector,
+            utx,
+            connected: &connected,
+            conn: None,
+            backoff: Default::default(),
+            next_attempt: Instant::now() + Duration::from_secs(60),
+            after_handoff: false,
+            last_error: None,
+            down: Some("refused".into()),
+        };
+        w.claim_decide("s", "abc", ClaimAnswer::Approve);
+        match updates.try_recv().unwrap() {
+            DaemonUpdate::ClaimDecided { key, line } => {
+                assert_eq!((key.as_str(), line.as_str()), ("s:abc", "claim: needs devsandbox serve (refused)"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

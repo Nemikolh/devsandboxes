@@ -36,18 +36,19 @@ Code: `src/inbox/view.rs` (`View`), `src/inbox/wire.rs` (`ThreadSummary`,
 The wire is explicit structs, never the store model: the store's JSON is
 internal and carries what the wire must not (the client behind each user
 item). `ThreadSummary` carries both addresses (`id`, and `owner` /
-`owner_name` + `key`; a pairing ask thread's `owner` is `host:`,
+`owner_name` + `key`; a pairing or claim ask thread's `owner` is `host:`,
 `inbox::HOST_OWNER`, its `owner_name` `devsandbox`), `kind` (`thread`, `notify`, `guard` or `ask`),
 `state`, `title` (a notify thread's newest message, first line), `level`,
 `unread`, `archived`, `needs_you`, `changed_at`, and `ask` (an ask
-thread's `HostAsk`, by `type`: `access` with its `answers`, or
-`pairing`; `null` otherwise). `ThreadDetail` adds
+thread's `HostAsk`, by `type`: `access` with its `answers`, `pairing`,
+or `claim` with its `credential` and `version`; `null` otherwise). `ThreadDetail` adds
 `link`, `child`, `compose`, `actions` (each with `host` and `sends_event`;
 a guard item thread's are its kind's two answers, `keep` and `dismiss`,
 with `host: "guard"` and no event; the overflow thread has none; an ask
 thread's are its `HostAsk::answers`, e.g. `once`, `instance`, `always`,
-`deny` with `host: "access"`, or `approve`, `deny` with `host:
-"pairing"`, each `done` and no event), the feed oldest first
+`deny` with `host: "access"`, `approve`, `deny` with `host:
+"pairing"`, or `approve`, `drop` with `host: "claim"`, each `done` and
+no event), the feed oldest first
 (`FeedItemView`, forms with state/draft/answers), a notify thread's `notes`
 newest first, and `events_pending`.
 
@@ -63,8 +64,10 @@ a notify thread (`invalid`: no owner to answer it), a guard thread
 (`invalid`, naming `devsandbox guard keep <id>` and `guard dismiss <id>`:
 its answer runs on the host, `inbox::guard::refusal`), an ask thread
 (`invalid`, naming `devsandbox access approve <id>` and `access deny
-<id>`, or for a pairing request `devsandbox web approve <code>` and `web
-deny <id>`: only the source's decide answers it, `inbox::ask::refusal`) and an
+<id>`, for a pairing request `devsandbox web approve <code>` and `web
+deny <id>`, for a pending claim version `devsandbox access approve
+<credential> --version <short>` and `access revoke <credential> --version
+<short>`: only the source's decide answers it, `inbox::ask::refusal`) and an
 archived one
 (`denied`: its owner is gone).
 

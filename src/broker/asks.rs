@@ -308,6 +308,10 @@ impl Registry {
         }
     }
 
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
     pub fn log_to(&self, log: fn(&str)) {
         *self.log.write().unwrap_or_else(|e| e.into_inner()) = log;
     }

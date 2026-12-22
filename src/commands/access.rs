@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::login::{Stdio, Term, approve_or_refuse, approved, data_dir};
+use super::login::{Stdio, Term, approve_or_refuse, approved, data_dir, plain_review};
 use crate::ask::{self, Choice, Node};
 use super::Envelope;
 use super::run::remotes;
@@ -1099,7 +1099,7 @@ pub(crate) fn approve_at(data: &Path, name: &str, version: Option<&str>, yes: bo
     show_origin(term, &pending);
     approve_or_refuse(term, yes, tree, &format!("Approve this claim version for `{name}`?"))?;
     let note = approve_pending(&path, name, &pending)?;
-    let done = format!("approved claim version {} for `{name}`", pending.short());
+    let done = approved_line(name, &pending);
     Ok(match note {
         Some(n) => format!("{done}\nnote: {n}"),
         None => done,
@@ -1113,16 +1113,24 @@ pub(crate) fn ask_approve(path: &Path, name: &str, version: Option<&str>, term: 
         return Ok(false);
     }
     let note = approve_pending(path, name, &pending)?;
-    term.show(&format!("approved claim version {} for `{name}`\n", pending.short()));
+    term.show(&format!("{}\n", approved_line(name, &pending)));
     if let Some(n) = note {
         term.show(&format!("note: {n}\n"));
     }
     Ok(true)
 }
 
+fn approved_line(name: &str, pending: &Version) -> String {
+    format!("approved claim version {} for `{name}`", pending.short())
+}
+
+fn origin_line(pending: &Version) -> Option<String> {
+    pending.origin.as_ref().map(|origin| format!("claim version {} was {origin}\n", pending.short()))
+}
+
 fn show_origin(term: &mut dyn Term, pending: &Version) {
-    if let Some(origin) = &pending.origin {
-        term.show(&format!("claim version {} was {origin}\n", pending.short()));
+    if let Some(line) = origin_line(pending) {
+        term.show(&line);
     }
 }
 
@@ -1131,22 +1139,115 @@ fn review_pending(path: &Path, name: &str, version: Option<&str>) -> Result<(Ver
         .remove(name)
         .with_context(|| format!("no credential `{name}` in {}", path.display()))?;
     let pending = pick_pending(name, &entry.pending, version)?.clone();
+    let tree = review_tree(&entry, &pending)?;
+    Ok((pending, tree))
+}
+
+fn review_tree(entry: &Entry, pending: &Version) -> Result<Vec<Node>> {
     let new = pending.view()?;
-    let tree = match entry.latest_approved() {
+    Ok(match entry.latest_approved() {
         Some(latest) => {
             let old = latest.view()?;
             review::diff(&old, &new).fold(&old, &new, pending.short(), latest.short())
         }
         None => new.fold(pending.short()),
+    })
+}
+
+pub(crate) fn pending_review_text(entry: &Entry, pending: &Version) -> Result<String> {
+    let tree = review_tree(entry, pending)?;
+    Ok(format!("{}{}", origin_line(pending).unwrap_or_default(), plain_review(tree)))
+}
+
+#[derive(Debug)]
+pub(crate) struct ClaimNotPending(pub String);
+
+impl std::fmt::Display for ClaimNotPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ClaimNotPending {}
+
+#[derive(Debug)]
+pub(crate) struct ClaimApproved(pub String);
+
+impl std::fmt::Display for ClaimApproved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ClaimApproved {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimAnswer {
+    Approve,
+    Drop,
+}
+
+impl ClaimAnswer {
+    pub fn parse(s: &str) -> Option<ClaimAnswer> {
+        match s {
+            "approve" => Some(ClaimAnswer::Approve),
+            "drop" => Some(ClaimAnswer::Drop),
+            _ => None,
+        }
+    }
+
+    pub fn marker(self) -> &'static str {
+        match self {
+            ClaimAnswer::Approve => "approve",
+            ClaimAnswer::Drop => "drop",
+        }
+    }
+}
+
+pub(crate) fn claim_decide(data: &Path, name: &str, version: &str, answer: ClaimAnswer) -> Result<(String, Option<String>)> {
+    let path = home::path(data);
+    let short = crate::inbox::ask::short_version(version);
+    let not_pending = || ClaimNotPending(format!("no pending claim version {short} of `{name}`"));
+    let approved = || {
+        ClaimApproved(format!(
+            "claim version {short} of `{name}` is approved, not pending: drop it with \
+             `devsandbox access revoke {name} --version {short}`"
+        ))
     };
-    Ok((pending, tree))
+    match answer {
+        ClaimAnswer::Approve => {
+            let home = home::load(&path)?;
+            let pending = home
+                .get(name)
+                .and_then(|e| e.pending.iter().find(|p| p.version == version))
+                .cloned()
+                .ok_or_else(not_pending)?;
+            let note = approve_pending(&path, name, &pending)?;
+            Ok((approved_line(name, &pending), note))
+        }
+        ClaimAnswer::Drop => {
+            home::update(&path, |h| {
+                let e = h.get_mut(name).ok_or_else(not_pending)?;
+                if e.approved.iter().any(|v| v.version == version) {
+                    return Err(approved().into());
+                }
+                let before = e.pending.len();
+                e.pending.retain(|v| v.version != version);
+                if e.pending.len() == before {
+                    return Err(not_pending().into());
+                }
+                Ok(())
+            })?;
+            Ok((format!("dropped pending claim version {short} of `{name}`"), None))
+        }
+    }
 }
 
 fn approve_pending(path: &Path, name: &str, pending: &Version) -> Result<Option<String>> {
     let no_orgs = home::update(path, |h| {
-        let entry = h.get_mut(name).with_context(|| format!("credential `{name}` is gone"))?;
+        let entry = h.get_mut(name).ok_or_else(|| ClaimNotPending(format!("credential `{name}` is gone")))?;
         if !entry.pending.iter().any(|p| p.version == pending.version) {
-            bail!("claim version {} of `{name}` is no longer pending", pending.short());
+            return Err(ClaimNotPending(format!("claim version {} of `{name}` is no longer pending", pending.short())).into());
         }
         entry.approve(pending.clone());
         Ok(entry.orgs.is_empty())
@@ -1521,6 +1622,29 @@ mod tests {
         let short = &sentry().version()[..12];
         assert!(term.shown.starts_with(&format!("claim version {short} was asked by `web-2` on `box` (placement P-0123456789AB)\n")), "{}", term.shown);
         assert_eq!(home::load(&path).unwrap()["s"].approved[0].origin, None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_inbox_shows_a_pending_version_as_the_cli_prints_it_off_a_terminal() {
+        let data = temp("approve-text");
+        let path = home::path(&data);
+        let origin = home::Origin { member: "box".into(), placement: "P-0123456789AB".into(), instance: "web-2".into() };
+        let mut newer = sentry();
+        newer.pinned.never.pop();
+        home::update(&path, |h| {
+            let mut e = Entry::new("sentry", None);
+            e.approve(Version::of(&sentry()));
+            h.insert("s".into(), e);
+            home::record_pending_from(h, "s", &newer.canonical(), Some(&origin))
+        })
+        .unwrap();
+        let mut term = Script::new(false, &[], None);
+        assert!(approve_at(&data, "s", None, false, &mut term).is_err(), "no terminal: shown, then refused");
+        let home = home::load(&path).unwrap();
+        let text = pending_review_text(&home["s"], &home["s"].pending[0]).unwrap();
+        assert_eq!(text, term.shown);
+        assert!(text.starts_with("claim version ") && text.contains(" was asked by `web-2` on `box`") && text.contains("against approved "), "{text}");
         let _ = std::fs::remove_dir_all(&data);
     }
 

@@ -94,7 +94,7 @@ pub struct ThreadSummary {
     /// Store id: stable for the thread's life, what `{"thread": id}` takes.
     pub id: u64,
     /// The owner's `instance_id`, or `host:` on an ask thread no instance
-    /// makes (a pairing request).
+    /// makes (a pairing request, a pending claim version).
     pub owner: String,
     /// The owner's instance name when it last wrote (display; kept after
     /// `devsandbox rm`).
@@ -161,7 +161,9 @@ pub struct ThreadAction {
     /// `open`, `rm`; `guard`: a guard thread's answer, `devsandbox guard
     /// keep|dismiss`; `access`: a permission request's answer, `devsandbox
     /// access approve|deny`; `pairing`: a web pairing request's answer,
-    /// `devsandbox web approve|deny`), or `null` for a dispatcher-only action.
+    /// `devsandbox web approve|deny`; `claim`: a pending claim version's
+    /// answer, `devsandbox access approve|revoke <credential> --version
+    /// <v>`), or `null` for a dispatcher-only action.
     pub host: Option<&'static str>,
     /// Pressing it sends the owner an event: what `inbox.thread.act` does.
     /// `false` means host-only, which the API refuses.
@@ -398,6 +400,7 @@ fn ask_host(ask: &HostAsk) -> &'static str {
     match ask {
         HostAsk::Access { .. } => "access",
         HostAsk::Pairing => "pairing",
+        HostAsk::Claim { .. } => "claim",
     }
 }
 

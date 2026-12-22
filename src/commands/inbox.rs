@@ -238,6 +238,13 @@ fn ask_how(ask: &HostAsk, key: &str) -> String {
         HostAsk::Pairing => {
             return format!("`devsandbox web approve <code>` with the code the device shows, or `devsandbox web deny {key}`, or in the dashboard");
         }
+        HostAsk::Claim { credential, version } => {
+            let short = crate::inbox::ask::short_version(version);
+            return format!(
+                "`devsandbox access approve {credential} --version {short}` or `devsandbox access revoke {credential} --version {short}`, \
+                 or in the dashboard"
+            );
+        }
     };
     format!("`devsandbox access approve {key}`{keep} or `devsandbox access deny {key}`, or in the dashboard")
 }
@@ -857,5 +864,22 @@ mod tests {
         let out = render_detail(Style { on: false }, &ThreadDetail::of(&inbox.threads[0]), 10, 0);
         let want = "answer: `devsandbox web approve <code>` with the code the device shows, or `devsandbox web deny P-1`, or in the dashboard\n";
         assert!(out.contains(want) && out.contains("devsandbox  (thread "), "{out}");
+
+        let version = "0123456789abcdef".repeat(4);
+        let text = "claim version 0123456789ab was asked by `web-2` on `box` (placement P-0123456789AB)\nclaim `sentry` (intercept) (version 0123456789ab)\n▾ upstreams (1 host)\n  sentry.io\n";
+        let claim = AskPut {
+            key: format!("s:{version}"),
+            owner: crate::inbox::HOST_OWNER.into(),
+            owner_name: "devsandbox".into(),
+            title: "`s` has a new claim version to approve (sentry)".into(),
+            message: vec![Block::Markdown { text: text.into() }],
+            ask: HostAsk::Claim { credential: "s".into(), version: version.clone() },
+        };
+        inbox.ask_sync(Source::Claim, 4, &[claim], &|_| AskEnd::Expired);
+        let out = render_detail(Style { on: false }, &ThreadDetail::of(&inbox.threads[0]), 10, 0);
+        let want = "answer: `devsandbox access approve s --version 0123456789ab` or `devsandbox access revoke s --version 0123456789ab`, or in the dashboard\n";
+        assert!(out.contains(want), "{out}");
+        assert!(out.contains("    claim version 0123456789ab was asked by `web-2` on `box` (placement P-0123456789AB)\n"), "{out}");
+        assert!(out.contains("\n    ▾ upstreams (1 host)\n      sentry.io\n"), "the review tree verbatim: {out}");
     }
 }

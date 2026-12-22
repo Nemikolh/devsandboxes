@@ -573,7 +573,7 @@ export type ApiTopic = 'inbox' | 'instances' | 'forwards' | 'opens' | 'roots' | 
 export interface ThreadSummary {
   /** Store id, stable for the thread's life: what `{ thread: id }` takes. */
   id: number;
-  /** Owner's `instance_id`, or `host:` on an ask thread no instance makes (a pairing request). */
+  /** Owner's `instance_id`, or `host:` on an ask thread no instance makes (a pairing request, a pending claim version). */
   owner: string;
   /** Owner's instance name when it last wrote. */
   owner_name: string;
@@ -606,7 +606,7 @@ export interface ThreadSummary {
 }
 
 /** What an `ask` thread asks, by `type`. */
-export type HostAsk = AccessAsk | PairingAsk;
+export type HostAsk = AccessAsk | PairingAsk | ClaimAsk;
 
 /**
  * A credential permission request (key `R-…`), answered on the host (`devsandbox access approve|deny <id>`, or
@@ -624,6 +624,17 @@ export interface AccessAsk {
  */
 export interface PairingAsk {
   type: 'pairing';
+}
+
+/**
+ * A credential's pending claim version (key `<credential>:<version>`, owner `host:`), approved or dropped on the
+ * host (`devsandbox access approve|revoke <credential> --version <v>`, or `access.claimDecide`): approve or drop.
+ */
+export interface ClaimAsk {
+  type: 'claim';
+  credential: string;
+  /** The full version hash, what `access.claimDecide` takes. */
+  version: string;
 }
 
 /** A thread with everything the dashboard's pane shows (`inbox.get()`). */
@@ -659,9 +670,10 @@ export interface ThreadAction {
   /**
    * The host verb it runs in the client that shows it; the API runs none. `guard`: a guard thread's answer
    * (`devsandbox guard keep|dismiss`); `access`: an ask thread's answer to a permission request (`access.decide`);
-   * `pairing`: an ask thread's answer to a web pairing request (`webPairing.decide`).
+   * `pairing`: an ask thread's answer to a web pairing request (`webPairing.decide`); `claim`: an ask thread's
+   * answer to a pending claim version (`access.claimDecide`).
    */
-  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | 'guard' | 'access' | 'pairing' | null;
+  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | 'guard' | 'access' | 'pairing' | 'claim' | null;
   /** `false`: host-only, which `inbox.act()` refuses. */
   sends_event: boolean;
 }
@@ -731,7 +743,10 @@ export interface FeedMarker extends FeedItemBase {
 /** One block of a message, by `type`. */
 export type MessageBlock = MarkdownBlock | FieldsBlock | FormBlock;
 
-/** Markdown text. */
+/**
+ * Markdown text; on a `guard` or `ask` thread, plain text written by the host from sandbox- and feature-written
+ * values, to show verbatim, never rendered as markdown.
+ */
 export interface MarkdownBlock {
   type: 'markdown';
   text: string;
@@ -1771,6 +1786,17 @@ export interface AccessDecided {
   request: AccessRequest;
 }
 
+/** How `access.claimDecide` answers a pending claim version: approve it, or drop it (it is deleted). */
+export type ClaimAnswer = 'approve' | 'drop';
+
+/** `access.claimDecide`'s answer: what was done, as `devsandbox access approve` says it. */
+export interface ClaimDecided {
+  /** `approved claim version <short> for …` or `dropped pending claim version <short> of …`, naming the credential. */
+  line: string;
+  /** An approved version fencing org routes on a credential naming no orgs: the broker refuses those routes until `orgs` is set. */
+  note: string | null;
+}
+
 /** The web dashboard's server, as `web.*` answer and `web.changed` carries. */
 export interface WebStatus {
   /** The daemon wants it running (`[web] enabled`), restarting it when it dies. */
@@ -2129,7 +2155,7 @@ export interface ApiEvents {
   'opens.done': OpensDone;
   /** What `roots.list` lists moved; needs the `roots` topic. */
   'roots.changed': {};
-  /** What `access.pending` lists changed; needs the `access` topic (local clients only). */
+  /** What `access.pending` lists changed, or `credentials.toml` did; needs the `access` topic (local clients only). */
   'access.changed': {};
   /** The web server started, stopped, died or is restarting; needs the `web` topic (local clients only). */
   'web.changed': WebStatus;
@@ -2441,6 +2467,12 @@ export interface ApiMethods {
    * create, with `once` on a login request whose `login.new` is set only (else `invalid`). Local clients only.
    */
   'access.decide': { params: { request: string; answer: AccessAnswer; name?: string }; result: AccessDecided };
+  /**
+   * Approve or drop a pending claim version (`version`: the full hash). `not-found` for no such credential or
+   * pending version (approved or dropped meanwhile); `conflict` dropping an approved one (the CLI's
+   * `access revoke --version`). Local clients only.
+   */
+  'access.claimDecide': { params: { credential: string; version: string; answer: ClaimAnswer }; result: ClaimDecided };
   /** Local clients only. */
   'web.status': { params: {}; result: WebStatus };
   /**

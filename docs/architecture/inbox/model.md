@@ -15,7 +15,7 @@ Code: `src/inbox/mod.rs` (`Inbox`, `Thread`, `Kind`, `HOST_OWNER`, `Note`, `Even
 `MAX_PENDING_GUARD`, `OVERFLOW`, `guard_sync`, `guard_put`, `guard_done`,
 `guard_gone`, `Thread::awaits_answer`, `Thread::is_guard_item`),
 `src/inbox/ask.rs` (`HostAsk`, `AccessAnswers`, `Source`, `AskPut`,
-`AskEnd`, `ask_sync`, `refusal`, `Thread::asks_from`),
+`AskEnd`, `ask_sync`, `refusal`, `short_version`, `Thread::asks_from`),
 `src/git_guard/asks.rs`, `src/commands/rm.rs` (`archive_inbox`).
 
 ## Threads
@@ -79,16 +79,23 @@ is total across the store. Four kinds share the list:
   thread turns `done` at zero.
 - `Kind::Ask`: the host asking a question a host registry owns
   (`inbox::ask`), with a typed payload, `Thread.ask` (`HostAsk`), that
-  fixes its answers. Two sources (`ask::Source`): permission requests
+  fixes its answers. Three sources (`ask::Source`): permission requests
   (`HostAsk::Access`, `answers` `scope`, `presence` or `login`), keyed by
   the request's `R-…` id and owned by the requesting instance's
   `instance_id` (`owner_name` its name), so the thread shows which
-  sandbox asks and `rm` archives it; and web pairing requests
+  sandbox asks and `rm` archives it; web pairing requests
   (`HostAsk::Pairing`, `web_devices::pairing::Pairings`), keyed by the
-  request's `P-…` id and owned by `HOST_OWNER` (`owner_name`
-  `devsandbox`): no instance asks, so no `rm` archives one, the cap
-  counts them apart from every instance's, and every owner path, which
-  matches `Kind::Thread` only, never reaches one. The registry is the
+  request's `P-…` id; and credentials' pending claim versions
+  (`HostAsk::Claim { credential, version }`, `credentials.toml`'s
+  `pending` lists), keyed `<credential>:<version>` (the full hash),
+  titled `` `<credential>` has a new claim version to approve (<kind>) ``
+  with one message: the version's origin line, when a placed sandbox
+  left it, and its review tree, as `devsandbox access approve` prints
+  both off a terminal (`commands::access::pending_review_text`). Pairing
+  and claim asks are owned by `HOST_OWNER` (`owner_name` `devsandbox`):
+  no instance asks, so no `rm` archives one, the cap counts them apart
+  from every instance's, and every owner path, which matches
+  `Kind::Thread` only, never reaches one. The registry is the
   truth, the Inbox a mirror: `ops::ask_sync` (`Inbox::ask_sync`)
   recomputes one source's threads from its pending list (`AskPut`: key,
   owner, title, message blocks, `HostAsk`), never touching another
@@ -98,19 +105,29 @@ is total across the store. Four kinds share the list:
   repos and device names are untrusted). A key gone from the list closes its thread `done`
   with the outcome the source reports (`AskEnd`): `Answered(<answer>)`
   adds the answer as an `Action` item (client `host`, labelled from
-  `HostAsk::answers`) and a `done` marker, `Expired` an `expired` marker.
-  A key threaded once, open or closed, is never threaded again (ids are
-  never reused), and a sync that changes nothing writes nothing, so it
+  `HostAsk::answers`) and a `done` marker, `Expired` an `expired` marker;
+  a claim version leaves as `approve` when it is now in the credential's
+  `approved` list, else `drop` (dropped, or its credential gone). A
+  request id is never reused, so its key is threaded once, open or
+  closed; a claim version's key comes back when the version is recorded
+  pending again (dropped, then asked for again), and gets a new thread
+  once its last one closed (`Source::Claim` only skips a key with an open
+  thread). A sync that changes nothing writes nothing, so it
   runs on every change of the registry. Its answers come from the
   payload (`HostAsk::answers`: `once`, `instance`, `always`, `deny` for a
   scope request; no `always` for a presence one; `once` and `deny` for a
   login; `approve` and `deny` for a pairing request, an `approve`
-  recorded as "Approve"); `actions` stays empty. Only the source's own
-  decide answers it (`Registry::decide`, `Pairings::decide`): `apply`
+  recorded as "Approve"; `approve` and `drop` for a claim version, a
+  `drop` recorded as "Drop"); `actions` stays empty. Only the source's own
+  decide answers it (`Registry::decide`, `Pairings::decide`,
+  `commands::access::claim_decide` or the CLI's `access approve|revoke`): `apply`
   treats every user op on it as a no-op, `RemoveThread` included. Every
   owner path matches `Kind::Thread` only, as for guard threads. The
   daemon's syncs: [broker](../credentials/broker.md#permission-requests),
-  [web devices](../web/devices.md#in-the-daemon).
+  [web devices](../web/devices.md#in-the-daemon), and for claim versions
+  `Shared::sync_claim_asks`, woken when `serve-watch` sees
+  `credentials.toml`'s stamp move ([host poll](../daemon/host-poll.md));
+  an unreadable file is logged and leaves the threads as they are.
 
 `state` is `needs-you` | `active` (default) | `done`. `needs_you()` is a live
 owner, guard or ask thread in `needs-you`, or an unread notify thread: what views and
@@ -180,6 +197,7 @@ and ack by id (`ack`: unknown or foreign ids are skipped). Owner side:
 | `MAX_PENDING_GUARD` | 10 | pending guard item threads per owner (`guard_sync`); the rest wait on disk, counted by the owner's one overflow thread. What keeps the exemptions below from growing the store without bound |
 | `MAX_OPEN_SCOPE_ASKS`, `MAX_OPEN_PRESENCE_ASKS` | 3, 1 | permission requests per instance still in their hold (`broker::asks`), plus one login request per secret; a request stays listed `LATE_GRANT` (5 min) past its hold, so the open ask threads, exempt as above, are bounded by those caps over the claim's `hold` plus `LATE_GRANT` |
 | `pairing::MAX_PENDING` | 5 | pending web pairing requests (`web_devices::pairing`), each expiring `TTL` (5 min) after it opened: what bounds the open pairing ask threads, exempt as above. Closed ones are `HOST_OWNER`'s, under its own `THREADS_PER_OWNER` |
+| `MAX_WIRED_PENDING` | 4 | pending claim versions per credential left by placed sandboxes (`home::record_pending_from` with an `Origin`). A local `run`'s pending versions aren't capped: one per distinct claim version the home's own features brought, kept until approved or dropped; their open claim ask threads, exempt as above, are as many as the claim versions the user's own features brought. Closed ones are `HOST_OWNER`'s, under its own `THREADS_PER_OWNER` |
 | `MAX_NOTES` | 300 (`MAX_FEED`) | oldest notes of a notify thread |
 | `MAX_FEED` | 300 | see [threads-and-feed.md](threads-and-feed.md#feed) |
 | `MAX_EVENTS` | 100 | oldest events of a thread |
@@ -198,8 +216,8 @@ question is the host user's and outlives the sandbox; answered later, it
 is left to retention as a `done` thread. An ask thread is archived like
 any other, awaiting or not: the question is moot once the sandbox is
 gone, and nothing of the host waits on it; it stays until its source
-closes it, then retention drops it. A pairing ask thread, owned by
-`HOST_OWNER`, is never archived: no instance's `rm` names it.
+closes it, then retention drops it. A pairing or claim ask thread, owned
+by `HOST_OWNER`, is never archived: no instance's `rm` names it.
 
 ## Sanitize
 

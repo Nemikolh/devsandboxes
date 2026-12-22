@@ -76,16 +76,23 @@ The host writes questions a host registry owns as ask threads
 (`Kind::Ask`): permission requests, owned by the requesting instance, so
 the cap counts them and `rm` archives them, pending or not (the question
 is moot without the sandbox, and nothing of the host waits on it); and
-web pairing requests, which no instance asks, owned by the reserved
+web pairing requests and credentials' pending claim versions, which no
+instance asks, owned by the reserved
 `inbox::HOST_OWNER` (`host:`, `owner_name` `devsandbox`). The registry
 is the truth and the Inbox a mirror, recomputed from its pending list at
 every change, one source never touching another's threads; the owner
 never sees one, its answers come from its typed payload (`HostAsk`), and
 no `inbox.*` op answers it: `devsandbox inbox` and the API refuse it
 naming the source's own decide (`devsandbox access approve|deny <id>`,
-`devsandbox web approve <code>` / `web deny <id>`). Until its source
-closes it, it is never pruned or evicted; the source's caps, over how
-long a request stays listed, bound how many are open.
+`devsandbox web approve <code>` / `web deny <id>`, `devsandbox access
+approve|revoke <credential> --version <v>`). Until its source
+closes it, it is never pruned or evicted; the request sources' caps, over how
+long a request stays listed, bound how many are open, and pending claim
+versions are as many as the claim versions the home's features brought
+(those placed sandboxes left capped by `MAX_WIRED_PENDING`). A request id
+is threaded once; a claim version's key, which comes back when the
+version is recorded pending again, gets a new thread once its last one
+closed.
 
 - Why: threads carry the user's answers, so a compromised sandbox must not
   read another's; threads outlive the owner's restarts, rebuilds and
@@ -106,7 +113,9 @@ long a request stays listed, bound how many are open.
   for long. A question no instance asks still needs an owner: a reserved
   one no instance id can hold (instance ids never contain `:`) keeps
   every owner path, `rm` and per-instance count off it with no special
-  case, and gives it a cap of its own.
+  case, and gives it a cap of its own. A claim version dropped and then
+  asked for again is a new question, so it opens a new thread rather than
+  staying hidden behind the closed one.
 - Rejected: shared or grantable thread access (a compromised sandbox reads
   what the user told another); `dispatcher` implying thread ownership (a
   dispatcher that only spawns children shouldn't; it declares both when it
@@ -124,7 +133,9 @@ long a request stays listed, bound how many are open.
   the user is doing; answering an ask thread through `Inbox::apply` (a
   second answer path the registry wouldn't hear); an empty owner or
   `Option` owner for host questions (every owner path would need a case
-  for it).
+  for it); threading a claim version's key once, as a request id is (a
+  version recorded pending again after a drop would stay hidden behind
+  its closed thread).
 - Code: `inbox::ops::thread_id`, `commands::dispatch::is_inbox_owner`,
   `inbox::HOST_OWNER`, `inbox::Inbox::archive_owner`, `inbox::Inbox::enforce_cap`,
   `inbox::guard`, `inbox::ask`, `inbox::wire::user_target`

@@ -988,8 +988,7 @@ fn pending_one(name: &str, entry: Option<&Entry>, path: &Path) -> Result<Option<
 
 pub(crate) fn approve_or_refuse(term: &mut dyn Term, yes: bool, tree: Vec<Node>, question: &str) -> Result<()> {
     if yes || !term.tty() {
-        let lines = crate::ask::fold::Fold::new(tree).plain_lines(Style::plain());
-        term.show(&lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+        term.show(&plain_review(tree));
         if yes {
             return Ok(());
         }
@@ -999,6 +998,10 @@ pub(crate) fn approve_or_refuse(term: &mut dyn Term, yes: bool, tree: Vec<Node>,
         bail!("not approved: nothing changed");
     }
     Ok(())
+}
+
+pub(crate) fn plain_review(tree: Vec<Node>) -> String {
+    crate::ask::fold::Fold::new(tree).plain_lines(Style::plain()).iter().map(|l| format!("{l}\n")).collect()
 }
 
 pub(crate) fn approved(term: &mut dyn Term, tree: Vec<Node>, question: &str) -> Result<bool> {

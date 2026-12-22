@@ -802,6 +802,7 @@ struct Shared {
     pin_skipped: Mutex<Option<String>>,
     asks: Arc<crate::broker::asks::Registry>,
     asks_mirror: OnceLock<std::sync::mpsc::Sender<crate::inbox::ask::Source>>,
+    credentials_stamp: Mutex<Option<Option<(std::time::SystemTime, u64)>>>,
     broker: OnceLock<Arc<crate::broker::serve::Service>>,
     web_devices: Arc<crate::web_devices::devices::Devices>,
     pairings: Arc<crate::web_devices::pairing::Pairings>,
@@ -868,6 +869,7 @@ impl Shared {
             pin_skipped: Mutex::default(),
             asks: Arc::new(crate::broker::asks::Registry::new(data)),
             asks_mirror: OnceLock::new(),
+            credentials_stamp: Mutex::default(),
             broker: OnceLock::new(),
             pairings: Arc::new(crate::web_devices::pairing::Pairings::new(Arc::clone(&web_devices))),
             web_devices,
@@ -910,6 +912,43 @@ impl Shared {
             log(&format!("web: pairing requests not mirrored in the Inbox: {e:#}"));
         }
         listing.next_expiry
+    }
+
+    fn check_credentials(&self) {
+        let Some(data) = self.state.parent() else { return };
+        let now = crate::inbox::store::stamp_at(&crate::credentials::home::path(data));
+        let before = self.credentials_stamp.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+        if before == Some(now) {
+            return;
+        }
+        if before.is_some() {
+            self.publish(Topic::Access, |p| p.access = true);
+        }
+        if let Some(mirror) = self.asks_mirror.get() {
+            let _ = mirror.send(crate::inbox::ask::Source::Claim);
+        }
+    }
+
+    fn sync_claim_asks(&self) {
+        use crate::credentials::home;
+        use crate::inbox::AskEnd;
+        let Some(data) = self.state.parent() else { return };
+        let creds = match home::load(&home::path(data)) {
+            Ok(creds) => creds,
+            Err(e) => {
+                log(&format!("credentials: pending claim versions not mirrored in the Inbox: {e:#}"));
+                return;
+            }
+        };
+        let live = claim_asks(&creds);
+        let end_of = |key: &str| {
+            let approved = key.rsplit_once(':').and_then(|(name, version)| creds.get(name)?.approved_claim(version)).is_some();
+            AskEnd::Answered(if approved { "approve" } else { "drop" }.into())
+        };
+        let current = || !self.draining.load(Ordering::SeqCst);
+        if let Err(e) = ops::ask_sync(&self.inbox, crate::inbox::ask::Source::Claim, &live, &end_of, &current) {
+            log(&format!("credentials: pending claim versions not mirrored in the Inbox: {e:#}"));
+        }
     }
 
     fn pin_build(&self, trigger: PinTrigger) {
@@ -1620,6 +1659,9 @@ fn spawn_mirror(shared: &Arc<Shared>) -> std::sync::mpsc::Sender<crate::inbox::a
             if sources.contains(&Source::Pairing) {
                 recheck = shared.sync_pairing_asks().map(|left| Instant::now() + left);
             }
+            if sources.contains(&Source::Claim) {
+                shared.sync_claim_asks();
+            }
         }
     });
     if let Err(e) = spawned {
@@ -1658,6 +1700,28 @@ fn access_ask(r: &api::AccessRequest) -> crate::inbox::AskPut {
         message: vec![Block::Fields { items }],
         ask: HostAsk::Access { answers },
     }
+}
+
+fn claim_asks(creds: &crate::credentials::home::Home) -> Vec<crate::inbox::AskPut> {
+    use crate::inbox::{Block, HostAsk};
+    let printable = |text: String| text.lines().map(crate::open::printable).map(|l| format!("{l}\n")).collect::<String>();
+    creds
+        .iter()
+        .flat_map(|(name, entry)| {
+            entry.pending.iter().map(move |v| {
+                let text = crate::commands::access::pending_review_text(entry, v)
+                    .unwrap_or_else(|e| format!("claim version {} cannot be shown: {e:#}\n", v.short()));
+                crate::inbox::AskPut {
+                    key: format!("{name}:{}", v.version),
+                    owner: crate::inbox::HOST_OWNER.into(),
+                    owner_name: "devsandbox".into(),
+                    title: format!("`{name}` has a new claim version to approve ({})", entry.kind),
+                    message: vec![Block::Markdown { text: crate::inbox::sanitize(&printable(text)) }],
+                    ask: HostAsk::Claim { credential: name.clone(), version: v.version.clone() },
+                }
+            })
+        })
+        .collect()
 }
 
 fn publish_web_pairing(shared: &Arc<Shared>) {
@@ -2011,6 +2075,7 @@ fn watch(shared: &Shared, instances: Option<Arc<AtomicU64>>, every: Duration, st
     let instances_now = || instances.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
     let mut instances_seen = instances_now();
     while !stop.load(Ordering::SeqCst) {
+        shared.check_credentials();
         let generation = ops::wait_changed(seen, every);
         let now = ops::stamp(&shared.inbox);
         if generation != seen || now != stamp {
@@ -2804,7 +2869,11 @@ fn local_call(method: &str, params: Value, shared: &Shared, conn: &ConnState) ->
     let forwards = shared.forwards.get().map(|h| h as &dyn api::Forwarding);
     let data = shared.data_dir().filter(|_| (shared.installed)());
     let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref() });
-    api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), web_server: Some(shared), host })
+    let answer = api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), web_server: Some(shared), host });
+    if method == "access.claimDecide" {
+        shared.check_credentials();
+    }
+    answer
 }
 
 fn forward(id: Option<u64>, method: &str, params: Value, machine: &str, shared: &Shared) -> Response {
@@ -4831,6 +4900,125 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(ask_threads(&shared).first().and_then(|t| t.key.clone()), Some(id));
+    }
+
+    fn settle_claims(shared: &Shared, done: &dyn Fn(&Shared) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            shared.check_credentials();
+            if done(shared) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn pending_claim_versions_are_mirrored_into_ask_threads_when_credentials_toml_changes() {
+        use crate::credentials::home::{self, tests::sentry, Entry, Origin, Version};
+        use crate::inbox::{Block, HostAsk, ItemKind, State, HOST_OWNER};
+        let shared = bare_shared("claim-mirror");
+        mirror_asks(&shared);
+        let path = home::path(shared.state.parent().unwrap());
+        shared.check_credentials();
+        let origin = Origin { member: "box".into(), placement: "P-0123456789AB".into(), instance: "web-2\u{1b}[2J".into() };
+        let mut newer = sentry();
+        newer.pinned.never.pop();
+        home::update(&path, |h| {
+            let mut e = Entry::new("sentry", None);
+            e.approve(Version::of(&sentry()));
+            h.insert("a".into(), e);
+            h.insert("b".into(), Entry::new("sentry", None));
+            h.insert("c".into(), Entry::new("sentry", None));
+            home::record_pending_from(h, "a", &newer.canonical(), Some(&origin))?;
+            home::record_pending(h, "b", &newer.canonical())?;
+            home::record_pending(h, "c", &newer.canonical())
+        })
+        .unwrap();
+        let key = |name: &str| format!("{name}:{}", newer.version());
+        let thread = |shared: &Shared, name: &str| ask_threads(shared).into_iter().find(|t| t.key.as_deref() == Some(key(name).as_str()));
+        assert!(settle_claims(&shared, &|s| ["a", "b", "c"].iter().all(|n| thread(s, n).is_some())), "a stamp change syncs");
+        let t = thread(&shared, "a").unwrap();
+        assert_eq!((t.owner.as_str(), t.owner_name.as_str(), t.state, t.unread), (HOST_OWNER, "devsandbox", Some(State::NeedsYou), true));
+        assert_eq!(t.title, "`a` has a new claim version to approve (sentry)");
+        assert_eq!(t.ask, Some(HostAsk::Claim { credential: "a".into(), version: newer.version() }));
+        let ItemKind::Message { blocks, .. } = &t.feed[0].kind else { panic!("{:?}", t.feed) };
+        let Block::Markdown { text } = &blocks[0] else { panic!("{blocks:?}") };
+        let creds = home::load(&path).unwrap();
+        let cli = crate::commands::access::pending_review_text(&creds["a"], &creds["a"].pending[0]).unwrap();
+        assert_eq!(text, &cli.replace('\u{1b}', "\\u{1b}"), "the CLI's text, its control characters escaped");
+        assert!(text.contains("was asked by `web-2\\u{1b}[2J` on `box`") && text.contains("against approved "), "{text}");
+
+        let stamp = ops::stamp(&shared.inbox);
+        shared.sync_claim_asks();
+        assert_eq!(ops::stamp(&shared.inbox), stamp, "nothing changed: nothing written");
+
+        home::update(&path, |h| {
+            let a = h.get_mut("a").unwrap();
+            let pending = a.pending[0].clone();
+            a.approve(pending);
+            h.get_mut("b").unwrap().pending.clear();
+            h.remove("c");
+            Ok(())
+        })
+        .unwrap();
+        let closed = |s: &Shared| ["a", "b", "c"].iter().all(|n| thread(s, n).is_some_and(|t| t.state == Some(State::Done)));
+        assert!(settle_claims(&shared, &closed));
+        let answer = |name: &str| match thread(&shared, name).unwrap().feed.get(1).map(|i| i.kind.clone()) {
+            Some(ItemKind::Action { action, .. }) => action,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(answer("a"), "approve");
+        assert_eq!(answer("b"), "drop", "dropped");
+        assert_eq!(answer("c"), "drop", "the credential is gone");
+    }
+
+    #[test]
+    fn an_unreadable_credentials_toml_or_a_draining_daemon_leaves_the_claim_threads_alone() {
+        use crate::credentials::home::{self, tests::sentry, Entry};
+        let shared = bare_shared("claim-mirror-broken");
+        let path = home::path(shared.state.parent().unwrap());
+        shared.draining.store(true, Ordering::SeqCst);
+        home::update(&path, |h| {
+            h.insert("a".into(), Entry::new("sentry", None));
+            home::record_pending(h, "a", &sentry().canonical())
+        })
+        .unwrap();
+        shared.sync_claim_asks();
+        assert_eq!(ops::stamp(&shared.inbox), None, "a daemon draining: not written");
+        shared.draining.store(false, Ordering::SeqCst);
+        shared.sync_claim_asks();
+        assert_eq!(ask_threads(&shared).len(), 1);
+        std::fs::write(&path, "not = [toml").unwrap();
+        let stamp = ops::stamp(&shared.inbox);
+        shared.sync_claim_asks();
+        assert_eq!(ops::stamp(&shared.inbox), stamp, "unreadable: the threads stay as they are");
+        assert!(ask_threads(&shared)[0].awaits_answer());
+    }
+
+    #[test]
+    fn a_credentials_change_is_told_once_and_wakes_the_claim_mirror() {
+        use crate::inbox::ask::Source;
+        let shared = bare_shared("claim-stamp");
+        let (tx, rx) = std::sync::mpsc::channel::<Source>();
+        shared.asks_mirror.set(tx).unwrap();
+        shared.check_credentials();
+        assert_eq!(rx.try_recv(), Ok(Source::Claim), "once at start, the file absent");
+        shared.check_credentials();
+        assert!(rx.try_recv().is_err(), "unchanged: no wake");
+        let path = crate::credentials::home::path(shared.state.parent().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut access = subscribed(&shared, 1, json!(["access"]));
+        std::fs::write(&path, "").unwrap();
+        shared.check_credentials();
+        assert_eq!(rx.try_recv(), Ok(Source::Claim));
+        let mut line = String::new();
+        access.read_line(&mut line).unwrap();
+        let n: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((n["method"].as_str(), &n["params"]), (Some("access.changed"), &json!({})), "a change is told to access subscribers");
+        shared.check_credentials();
+        assert!(rx.try_recv().is_err());
     }
 
     fn pairing_thread(shared: &Shared, id: &str) -> Option<crate::inbox::Thread> {

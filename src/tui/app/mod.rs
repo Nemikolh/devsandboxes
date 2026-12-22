@@ -21,6 +21,7 @@ use super::term::{TermParser, TermTabs};
 
 mod access;
 mod actions;
+mod claims;
 mod command_line;
 mod forms;
 mod identity;
@@ -45,6 +46,7 @@ pub use forms::{form_lines, form_title, forms_offset, pinned_forms, FormSpot};
 pub use actions::{PendingDone, VerbEnd, not_yet_code};
 pub use web_ui::{DeviceRow, PairingAnswer, PairingModal, PairingOutcome, WebPower, BOOT_NOTE, CODE_LEN, LAST_ERROR};
 pub use thread_actions::GuardRefusal;
+pub use claims::claim_key;
 pub use identity::{IdentityOn, IdentityReq};
 pub use procs::{PendingSessionRm, PendingSignal, Signal};
 pub use selection::{copy_key_intercepted, Extract};
@@ -139,6 +141,8 @@ pub struct App {
     identity_note: Option<String>,
     pending_decide: Option<(String, crate::broker::asks::Answer)>,
     access_in_flight: BTreeSet<String>,
+    pending_claim: Option<(String, String, crate::commands::access::ClaimAnswer)>,
+    claim_in_flight: BTreeSet<String>,
     pub code_note: Option<String>,
     pub stopping: BTreeSet<String>,
     pub starting: BTreeSet<String>,
@@ -218,6 +222,8 @@ impl App {
             identity_note: None,
             pending_decide: None,
             access_in_flight: BTreeSet::new(),
+            pending_claim: None,
+            claim_in_flight: BTreeSet::new(),
             code_note: None,
             stopping: BTreeSet::new(),
             starting: BTreeSet::new(),

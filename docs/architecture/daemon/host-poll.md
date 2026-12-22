@@ -16,7 +16,8 @@ Code: `src/serve/host.rs` (`Host`, `poll`, `tick`, `POLL`, `QUIET_POLL`,
 `src/runtime/events.rs` (`parse`, `relevant`), `src/serve/snapshots.rs`
 (`Snapshots`, `LISTING_INTERVAL`, `STATS_INTERVAL`, `stats_due`, `Join`,
 `Remotes`, `merge`), `src/serve/daemon.rs` (`Watcher`, `Outbox`, `Pending`,
-`subscribe`, `watch_root`, `unwatch_root`, `Shared::publish_*`),
+`subscribe`, `watch_root`, `unwatch_root`, `Shared::publish_*`,
+`Shared::check_credentials`),
 `src/serve/api.rs` (`Topic`, `watch_dir`), `src/devsbd/bridge.rs`
 (`Bridges`, `BridgeBoard`, `BridgeBoard::settled`, `BridgeBoard::on_failed`,
 `report_agent`).
@@ -43,6 +44,9 @@ A `serve-poll` thread. Each pass lists every devsandbox container once
 
 The bridges get the list before any stats or snapshot work, so a
 `bridges.ensure` never waits on them.
+
+Every pass, a runtime or not, then prunes the permission requests past
+their late window (`Registry::prune`).
 
 The poll thread also runs the runtime's event stream (`EventWatcher`, a
 `serve-events` thread following `Backend::events_argv`: `docker events` /
@@ -283,6 +287,17 @@ present or not, so an edit, a new file and a rename between names all
 count). A stamp that moves under an already-known root wakes the poll
 (`Waker::refresh`); a root that's merely new gets its pass from the
 `state.toml` write or the watch that added it.
+
+Each round it also runs `Shared::check_credentials`: it stamps
+`credentials.toml` (next to `state.toml`) and, when the stamp moved,
+publishes `access.changed` and wakes the `serve-asks` thread to mirror
+the pending claim versions into the Inbox
+([inbox model](../inbox/model.md#threads)). The first round only wakes
+the mirror, so a daemon's first sync closes what changed while none ran.
+Another process's `devsandbox access approve`, `revoke` or `run`
+recording a version is seen within `WATCH`; `access.claimDecide` checks
+the stamp right after its write, so the dashboard's answer closes its
+thread at once.
 
 Watches live with the connection: a hang-up drops them, and
 `unsubscribe` from `instances` clears them.

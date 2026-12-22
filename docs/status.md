@@ -15,8 +15,8 @@ limitation means editing this file in the same commit.
 - **dashboard** (inbox): permission requests, web pairing requests and
   pending claim versions answered in the Inbox as host-written threads
   instead of modals, and a Credentials tab showing what access exists.
-  Built: permission requests and web pairing requests answered in the
-  Inbox.
+  Built: permission requests, web pairing requests and pending claim
+  versions answered in the Inbox.
   → [plan](plans/active/inbox-asks.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1054,10 +1054,11 @@ is frozen: no new work on it.
   `--allow-credential-leak` (or a yes in the dashboard).
   → [ssh-agent](architecture/helper/ssh-agent.md#key-filtering);
   `commands::vscode::leak_overrides`, `commands::vscode::leak_refusal`
-- `access.pending` and `access.decide` take local clients only, and
-  `login` and `access approve <credential>|ls|revoke` are local commands
-  with no `credentials.*` API methods, so no approver answers from
-  another host (approvers aren't planned).
+- `access.pending`, `access.decide` and `access.claimDecide` take local
+  clients only, and `login`, `access ls` and `access revoke` (past a
+  pending claim version's drop) are local commands with no
+  `credentials.*` API methods, so no approver answers from another host
+  (approvers aren't planned).
   → [placer as home](architecture/credentials/decisions.md#the-placer-is-a-placed-instances-home)
 - `access revoke` of an OAuth credential leaves its token valid at the
   provider until it expires (no claim field names a revocation

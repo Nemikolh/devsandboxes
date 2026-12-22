@@ -1,12 +1,13 @@
 //! Host ask threads ([`Kind::Ask`], docs/architecture/inbox/model.md,
 //! *Threads*): a question the host puts to the user for a registry that
 //! owns it (a permission request in `broker::asks::Registry`, a web
-//! pairing request in `web_devices::pairing::Pairings`), keyed by the
-//! source's id. The registry is the truth, the Inbox a mirror:
-//! [`Inbox::ask_sync`] recomputes one source's threads from its pending
-//! list, opening a thread for a new id and closing one whose id left with
-//! the outcome the source reports ([`AskEnd`]), never another source's. A
-//! sync that changes nothing writes nothing, so it can run on every change.
+//! pairing request in `web_devices::pairing::Pairings`, a pending claim
+//! version in `credentials.toml`), keyed by the source's id. The registry
+//! is the truth, the Inbox a mirror: [`Inbox::ask_sync`] recomputes one
+//! source's threads from its pending list, opening a thread for a new id
+//! and closing one whose id left with the outcome the source reports
+//! ([`AskEnd`]), never another source's. A sync that changes nothing
+//! writes nothing, so it can run on every change.
 //!
 //! Only the host writes them and owners never see them (every owner read
 //! matches [`Kind::Thread`]); a question no instance asks is owned by
@@ -14,8 +15,9 @@
 //! the source's own decide, and its answers come from [`HostAsk`], never
 //! from anything a container or a browser wrote. One awaiting its answer
 //! is exempt from caps and retention ([`Thread::awaits_answer`]): the
-//! source bounds how many are open. Ids are never reused, so a key already
-//! threaded, open or closed, is never threaded again.
+//! source bounds how many are open. A request id is never reused, so its
+//! key is threaded once; a claim version's key comes back when the version
+//! is recorded again, and gets a new thread once its last one closed.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,10 @@ pub enum HostAsk {
     /// host with the code its device shows (`devsandbox web approve
     /// <code>`, `devsandbox web deny <id>`).
     Pairing,
+    /// A credential's pending claim version (key `<credential>:<version>`,
+    /// owner `host:`), approved or dropped on the host (`devsandbox access
+    /// approve|revoke <credential> --version <v>`).
+    Claim { credential: String, version: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +54,17 @@ pub enum AccessAnswers {
 pub enum Source {
     Access,
     Pairing,
+    Claim,
+}
+
+impl Source {
+    fn reuses_keys(self) -> bool {
+        self == Source::Claim
+    }
+}
+
+pub fn short_version(version: &str) -> String {
+    version.chars().take(12).collect()
 }
 
 impl HostAsk {
@@ -55,6 +72,7 @@ impl HostAsk {
         match self {
             HostAsk::Access { .. } => Source::Access,
             HostAsk::Pairing => Source::Pairing,
+            HostAsk::Claim { .. } => Source::Claim,
         }
     }
 
@@ -68,12 +86,15 @@ impl HostAsk {
             }
             HostAsk::Access { answers: AccessAnswers::Login } => vec![("once", "Confirm (store the tokens)"), ("deny", "Deny")],
             HostAsk::Pairing => vec![("approve", "Approve: type the code it shows"), ("deny", "Deny")],
+            HostAsk::Claim { .. } => vec![("approve", "Approve"), ("drop", "Drop: revoke this pending version")],
         }
     }
 
     fn label(&self, answer: &str) -> String {
-        if let (HostAsk::Pairing, "approve") = (self, answer) {
-            return "Approve".into();
+        match (self, answer) {
+            (HostAsk::Pairing, "approve") => return "Approve".into(),
+            (HostAsk::Claim { .. }, "drop") => return "Drop".into(),
+            _ => {}
         }
         self.answers().into_iter().find(|(id, _)| *id == answer).map_or_else(|| answer.to_string(), |(_, label)| label.to_string())
     }
@@ -92,6 +113,15 @@ pub fn refusal(t: &Thread) -> String {
              `devsandbox web approve <code>` and the code the device shows; deny it with `devsandbox web deny {id}`",
             t.id
         ),
+        Some(HostAsk::Claim { credential, version }) => {
+            let short = short_version(version);
+            format!(
+                "thread {} is pending claim version {short} of credential `{credential}`, answered on the host: answer it in \
+                 the dashboard, or with `devsandbox access approve {credential} --version {short}` or \
+                 `devsandbox access revoke {credential} --version {short}`",
+                t.id
+            )
+        }
     }
 }
 
@@ -132,7 +162,10 @@ impl Inbox {
         }
         let mut created = Vec::new();
         for put in live.iter().filter(|p| p.ask.source() == source) {
-            if self.threads.iter().any(|t| t.asks_from(source) && t.key.as_deref() == Some(put.key.as_str())) {
+            let threaded = |t: &Thread| {
+                t.asks_from(source) && t.key.as_deref() == Some(put.key.as_str()) && (t.awaits_answer() || !source.reuses_keys())
+            };
+            if self.threads.iter().any(threaded) {
                 continue;
             }
             created.push(put.key.clone());
@@ -214,6 +247,19 @@ mod tests {
             title: "A device wants into devsandbox web: iPhone · Safari".into(),
             message: vec![Block::Fields { items: vec![Field { label: "address".into(), value: "10.0.0.2".into() }] }],
             ask: HostAsk::Pairing,
+        }
+    }
+
+    const VERSION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn claim(credential: &str) -> AskPut {
+        AskPut {
+            key: format!("{credential}:{VERSION}"),
+            owner: HOST_OWNER.into(),
+            owner_name: "devsandbox".into(),
+            title: format!("`{credential}` has a new claim version to approve (sentry)"),
+            message: vec![Block::Markdown { text: "claim `sentry` (intercept) (version 0123456789ab)\n".into() }],
+            ask: HostAsk::Claim { credential: credential.into(), version: VERSION.into() },
         }
     }
 
@@ -415,5 +461,80 @@ mod tests {
         assert_eq!(feed_of(&ask(&inbox, "P-2").unwrap()), ["message", "deny: Deny [host]", "done [host]"]);
         assert_eq!(feed_of(&ask(&inbox, "P-3").unwrap()), ["message", "expired"]);
         assert!(ask(&inbox, "P-1").unwrap().awaits_answer());
+    }
+
+    fn claim_threads(inbox: &Inbox, key: &str) -> Vec<Thread> {
+        inbox.threads.iter().filter(|t| t.kind == Kind::Ask && t.key.as_deref() == Some(key)).cloned().collect()
+    }
+
+    #[test]
+    fn a_claim_thread_is_the_hosts_and_takes_approve_or_drop() {
+        let mut inbox = Inbox::default();
+        let key = format!("s:{VERSION}");
+        assert_eq!(inbox.ask_sync(Source::Claim, 1, &[claim("s")], &|_| AskEnd::Expired), std::slice::from_ref(&key));
+        let t = ask(&inbox, &key).unwrap();
+        assert_eq!((t.owner.as_str(), t.owner_name.as_str(), t.needs_you(), t.unread), (HOST_OWNER, "devsandbox", true, true));
+        assert!(inbox.threads_for(HOST_OWNER).is_empty() && ops::thread_id(&inbox, HOST_OWNER, &key).is_none());
+        let wire = serde_json::to_value(&t.ask).unwrap();
+        assert_eq!(wire, serde_json::json!({"type": "claim", "credential": "s", "version": VERSION}));
+
+        let detail = wire::ThreadDetail::of(&t);
+        let actions: Vec<(String, String, Option<&str>, bool, bool)> =
+            detail.actions.iter().map(|a| (a.id.clone(), a.label.clone(), a.host, a.done, a.sends_event)).collect();
+        assert_eq!(actions, [
+            ("approve".to_string(), "Approve".to_string(), Some("claim"), true, false),
+            ("drop".to_string(), "Drop: revoke this pending version".to_string(), Some("claim"), true, false),
+        ]);
+        let e = wire::decide_act(&inbox, &ThreadAddress::id(t.id), "approve").unwrap_err();
+        for cmd in ["`devsandbox access approve s --version 0123456789ab`", "`devsandbox access revoke s --version 0123456789ab`"] {
+            assert!(e.message.contains(cmd), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn a_claim_version_leaving_closes_approved_or_dropped() {
+        let mut inbox = Inbox::default();
+        inbox.ask_sync(Source::Claim, 1, &[claim("a"), claim("b")], &|_| AskEnd::Expired);
+        let end_of = |key: &str| AskEnd::Answered(if key.starts_with("a:") { "approve" } else { "drop" }.into());
+        assert!(inbox.ask_sync(Source::Claim, 2, &[], &end_of).is_empty());
+        let a = ask(&inbox, &format!("a:{VERSION}")).unwrap();
+        assert_eq!((feed_of(&a), a.state), (vec!["message".to_string(), "approve: Approve [host]".into(), "done [host]".into()], Some(State::Done)));
+        let b = ask(&inbox, &format!("b:{VERSION}")).unwrap();
+        assert_eq!(feed_of(&b), ["message", "drop: Drop [host]", "done [host]"], "the feed says what was done, not the button's hint");
+    }
+
+    #[test]
+    fn a_claim_version_recorded_again_after_its_thread_closed_asks_again() {
+        let mut inbox = Inbox::default();
+        let key = format!("s:{VERSION}");
+        inbox.ask_sync(Source::Claim, 1, &[claim("s")], &|_| AskEnd::Expired);
+        assert!(inbox.ask_sync(Source::Claim, 2, &[claim("s")], &|_| AskEnd::Expired).is_empty(), "open: not threaded twice");
+        inbox.ask_sync(Source::Claim, 3, &[], &|_| AskEnd::Answered("drop".into()));
+        assert_eq!(inbox.ask_sync(Source::Claim, 4, &[claim("s")], &|_| AskEnd::Expired), std::slice::from_ref(&key), "dropped, then recorded again");
+        let threads = claim_threads(&inbox, &key);
+        assert_eq!(threads.iter().map(|t| t.state).collect::<Vec<_>>(), [Some(State::NeedsYou), Some(State::Done)], "the closed one stays as it was");
+        let again = inbox.to_json().unwrap();
+        inbox.ask_sync(Source::Claim, 5, &[claim("s")], &|_| AskEnd::Expired);
+        assert_eq!(inbox.to_json().unwrap(), again, "still idempotent");
+    }
+
+    #[test]
+    fn the_claim_source_never_opens_or_closes_another_sources_threads() {
+        let mut inbox = Inbox::default();
+        sync(&mut inbox, 1, &[scope("R-1")], AskEnd::Expired);
+        inbox.ask_sync(Source::Pairing, 2, &[pairing("P-1")], &|_| AskEnd::Expired);
+        assert!(inbox.ask_sync(Source::Claim, 3, &[scope("R-2"), pairing("P-2")], &|_| AskEnd::Expired).is_empty(), "other sources' puts");
+        let before = inbox.to_json().unwrap();
+        inbox.ask_sync(Source::Claim, 4, &[], &|_| AskEnd::Answered("drop".into()));
+        assert_eq!(inbox.to_json().unwrap(), before, "an empty claim sync closes no access or pairing thread");
+
+        let key = format!("s:{VERSION}");
+        inbox.ask_sync(Source::Claim, 5, &[claim("s")], &|_| AskEnd::Expired);
+        assert!(sync(&mut inbox, 6, &[claim("t")], AskEnd::Expired).is_empty(), "a claim put on the access sync");
+        sync(&mut inbox, 7, &[], AskEnd::Expired);
+        inbox.ask_sync(Source::Pairing, 8, &[], &|_| AskEnd::Expired);
+        assert!(ask(&inbox, &key).unwrap().awaits_answer(), "the access and pairing syncs leave the claim thread alone");
+        assert_eq!(feed_of(&ask(&inbox, "R-1").unwrap()), ["message", "expired"]);
+        assert_eq!(feed_of(&ask(&inbox, "P-1").unwrap()), ["message", "expired"]);
     }
 }

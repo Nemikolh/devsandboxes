@@ -115,4 +115,7 @@ ran with, so a feature's later tag can't point the token at another
 host, attribute a route to another repo or widen a scope without a new
 approval, and approving a new version never breaks a running instance.
 How a version gets approved, listed and revoked:
-[credentials CLI](../../reference/credentials-cli.md#access-approve).
+[credentials CLI](../../reference/credentials-cli.md#access-approve). A
+pending version is answered there or in the Inbox, where the daemon
+mirrors each as an ask thread to approve or drop
+([inbox model](../inbox/model.md#threads)).

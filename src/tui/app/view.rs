@@ -107,7 +107,8 @@ Inbox thread (shadows the dashboard keys while focused)
               event the dispatcher pulls with `devsbd events` (✓ = done);
               on a git guard or permission request thread, answer it;
               on a pairing request thread, 1 opens its pairing modal,
-              2 denies it
+              2 denies it; on a pending claim version, 1 approves it,
+              2 drops it (asks first)
   r / i       focus the reply input
   tab         focus the open forms (pinned under the header), else the
               reply input
@@ -306,6 +307,7 @@ impl ConfirmModal {
             Confirmed::CancelBuild(_)
             | Confirmed::CodeLeak { .. }
             | Confirmed::DeviceRevoke { .. }
+            | Confirmed::ClaimDrop { .. }
             | Confirmed::WebStop
             | Confirmed::WebStart { .. } => "y/enter yes · n/esc no",
             Confirmed::RmBranch { .. } => "y/enter yes · n no · esc cancel",
@@ -323,6 +325,7 @@ impl ConfirmModal {
             | Confirmed::RmBranch { .. }
             | Confirmed::CodeLeak { .. }
             | Confirmed::DeviceRevoke { .. }
+            | Confirmed::ClaimDrop { .. }
             | Confirmed::WebStop
             | Confirmed::WebStart { .. } => "[y] yes  [n] no",
             Confirmed::Identity { .. } => "[u] update  [c] continue as is (don't ask again)  [s] skip this time",
@@ -367,6 +370,7 @@ pub(super) enum Confirmed {
     Attach { instance: String, sessions: Vec<(String, String)>, cursor: usize },
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
     DeviceRevoke { id: String, name: String },
+    ClaimDrop { credential: String, version: String },
     WebStop,
     WebReach { choices: Vec<WebReachChoice>, base: Vec<WebReachChoice>, cursor: usize },
     WebStart { reaches: WebReaches, running: Option<WebReaches> },
@@ -726,6 +730,8 @@ impl App {
                     (Confirmed::CodeLeak { .. }, _) => {}
                     (Confirmed::DeviceRevoke { id, name }, Some(true)) => self.device_revoke_confirmed(id, name),
                     (Confirmed::DeviceRevoke { .. }, _) => {}
+                    (Confirmed::ClaimDrop { credential, version }, Some(true)) => self.claim_drop_confirmed(credential, version),
+                    (Confirmed::ClaimDrop { .. }, _) => {}
                     (Confirmed::WebStop, Some(true)) => self.web_stop_confirmed(),
                     (Confirmed::WebStop, _) => {}
                     (Confirmed::WebStart { reaches, .. }, Some(true)) => self.web_start_confirmed(reaches),
