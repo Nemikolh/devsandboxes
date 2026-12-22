@@ -220,11 +220,17 @@ Credentials are always listed. Each keeps its own selected row.
   `CredNode`s: a `Credential` row each (NAME `▸`/`▾` and its name, KIND,
   SOURCE, TOKEN, EXPIRES, INSTANCES), expanded by `→`/`space` into a
   `Secret` row per secret (`shared`, `@<profile>`: its token and expiry,
-  how many instances take it), each followed by its `Rule` rows (`rule
-  <scope>[ on <repo>][, sandbox <s>][, profile <p>] (<request id>|by
-  hand)`, under the secret of its `profile`, else the shared one) and its
-  `Answer` rows (`<this instance|deny> <scope>[ on <repo>][ for <target>]
-  · <instance> (<request id>)`, the answers kept in `access.json`). A
+  how many instances take it), each followed by its `Rule` rows (under
+  the secret of its `profile`, else the shared one) and its `Answer`
+  rows (the answers kept in `access.json`). Both read effect, who, what,
+  how long: a kept answer `allowed  <instance>  <scope>[ on <repo>][ for
+  <target>]  until <instance>'s rm  <request id>` or `denied  <instance>
+  <scope>…  until revoked  <request id>`; a rule `allowed  sandbox <s>
+  <scope>[ on <repo>][ (profile <p>)]  always (rule)  <request id|by
+  hand>`, `every sandbox` for a rule naming none (`grant_row`). Within
+  one secret's children the effect, who and scope columns are padded
+  by char count to their widest (`grant_widths`), as
+  `devsandbox access ls` pads instance names, so the columns line up. A
   credential's TOKEN is its one secret's (`static`, `oauth`, `none
   stored` yellow, `unreadable` or `broken` red) or `N secrets` in the
   worst one's colour; EXPIRES the soonest secret's (`Expires`,
@@ -237,10 +243,10 @@ Credentials are always listed. Each keeps its own selected row.
   Instances tab and `devsandbox access ls`: a credential's marker and
   name in `ACCENT` bold like a sandbox row, its SOURCE dim, INSTANCES
   green above 0 and dim at 0; `shared` italic and `@<profile>` with a
-  dim `@` and a cyan profile, so the two never look alike; a rule's
-  `rule` and `(<request id>|by hand)` dim; a kept answer's `this
-  instance` green or `deny` red, its instance bold cyan and request id
-  dim. Detail (`App::credential_detail`, `DetailLine`s drawn by
+  dim `@` and a cyan profile, so the two never look alike; in a rule
+  or kept answer row `allowed` green, `denied` red, an instance bold
+  cyan, `sandbox <s>`/`every sandbox` and the scope plain, how long and
+  the request id dim. Detail (`App::credential_detail`, `DetailLine`s drawn by
   `ui.rs` `credential_detail_line`, `fit_detail` growing the panel)
   pads its dim labels to the widest one so every value starts in one
   column, a continuation line under a blank label as wide; it holds a
@@ -255,10 +261,16 @@ Credentials are always listed. Each keeps its own selected row.
   `commands::access::render_secret_state` prints them (the name padded
   to the widest, bold cyan; the short version dim; `approved` green or
   `not approved` yellow; why its credential can't be told dim); a rule's
-  scope and repo, credential (`ACCENT` bold), sandbox, profile and
-  request id (dim, or `written by hand in credentials.toml`); a kept
-  answer's answer (green or red), scope, presence target and call,
-  instance (bold cyan), secret, request id (dim) and since when.
+  answer (`allowed for every instance of sandbox <s>`, or `of every
+  sandbox`), how (`you picked "Always" on <request id>`, the id dim, or
+  `written by hand in credentials.toml (edit it there)`), scope and
+  repo, profile when set, credential (`ACCENT` bold) and, with a request
+  id, the `d` hint; a kept answer's answer (`allowed for <instance>
+  until it is removed` or `denied for <instance> until revoked`, the
+  effect green or red, the instance bold cyan), how (`you picked "This
+  instance"`, `"This instance (this target)"` for a presence answer, or
+  `"Deny" on <request id>`), scope, presence target and
+  call, secret, since when and the `d` hint.
   Every cell and line is plain text through `inbox::sanitize` (rule
   repos, instance names and targets come from configs and sandboxes).
 
@@ -272,14 +284,18 @@ Credentials are always listed. Each keeps its own selected row.
   devsandbox serve (<why>)`, the daemon's refusal), `loading…` before
   the first answer.
 
-  `d` on a rule or kept answer row with a request id asks `Revoke the
-  rule of request <id> on <credential>?` or `Revoke the <answer> answer
-  of request <id> on <secret>?` (`Confirmed::AccessRevoke`, the rule's
-  fields or the answer's scope and instance under it); a yes queues
+  `d` on a rule or kept answer row with a request id asks `Stop
+  allowing <instance> <scope…>?`, `Stop denying <instance> <scope…>?` or
+  `Stop allowing sandbox <s> <scope…>?` (`every sandbox` for a rule
+  naming none), the scope as its row has it (`Confirmed::AccessRevoke`,
+  `  on <credential or secret>, request <id>` and `  its next matching
+  call asks again` under it); a yes says `revoking: allowing|denying
+  <who> <scope…> (<request id>)…` and queues
   `pending_access_revoke`, sent as `access.revoke` (`Cmd::AccessRevoke`),
   whose reply line (`devsandbox access revoke <request>`'s) or refusal
-  is the status line. A rule with no request id says `the rule <fields>
-  of <credential> is written in credentials.toml: edit it there`; on a
+  is the status line. A rule with no request id says `allowing <who>
+  <scope…> on <credential> is written by hand in credentials.toml: edit
+  it there`; on a
   credential or a secret `d` says it revokes rules and kept answers only,
   a credential or a secret being `devsandbox access revoke`'s.
 

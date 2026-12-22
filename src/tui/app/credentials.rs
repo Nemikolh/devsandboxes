@@ -181,8 +181,8 @@ fn users(c: &Credential) -> Vec<&str> {
 
 fn answer_word(a: &Remembered) -> &'static str {
     match a.answer {
-        Kind::Instance => "this instance",
-        Kind::Deny => "deny",
+        Kind::Instance => "allowed",
+        Kind::Deny => "denied",
     }
 }
 
@@ -212,13 +212,6 @@ fn secret_key(s: &SecretRow) -> Segments {
     match key.strip_suffix(&format!("@{p}")) {
         Some(head) => vec![seg(head, Shade::Plain), seg("@", Shade::Dim), seg(p, Shade::Profile)],
         None => vec![seg(key, Shade::Plain)],
-    }
-}
-
-fn answer_marker(a: &Remembered) -> &'static str {
-    match a.answer {
-        Kind::Instance => "this-instance",
-        Kind::Deny => "deny",
     }
 }
 
@@ -272,24 +265,70 @@ fn child_row(name: Segments) -> CredRow {
     }
 }
 
-fn rule_row(r: &Rule) -> CredRow {
-    let id = r.id.as_deref().unwrap_or("by hand");
-    child_row(vec![
-        seg("    ", Shade::Plain),
-        seg("rule", Shade::Dim),
-        seg(format!(" {} ", plain(&access::rule_fields(r))), Shade::Plain),
-        seg(format!("({id})"), Shade::Dim),
-    ])
+struct Grant {
+    effect: (String, Shade),
+    who: (String, Shade),
+    scope: String,
+    until: String,
+    id: String,
 }
 
-fn answer_row(a: &Remembered) -> CredRow {
+fn rule_who(r: &Rule) -> String {
+    r.sandbox.as_deref().map_or("every sandbox".into(), |s| format!("sandbox {}", plain(s)))
+}
+
+fn rule_scope(r: &Rule) -> String {
+    let mut scope = plain(&access::on_repo(&r.scope, r.repo.as_deref()));
+    if let Some(p) = &r.profile {
+        scope.push_str(&format!(" (profile {})", plain(p)));
+    }
+    scope
+}
+
+fn rule_grant(r: &Rule) -> Grant {
+    Grant {
+        effect: seg("allowed", Shade::Ok),
+        who: seg(rule_who(r), Shade::Plain),
+        scope: rule_scope(r),
+        until: "always (rule)".into(),
+        id: r.id.as_deref().map_or("by hand".into(), plain),
+    }
+}
+
+fn answer_grant(a: &Remembered) -> Grant {
+    let instance = plain(&a.instance);
+    let until = match a.answer {
+        Kind::Instance => format!("until {instance}'s rm"),
+        Kind::Deny => "until revoked".into(),
+    };
+    Grant { effect: answer_seg(a), who: seg(instance, Shade::Name), scope: answer_scope(a), until, id: plain(&a.id) }
+}
+
+fn secret_grants(c: &Credential, secret: usize) -> impl Iterator<Item = Grant> + '_ {
+    let rules = c.rules.iter().filter(move |r| rule_secret(c, r) == secret).map(rule_grant);
+    rules.chain(c.secrets[secret].answers.iter().map(answer_grant))
+}
+
+fn grant_widths(c: &Credential, secret: usize) -> [usize; 3] {
+    secret_grants(c, secret).fold([0; 3], |[e, w, s], g| {
+        [e.max(g.effect.0.chars().count()), w.max(g.who.0.chars().count()), s.max(g.scope.chars().count())]
+    })
+}
+
+fn grant_row(g: Grant, [effect, who, scope]: [usize; 3]) -> CredRow {
+    let pad = |text: &str, width: usize| seg(" ".repeat(width - text.chars().count() + 2), Shade::Plain);
+    let [effect_pad, who_pad, scope_pad] = [pad(&g.effect.0, effect), pad(&g.who.0, who), pad(&g.scope, scope)];
     child_row(vec![
         seg("    ", Shade::Plain),
-        answer_seg(a),
-        seg(format!(" {} · ", answer_scope(a)), Shade::Plain),
-        seg(plain(&a.instance), Shade::Name),
-        seg(" ", Shade::Plain),
-        seg(format!("({})", a.id), Shade::Dim),
+        g.effect,
+        effect_pad,
+        g.who,
+        who_pad,
+        seg(g.scope, Shade::Plain),
+        scope_pad,
+        seg(g.until, Shade::Dim),
+        seg("  ", Shade::Plain),
+        seg(g.id, Shade::Dim),
     ])
 }
 
@@ -410,27 +449,38 @@ fn secret_detail(c: &Credential, s: &SecretRow, now: u64) -> Vec<DetailLine> {
     out
 }
 
+fn picked(choice: &str, id: &str) -> DetailLine {
+    styled("how", vec![seg(format!("you picked \"{choice}\" on "), Shade::Plain), seg(plain(id), Shade::Dim)])
+}
+
 fn rule_detail(c: &Credential, r: &Rule) -> Vec<DetailLine> {
-    let any = |v: &Option<String>| v.as_deref().map_or("any".to_string(), plain);
     let mut out = vec![
-        line("rule", plain(&access::on_repo(&r.scope, r.repo.as_deref())), Shade::Plain),
-        line("credential", plain(&c.name), Shade::Accent),
-        line("sandbox", any(&r.sandbox), Shade::Plain),
-        line("profile", any(&r.profile), Shade::Plain),
+        styled("answer", vec![seg("allowed", Shade::Ok), seg(format!(" for every instance of {}", rule_who(r)), Shade::Plain)]),
+        match &r.id {
+            Some(id) => picked("Always", id),
+            None => line("how", "written by hand in credentials.toml (edit it there)", Shade::Dim),
+        },
+        line("scope", plain(&access::on_repo(&r.scope, r.repo.as_deref())), Shade::Plain),
     ];
-    match &r.id {
-        Some(id) => {
-            out.push(line("request", id.clone(), Shade::Dim));
-            out.push(line("", "d revokes it: its calls are asked again", Shade::Dim));
-        }
-        None => out.push(line("request", "none: written by hand in credentials.toml (edit it there)", Shade::Dim)),
+    if let Some(p) = &r.profile {
+        out.push(line("profile", plain(p), Shade::Plain));
+    }
+    out.push(line("credential", plain(&c.name), Shade::Accent));
+    if r.id.is_some() {
+        out.push(line("", "d revokes it: its calls are asked again", Shade::Dim));
     }
     out
 }
 
 fn answer_detail(a: &Remembered) -> Vec<DetailLine> {
+    let (until, choice) = match a.answer {
+        Kind::Instance if a.presence.is_some() => (" until it is removed", "This instance (this target)"),
+        Kind::Instance => (" until it is removed", "This instance"),
+        Kind::Deny => (" until revoked", "Deny"),
+    };
     let mut out = vec![
-        styled("kept answer", vec![answer_seg(a)]),
+        styled("answer", vec![answer_seg(a), seg(" for ", Shade::Plain), seg(plain(&a.instance), Shade::Name), seg(until, Shade::Plain)]),
+        picked(choice, &a.id),
         line("scope", plain(&access::on_repo(&a.scope, a.repo.as_deref())), Shade::Plain),
     ];
     if let Some(p) = &a.presence {
@@ -438,9 +488,7 @@ fn answer_detail(a: &Remembered) -> Vec<DetailLine> {
         out.push(line("call", plain(&p.route), Shade::Plain));
     }
     out.extend([
-        line("instance", plain(&a.instance), Shade::Name),
         line("secret", plain(&a.credential), Shade::Plain),
-        line("request", a.id.clone(), Shade::Dim),
         line("since", plain(&a.at), Shade::Plain),
         line("", "d revokes it: its calls are asked again", Shade::Dim),
     ]);
@@ -463,8 +511,12 @@ impl App {
             .map(|node| match node {
                 CredNode::Credential(c) => credential_row(&list[c], self.expanded_credentials.contains(&list[c].name)),
                 CredNode::Secret { credential, secret } => secret_row(&list[credential].secrets[secret]),
-                CredNode::Rule { credential, rule, .. } => rule_row(&list[credential].rules[rule]),
-                CredNode::Answer { credential, secret, answer } => answer_row(&list[credential].secrets[secret].answers[answer]),
+                CredNode::Rule { credential, secret, rule } => {
+                    grant_row(rule_grant(&list[credential].rules[rule]), grant_widths(&list[credential], secret))
+                }
+                CredNode::Answer { credential, secret, answer } => {
+                    grant_row(answer_grant(&list[credential].secrets[secret].answers[answer]), grant_widths(&list[credential], secret))
+                }
             })
             .collect()
     }
@@ -562,21 +614,30 @@ impl App {
 
     pub(super) fn revoke_selected_access(&mut self) {
         let list = &self.credentials;
-        let (request, what, body) = match self.selected_credential_node() {
+        let (request, what, question, on) = match self.selected_credential_node() {
             Some(CredNode::Rule { credential, rule, .. }) => {
                 let (c, r) = (&list[credential], &list[credential].rules[rule]);
-                let fields = plain(&access::rule_fields(r));
+                let allowing = format!("allowing {} {}", rule_who(r), rule_scope(r));
                 let Some(id) = r.id.clone() else {
-                    self.status = Some(format!("the rule {fields} of {} is written in credentials.toml: edit it there", plain(&c.name)));
+                    self.status = Some(format!("{allowing} on {} is written by hand in credentials.toml: edit it there", plain(&c.name)));
                     return;
                 };
-                let what = format!("the rule of request {id} on {}", plain(&c.name));
-                (id, what, vec![format!("  {fields}")])
+                let what = format!("{allowing} ({})", plain(&id));
+                let question = format!("Stop {allowing}?");
+                let on = format!("  on {}, request {}", plain(&c.name), plain(&id));
+                (id, what, question, on)
             }
             Some(CredNode::Answer { credential, secret, answer }) => {
                 let a = &list[credential].secrets[secret].answers[answer];
-                let what = format!("the {} answer of request {} on {}", answer_marker(a), a.id, plain(&a.credential));
-                (a.id.clone(), what, vec![format!("  {} for instance {}", answer_scope(a), plain(&a.instance))])
+                let verb = match a.answer {
+                    Kind::Instance => "allowing",
+                    Kind::Deny => "denying",
+                };
+                let doing = format!("{verb} {} {}", plain(&a.instance), answer_scope(a));
+                let what = format!("{doing} ({})", plain(&a.id));
+                let question = format!("Stop {doing}?");
+                let on = format!("  on {}, request {}", plain(&a.credential), plain(&a.id));
+                (a.id.clone(), what, question, on)
             }
             Some(_) => {
                 self.status = Some(
@@ -587,14 +648,12 @@ impl App {
             }
             None => return,
         };
-        let mut body = body;
-        body.push("  its calls are asked again".into());
-        let question = format!("Revoke {what}?");
+        let body = vec![on, "  its next matching call asks again".into()];
         self.modal = Modal::Confirm(ConfirmModal::new(question, body, Confirmed::AccessRevoke { request, what }));
     }
 
     pub(super) fn access_revoke_confirmed(&mut self, request: String, what: String) {
-        self.status = Some(format!("revoking {what}…"));
+        self.status = Some(format!("revoking: {what}…"));
         self.pending_access_revoke = Some(request);
     }
 
@@ -606,6 +665,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::asks::PresenceAt;
     use crate::commands::access::{Expires, Reach, Use, VersionRow};
     use crate::credentials::home::Broken;
     use crate::tui::app::test_support::*;
@@ -759,10 +819,10 @@ mod tests {
             [
                 "▾ gh",
                 "  shared",
-                "    rule pr.read on o/r, sandbox web (R-AAAAAAAAAAAA)",
-                "    deny pr.write on o/r[2J · web-1 (R-BBBBBBBBBBBB)",
+                "    allowed  sandbox web  pr.read on o/r      always (rule)  R-AAAAAAAAAAAA",
+                "    denied   web-1        pr.write on o/r[2J  until revoked  R-BBBBBBBBBBBB",
                 "  @work",
-                "    rule issues.read, profile work (by hand)",
+                "    allowed  every sandbox  issues.read (profile work)  always (rule)  by hand",
                 "▸ s",
             ]
         );
@@ -841,17 +901,25 @@ mod tests {
         assert_eq!(shared[3], "instances: web-1  0123456789ab  approved");
         app.on_key(key(KeyCode::Down));
         let rule = labels(&app.credential_detail(0));
-        assert_eq!(rule, ["rule: pr.read on o/r", "credential: gh", "sandbox: web", "profile: any", "request: R-AAAAAAAAAAAA", ": d revokes it: its calls are asked again"]);
+        assert_eq!(
+            rule,
+            [
+                "answer: allowed for every instance of sandbox web",
+                "how: you picked \"Always\" on R-AAAAAAAAAAAA",
+                "scope: pr.read on o/r",
+                "credential: gh",
+                ": d revokes it: its calls are asked again",
+            ]
+        );
         app.on_key(key(KeyCode::Down));
         let answer = labels(&app.credential_detail(0));
         assert_eq!(
             answer,
             [
-                "kept answer: deny",
+                "answer: denied for web-1 until revoked",
+                "how: you picked \"Deny\" on R-BBBBBBBBBBBB",
                 "scope: pr.write on o/r[2J",
-                "instance: web-1",
                 "secret: gh",
-                "request: R-BBBBBBBBBBBB",
                 "since: 2026-11-23T10:00:00Z",
                 ": d revokes it: its calls are asked again",
             ]
@@ -864,8 +932,21 @@ mod tests {
         assert_eq!(labels(&work)[3], "instances: api  fedcba987654  not approved  (may take another credential: cannot read its config)");
         app.on_key(key(KeyCode::Down));
         let by_hand = labels(&app.credential_detail(0));
-        assert_eq!(by_hand[4], "request: none: written by hand in credentials.toml (edit it there)");
-        for l in [gh, shared, rule, answer, by_hand].concat() {
+        assert_eq!(
+            by_hand,
+            [
+                "answer: allowed for every instance of every sandbox",
+                "how: written by hand in credentials.toml (edit it there)",
+                "scope: issues.read",
+                "profile: work",
+                "credential: gh",
+            ]
+        );
+        let mut yes = kept("R-CCCCCCCCCCCC", "gh", "web-1\u{7}", Kind::Instance);
+        yes.presence = Some(PresenceAt { target: "t\u{1b}[2J".into(), route: "GET /x".into() });
+        let yes = labels(&aligned(answer_detail(&yes)));
+        assert_eq!(yes[..4], ["answer: allowed for web-1 until it is removed", "how: you picked \"This instance (this target)\" on R-CCCCCCCCCCCC", "scope: pr.write on o/r[2J", "target: t[2J"]);
+        for l in [gh, shared, rule, answer, by_hand, yes].concat() {
             assert!(!l.chars().any(|c| c.is_control()), "{l:?}");
         }
     }
@@ -879,14 +960,16 @@ mod tests {
         assert_eq!(rows[1].name, [("  ".to_string(), Shade::Plain), ("shared".to_string(), Shade::Shared)]);
         assert_eq!(rows[1].instances, ("1".into(), Shade::Ok));
         let rule = &rows[2].name;
-        assert_eq!((shade_of(rule, "rule"), shade_of(rule, "(R-AAAAAAAAAAAA)")), (Shade::Dim, Shade::Dim));
-        assert_eq!(shade_of(rule, "pr.read on o/r, sandbox web"), Shade::Plain);
+        assert_eq!((shade_of(rule, "allowed"), shade_of(rule, "sandbox web"), shade_of(rule, "pr.read on o/r")), (Shade::Ok, Shade::Plain, Shade::Plain));
+        assert_eq!((shade_of(rule, "always (rule)"), shade_of(rule, "R-AAAAAAAAAAAA")), (Shade::Dim, Shade::Dim));
         let answer = &rows[3].name;
-        assert_eq!((shade_of(answer, "deny"), shade_of(answer, "web-1"), shade_of(answer, "(R-BBBBBBBBBBBB)")), (Shade::Danger, Shade::Name, Shade::Dim));
+        assert_eq!((shade_of(answer, "denied"), shade_of(answer, "web-1"), shade_of(answer, "pr.write on o/r[2J")), (Shade::Danger, Shade::Name, Shade::Plain));
+        assert_eq!((shade_of(answer, "until revoked"), shade_of(answer, "R-BBBBBBBBBBBB")), (Shade::Dim, Shade::Dim));
         assert_eq!(rows[4].name, [("  ".to_string(), Shade::Plain), ("@".to_string(), Shade::Dim), ("work".to_string(), Shade::Profile)]);
-        assert_eq!(shade_of(&rows[5].name, "(by hand)"), Shade::Dim);
+        assert_eq!((shade_of(&rows[5].name, "every sandbox"), shade_of(&rows[5].name, "by hand")), (Shade::Plain, Shade::Dim));
         let yes = kept("R-CCCCCCCCCCCC", "gh", "web-1", Kind::Instance);
-        assert_eq!(answer_seg(&yes), ("this instance".into(), Shade::Ok));
+        assert_eq!(answer_seg(&yes), ("allowed".into(), Shade::Ok));
+        assert_eq!(answer_grant(&yes).until, "until web-1's rm");
     }
 
     #[test]
@@ -916,10 +999,13 @@ mod tests {
 
         app.on_key(key(KeyCode::Down));
         let rule = app.credential_detail(0);
-        assert_eq!((rule[1].value[0].1, rule[4].value[0].1), (Shade::Accent, Shade::Dim), "the credential name, the request id");
+        assert!(rule.iter().all(|l| l.label == format!("{:<10}  ", l.label.trim_end())), "padded to credential: {rule:?}");
+        assert_eq!((shade_of(&rule[0].value, "allowed"), shade_of(&rule[1].value, "R-AAAAAAAAAAAA")), (Shade::Ok, Shade::Dim));
+        assert_eq!(rule[3].value, [("gh".to_string(), Shade::Accent)], "the credential name");
         app.on_key(key(KeyCode::Down));
         let answer = app.credential_detail(0);
-        assert_eq!((answer[0].value[0].1, answer[2].value[0].1, answer[4].value[0].1), (Shade::Danger, Shade::Name, Shade::Dim));
+        assert_eq!((shade_of(&answer[0].value, "denied"), shade_of(&answer[0].value, "web-1")), (Shade::Danger, Shade::Name));
+        assert_eq!(shade_of(&answer[1].value, "R-BBBBBBBBBBBB"), Shade::Dim);
 
         app.on_key(key(KeyCode::Down));
         let work = app.credential_detail(0);
@@ -935,8 +1021,8 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('d')));
         let Modal::Confirm(view) = &app.modal else { panic!("a confirm") };
-        assert_eq!(view.question, "Revoke the rule of request R-AAAAAAAAAAAA on gh?");
-        assert_eq!(view.body, ["  pr.read on o/r, sandbox web", "  its calls are asked again"]);
+        assert_eq!(view.question, "Stop allowing sandbox web pr.read on o/r?");
+        assert_eq!(view.body, ["  on gh, request R-AAAAAAAAAAAA", "  its next matching call asks again"]);
         for no in [KeyCode::Char('n'), KeyCode::Esc] {
             app.on_key(key(no));
             assert!(matches!(app.modal, Modal::None));
@@ -945,15 +1031,51 @@ mod tests {
         }
         app.on_key(key(KeyCode::Char('y')));
         assert_eq!(app.take_pending_access_revoke().as_deref(), Some("R-AAAAAAAAAAAA"));
-        assert_eq!(app.status.as_deref(), Some("revoking the rule of request R-AAAAAAAAAAAA on gh…"));
+        assert_eq!(app.status.as_deref(), Some("revoking: allowing sandbox web pr.read on o/r (R-AAAAAAAAAAAA)…"));
 
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('d')));
         let Modal::Confirm(view) = &app.modal else { panic!("a confirm") };
-        assert_eq!(view.question, "Revoke the deny answer of request R-BBBBBBBBBBBB on gh?");
-        assert_eq!(view.body[0], "  pr.write on o/r[2J for instance web-1", "sanitized");
+        assert_eq!(view.question, "Stop denying web-1 pr.write on o/r[2J?", "sanitized");
+        assert_eq!(view.body, ["  on gh, request R-BBBBBBBBBBBB", "  its next matching call asks again"]);
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.take_pending_access_revoke().as_deref(), Some("R-BBBBBBBBBBBB"));
+
+        let mut list = fixture();
+        list[0].rules[0].sandbox = None;
+        list[0].secrets[0].answers = vec![kept("R-CCCCCCCCCCCC", "gh", "api", Kind::Instance)];
+        let mut app = shown(list);
+        app.on_key(key(KeyCode::Right));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char('d')));
+        let Modal::Confirm(view) = &app.modal else { panic!("a confirm") };
+        assert_eq!(view.question, "Stop allowing every sandbox pr.read on o/r?");
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char('d')));
+        let Modal::Confirm(view) = &app.modal else { panic!("a confirm") };
+        assert_eq!(view.question, "Stop allowing api pr.write on o/r[2J?");
+    }
+
+    #[test]
+    fn a_secrets_rules_and_answers_line_up_in_columns() {
+        let mut list = fixture();
+        let mut long = kept("R-DDDDDDDDDDDD", "gh", "api-server-2", Kind::Instance);
+        long.repo = None;
+        list[0].secrets[0].answers.push(long);
+        let mut app = shown(list);
+        app.on_key(key(KeyCode::Right));
+        let rows: Vec<String> = app.credential_rows()[2..5].iter().map(|r| text(&r.name)).collect();
+        let col = |row: &str, needle: &str| row[..row.find(needle).unwrap_or_else(|| panic!("{needle} in {row}"))].chars().count();
+        let starts = [("sandbox web", "pr.read on o/r", "always (rule)"), ("web-1", "pr.write on o/r[2J", "until revoked"), ("api-server-2", "pr.write", "until api-server-2's rm")]
+            .iter()
+            .zip(&rows)
+            .map(|((who, scope, until), row)| (col(row, who), col(row, scope), col(row, until)))
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [starts[0]; 3], "{rows:#?}");
+        assert_eq!(starts[0], (13, 27, 47), "padded to the widest who and scope: {rows:#?}");
+        assert_eq!(rows[2], "    allowed  api-server-2  pr.write            until api-server-2's rm  R-DDDDDDDDDDDD");
     }
 
     #[test]
@@ -971,7 +1093,7 @@ mod tests {
         }
         app.on_key(key(KeyCode::Char('d')));
         assert!(matches!(app.modal, Modal::None));
-        assert_eq!(app.status.as_deref(), Some("the rule issues.read, profile work of gh is written in credentials.toml: edit it there"));
+        assert_eq!(app.status.as_deref(), Some("allowing every sandbox issues.read (profile work) on gh is written by hand in credentials.toml: edit it there"));
         assert_eq!(app.take_pending_access_revoke(), None);
         assert!(app.take_pending_inbox().is_empty() && app.take_pending_unport().is_none() && app.take_pending_device_revoke().is_none());
     }
