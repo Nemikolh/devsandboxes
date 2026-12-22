@@ -2,9 +2,20 @@
 
 ## Unreleased
 
+A web dashboard, run by the daemon, drives every sandbox from a browser or a phone, reached on this machine, your network or your tailnet as its own Tailscale device, with devices paired by a typed code. Linear's, Notion's, Sentry's, Cloudflare's, Intercom's, PayPal's, Stripe's and Atlassian's MCP servers work in every sandbox with the host's login, an agent's own MCP login included, and one credential can hold an account per profile. Permission requests, pairing requests and new claim versions are answered in the Inbox instead of modals, and a new Credentials tab shows what access exists.
+
 ### Added
 
-- **A web dashboard, served by the devsandbox daemon.** `devsandbox web start` turns it on (port 7690, `--port` to change it; `--reach` picks where it is reached: `tailscale`, HTTPS on your tailnet's devices wherever they are, the default when Tailscale is connected with HTTPS certificates on in your tailnet, devsandbox running `tailscale serve` itself; `network`, plain HTTP on every interface, the default otherwise; or `machine`, this machine only), `devsandbox web stop` off, `devsandbox web status` says where to reach it; it stays on across restarts (`[web]` in `daemon.config.toml`), and keeps the daemon running while it is on. A page in your browser lists every sandbox and instance of every config root with its live status and, for a running one, its CPU and memory use, and starts, stops or rebuilds an instance, showing the command's output as it runs. Rebuild always recreates the container. On a running instance, Shell opens a terminal in it, and zidane opens zidane's TUI there, each at its own address, so back, reload and bookmarks work. A menu in the header lists the open terminals by instance and starts another session, and a back arrow returns to the dashboard. Switching between them keeps each one connected, scrollback included. Closing a tab, or the page, leaves the session running in the container, and the tabs come back when you reload; an instance's card lists every session running there (other browsers' and the CLI's included) to open or end. On a phone, a key bar gives the keys its keyboard lacks (esc, tab, ctrl, arrows, page up and down), the terminal stays above the on-screen keyboard, and dragging or flicking scrolls as a mouse wheel would: the shell's scrollback, or the program running in it, zidane's TUI included. Open the address it prints, or on a phone on the same network scan its QR code ("Pair a phone" in the dashboard shows it too): a new browser shows a code you approve by typing it in the dashboard (`devsandbox` with no subcommand: a modal opens by itself, `:pair` reopens it) or with `devsandbox web approve <code>`. Paired devices stay paired across restarts, and are listed, renamed and revoked in the dashboard's Web UI tab or with `devsandbox web devices|rename|revoke`. On `network` it is plain HTTP: use it on a network you trust, since anyone who can watch the traffic can take a device's cookie and act as it, terminals included; with Tailscale it is HTTPS and reachable from your tailnet's devices only.
+- **A web dashboard, served by the devsandbox daemon.** A page in your browser lists every sandbox and instance of every config root with its live status and, for a running one, its CPU and memory use, and starts, stops or rebuilds an instance, showing the command's output as it runs (rebuild always recreates the container). On a running instance, Shell opens a terminal in it and zidane opens zidane's TUI there, each at its own address, so back, reload and bookmarks work. A menu in the header lists the open terminals by instance and starts another session; switching between them keeps each one connected, scrollback included. Closing a tab, or the page, leaves the session running in the container, and the tabs come back when you reload; an instance's card lists every session running there (other browsers' and the CLI's included) to open or end. On a phone, a key bar gives the keys its keyboard lacks (esc, tab, ctrl, arrows, page up and down), the terminal stays above the on-screen keyboard, and dragging or flicking scrolls as a mouse wheel would, zidane's TUI included.
+
+  `devsandbox web start` turns it on and prints where to reach it, `devsandbox web stop` turns it off, `devsandbox web status` says where it is reached; it stays on across restarts (`[web]` in `daemon.config.toml`) and keeps the daemon running while it is on. It listens on port 7690 (`--port` to change it; the next free port above when that one is taken). `--reach` picks where it is reached, any combination of `local` (this machine only), `network` (plain HTTP on your LAN address) and `tailscale` (HTTPS on your tailnet, as its own device `devsandbox-<machine>`, with no Tailscale app needed: MagicDNS and HTTPS certificates on in the tailnet suffice). A reach left out opens nothing. Without `--reach` it uses the saved set, else `tailscale` alone once its node has logged in, else `local`. The node's one-time login link shows in `web start`, `web status` and the dashboard; a headless machine sets `tailscale-auth-key` under `[web]` instead. Under Tailscale's default policy every device on your tailnet reaches the node; narrowing it means replacing the default allow-all grant.
+
+  A new browser shows a code you approve by typing it: in the dashboard's Inbox, where the pairing request appears (`1`, then the code), or with `devsandbox web approve <code>`. Paired devices stay paired across restarts, and are listed, renamed and revoked in the dashboard's Web UI tab or with `devsandbox web devices|rename|revoke`. The Web UI tab also starts and stops the server, picks its reaches, shows the address as a QR code for a phone (`c`), and opens an address on a click. On `network` it is plain HTTP: use it on a network you trust, since anyone who can watch the traffic can take a device's cookie and act as it, terminals included.
+
+  ```bash
+  devsandbox web start --reach tailscale,local
+  devsandbox web approve 482913
+  ```
 
 - **Linear's, Notion's, Sentry's, Cloudflare's, Intercom's, PayPal's, Stripe's and Atlassian's MCP servers through the broker.** devsandbox now ships the `mcp:linear`, `mcp:notion`, `mcp:sentry`, `mcp:cloudflare`, `mcp:intercom`, `mcp:intercom-eu`, `mcp:paypal`, `mcp:stripe` and `mcp:atlassian` claims (Intercom's US and EU servers are separate logins, one kind each) and wires them itself, with no feature, in every sandbox `run` creates or rebuilds from this release on, unless the sandbox sets its own proxy or CA (or opts out, below); an existing instance gets them at its next `rebuild`. Log in once on the host, `devsandbox login mcp:linear`, `devsandbox login mcp:notion`, `devsandbox login mcp:sentry`, `devsandbox login mcp:cloudflare`, `devsandbox login mcp:intercom`, `devsandbox login mcp:intercom-eu`, `devsandbox login mcp:paypal`, `devsandbox login mcp:stripe` or `devsandbox login mcp:atlassian` (a browser login; Linear also takes a pasted personal API key, Cloudflare a pasted API token, Intercom a pasted access token, Stripe a pasted agent API key), and every agent in every sandbox the credential is granted to uses that server with the token kept on the host: its MCP config keeps the vendor's own URL (`https://mcp.linear.app/mcp`, `https://mcp.notion.com/mcp`, `https://mcp.sentry.dev/mcp` or its org- and project-scoped paths, `https://mcp.cloudflare.com/mcp`, `https://mcp.intercom.com/mcp`, `https://mcp.eu.intercom.com/mcp`, `https://mcp.paypal.com/mcp` or their legacy `/sse`, `https://mcp.stripe.com`, `https://mcp.atlassian.com/v2/mcp`) with no auth config, and a login made after `run` needs no rebuild. While the host login exists, it replaces a login an agent made in the sandbox earlier. An agent's own MCP login from a sandbox (zidane's, Claude Code's, `codex mcp login`'s) also works: confirm it on the host and it becomes the host's login for every sandbox the profile reaches, as Claude Code's own Anthropic login already does, with the token kept on the host and the agent handed a placeholder; an agent's logout leaves the host's login alone. Atlassian's is the exception: its login server serves every Atlassian app, so devsandbox leaves it alone, and only `devsandbox login mcp:atlassian` on the host puts its token there. `access."mcp:linear".enabled = false` (or `"mcp:notion"`, `"mcp:sentry"`, `"mcp:cloudflare"`, `"mcp:intercom"`, `"mcp:intercom-eu"`, `"mcp:paypal"`, `"mcp:stripe"`, `"mcp:atlassian"`) keeps a sandbox out.
 
@@ -19,7 +30,17 @@
   devsandbox login anthropic@personal         # personal's own; work keeps the shared one
   ```
 
+- **A Credentials tab in the dashboard.** Tab `7` lists this host's credentials as `devsandbox access ls` does: each credential, expanded into its secrets (`shared`, `@<profile>`) with their token state and expiry, and under each the rules and kept answers that grant it, read as what they allow, for whom and for how long. `d` on a rule or kept answer revokes it, so what access exists, and taking it back, needs no CLI.
+
+- **Approve a new claim version from the Inbox.** A feature's claim version your credential hasn't approved now shows as an Inbox thread with the review `devsandbox access approve` prints: `1` approves it, `2` drops it, so a run refused for it can be unblocked from the dashboard.
+
+- **Drift says why.** A drifted instance now names its cause wherever drift shows (the warnings, `rebuild`, `ps --json`, the dashboard): config, build, or both, and on a build change which inputs moved, e.g. `build changed (dockerfile, ghcr.io/…/gh:1)`. A moved feature tag no longer reads as "config changed".
+
 ### Changed
+
+- **Permission requests are answered in the Inbox, not in a modal.** A sandbox's permission request now arrives as an Inbox thread every client lists, answered there with its numbered buttons (`:access` jumps to the oldest one). Nothing opens by itself over what you are doing any more; the tab bar still counts what is waiting.
+
+- **A missing instance name is asked for.** Every verb taking an instance asks which one from a list on a terminal (`exec` lists only running ones) and fails with a usage error off one; `run` asks the sandbox, then where to run it. Long lists filter as you type; the arrows move, and only lists of up to three choices have letter hotkeys, so a letter never means two things.
 
 - **devsandbox asks whether a change to your checkout's git was yours.** When a sandbox changes something your own git would run or follow, devsandbox still sets it aside. It now asks you about it in plain words: after the command, on a terminal, and as an Inbox item the dashboard answers with `1` (keep it, I made this change) or `2` (leave it set aside). `devsandbox guard keep|dismiss <id>` stay for scripts. Switching a remote between https and ssh (`https://host/o/r.git` ↔ `git@host:o/r`) is no longer flagged at all. The host's fetch of `origin` now trusts what the guard trusts, so `devsandbox trust-origin` is gone: a changed origin is just another change you're asked about.
 
@@ -34,6 +55,171 @@
 - **Reattaching to a session redraws the screen.** `exec --attach`, the dashboard and the web dashboard reattached to a shell to a blank screen until you typed: the redraw nudge gave the shell a new size and took it back at once, so a shell like zsh saw no change and didn't redraw. The size change is now held a moment. Sessions started before the upgrade keep the old behaviour until they end.
 
 - **The npm package's `devsandbox` no longer launches itself forever when `DEVSANDBOX_BINARY` points at an npm wrapper** (its own, or `node_modules/.bin/devsandbox` from any install). Each copy started the next until the machine ran out of processes. It now stops at once and says to point the variable at the native binary, or to unset it.
+
+### Internal
+
+- **Smaller binary.** The embedded Tailscale sidecar is built with only the features the web dashboard uses: 5.6 MB instead of 7.3 MB, with no code for ssh, taildrop, serve or exit nodes.
+- **Rust 1.100.1** is the pinned toolchain.
+
+<details><summary>Commits</summary>
+
+- e985c20a fix(access): list mcp credentials after the others, each group by name, so access ls and the credentials tab do not bury the hand-made credentials among the mcp ones
+- 620b602a fix(tui): word credentials rules and kept answers as what they allow, for whom and how long, since "this instance" out of its permission request named nothing
+- 9b83c339 fix(tui): name the credentials tab's first column, align its detail and colour it like the instances tab and access ls, so names, shared secrets and profiles read apart at a glance
+- 1e39136c docs(inbox): close the inbox asks plan, now that the living docs describe host asks in the inbox and the credentials tab
+- b1cf25a1 feat(tui): add a credentials tab showing each credential's secrets, rules and kept answers, with d revoking a request's rule or answer, so what access exists is visible without the cli
+- b0722714 feat(access): mirror pending claim versions into inbox ask threads and approve or drop them from the dashboard, so a run refused for an unapproved claim can be unblocked without a terminal
+- 98ebd748 feat(web): answer web pairing requests from their inbox threads, so the code modal opens only when the user asks for it
+- 5b445bd3 feat(tui): answer permission requests from their inbox threads, so no modal opens by itself over what the user is doing
+- cdceda89 feat(inbox): mirror permission requests into host ask threads, so every client lists them where the user already answers what needs them
+- 9cccc867 docs(inbox): plan answering host asks in the inbox instead of modals, plus a credentials tab
+- 02dd945a fix(tui): rename the devices tab to web ui
+- 32a44c6e chore(devsbts): build the sidecar with only the tailscale features it uses, so every devsandbox binary embeds 5.6 MB instead of 7.3 MB and the node carries no code for ssh, taildrop, serve or exit nodes
+- 9821c839 fix(site): spell the gh prompt's profile login as an example, since a copied prompt must hold no placeholder
+- 55eade0d fix(credentials): keep a credential named in access.<kind>.credential within its profiles grant, so a login judged from the grant never replaces a secret other profiles took by naming it
+- d117c038 docs(credentials): close the per-profile credentials plan, leaving only the bridges' removal planned
+- e2ceecfe feat(credentials): keep single-profile hosts replacing their shared secret in place, judging "only this profile uses it" from every profile known on the host, and note once which credentials now get per-profile secrets
+- 2eb41c4c feat(access): list and revoke each secret of a credential, so one profile's account can go without taking the others, while access ls --json keeps its fields
+- 53c2c4ae feat(login): name a profile's secret as N@P, the shared one with --shared, and ask which when several profiles exist, keeping --profile and scripted logins working meanwhile
+- 2fe29a10 feat(broker): store a sandbox's login on the secret only its profile uses, so a personal login never replaces the work token
+- dff10ae5 feat(credentials): key secrets by credential and profile, so one credential can hold an account per profile without mixing their tokens, caches or marks
+- 6e2d6491 docs(credentials): agree per-profile credentials, with --shared and profile picks
+- 0c85139b feat(credentials): ship mcp:atlassian as a native claim with a host login only, since auth.atlassian.com serves every atlassian app and is never intercepted
+- a4927e85 feat(credentials): ship mcp:stripe as a native claim whose login runs on access.stripe.com, so an agent's own stripe login is captured across the two hosts
+- fa2bffad feat(credentials): ship mcp:paypal as a native claim, so agents use paypal's mcp server, streamable or legacy sse, with the host's login
+- fcaeadda feat(credentials): ship mcp:intercom and mcp:intercom-eu as native claims, one per regional oauth server, so agents use intercom's mcp server with the host's login
+- a43bc0d2 feat(credentials): ship mcp:cloudflare as a native claim, so agents use cloudflare's api mcp server with the host's oauth login or a pasted api token
+- 70b23f76 feat(credentials): ship mcp:sentry as a native claim, so agents use sentry's hosted mcp server with the host's login on any org or project path
+- 11e18444 docs(credentials): bridge existing users through the per-profile credentials change
+- 013e10b0 docs(credentials): explore one credential name holding a secret per profile
+- 47f7e2a7 docs(credentials): every agent's mcp use, captured login and logout pass live with the host's linear login, closing rollout steps 4 and 5
+- d03749e1 docs(credentials): record how codex's mcp client meets the broker
+- cddbed68 feat(credentials): accept an agent's client id metadata document in a captured mcp login, so codex mcp login is captured like a dynamically registered one
+- 773b6232 feat(credentials): mcp:linear and mcp:notion capture an agent's own login as the host's, so logging in from zidane or claude code works like devsandbox login
+- 5f3b7ecb feat(credentials): refuse an agent's mcp token revocation in the broker, so an agent's logout never revokes the host's shared login
+- befc1094 feat(credentials): broker an agent's mcp code exchange with devsandbox's client and store it as the host's login, so an agent's own login becomes the credential every sandbox uses
+- 48e86d07 feat(credentials): an agent's mcp authorize url gets devsandbox's own client registered from the host in place of its phantom one, so the vendor only ever sees devsandbox
+- ccaa71e2 feat(credentials): the broker answers an agent's mcp client registration with a phantom client, so nothing the sandbox registers reaches the server
+- 299d3d52 feat(credentials): a brokered login may name a client the broker registers per login, so an mcp server with no fixed client can broker an agent's own login
+- 00cdc63a docs(credentials): plan capturing an agent's own mcp login on the host by swapping its client for devsandbox's, refusing its logout's revocation
+- 262c74fd docs(credentials): mcp servers wait on the live per-agent check
+- c5f7d72d test(credentials): a docker end-to-end run of the native mcp:linear claim, so a token-less mcp call from a featureless sandbox is shown to get the host's credential
+- 5aff2bb8 docs(credentials): park reading the agents' own mcp stores, since the broker's record already catches every agent's old login
+- b9c19697 feat(credentials): record which sandboxes had their own mcp login replaced and warn at run and start, since that token stays valid until revoked
+- 0d99752c feat(credentials): ship mcp:linear and mcp:notion as native claims, so every agent in a sandbox uses the host's login with no mcp auth config
+- 63379710 feat(credentials): run skips native claims where wiring would replace the sandbox's own proxy or ca, with access.<kind>.enabled to force or drop one
+- b80d738b feat(credentials): run wires devsandbox's native built-in claims with no feature, so a later host login reaches every sandbox without a rebuild
+- 0a25f357 docs(helper-rpc): narrow the plan to daemon-owned runs and restart policy, blocked on the orchestrator interface, and move stand-ins, container to host rpc and interactive processes to explore since nothing drives them
+- 21a24aee feat(credentials): a browser login checks the server's oauth metadata still names its pinned endpoints, so a moved server fails loudly instead of logging in elsewhere
+- 9ed53a22 feat(credentials): a browser login registers its own client for its exact loopback redirect, since mcp servers have no client devsandbox could pre-register
+- 81542a11 feat(credentials): the browser login and its refreshes send a pinned oauth resource, as mcp servers require of a token's audience
+- daa5001e feat(credentials): an mcp: namespace for built-in kinds and their credentials, so an mcp server's login reads devsandbox login mcp:linear
+- 8b4b6bfd feat(credentials): refuse an injected call's insufficient_scope 403 with the host login to run, so a client never starts its own step-up login
+- dc5b1d32 fix(run): settle unapproved claim versions before initializeCommand, the services and the image build, so a refused or asked run stops in seconds instead of after the whole build
+- 943dd541 feat(credentials): auth routes on a built-in's resource host are refused while a credential is granted, so an mcp server's own oauth endpoints can't mint a sandbox login
+- 49a5d41a feat(credentials): replace a sandbox's own token on bare routes while the host grants a credential, so an agent's earlier in-sandbox login stops being used
+- de2ba5b6 feat(credentials): bare routes on built-in claims inject calls that send no token, so mcp clients never start their own login
+- dfbd5a06 docs(credentials): make mcp servers an active plan that ships native claims and auth routes before npm
+- dc2e6bd4 docs(credentials): have run warn about mcp logins left in a sandbox once the broker replaces them
+- 1a9f624f docs(credentials): park a devsandbox-registered mcp app and test codex after linear and notion work
+- 0f143d10 refactor(inbox): name the wire views as index.d.ts does, so the comments policy sees them as boundary types and the baseline empties
+- 44561c05 docs(credentials): settle mcp plan's foreign tokens, wiring scope and order before npm
+- 6cde597f chore(ci): move the workflows' comments into the development docs' ci and releases sections, so the pipeline's why sits with the build docs
+- 7458daa5 docs(web): close the web-reaches plan; its rules live in the web decisions
+- 773eea83 feat(tui): the devices tab toggles each web reach and applies the set, asking first only when network is added
+- 3036865c feat(web): reaches are a set of toggles (local, network, tailscale) in config, daemon, api and cli, defaulting to tailscale alone once its node has logged in, else local
+- 037f08fe feat(web): serve-web opens one listener per reach and network binds the LAN address only, so a reach that is off answers nowhere
+- a22d624b docs(web): plan each reach as its own toggle so tailscale alone opens no localhost listener
+- 7e5583f9 docs(web): web-tsnet is built; only its hand checks on a real tailnet remain
+- 23cc37d3 feat(web): show the tailnet node's login link in web start, web status and the devices tab, and document the access policy that narrows who reaches it
+- f83ba97f feat(web): log the tailnet node in headless with [web] tailscale-auth-key, keep that key out of every other child, and guard the node's state and the daemon config from container binds
+- a59ce027 feat(web): the tailscale reach is the dashboard's own tailnet node; drop the tailscale serve front so nothing local can forge a tailnet request and no serve rule is left behind
+- 2d8925d4 feat(web): serve-web runs the tailnet node and judges its requests by listener, so a tailnet request is admitted only through the node with its own origin and secure cookies
+- a5dd972d feat(web): serve http over a unix socket that admits one peer pid and reads the sidecar's preamble first, so tailnet requests carry facts instead of headers
+- 63615879 chore(ci): build, require and vet the tsnet sidecar, and track its go module with dependabot and govulncheck, since a tailscale fix only reaches users through a release
+- 89173b2c feat(web): embed the tsnet sidecar for the build's target and parse its preamble and status lines strictly, so serve-web can trust what it says
+- 0287f048 feat(web): devsbts, a tsnet sidecar so the dashboard can join the tailnet as its own node without tailscale serve
+- d2b68c14 docs(web): step 3 of web-tsnet also closes the killed-daemon 502 limitation
+- be704962 docs(web): tailnet policy grants replace the default allow-all, they don't narrow it
+- 6a7db300 chore(comments): cut the broker's and guards' headers to their contract, the policy procedure and serving details left to the credentials docs
+- bd3383ec test(run): wait for the package index entry before opening the store, since opening it empties tmp under the broker's in-flight fill
+- 585e0e12 test(web): retry the wait after the held ones answer, since a slot frees only after its response is sent
+- 326952a3 fix(config): escape a bad web reach without the unix-only open module, so the windows build compiles again
+- 2f36cbc3 chore(comments): move the manifests' dependency and build choices into decisions and development docs, drop the site's stylesheet banners
+- b55ab089 chore(comments): cut the instance, config and runtime headers to their contract, the how now in the instances, config and runtimes docs
+- 48eaa7e8 chore(comments): cut the daemon's headers to their contract and drop api docs the d.ts already carries, the how now in the daemon and helper docs
+- c82c6988 chore(comments): cut the dashboards' headers, the page's banners and its wire jsdoc, the how now in the dashboard, inbox and web docs
+- 7217c5fd chore(comments): cut the helper's headers to their contract, the how and the codec formats now in the helper docs
+- f3987e1e chore(comments): cut fleet and machines headers to their contract and the member wire docs into fleet.md, since the policy now counts them
+- f484b3bd docs(plans): put the web dashboard on its own embedded tailscale node (tsnet sidecar run by serve-web, devsandbox-<machine>) in place of tailscale serve, so nothing local can forge its way in and no root or serve rule is needed; the 6-digit code stays the only way in, windows means wsl, and how its fixes ship is parked for before v1
+- d5e12a17 fix(build): gate linux-only items so macos builds without dead-code warnings
+- 29ec1247 test(comments): count every comment past the boundaries against a checked-in baseline, since the skill alone let the swept-out why pile back into module headers and manifests
+- deca3dc7 feat(tui): show the web server's last error under its addresses while it runs, so a failed tailscale serve no longer hides behind running
+- 05e03290 fix(web): restart on the next free port when the saved one is taken, so another process on 7690 no longer leaves the dashboard restarting with no address or qr code
+- 803def84 docs(credentials): explore native mcp server claims, so agents' mcp oauth tokens stay on the host for every agent
+- af681071 docs(web-tailscale-socket): explore serving the web dashboard on a unix socket only tailscaled reaches, so nothing on this machine can forge serve's headers
+- 79521342 chore(toolchain): bump to rust 1.100.1, the latest stable, since the rust:1.98-trixie image moved to 1.98.1 and left the 1.98.0 pin uninstalled; fetch_update is deprecated for try_update
+- c3a92106 feat(tui): a click on a web dashboard address opens it in the browser, or copies it where there is no desktop, since mouse capture keeps the terminal from opening links itself
+- 3ad76126 feat(tui): the devices tab title counts the paired web devices, as the inbox's counts what needs you
+- 0c62bc88 feat(tui): the qr modal draws quarter-block modules, so a square code is about half as wide as with half blocks
+- 77cc68f3 feat(tui): the qr modal sizes modules from the terminal's cell aspect, so the code draws square on fonts taller than 1:2
+- ecd664d6 feat(tui): the web dashboard panel shows the qr code only on c, so the devices tab stays compact
+- 7254fc32 fix(web): a pairing from an ios tailnet node is named after its admin console name, since ios reports its hostname as localhost
+- 8f5bfcff docs(web): close the web-tailscale plan now that every step landed, listing the forged forwarded address and re-pairing after a switch as known limitations
+- d3345781 feat(web): a device pairing through tailscale serve is named after its tailnet node, so the approval shows whose phone is asking
+- 76bb7b0d feat(web): the daemon fronts the web dashboard with tailscale serve when tailscale is ready, making https on the tailnet the default reach, so a phone reaches it anywhere and no cookie crosses the network in plain http
+- 3bc6603c feat(web): serve-web admits its tailnet name behind tailscale serve, wanting an https origin, setting secure cookies and counting each device by serve's forwarded address, so the daemon can front it with serve next
+- 96c5d265 feat(tui): the devices tab picks where the web dashboard is reached before starting it, and e switches it, warning before plain http or a re-pair
+- f14ed976 feat(web): [web] reach picks where the dashboard is reached, this machine or the network, in place of a listen address, so a start can offer choices and tailscale can join them
+- e8183d8c feat(drift): say why a container drifted: config, build, and which build parts moved
+- b84624e3 docs(plans): explore checking claim approval before run builds, since a refused run now waits through the whole build first
+- 156fa351 fix(runtime): wait one pipe grace for stdout and stderr together, so a grandchild holding both pipes costs 1s, not 2s
+- 904c1ac9 docs(web): close the web pairing plan now that every step landed, keeping its one unrecorded rule in the web decisions
+- 545fc241 feat(web): retire the node server now that serve-web does everything it did, keep pnpm dev as vite proxying to it, and document how to build and run a dev build
+- 4d2d7d12 docs(web-tailscale): plan choosing where the web dashboard is reached, with tailscale serve as the https default, so a phone reaches it off the local network and no cookie crosses it in plain http
+- c33855cd docs(web): step 3 of web pairing has landed, the node server's retirement is what's left
+- 3b13a15b feat(tui): the devices tab starts and stops the web dashboard and shows its address as a qr code, so a phone pairs without typing a url
+- d74fe1fb feat(web): the daemon runs serve-web as a supervised child, on with devsandbox web start and kept on across restarts, so the dashboard no longer needs a checkout and node
+- 249b5e03 feat(web): serve-web runs the page's terminals on a pty, hung up with their process group when the page goes or the device is revoked, so the rust server replaces node's last route
+- f5aec948 feat(web): serve-web streams the live state, runs start, stop and rebuild and ends sessions, as the Node server does, so the Rust dashboard shows and drives every sandbox
+- 7d5a6c5e feat(web): devsandbox serve-web serves the embedded page and the pairing door from Rust, as the Node server does, so the daemon can run the web dashboard with no Node or checkout
+- ebb64d2b feat(web): a small blocking HTTP and WebSocket server with total deadlines on heads, bodies, frames and writes, so the Rust web dashboard faces the network without a framework and no slow client can pin its threads
+- 0f0467d0 feat(tui): a pairing modal that opens when a web device asks and takes the code it shows, so a browser is approved from the dashboard as permission requests are, and never by a yes alone
+- c445f5dd feat(tui): a Devices tab listing pairing requests and paired web devices, with rename and revoke, so the dashboard shows who can reach the web dashboard and cuts one off without a terminal
+- 8cc61bcb feat(web): admit browsers as devices paired through the daemon by a typed code instead of the run's token link and one-time QR links, so no secret sits in a URL or scrollback, devices survive restarts and a revoked one is cut off at once
+- 472617aa fix(serve): point the pairing popup at devsandbox web approve only, since the dashboard can't approve a device yet
+- d01ddb22 feat(web): devsandbox web devices|rename|revoke|pending|approve|deny, so a device can be approved by its code, renamed and revoked from a terminal as well as from the TUI
+- 6a56c044 feat(serve): pair web devices through the daemon's API (open, wait, decide, list, rename, revoke, verify) on a local-only web topic with a desktop popup, so the TUI, the CLI and the web server share one device list and no fleet peer can let a browser in
+- b5f18a62 feat(web-devices): a device store keeping only token hashes and an in-memory pairing registry approved by the typed code, bounded since anyone on the network can open a request, and the key guard covering the device file a sandbox could otherwise write itself into
+- e51a04e6 docs(web-pairing): plan the daemon serving the web dashboard and devices pairing by a typed code, so the run token and its links go and paired devices survive restarts and can be revoked
+- fda8cc92 feat(web): a browser dashboard for every sandbox and instance, live, with start, stop and rebuild, and terminals (shell or zidane) in tabs with their own routes, so sandboxes can be driven from a browser or a phone on the same network without a terminal
+- 3ce4192f fix(sessions): hold a reattach's off-by-one size before the real one, since a shell reads the size when it handles SIGWINCH and redrew nothing when both landed at once, leaving a blank screen
+- 9ea14c4f chore(comments): move why curve25519-dalek is optimized in dev builds from Cargo.toml into the cross-cutting decisions
+- 7a428765 test(fleet): replace fixed waits with signals across the runtime, dispatch, mux, transfer and helper takeover tests, and skip pulls of images already present
+- e68d91f1 chore(cargo): optimize curve25519-dalek in dev builds, since unoptimized ed25519 verifies dominate the fleet tests
+- bd9456ba test(broker): stop waiting for a log line that never comes, halve the hold timings with the same ratios, and wait for a stalled websocket to settle instead of sleeping
+- ab58eedd test(machines): use the fast watcher tick, release slow verbs on a go file instead of sleeping, and shorten the idle wait of the failing dial test
+- db8884c3 test(serve): test seams for the watcher tick, the report debounce and the peer link's agent probe, so in-process daemons stop rounding every shutdown and graph wait up to production intervals
+- 27b23cf3 test(devsbd): share one container across the forward and endpoint phases, wait for the outbox to drain instead of a fixed quiet window, and set the independent containers up in parallel
+- d9c1d986 test(run): share one container run between tests with the same setup, fold the hand-built derived image test into the feature one, and mock api.github.com so the broker test never waits on the real network
+- 55d865e6 chore(ci): cache the workspace crates too, since the devsandbox crate is most of the test jobs' compile time
+- 68258c70 test(run): wait for the placed package cache to commit its entry, since the broker answers the client before it stores the body
+- 15a9cc8f docs(npm-registry): a running daemon is taken over when the broker file changed, not left alone
+- c9fb3bed test(broker): open the first capped relay before the second, so the test answers the first caller's relay and not whichever opened first
+- 9052c4ec fix(devsbd): replace a same-build helper daemon that read a stale broker file, so the boot hook's daemon started before start rewrites the file no longer keeps the previous start's phantom files and listeners
+- 5446b21f chore(ci): cache cargo builds in the test jobs and drop the docker job's cargo check, which cargo test already covers
+- c1845f28 test(devsbd): wait out the other proxy host's caps before polling for the refusing route, so a not-yet-routable bridge no longer panics the test
+- d0ead76e fix(fleet): drop the route-socket test's open routed links before shutdown, so its daemon no longer lame-ducks for 10 minutes on them
+- 2e8826dd docs(guard): close the git-guard-asks plan now that every step has landed, with its changelog entry
+- 52c3242e feat(inbox): ask about each set-aside git change in the Inbox too, host-written and hidden from sandboxes, so dashboard users answer without a terminal
+- 677bb565 feat(guard): ask on the terminal whether a set-aside change was yours after a command succeeds, in plain words and escape-free, so keeping one needs no command to learn
+- b20e5a48 feat(guard): pass a held URL as any https or ssh URL of the same repo and user, so switching origin's scheme needs no answer, failing closed on anything that could connect elsewhere
+- f568e7b7 feat(ask): filter long prompt lists by typing, move with the arrows only, and drop hotkeys past three choices so a letter has one meaning per list
+- d2e5b573 fix(exec): pick only running instances when the name is missing, in-flight lifecycle steps included
+- aa07cbb7 feat(guard): trust origin as the git guard's check 6 does instead of a first-use pin, so one mechanism decides and trust-origin is gone
+- 54a029fd feat(cli): pick a missing instance on a tty and fail with clap's usage error off one, and ask run's sandbox then where to run it, so every verb asks and errors the same way
+
+</details>
 
 ## 0.13.1
 
