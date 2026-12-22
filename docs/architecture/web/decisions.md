@@ -175,7 +175,7 @@ only way in.
 - Why: through the node the identities are real, but every device
   logged into the user's Tailscale account (a forgotten laptop, a stolen
   phone not yet removed) would reach the terminals, and access would be
-  revoked in Tailscale's admin console rather than the Devices tab.
+  revoked in Tailscale's admin console rather than the Web UI tab.
 - Rejected: letting the tailnet owner's devices in unpaired by their
   login.
 - Code: `src/web_server/app.rs` `pairing_name`;

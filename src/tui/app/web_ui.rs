@@ -1,4 +1,4 @@
-//! The Devices tab and the pairing modal
+//! The Web UI tab and the pairing modal
 //! (docs/architecture/dashboard/tabs-and-actions.md, *Tabs* and *Pairing
 //! requests*): open pairing requests first, they want an answer, then the
 //! paired web devices, under a panel for the web server the daemon runs.
@@ -378,7 +378,7 @@ impl App {
     }
 
     fn selected_device_row(&self) -> Option<DeviceRow<'_>> {
-        self.device_rows().into_iter().nth(self.selected[Tab::Devices.index()])
+        self.device_rows().into_iter().nth(self.selected[Tab::WebUi.index()])
     }
 
     pub(super) fn revoke_selected_device(&mut self) {
@@ -642,24 +642,24 @@ mod tests {
     }
 
     #[test]
-    fn the_devices_tab_is_always_listed_and_on_6() {
+    fn the_web_ui_tab_is_always_listed_and_on_6() {
         let mut app = new_app();
-        assert!(app.tabs().contains(&Tab::Devices));
+        assert!(app.tabs().contains(&Tab::WebUi));
         app.on_key(key(KeyCode::Char('6')));
-        assert_eq!(app.tab, Tab::Devices);
-        assert_eq!(Tab::Devices.title(), "Devices");
+        assert_eq!(app.tab, Tab::WebUi);
+        assert_eq!(Tab::WebUi.title(), "Web UI");
     }
 
     #[test]
-    fn the_devices_tab_title_counts_the_paired_devices() {
+    fn the_web_ui_tab_title_counts_the_paired_devices() {
         let mut app = new_app();
-        assert_eq!(app.tab_title(Tab::Devices), "Devices", "none paired: no count");
+        assert_eq!(app.tab_title(Tab::WebUi), "Web UI", "none paired: no count");
         app.set_pairings(vec![pairing("P-1")]);
-        assert_eq!(app.tab_title(Tab::Devices), "Devices", "a request isn't a device");
+        assert_eq!(app.tab_title(Tab::WebUi), "Web UI", "a request isn't a device");
         app.set_web_devices(vec![device("D-1", "iPhone · Safari"), device("D-2", "Mac · Firefox")]);
-        assert_eq!(app.tab_title(Tab::Devices), "Devices (2)");
+        assert_eq!(app.tab_title(Tab::WebUi), "Web UI (2)");
         app.set_web_devices(Vec::new());
-        assert_eq!(app.tab_title(Tab::Devices), "Devices");
+        assert_eq!(app.tab_title(Tab::WebUi), "Web UI");
     }
 
     #[test]
@@ -1351,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn s_and_big_s_are_the_devices_tab_s() {
+    fn s_and_big_s_are_the_web_ui_tab_s() {
         let mut app = new_app();
         app.set_web_server(Some(web(true, true, None)), true);
         app.on_key(key(KeyCode::Char('S')));

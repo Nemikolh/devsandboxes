@@ -126,7 +126,7 @@ them, `run @/s ` when a machine has an `s` too), `p` prefills `port <instance> `
 `port <instance> --service <svc> ` (a machine's row by its key: `port
 box/web `, `port box/web --service db `, or for a service nobody uses yet
 `port  --service box/db `; a local name a machine also has as `@/web`,
-`remote::typed`). On the Devices tab `r` prefills `device-rename <id> `.
+`remote::typed`). On the Web UI tab `r` prefills `device-rename <id> `.
 
 ## Adding a command or flag
 

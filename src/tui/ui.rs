@@ -207,7 +207,7 @@ fn draw_content(frame: &mut Frame, app: &App, area: Rect) {
         Tab::Ports => draw_ports(frame, app, area),
         Tab::Inbox => draw_inbox(frame, app, area),
         Tab::Machines => draw_machines(frame, app, area),
-        Tab::Devices => draw_devices(frame, app, area),
+        Tab::WebUi => draw_web_ui(frame, app, area),
     }
 }
 
@@ -689,7 +689,7 @@ fn draw_machines_table(frame: &mut Frame, app: &App, area: Rect, term_focused: b
     render_table(frame, app, table, len, area, dash_border_style(term_focused));
 }
 
-fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_web_ui(frame: &mut Frame, app: &App, area: Rect) {
     let (top, detail_area, terms_area) = content_areas(app, area);
     let panel_focused = app.focus == Focus::Terminal;
 
@@ -801,7 +801,7 @@ fn draw_devices_empty(frame: &mut Frame, area: Rect, term_focused: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(dash_border_style(term_focused))
-        .title(Tab::Devices.title());
+        .title("Devices");
     let text = Line::from(Span::styled(
         "No paired devices. Open the web dashboard in a browser: it shows a code to approve.",
         Style::default().add_modifier(Modifier::DIM),
@@ -835,7 +835,7 @@ fn draw_devices_table(frame: &mut Frame, app: &App, rows: &[DeviceRow], area: Re
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(dash_border_style(term_focused))
-        .title(Tab::Devices.title());
+        .title("Devices");
     let table = Table::new(table_rows, widths)
         .header(header)
         .block(block)
@@ -2421,7 +2421,7 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
                 "q quit · tab switch · ↑↓ select · d stop forward · : port … · ? help".to_string()
             }
             Tab::Machines => "q quit · tab switch · ↑↓ select · a agent on/off · : cmd · ? help".to_string(),
-            Tab::Devices => {
+            Tab::WebUi => {
                 "q quit · tab switch · ↑↓ select · s start web · e web reach · S stop web · c QR code · enter pair (request) · r rename · d revoke/deny · : cmd · ? help"
                     .to_string()
             }
@@ -3565,10 +3565,10 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
     }
 
     #[test]
-    fn the_devices_tab_lists_requests_then_devices_and_the_bar_counts_requests() {
+    fn the_web_ui_tab_lists_requests_then_devices_and_the_bar_counts_requests() {
         use crate::serve::api::{PairingRequest, WebDevice};
         let mut app = phase_app(vec![("web", running(), None)]);
-        app.tab = Tab::Devices;
+        app.tab = Tab::WebUi;
         let empty = render(&app, 160, 20);
         assert!(empty.contains("No paired devices. Open the web dashboard in a browser"), "{empty}");
 
@@ -3586,7 +3586,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(device.contains("D-1") && device.contains(" 3h ") && device.contains(" 2m"), "{screen}");
         assert!(screen.find("iPhone").unwrap() < screen.find("Mac · Firefox").unwrap(), "{screen}");
         let bar = screen.lines().next().unwrap();
-        assert!(bar.contains("Devices") && bar.contains("1 device asking to pair (:pair)"), "{bar}");
+        assert!(bar.contains("Web UI") && bar.contains("1 device asking to pair (:pair)"), "{bar}");
     }
 
     #[test]
@@ -3649,7 +3649,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
             restarts: 0,
         };
         let mut app = phase_app(vec![("web", running(), None)]);
-        app.tab = Tab::Devices;
+        app.tab = Tab::WebUi;
         app.set_web_server(Some(status(true, "tailscale", &format!("log in at {login}"))), true);
         let buf = draw_buffer(&app, 160, 40);
         let (x, y) = find_cell(&rows_of(&buf), &format!("{login}  log in to add this machine's dashboard node to your tailnet"));
@@ -3724,10 +3724,10 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
     }
 
     #[test]
-    fn the_devices_tab_shows_the_web_server_and_its_qr_code() {
+    fn the_web_ui_tab_shows_the_web_server_and_its_qr_code() {
         use crate::serve::api::{WebReachChoice, WebStatus};
         let mut app = phase_app(vec![("web", running(), None)]);
-        app.tab = Tab::Devices;
+        app.tab = Tab::WebUi;
         let choice = |reach: &str, address: Option<&str>, why: Option<&str>| WebReachChoice {
             reach: reach.into(),
             on: reach == "network",
@@ -3777,7 +3777,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         let on = render(&app, 160, 40);
         assert!(!on.contains('▀') && on.contains("c shows the QR code"), "the panel never draws the code: {on}");
         assert!(on.contains("`devsandbox serve install` keeps it running"), "{on}");
-        assert!(on.lines().next().unwrap().contains("Devices"), "{on}");
+        assert!(on.lines().next().unwrap().contains("Web UI"), "{on}");
         let buf = draw_buffer(&app, 160, 40);
         let (x, y) = find_cell(&rows_of(&buf), "http://192.168.1.23:7690/  your network");
         let underlined = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::UNDERLINED);

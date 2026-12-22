@@ -30,7 +30,7 @@ mouse capture, runs the loop, and restores on every exit path.
 The dashboard reads no config and runs no runtime command for its views:
 the tree is the daemon's `instances.snapshot` push for this config root,
 processes come from `instances.procs`, modal contents from one-shot reads,
-the Ports tab from `forwards.*`, the Devices tab from `webDevices.*` and
+the Ports tab from `forwards.*`, the Web UI tab from `webDevices.*` and
 `webPairing.pending`, verbs are verb requests
 ([tabs-and-actions.md](tabs-and-actions.md)). It runs no autostart pass
 either; the daemon does.

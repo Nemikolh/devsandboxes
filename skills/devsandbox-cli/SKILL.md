@@ -324,7 +324,7 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      `tailscale` alone once that device has logged in, else `local`
      alone; its first
      start needs a one-time login (the user's): `web start`, `web status`
-     and the dashboard's Devices tab show `log in to add this machine's
+     and the dashboard's Web UI tab show `log in to add this machine's
      dashboard node to your tailnet: <url>`, `--json` the `tailscale`
      choice's `why`, `log in at <url>`; a headless machine sets `[web]
      tailscale-auth-key` instead) and prints where to reach it; `stop`

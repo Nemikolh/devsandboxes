@@ -138,7 +138,7 @@ fn start_with(call: &mut Call, port: Option<u16>, reaches: &[WebReach], json: bo
             let here = status.reaches == [WebReach::Local.as_str()];
             let open = if here { "open the address in a browser here" } else { "open the address on it" };
             out.push_str(&format!(
-                "pair a device: {open}, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
+                "pair a device: {open}, then type the code it shows in the dashboard's Web UI tab or `devsandbox web approve <code>`\n"
             ));
         }
         out
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(
             out,
             "running, pid 4242\n  local    http://127.0.0.1:7690/\n  network  http://192.168.0.237:7690/\n\
-             pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
+             pair a device: open the address on it, then type the code it shows in the dashboard's Web UI tab or `devsandbox web approve <code>`\n"
         );
 
         let mut here = web(true, true, None);
@@ -405,7 +405,7 @@ mod tests {
         let mut s = Server { answers: vec![here], sent: vec![] };
         let out = start_with(&mut s.call(), None, &[WebReach::Local], false, view(), &mut || {}).unwrap();
         assert!(out.starts_with("running, pid 4242\n  local  http://127.0.0.1:7690/\npair a device"), "{out}");
-        assert!(out.ends_with("pair a device: open the address in a browser here, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"), "{out}");
+        assert!(out.ends_with("pair a device: open the address in a browser here, then type the code it shows in the dashboard's Web UI tab or `devsandbox web approve <code>`\n"), "{out}");
 
         let mut s = Server { answers: vec![web(true, false, None)], sent: vec![] };
         let out = start_with(&mut s.call(), None, &[], true, view(), &mut || {}).unwrap();
@@ -477,7 +477,7 @@ mod tests {
             format!(
                 "running, pid 4242\n  local      http://127.0.0.1:7690/\n  tailscale  once its node is ready\n\
                  log in to add this machine's dashboard node to your tailnet: {LOGIN}\n\
-                 pair a device: open the address on it, then type the code it shows in the dashboard's Devices tab or `devsandbox web approve <code>`\n"
+                 pair a device: open the address on it, then type the code it shows in the dashboard's Web UI tab or `devsandbox web approve <code>`\n"
             )
         );
 

@@ -8,7 +8,7 @@ shell, or zidane's TUI). Read this before changing `web/`, or what the
 page expects of its server. Its rules, with why and what was rejected:
 [decisions](decisions.md). `devsandbox serve-web`, which serves the page
 and its API, the daemon running it as its child (`devsandbox web
-start`, or `s` in the dashboard's Devices tab:
+start`, or `s` in the dashboard's Web UI tab:
 [tabs and actions](../dashboard/tabs-and-actions.md)):
 [server](server.md). The daemon's paired devices and pairing requests:
 [devices](devices.md). Building and the page's dev loop:
@@ -202,7 +202,7 @@ routes: [server](server.md#the-door).
   ([server](server.md#the-subcommand)). No address
   carries a secret. The dashboard's "Pair a phone" (`PairPhone`) shows a
   QR code of the network or tailnet address, as an SVG, from `GET
-  /api/address` (`Address`); the TUI's Devices tab shows the same one.
+  /api/address` (`Address`); the TUI's Web UI tab shows the same one.
 - **Its own tailnet node.** With `tailscale`, `serve-web` runs the
   Tailscale sidecar, a tailnet node of its own named `devsandbox-<machine>`,
   reached at `https://devsandbox-<machine>.<tailnet>.ts.net/`, whose

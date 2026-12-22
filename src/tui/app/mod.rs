@@ -22,7 +22,6 @@ use super::term::{TermParser, TermTabs};
 mod access;
 mod actions;
 mod command_line;
-mod devices;
 mod forms;
 mod identity;
 mod inbox;
@@ -35,6 +34,7 @@ mod thread_actions;
 mod test_support;
 mod tree;
 mod view;
+mod web_ui;
 
 pub use crate::inbox::Thread;
 pub use inbox::{
@@ -43,7 +43,7 @@ pub use inbox::{
 };
 pub use forms::{form_lines, form_title, forms_offset, pinned_forms, FormSpot};
 pub use actions::{PendingDone, VerbEnd, not_yet_code};
-pub use devices::{DeviceRow, PairingAnswer, PairingModal, PairingOutcome, WebPower, BOOT_NOTE, CODE_LEN, LAST_ERROR};
+pub use web_ui::{DeviceRow, PairingAnswer, PairingModal, PairingOutcome, WebPower, BOOT_NOTE, CODE_LEN, LAST_ERROR};
 pub use thread_actions::GuardRefusal;
 pub use identity::{IdentityOn, IdentityReq};
 pub use procs::{PendingSessionRm, PendingSignal, Signal};
@@ -62,11 +62,11 @@ pub enum Tab {
     Ports,
     Inbox,
     Machines,
-    Devices,
+    WebUi,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Machines, Tab::Devices];
+    pub const ALL: [Tab; 6] = [Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Machines, Tab::WebUi];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -75,7 +75,7 @@ impl Tab {
             Tab::Ports => "Ports",
             Tab::Inbox => "Inbox",
             Tab::Machines => "Machines",
-            Tab::Devices => "Devices",
+            Tab::WebUi => "Web UI",
         }
     }
 
@@ -86,7 +86,7 @@ impl Tab {
             Tab::Ports => 2,
             Tab::Inbox => 3,
             Tab::Machines => 4,
-            Tab::Devices => 5,
+            Tab::WebUi => 5,
         }
     }
 }
@@ -351,7 +351,7 @@ impl App {
             Tab::Ports => self.ports.len(),
             Tab::Inbox => self.inbox.rows().len(),
             Tab::Machines => self.machines.len(),
-            Tab::Devices => self.pairings.len() + self.web_devices.len(),
+            Tab::WebUi => self.pairings.len() + self.web_devices.len(),
         }
     }
 
@@ -454,7 +454,7 @@ impl App {
             KeyCode::Char('3') => self.set_tab(Tab::Ports),
             KeyCode::Char('4') => self.set_tab(Tab::Inbox),
             KeyCode::Char('5') if !self.machines.is_empty() => self.set_tab(Tab::Machines),
-            KeyCode::Char('6') => self.set_tab(Tab::Devices),
+            KeyCode::Char('6') => self.set_tab(Tab::WebUi),
             KeyCode::Char(']') if ctrl => self.enter_terminal(),
             KeyCode::F(12) => self.enter_terminal(),
             KeyCode::Char('o' | 't' | 'l' | 'p' | 'd' | 'u') if self.tab == Tab::Inbox => {
@@ -477,11 +477,11 @@ impl App {
             KeyCode::Char(' ') if self.tab == Tab::Instances => self.tree_toggle(),
             KeyCode::Left if self.tab == Tab::Instances => self.tree_collapse(),
             KeyCode::Enter if self.tab == Tab::Inbox => self.focus_inbox_thread(),
-            KeyCode::Enter if self.tab == Tab::Devices => self.pair_selected_request(),
+            KeyCode::Enter if self.tab == Tab::WebUi => self.pair_selected_request(),
             KeyCode::Char('r' | 'i') if self.tab == Tab::Inbox => self.focus_inbox_input(),
             KeyCode::Left if self.tab == Tab::Inbox => self.step_inbox_view(-1),
             KeyCode::Right if self.tab == Tab::Inbox => self.step_inbox_view(1),
-            KeyCode::Char('e') if self.tab == Tab::Devices => self.pick_web_reach(),
+            KeyCode::Char('e') if self.tab == Tab::WebUi => self.pick_web_reach(),
             KeyCode::Enter | KeyCode::Char('e') if !on_proc => self.open_config(),
             KeyCode::Char('r') if self.tab == Tab::Instances && !on_proc => {
                 self.open_rename_or_run_prompt()
@@ -500,11 +500,11 @@ impl App {
             KeyCode::Char('p') if self.tab == Tab::Services => self.open_port_prompt_service(),
             KeyCode::Char('d') if self.tab == Tab::Ports => self.stop_selected_forward(),
             KeyCode::Char('a') if self.tab == Tab::Machines => self.toggle_selected_agent(),
-            KeyCode::Char('d') if self.tab == Tab::Devices => self.revoke_selected_device(),
-            KeyCode::Char('r') if self.tab == Tab::Devices => self.open_device_rename_prompt(),
-            KeyCode::Char('s') if self.tab == Tab::Devices => self.start_web_server(),
-            KeyCode::Char('S') if self.tab == Tab::Devices => self.stop_web_server(),
-            KeyCode::Char('c') if self.tab == Tab::Devices && !ctrl => self.show_web_qr(),
+            KeyCode::Char('d') if self.tab == Tab::WebUi => self.revoke_selected_device(),
+            KeyCode::Char('r') if self.tab == Tab::WebUi => self.open_device_rename_prompt(),
+            KeyCode::Char('s') if self.tab == Tab::WebUi => self.start_web_server(),
+            KeyCode::Char('S') if self.tab == Tab::WebUi => self.stop_web_server(),
+            KeyCode::Char('c') if self.tab == Tab::WebUi && !ctrl => self.show_web_qr(),
             KeyCode::Char('D') if self.tab == Tab::Inbox => self.clear_notifications(),
             KeyCode::Char('U') if matches!(self.tab, Tab::Instances | Tab::Services) => {
                 self.request_identity_offer()
@@ -637,12 +637,12 @@ mod tests {
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Inbox);
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.tab, Tab::Devices);
+        assert_eq!(app.tab, Tab::WebUi);
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Instances);
 
         app.on_key(key(KeyCode::BackTab));
-        assert_eq!(app.tab, Tab::Devices);
+        assert_eq!(app.tab, Tab::WebUi);
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.tab, Tab::Inbox);
         app.on_key(key(KeyCode::BackTab));
@@ -659,7 +659,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('4')));
         assert_eq!(app.tab, Tab::Inbox);
         app.on_key(key(KeyCode::Char('6')));
-        assert_eq!(app.tab, Tab::Devices);
+        assert_eq!(app.tab, Tab::WebUi);
         app.on_key(key(KeyCode::Char('1')));
         assert_eq!(app.tab, Tab::Instances);
     }
@@ -671,7 +671,7 @@ mod tests {
         let start = |app: &App, tab: Tab| {
             super::super::ui::tab_spans(app).into_iter().find(|(t, _, _)| *t == tab).unwrap().2
         };
-        for tab in [Tab::Services, Tab::Ports, Tab::Inbox, Tab::Devices, Tab::Instances] {
+        for tab in [Tab::Services, Tab::Ports, Tab::Inbox, Tab::WebUi, Tab::Instances] {
             let r = start(&app, tab);
             app.on_mouse(&press(r.end - 1, 0), FRAME);
             assert_eq!(app.tab, tab);
@@ -695,13 +695,13 @@ mod tests {
         use crate::tui::remote::tests::sm;
         let mut app = new_app();
         let listed = |app: &App| super::super::ui::tab_spans(app).into_iter().map(|(t, _, _)| t).collect::<Vec<_>>();
-        assert_eq!(app.tabs(), vec![Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Devices]);
+        assert_eq!(app.tabs(), vec![Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::WebUi]);
         assert_eq!(listed(&app), app.tabs());
         app.on_key(key(KeyCode::Char('5')));
         assert_eq!(app.tab, Tab::Instances);
         app.on_key(key(KeyCode::Char('4')));
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.tab, Tab::Devices, "skips the unlisted tab");
+        assert_eq!(app.tab, Tab::WebUi, "skips the unlisted tab");
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.tab, Tab::Inbox);
 
@@ -711,7 +711,7 @@ mod tests {
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Machines);
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.tab, Tab::Devices);
+        assert_eq!(app.tab, Tab::WebUi);
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.tab, Tab::Machines);
         app.on_key(key(KeyCode::Char('1')));

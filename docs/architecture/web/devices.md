@@ -136,7 +136,7 @@ machine, never from a paired browser. `devsandbox web approve <code>`
 requests, denies them, and lists, renames and revokes devices
 ([`devsandbox web` CLI](../../reference/web-cli.md)). The dashboard
 does the same: a request opens a modal by itself where the code is
-typed (`:pair` reopens it), and the Devices tab lists the pending
+typed (`:pair` reopens it), and the Web UI tab lists the pending
 requests and the devices, denies requests, and renames and revokes
 devices, all through the same methods
 ([pairing requests](../dashboard/tabs-and-actions.md#pairing-requests)).

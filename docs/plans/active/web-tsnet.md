@@ -32,7 +32,7 @@ this machine can reach it except through the tailnet.
   every device logged into the user's Tailscale account (a forgotten
   laptop, a stolen phone not yet removed) would otherwise reach the
   terminals, and access would be revoked in Tailscale's admin console
-  rather than the Devices tab.
+  rather than the Web UI tab.
 - **Windows means WSL.** Windows has no daemon (a remote-only client,
   [windows-support](windows-support.md)), so the node runs wherever the
   daemon does, WSL2 included, and a Windows browser reaches it like any
@@ -244,7 +244,7 @@ reaches users only through a devsandbox release.
    in `web.status`, the auth key, the key guard covering the state dir;
    the `serve` front removed (`serve::tailscale`'s serve rule and
    readiness, the door's tailnet-`Host` rules).
-4. **CLI and TUI.** `web start` printing the login URL, the Devices tab
+4. **CLI and TUI.** `web start` printing the login URL, the Web UI tab
    showing it as a link, and the recommended access policy in
    `docs/reference/web-cli.md` (the user-facing web reference) and
    `skills/devsandbox-cli/SKILL.md`.

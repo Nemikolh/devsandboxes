@@ -20,7 +20,7 @@ use crate::tui::prompt::PromptAction;
 use crate::serve::verbs_client::identity::{Choice, Group};
 use crate::tui::remote::{Route, instance_key, qualify, sandbox_key, service_key};
 
-use super::devices::{reach_lines, unavailable_why};
+use super::web_ui::{reach_lines, unavailable_why};
 use super::identity::IdentityOn;
 use super::{App, Tab};
 
@@ -67,7 +67,7 @@ Machines tab (listed while a machine is registered)
   ↑/k ↓/j     move selection
   a           turn the selected machine's agent on/off
 
-Devices tab (browsers paired with the web dashboard)
+Web UI tab (the web dashboard's server and the browsers paired with it)
   The web server comes first: its state and addresses. Devices
   asking to pair are listed next (the header counts them).
   ↑/k ↓/j     move selection
@@ -1070,12 +1070,12 @@ impl App {
                 let target = service_inspect_target(&row.containers).map(|c| qualify(row.machine.as_deref(), &c));
                 (ConfigKind::Service, service_key(row), target)
             }
-            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::Devices => return,
+            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::WebUi => return,
         };
         let placeholder = match self.tab {
             Tab::Instances => "(no running instance)",
             Tab::Services => "(no containers)",
-            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::Devices => "",
+            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::WebUi => "",
         };
         self.pending_fetch.push(Fetch::Config { kind, name: name.clone() });
         let (inspect, inspect_container) = match target {

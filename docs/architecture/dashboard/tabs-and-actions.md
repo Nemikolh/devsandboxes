@@ -16,7 +16,7 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 `BuildLogModal`, `ConfirmModal`, `open_config`, `open_build_log`,
 `refresh_build_log`), `src/tui/app/identity.rs` (`identity_gate`,
 `IdentityReq`, `IdentityOn`, `offer_routes`, `App::identity_offer`,
-`App::identity_answered`), `src/tui/app/devices.rs` (`DeviceRow`,
+`App::identity_answered`), `src/tui/app/web_ui.rs` (`DeviceRow`,
 `App::device_rows`, `App::attention_note`, `PairingModal`,
 `PairingAnswer`, `PairingOutcome`, `App::pairing_answered`,
 `App::set_web_server`, `App::web_server_lines`, `App::web_login_url`, `WebPower`),
@@ -26,11 +26,11 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 
 ## Tabs
 
-`Tab::ALL`: Instances, Services, Ports, Inbox, Machines, Devices
+`Tab::ALL`: Instances, Services, Ports, Inbox, Machines, Web UI
 (`1`-`6`, `tab`/`shift-tab`, or a click on the title). Machines is listed
 only while a machine is registered: `App::tabs` is what the bar (`ui.rs`
 `tab_spans`, `tab_hit`), cycling and `5` follow, and `App::set_machines`
-leaves the tab for Instances when the last machine goes; Devices is
+leaves the tab for Instances when the last machine goes; Web UI is
 always listed. Each keeps its own selected row.
 
 - **Instances**: a tree. `visible_nodes` flattens sandboxes (config
@@ -103,8 +103,8 @@ always listed. Each keeps its own selected row.
   with the next snapshot push
   ([../daemon/machines.md](../daemon/machines.md) *Dashboard*). A
   routed machine's actions and tabs work as on any machine's rows.
-- **Devices**: the browsers paired with the web dashboard
-  ([../web/devices.md](../web/devices.md)), modelled on Ports; the tab
+- **Web UI**: the web dashboard's server, then the browsers paired with
+  it ([../web/devices.md](../web/devices.md)), modelled on Ports; the tab
   title carries their count (`App::tab_title`). The worker
   fetches `webDevices.list` and `webPairing.pending` on connect and on
   `webDevices.changed` / `webPairing.changed` (topic `web`);
@@ -223,7 +223,7 @@ says nothing about the runtime), then
 counting the rows (a machine's included) with an un-acked identity note.
 `U` opens the offer ([Identity modals](#identity-modals)).
 
-The Instances, Services, Ports, Machines and Devices tables keep a scroll offset
+The Instances, Services, Ports, Machines and Web UI tables keep a scroll offset
 per tab (`App::table_offset`), moved only when the selection leaves the
 visible rows (`ui.rs` `render_table`, `scroll_offset`), and mark rows
 hidden above or below with `▲`/`▼` on the right border.
@@ -299,12 +299,12 @@ fills the modal if it is still the one open:
   attaching), and a permission request (`Confirmed::Access`:
   [Permission requests](#permission-requests)), and a web device's
   revoke, the web server's stop and start (`Confirmed::DeviceRevoke`,
-  `Confirmed::WebStop`, `Confirmed::WebStart`, y/n: Devices tab), and
+  `Confirmed::WebStop`, `Confirmed::WebStart`, y/n: Web UI tab), and
   the web server's reach picker (`Confirmed::WebReach`, the picker keys,
   `space` toggling, `enter` applying).
 - `Pairing`: a pairing request's code field
   ([Pairing requests](#pairing-requests)).
-- `Qr`: the web server's network address as a QR code (Devices tab).
+- `Qr`: the web server's network address as a QR code (Web UI tab).
 - `?` → `Help`: settings toggles, then every key by context.
 
 ## One-key actions and the pending queue
@@ -482,8 +482,8 @@ through the daemon worker: it subscribes to `access` and fetches
 
 The dashboard approves the web dashboard's devices
 ([../web/devices.md](../web/devices.md)) by the code each one shows,
-through the daemon worker: the Devices tab's `webPairing.pending` list
-(`App::set_pairings`, `app/devices.rs`) drives a `Modal::Pairing`
+through the daemon worker: the Web UI tab's `webPairing.pending` list
+(`App::set_pairings`, `app/web_ui.rs`) drives a `Modal::Pairing`
 (`PairingModal`).
 
 - **Modal.** "Pair a device": `<name> (<address>) asks to use the web

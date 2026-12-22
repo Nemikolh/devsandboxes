@@ -58,7 +58,7 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   one-time login: `start` and `status` print `log in to add this
   machine's dashboard node to your tailnet: <url>` (in `--json`, the
   `tailscale` choice's `why`, `log in at <url>`; the dashboard's
-  Devices tab shows the link too), until the URL is opened and the device added
+  Web UI tab shows the link too), until the URL is opened and the device added
   to the tailnet, then the login is kept. Who in the tailnet reaches the
   node is the tailnet policy's say ([Tailnet access
   policy](#tailnet-access-policy)). On a headless machine, an auth key
@@ -75,7 +75,7 @@ envelope: `start`, `stop` and `status` the web status, `devices` and
   status` shows the node's login link if it needs one ``. Once it runs,
   it says how to pair: open the address on the device (in a browser
   here with `local` alone), then type the code it shows in the
-  dashboard's Devices tab or `devsandbox web approve <code>`.
+  dashboard's Web UI tab or `devsandbox web approve <code>`.
 - **`stop`** (`web.stop`): stops it and writes `enabled = false`, so a
   daemon starting later leaves it stopped. Prints `stopped the web server
   (kept stopped when the daemon starts again)`.

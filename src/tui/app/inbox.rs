@@ -503,7 +503,7 @@ impl App {
     pub fn tab_title(&self, tab: Tab) -> String {
         let count = match tab {
             Tab::Inbox => self.inbox.needs_you(),
-            Tab::Devices => self.web_devices.len(),
+            Tab::WebUi => self.web_devices.len(),
             _ => 0,
         };
         match count {
