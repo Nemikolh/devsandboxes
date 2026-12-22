@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::form::{self, ChoiceDefault, FormError, QuestionKind};
 use super::thread::HostVerb;
-use super::{Block, FeedItem, FormRecord, GuardAnswer, Inbox, ItemKind, Kind, Marker, Op, Thread, feed, ops};
+use super::{Block, FeedItem, FormRecord, GuardAnswer, HostAsk, Inbox, ItemKind, Kind, Marker, Op, Thread, feed, ops};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
@@ -99,10 +99,11 @@ pub struct ThreadSummary {
     /// `devsandbox rm`).
     pub owner_name: String,
     pub key: Option<String>,
-    /// `notify` (`devsbd notify` records), `thread` (`devsbd thread put`) or
+    /// `notify` (`devsbd notify` records), `thread` (`devsbd thread put`),
     /// `guard` (the host asking about an item the git guard set aside, or
-    /// counting the items past the limit that wait; answered on the host,
-    /// never through `inbox.thread.*`).
+    /// counting the items past the limit that wait) or `ask` (the host
+    /// asking for a registry, `ask` says which); a guard or ask thread is
+    /// answered on the host, never through `inbox.thread.*`.
     pub kind: &'static str,
     /// `needs-you` | `active` | `done`; `null` on a notify thread.
     pub state: Option<&'static str>,
@@ -118,6 +119,9 @@ pub struct ThreadSummary {
     pub needs_you: bool,
     /// Unix seconds of the last change.
     pub changed_at: u64,
+    /// An `ask` thread's question, which fixes its answers; `null` on
+    /// every other kind.
+    pub ask: Option<HostAsk>,
 }
 
 /// `inbox.thread.get`: the summary plus everything the pane shows.
@@ -153,8 +157,9 @@ pub struct ThreadAction {
     /// Pressing it sets the thread done.
     pub done: bool,
     /// The host verb it runs (`vscode`, `terminal`, `logs`, `forward`,
-    /// `open`, `rm`, or `guard`: a guard thread's answer, `devsandbox guard
-    /// keep|dismiss`), or `null` for a dispatcher-only action.
+    /// `open`, `rm`; `guard`: a guard thread's answer, `devsandbox guard
+    /// keep|dismiss`; `access`: a permission request's answer, `devsandbox
+    /// access approve|deny`), or `null` for a dispatcher-only action.
     pub host: Option<&'static str>,
     /// Pressing it sends the owner an event: what `inbox.thread.act` does.
     /// `false` means host-only, which the API refuses.
@@ -350,6 +355,7 @@ impl FeedItemView {
                     Marker::State { from, to } => ("state", Some(from.as_str().to_string()), Some(to.as_str().to_string())),
                     Marker::Status { from, to } => ("status", from.clone(), to.clone()),
                     Marker::Gone => ("gone", None, None),
+                    Marker::Expired => ("expired", None, None),
                 };
                 FeedItemView::Marker { seq, at, marker, from, to }
             }
@@ -371,6 +377,7 @@ fn kind_str(kind: Kind) -> &'static str {
         Kind::Notify => "notify",
         Kind::Thread => "thread",
         Kind::Guard => "guard",
+        Kind::Ask => "ask",
     }
 }
 
@@ -388,7 +395,7 @@ fn host_verb_str(verb: &HostVerb) -> &'static str {
 impl ThreadSummary {
     pub fn of(t: &Thread) -> Self {
         let title = match t.kind {
-            Kind::Thread | Kind::Guard => t.title.clone(),
+            Kind::Thread | Kind::Guard | Kind::Ask => t.title.clone(),
             Kind::Notify => t.head().map_or("", |r| r.msg.lines().next().unwrap_or("")).to_string(),
         };
         Self {
@@ -405,6 +412,7 @@ impl ThreadSummary {
             archived: t.archived,
             needs_you: t.needs_you(),
             changed_at: t.changed_at(),
+            ask: t.ask.clone().filter(|_| t.kind == Kind::Ask),
         }
     }
 }
@@ -428,6 +436,18 @@ impl ThreadDetail {
                         label: a.label().into(),
                         done: true,
                         host: Some("guard"),
+                        sends_event: false,
+                    })
+                    .collect(),
+                Kind::Ask => t
+                    .ask
+                    .iter()
+                    .flat_map(HostAsk::answers)
+                    .map(|(id, label)| ThreadAction {
+                        id: id.into(),
+                        label: label.into(),
+                        done: true,
+                        host: Some("access"),
                         sends_event: false,
                     })
                     .collect(),
@@ -515,6 +535,7 @@ pub fn user_target<'a>(inbox: &'a Inbox, addr: &ThreadAddress) -> Result<&'a Thr
     match t.kind {
         Kind::Thread => {}
         Kind::Guard => return Err(ApiError::invalid(super::guard::refusal(t))),
+        Kind::Ask => return Err(ApiError::invalid(super::ask::refusal(t))),
         Kind::Notify => {
             return Err(ApiError::invalid(format!("thread {} is a notification, not an owner thread", t.id)));
         }

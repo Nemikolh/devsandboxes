@@ -73,6 +73,7 @@ pub enum Marker {
     State { from: State, to: State },
     Status { from: Option<String>, to: Option<String> },
     Gone,
+    Expired,
 }
 
 impl FeedItem {

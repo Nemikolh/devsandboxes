@@ -868,3 +868,27 @@ fn two_live_registries_on_one_file_take_a_grant_once_and_a_draining_one_resurrec
     assert_eq!(old.pending().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [open.as_str()], "only the stale cache");
     assert!(new.granted(&ask("other", None, LONG).key), "the successor's grant is intact");
 }
+
+#[test]
+fn a_listing_tells_answered_from_expired_until_the_late_grant_ends_and_nothing_while_draining() {
+    let (r, clock) = manual("listing");
+    let answered = r.ask(&ask("a", None, LONG)).unwrap().id;
+    let waits = r.ask(&ask("b", None, LONG)).unwrap();
+    let held = r.ask(&ask("c", None, Duration::from_millis(10))).unwrap();
+    let expired = held.id.clone();
+    clock.advance(Duration::from_millis(10));
+    assert_eq!(r.wait(held), None, "its call gave up: only a late answer is left");
+    r.answer(&answered, Answer::Instance).unwrap().unwrap();
+    r.answer(waits.id(), Answer::Deny).unwrap().unwrap();
+    let listing = r.listing().unwrap();
+    assert_eq!(listing.pending.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [expired.as_str()]);
+    let mut decided = listing.decided;
+    decided.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut want = vec![(answered.clone(), Answer::Instance), (waits.id().to_string(), Answer::Deny)];
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(decided, want, "answered with a call still waiting, or with none");
+    clock.advance(LATE_GRANT + LONG);
+    assert_eq!(r.listing().unwrap(), Listing { pending: vec![], decided: vec![] }, "aged out");
+    r.drain();
+    assert_eq!(r.listing(), None, "a draining registry lists nothing for a mirror");
+}

@@ -1085,7 +1085,7 @@ fn card_lines(t: &Thread, width: usize, selected: bool, focused: bool, now: u64,
     let fade = |s: Style| if t.archived { s.add_modifier(Modifier::DIM) } else { s };
     let title_style = if t.unread { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
     let mut title = match t.kind {
-        Kind::Guard => vec![(crate::inbox::sanitize(&title_of(t)), fade(title_style))],
+        Kind::Guard | Kind::Ask => vec![(crate::inbox::sanitize(&title_of(t)), fade(title_style))],
         _ => styled_parts(markdown::inline_spans(&title_of(t)), fade(title_style)),
     };
     if t.link.is_some() || t.head().is_some_and(|r| r.link.is_some()) {
@@ -1223,7 +1223,7 @@ fn pane_bottom_rows(t: &Thread, reply: Option<&TextArea>, form_edit: bool, width
             2 + reply.map_or(1, |r| r.height(width.saturating_sub(2))) + u16::from(compose_hint(t).is_some())
         }
         (Kind::Thread, None) => 1,
-        (Kind::Notify | Kind::Guard, None) => 0,
+        (Kind::Notify | Kind::Guard | Kind::Ask, None) => 0,
     }
 }
 
@@ -3084,6 +3084,30 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(rows.iter().any(|r| r.contains(value)), "{rows:#?}");
         assert!(rows.iter().any(|r| r == "Did you make this change?"), "{rows:#?}");
         let title = "A sandbox changed /r/.git/hooks/*x* [y](z)";
+        let [card, _] = card_lines(t, 200, false, true, 1, 0);
+        assert!(text(&card).contains(title), "{}", text(&card));
+        let header = header_lines(&pane_header(t, None, false, 0), 200, false);
+        assert!(text(&header[0]).starts_with(title), "{}", text(&header[0]));
+    }
+
+    #[test]
+    fn an_ask_thread_shows_its_text_verbatim_from_devsandbox() {
+        use crate::inbox::{ask::Source, AccessAnswers, AskEnd, AskPut, Block, Field, HostAsk};
+        let title = "`web` (sandbox web) asks for credential `gh` (github) [x](y)";
+        let put = AskPut {
+            key: "R-1".into(),
+            owner: "web-id".into(),
+            owner_name: "web".into(),
+            title: title.into(),
+            message: vec![Block::Fields { items: vec![Field { label: "call".into(), value: "POST /repos/o/r/**a** [x](y)".into() }] }],
+            ask: HostAsk::Access { answers: AccessAnswers::Scope },
+        };
+        let mut inbox = crate::inbox::Inbox::default();
+        inbox.ask_sync(Source::Access, 1, &[put], &|_| AskEnd::Expired);
+        let t = &inbox.threads[0];
+        let rows: Vec<String> = pane_feed(t, 0).iter().flat_map(|l| pane_rows(l, 500, false)).map(|(l, _)| text(&l)).collect();
+        assert!(rows.iter().any(|r| r.trim_end().ends_with("  devsandbox")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("POST /repos/o/r/**a** [x](y)")), "{rows:#?}");
         let [card, _] = card_lines(t, 200, false, true, 1, 0);
         assert!(text(&card).contains(title), "{}", text(&card));
         let header = header_lines(&pane_header(t, None, false, 0), 200, false);

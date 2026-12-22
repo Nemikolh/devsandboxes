@@ -249,15 +249,16 @@ What `inbox.threads.list` returns per thread, and the top of
 | `owner` | owner's `instance_id` |
 | `owner_name` | owner's instance name when it last wrote |
 | `key` | thread key, or `null` (an unkeyed notification) |
-| `kind` | `thread` (`devsbd thread put`), `notify` (`devsbd notify` records) or `guard` (the host asking about an item the git guard set aside, or the one per instance counting the items past 10 that wait; addressed by id, answered on the host only) |
+| `kind` | `thread` (`devsbd thread put`), `notify` (`devsbd notify` records), `guard` (the host asking about an item the git guard set aside, or the one per instance counting the items past 10 that wait) or `ask` (the host asking for a registry, `ask` says which: a permission request, key its `R-…` id, owner the requesting instance); a guard or ask thread is addressed by id and answered on the host only |
 | `state` | `needs-you` \| `active` \| `done`; `null` on a notification |
 | `status` | the owner's status line, or `null` |
-| `title` | a thread's or guard thread's title; a notification's newest message, first line |
+| `title` | a thread's, guard or ask thread's title; a notification's newest message, first line |
 | `level` | a notification's newest level (`info` \| `warn` \| `error`), else `null` |
 | `unread` | |
 | `archived` | the owner was removed: read-only history |
 | `needs_you` | in the `needs-you` view (what badges count) |
 | `changed_at` | unix secs of the last change |
+| `ask` | an `ask` thread's question, by `type`: `{"type": "access", "answers": "scope" \| "presence" \| "login"}` (which answers it takes: once, this instance, always or deny; no always; once or deny); `null` on every other kind |
 
 ### `inbox.threads.list`
 
@@ -280,7 +281,7 @@ Params: a thread address. Result: the summary's fields plus
 | `link` | `http(s)` link (a notification's: its newest record's), or `null` |
 | `child` | the key, among the owner's dispatcher children, of the child it's about (host actions target it), or `null`: the thread is about the owner itself |
 | `compose` | `{"placeholder": …, "hint": …}` when it takes replies, else `null`; `hint` is one line saying what sending does now |
-| `actions` | `[{"id","label","done","host","sends_event"}]`: `host` is the host verb (`vscode`, `terminal`, `logs`, `forward`, `open`, `rm`, or `guard`: a guard thread's `keep`/`dismiss`) or `null`; `sends_event: false` means host-only |
+| `actions` | `[{"id","label","done","host","sends_event"}]`: `host` is the host verb (`vscode`, `terminal`, `logs`, `forward`, `open`, `rm`, `guard`: a guard thread's `keep`/`dismiss`, or `access`: an ask thread's `once`/`instance`/`always`/`deny`, answered with [`access.decide`](#accessdecide)) or `null`; `sends_event: false` means host-only |
 | `feed` | an owner thread's feed, oldest first (first-insert order); see *Feed items* |
 | `notes` | a notification's records, newest first: `[{"id","level","msg","link","at"}]` |
 | `events_pending` | events the owner hasn't acked yet |
@@ -298,7 +299,7 @@ Each item has `type`, `seq` (arrival order across the whole Inbox) and `at`
 | `reply` | `text` | the user's reply |
 | `submission` | `message`, `form`, `answers` | the user submitted form `form` of message `message`: every question's answer (see *Forms*). Clients show the answers here, with the outcome that follows, not only under the older message |
 | `action` | `action`, `label` | the user pressed an action (its id, its label then) |
-| `marker` | `marker`, `from`, `to` | one line: `done` / `reopen` by the user (`from`/`to` `null`), or the owner's `state` / `status` change (`from` → `to`, a status may be `null`), or `gone`: a guard thread's set-aside item no longer exists (`from`/`to` `null`). Consecutive status changes collapse into one marker |
+| `marker` | `marker`, `from`, `to` | one line: `done` / `reopen` by the user (`from`/`to` `null`), or the owner's `state` / `status` change (`from` → `to`, a status may be `null`), `gone`: a guard thread's set-aside item no longer exists, or `expired`: an ask thread's question ended unanswered (`from`/`to` `null`). Consecutive status changes collapse into one marker |
 
 A put that changes only other header fields (title, link, actions,
 `compose`) adds nothing to the feed. The store also records which client
@@ -313,10 +314,10 @@ it at once on `devsbd events --follow`).
 | method | params | does | errors |
 |---|---|---|---|
 | `inbox.thread.markRead` | address | mark read | `not-found` |
-| `inbox.thread.act` | address + `"action": "<id>"` | press an owner's action: an `action` event (a `done: true` action also sets the thread done) | `not-found` (thread or action), `invalid` (host-only action, notification, guard thread), `denied` (archived) |
-| `inbox.thread.reply` | address + `"text": "…"` | a `reply` event; trimmed, cut at 2000 chars | `not-found`, `invalid` (empty, notification, guard thread), `denied` (archived, takes no replies) |
-| `inbox.thread.done` | address | set done (a `done` event); already done: nothing | `not-found`, `invalid` (notification, guard thread), `denied` (archived) |
-| `inbox.thread.reopen` | address | reopen a done thread (a `reopen` event); not done: nothing | `not-found`, `invalid` (notification, guard thread), `denied` (archived) |
+| `inbox.thread.act` | address + `"action": "<id>"` | press an owner's action: an `action` event (a `done: true` action also sets the thread done) | `not-found` (thread or action), `invalid` (host-only action, notification, guard or ask thread), `denied` (archived) |
+| `inbox.thread.reply` | address + `"text": "…"` | a `reply` event; trimmed, cut at 2000 chars | `not-found`, `invalid` (empty, notification, guard or ask thread), `denied` (archived, takes no replies) |
+| `inbox.thread.done` | address | set done (a `done` event); already done: nothing | `not-found`, `invalid` (notification, guard or ask thread), `denied` (archived) |
+| `inbox.thread.reopen` | address | reopen a done thread (a `reopen` event); not done: nothing | `not-found`, `invalid` (notification, guard or ask thread), `denied` (archived) |
 | `inbox.form.saveDraft` | address + `"message": "<id>"`, `"answers": {…}` | merge `answers` (any subset of the questions) into the form's draft; no event | `not-found` (thread, message, or no form on it), `closed-form`, `invalid` (unknown question, wrong type, bad value; one bad answer refuses all), `denied` (archived) |
 | `inbox.form.submit` | address + `"message": "<id>"`, `"answers": {…}` | submit the form: `answers` over the draft over the defaults, one `submit` event with every answer | as `saveDraft`, and `invalid` listing the required questions left unanswered |
 | `inbox.notify.dismiss` | `{"thread": id}`, or `{"all": true}` | remove one notification thread, or every one | `not-found`, `invalid` (an owner thread, or `all` with a thread) |
@@ -361,6 +362,10 @@ its child instance done. A guard thread takes no user op: the error names
 answer it on the host (as the dashboard's buttons do); for the overflow
 thread, which counts the items past 10 that wait, it says the next
 command on a terminal asks about each and names `devsandbox guard ls`.
+An ask thread takes none either: the error names `devsandbox access
+approve <id>` and `devsandbox access deny <id>`; [`access.decide`](#accessdecide)
+answers it, and the thread closes once the request leaves the pending
+list.
 
 ## Instances
 

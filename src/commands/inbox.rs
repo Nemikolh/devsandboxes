@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::commands::Envelope;
 use crate::inbox::wire::{self, ApiError, FeedItemView, FormQuestion, MessageBlock, ThreadAddress, ThreadDetail, ThreadSummary};
-use crate::inbox::{Inbox, Op, View, ops, store};
+use crate::inbox::{AccessAnswers, HostAsk, Inbox, Op, View, ops, store};
 use crate::render::{table, Cell};
 use crate::style::{Role, Style};
 use crate::state::State;
@@ -168,7 +168,7 @@ fn render_detail(style: Style, d: &ThreadDetail, now: u64, utc_offset: i64) -> S
     line(&mut out, &state);
     let owner = style.paint(Role::Name, &s.owner_name);
     let addr = match &s.key {
-        Some(key) if s.kind == "guard" => format!("{owner}  {}", style.dim(&format!("(thread {}, about {key})", s.id))),
+        Some(key) if matches!(s.kind, "guard" | "ask") => format!("{owner}  {}", style.dim(&format!("(thread {}, about {key})", s.id))),
         Some(key) => format!("{owner}/{key}  {}", style.dim(&format!("(thread {})", s.id))),
         None => format!("{owner}  {}", style.dim(&format!("(thread {})", s.id))),
     };
@@ -183,6 +183,10 @@ fn render_detail(style: Style, d: &ThreadDetail, now: u64, utc_offset: i64) -> S
     if let (true, Some(key)) = (guard_item, &s.key) {
         let how = format!("`devsandbox guard keep {key}` or `devsandbox guard dismiss {key}`, or in the dashboard");
         line(&mut out, &format!("{} {how}", style.dim("answer:")));
+    } else if s.kind == "ask" {
+        if let (Some(ask), Some(key), false) = (&s.ask, &s.key, s.state == Some("done")) {
+            line(&mut out, &format!("{} {}", style.dim("answer:"), ask_how(ask, key)));
+        }
     } else if !d.actions.is_empty() {
         let actions: Vec<String> = d
             .actions
@@ -226,6 +230,15 @@ fn render_detail(style: Style, d: &ThreadDetail, now: u64, utc_offset: i64) -> S
     out
 }
 
+fn ask_how(ask: &HostAsk, key: &str) -> String {
+    let keep = match ask {
+        HostAsk::Access { answers: AccessAnswers::Scope } => " (`--for instance` or `--for always` keeps it)",
+        HostAsk::Access { answers: AccessAnswers::Presence } => " (`--for instance` keeps it for this target)",
+        HostAsk::Access { answers: AccessAnswers::Login } => " (stores the tokens)",
+    };
+    format!("`devsandbox access approve {key}`{keep} or `devsandbox access deny {key}`, or in the dashboard")
+}
+
 fn indent(out: &mut String, text: &str, by: usize) {
     for l in text.lines() {
         out.extend(std::iter::repeat_n(' ', by));
@@ -237,7 +250,7 @@ fn indent(out: &mut String, text: &str, by: usize) {
 fn render_item(out: &mut String, item: &FeedItemView, s: &ThreadSummary, age: &dyn Fn(u64) -> String) {
     match item {
         FeedItemView::Message { at, id, blocks, edited, withdrawn, .. } => {
-            let from = if s.kind == "guard" { "devsandbox" } else { s.owner_name.as_str() };
+            let from = if matches!(s.kind, "guard" | "ask") { "devsandbox" } else { s.owner_name.as_str() };
             let mut head = format!("{}  {from}  message {id}", age(*at));
             if *edited {
                 head.push_str(" (edited)");
@@ -274,6 +287,7 @@ fn render_item(out: &mut String, item: &FeedItemView, s: &ThreadSummary, age: &d
                 "done" => "marked done".to_string(),
                 "reopen" => "reopened".to_string(),
                 "gone" => "the set-aside item is gone: nothing left to answer".to_string(),
+                "expired" => "expired unanswered: nothing left to answer".to_string(),
                 other => {
                     let side = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
                     format!("{other} {} → {}", side(from), side(to))
@@ -791,6 +805,7 @@ mod tests {
             archived: true,
             needs_you: false,
             changed_at: 0,
+            ask: None,
         };
         let age = |_| "5m".to_string();
         render_item(&mut out, &FeedItemView::Marker { seq: 1, at: 0, marker: "state", from: Some("active".into()), to: Some("done".into()) }, &s, &age);
@@ -803,5 +818,35 @@ mod tests {
             "5m  · state active → done\n5m  · reopened\n5m  you · Go [go]\n5m  you · submitted form f of message m\n    pick: a\n    sure: -\n    tags: x, y\n"
         );
         assert_eq!(chip(&s), "active (archived)");
+    }
+
+    #[test]
+    fn an_ask_thread_shows_as_plain_text_from_devsandbox_with_how_to_answer() {
+        use crate::inbox::{ask::Source, AskEnd, AskPut, Block, Field};
+        let put = AskPut {
+            key: "R-1".into(),
+            owner: "w-id".into(),
+            owner_name: "w".into(),
+            title: "`w` (sandbox w) asks for credential `gh` (github)".into(),
+            message: vec![Block::Fields { items: vec![Field { label: "scope".into(), value: "pr.write on **o/r**".into() }] }],
+            ask: HostAsk::Access { answers: AccessAnswers::Presence },
+        };
+        let mut inbox = Inbox::default();
+        inbox.ask_sync(Source::Access, 1, std::slice::from_ref(&put), &|_| AskEnd::Expired);
+        let out = render_detail(Style { on: false }, &ThreadDetail::of(&inbox.threads[0]), 10, 0);
+        let id = inbox.threads[0].id;
+        for want in [
+            "`w` (sandbox w) asks for credential `gh` (github)\nneeds you\n".to_string(),
+            format!("w  (thread {id}, about R-1)\n"),
+            "answer: `devsandbox access approve R-1` (`--for instance` keeps it for this target) or `devsandbox access deny R-1`, or in the dashboard\n".into(),
+            "devsandbox  message R-1\n    scope: pr.write on **o/r**\n".into(),
+        ] {
+            assert!(out.contains(&want), "missing {want:?} in\n{out}");
+        }
+        assert!(!out.contains("actions:"), "its answers aren't owner actions: {out}");
+
+        inbox.ask_sync(Source::Access, 2, &[], &|_| AskEnd::Expired);
+        let out = render_detail(Style { on: false }, &ThreadDetail::of(&inbox.threads[0]), 10, 0);
+        assert!(out.contains("· expired unanswered: nothing left to answer\n") && !out.contains("answer:"), "{out}");
     }
 }

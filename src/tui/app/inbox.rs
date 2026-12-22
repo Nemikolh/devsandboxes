@@ -165,7 +165,7 @@ impl InboxView {
 
 pub fn title_of(t: &Thread) -> String {
     match t.kind {
-        Kind::Thread | Kind::Guard => t.title.clone(),
+        Kind::Thread | Kind::Guard | Kind::Ask => t.title.clone(),
         Kind::Notify => t.head().map_or("", |r| r.msg.lines().next().unwrap_or("")).to_string(),
     }
 }
@@ -212,7 +212,7 @@ fn field_rows(items: &[feed::Field]) -> Vec<PaneLine> {
 
 pub fn chip(t: &Thread) -> PaneLine {
     match t.kind {
-        Kind::Thread | Kind::Guard => {
+        Kind::Thread | Kind::Guard | Kind::Ask => {
             let state = t.state.unwrap_or(State::Active);
             let (marker, name) = match state {
                 State::NeedsYou => ("●", "needs you"),
@@ -253,6 +253,7 @@ fn marker_text(m: &Marker) -> String {
         Marker::Done { .. } => "done".into(),
         Marker::Reopen { .. } => "reopened".into(),
         Marker::Gone => "the set-aside item is gone: nothing left to answer".into(),
+        Marker::Expired => "expired unanswered: nothing left to answer".into(),
         Marker::State { from, to } => format!("{} → {}", state_name(*from), state_name(*to)),
         Marker::Status { from: None, to: Some(to) } => format!("status: {}", one_line(to)),
         Marker::Status { from, to } => format!(
@@ -285,12 +286,12 @@ fn feed_lines(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
                     (true, false) => "  (edited)",
                     _ => "",
                 };
-                let from = if t.kind == Kind::Guard { "devsandbox" } else { t.owner_name.as_str() };
+                let from = if t.kind.host_written() { "devsandbox" } else { t.owner_name.as_str() };
                 lines.push(line(Tone::Dim, format!("{at}  {from}{tag}")));
                 if !withdrawn {
                     for block in blocks {
                         match block {
-                            feed::Block::Markdown { text } if t.kind == Kind::Guard => {
+                            feed::Block::Markdown { text } if t.kind.host_written() => {
                                 lines.extend(text.lines().map(|l| line(Tone::Plain, l)))
                             }
                             feed::Block::Markdown { text } => lines.push(line(Tone::Markdown, text.clone())),
@@ -359,6 +360,8 @@ const TARGET_KEYS: [(char, &str, bool); 4] =
 
 const STOPPED: &str = " (stopped)";
 
+pub(super) const ANSWER_ASK: &str = "answer it with :access";
+
 fn guard_buttons(t: &Thread) -> Vec<PaneLine> {
     if t.state == Some(State::Done) || !t.is_guard_item() {
         return Vec::new();
@@ -370,7 +373,7 @@ fn guard_buttons(t: &Thread) -> Vec<PaneLine> {
 }
 
 pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, utc_offset: i64) -> Vec<HeaderRow> {
-    let title_tone = if t.kind == Kind::Guard { Tone::Bold } else { Tone::Title };
+    let title_tone = if t.kind.host_written() { Tone::Bold } else { Tone::Title };
     let mut title = line(title_tone, title_of(t));
     if t.link.is_some() || t.head().is_some_and(|r| r.link.is_some()) {
         title.push((Tone::Link, " ↗".into()));
@@ -404,6 +407,7 @@ pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, 
     }
     let mut buttons: Vec<PaneLine> = match t.kind {
         Kind::Guard => guard_buttons(t),
+        Kind::Ask => Vec::new(),
         _ => t
             .actions
             .iter()
@@ -446,7 +450,7 @@ pub fn pane_feed(t: &Thread, utc_offset: i64) -> Vec<PaneLine> {
         out.push(Vec::new());
     }
     out.extend(match t.kind {
-        Kind::Thread | Kind::Guard => feed_lines(t, utc_offset),
+        Kind::Thread | Kind::Guard | Kind::Ask => feed_lines(t, utc_offset),
         Kind::Notify => note_lines(t, utc_offset),
     });
     out
@@ -642,6 +646,7 @@ impl App {
             KeyCode::Char('c') if ctrl => self.should_quit = true,
             KeyCode::Char(':') => self.open_prompt(),
             KeyCode::Char('?') => self.open_help(),
+            KeyCode::Enter if t.kind == Kind::Ask => self.status = Some(ANSWER_ASK.into()),
             KeyCode::Enter => match link {
                 Some(link) => self.request_open_link(link),
                 None => self.status = Some("no link on this thread".into()),
@@ -675,6 +680,7 @@ impl App {
             Kind::Thread => self.mark_thread_done(&t),
             Kind::Guard if t.is_guard_item() => self.status = Some("answer it with [1] or [2]".into()),
             Kind::Guard => self.status = Some("the next command on a terminal asks about each; `devsandbox guard ls` lists them".into()),
+            Kind::Ask => self.status = Some(ANSWER_ASK.into()),
         }
     }
 

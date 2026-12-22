@@ -72,6 +72,18 @@ already still marks the thread done with that answer, so a thread left
 pending by a race resolves on the next attempt. Until answered it is never pruned or
 evicted.
 
+The host writes questions a host registry owns as ask threads
+(`Kind::Ask`), the first being permission requests: owned by the
+requesting instance, so the cap counts them and `rm` archives them,
+pending or not (the question is moot without the sandbox, and nothing of
+the host waits on it). The registry is the truth and the Inbox a mirror,
+recomputed from its pending list at every change; the owner never sees
+one, its answers come from its typed payload (`HostAsk`), and no `inbox.*`
+op answers it: `devsandbox inbox` and the API refuse it naming
+`devsandbox access approve|deny <id>`, the registry's own decide. Until
+its source closes it, it is never pruned or evicted; the source's caps,
+over how long a request stays listed, bound how many are open.
+
 - Why: threads carry the user's answers, so a compromised sandbox must not
   read another's; threads outlive the owner's restarts, rebuilds and
   removal, and stay findable after. A guard thread's answer is the host
@@ -84,7 +96,11 @@ evicted.
   overflow thread still tells the user how many wait, and recomputing it
   from the items on disk at every sync keeps it right with no count to
   drift. One lock order means an answer can't slip between a pass reading
-  a manifest and writing its thread.
+  a manifest and writing its thread. An ask thread puts the host's
+  questions in the one place the user already answers what needs them,
+  and every client (dashboard, CLI, API) sees it; mirroring keeps one
+  answer path, the registry's, so no thread and registry can disagree
+  for long.
 - Rejected: shared or grantable thread access (a compromised sandbox reads
   what the user told another); `dispatcher` implying thread ownership (a
   dispatcher that only spawns children shouldn't; it declares both when it
@@ -97,7 +113,10 @@ evicted.
   dropping items past the cap from the Inbox silently (the user wouldn't
   know more wait); rendering a guard thread's text as markdown (a planted
   value would show as something else, and the user would keep it on a
-  lie).
+  lie); for the host's questions, dashboard-only rows (the CLI and the
+  API wouldn't see them) and a modal that opens by itself over whatever
+  the user is doing; answering an ask thread through `Inbox::apply` (a
+  second answer path the registry wouldn't hear).
 - Code: `inbox::ops::thread_id`, `commands::dispatch::is_inbox_owner`,
   `inbox::Inbox::archive_owner`, `inbox::Inbox::enforce_cap`,
-  `inbox::guard`, `inbox::wire::user_target`
+  `inbox::guard`, `inbox::ask`, `inbox::wire::user_target`

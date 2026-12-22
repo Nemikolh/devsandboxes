@@ -168,4 +168,11 @@ question and `guard keep` agree. A pending guard thread outlives its
 owner (`rm` leaves it live) and is answered the same way: the answer is
 the host user's, not the removed owner's.
 
+An ask thread (a permission request the host mirrors,
+[model](../inbox/model.md#threads)) shows like a guard thread: its title
+and message from `devsandbox` as plain text, never markdown. It has no
+buttons, target keys or reply box here: `enter`, `d` and a number say
+`answer it with :access` (`ANSWER_ASK`), which opens the permission
+request modal ([Permission requests](tabs-and-actions.md#permission-requests)).
+
 Limitations: [status.md](../../status.md#dashboard)

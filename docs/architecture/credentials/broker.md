@@ -2125,7 +2125,26 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   registry next, else by `Registry::prune`, which the host poll
   (`serve::host`) calls every pass. The daemon's hook
   (`daemon::publish_access`) flags `access.changed` for `access`
-  subscribers.
+  subscribers and wakes the Inbox mirror.
+- **Inbox mirror**: every request also shows as an ask thread
+  (`Kind::Ask`, [Inbox model](../inbox/model.md#threads)), so every
+  client lists it. The hook only wakes the daemon's `serve-asks` thread
+  (`daemon::mirror_asks`; wakes coalesce), so neither a held call's
+  thread nor anything holding the registry's lock waits on the Inbox's.
+  `Shared::sync_asks` reads `Registry::listing` (the pending requests and
+  the answers given within `LATE_GRANT`, under one lock; `None` while
+  draining) and runs `ops::ask_sync`, which writes nothing once the
+  daemon is draining (`Shared::draining`, rechecked under the Inbox's
+  lock, never the registry's): a new request opens a thread owned by its instance
+  (`daemon::access_ask`: titled and worded as the dashboard's modal,
+  `commands::access::request_text`, without the `held` line, which
+  changes as calls come and go), one gone from the list closes with its
+  answer when the listing has it, else `expired`. The hook is set before
+  `Registry::load`, so the first sync runs at startup, where a login
+  request (memory only) closes `expired`. The store's write wakes the
+  `serve-watch` thread, which flags `inbox.changed`. The thread takes no
+  answer of its own: `access.decide` (or the CLI, or the dashboard's
+  modal) answers, and the next sync closes it.
 - **Popup**: the call that opens a request (`Ticket::opened`, never a
   join) raises a desktop notification (`Service::raise`, through
   `desktop::notify_desktop`), titled `devsandbox: permission request`:
@@ -2151,6 +2170,8 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   ([credentials CLI](../../reference/credentials-cli.md#permission-requests)),
   and so is the dashboard's modal
   ([dashboard](../dashboard/tabs-and-actions.md#permission-requests)).
+  The Inbox's ask thread only points at them: every `inbox.*` user op
+  refuses it, naming `devsandbox access approve|deny <id>`.
   `lent::admit` refuses
   `access.*`, `credentials.*` and a `subscribe` to `access` to every
   peer, under either trust.

@@ -580,11 +580,12 @@ export interface ThreadSummary {
   /** Thread key; `null` on an unkeyed notification. */
   key: string | null;
   /**
-   * `thread` (`devsbd thread put`), `notify` (`devsbd notify` records) or `guard` (the host asking about an
-   * item the git guard set aside, or counting those past the limit that wait: answered on the host, every `inbox.*`
-   * user op refuses it).
+   * `thread` (`devsbd thread put`), `notify` (`devsbd notify` records), `guard` (the host asking about an
+   * item the git guard set aside, or counting those past the limit that wait) or `ask` (the host asking for a
+   * registry, {@link ThreadSummary.ask} says which). A guard or ask thread is answered on the host: every `inbox.*`
+   * user op refuses it.
    */
-  kind: 'thread' | 'notify' | 'guard';
+  kind: 'thread' | 'notify' | 'guard' | 'ask';
   /** `null` on a notification. */
   state: ThreadState | null;
   /** The owner's status line. */
@@ -600,6 +601,21 @@ export interface ThreadSummary {
   needs_you: boolean;
   /** Unix seconds of the last change. */
   changed_at: number;
+  /** An `ask` thread's question, which fixes its answers; `null` on every other kind. */
+  ask: HostAsk | null;
+}
+
+/** What an `ask` thread asks, by `type`. */
+export type HostAsk = AccessAsk;
+
+/**
+ * A credential permission request (key `R-…`), answered on the host (`devsandbox access approve|deny <id>`, or
+ * `access.decide`).
+ */
+export interface AccessAsk {
+  type: 'access';
+  /** `scope`: once, this instance, always or deny; `presence`: never always; `login`: once (store the tokens) or deny. */
+  answers: 'scope' | 'presence' | 'login';
 }
 
 /** A thread with everything the dashboard's pane shows (`inbox.get()`). */
@@ -634,9 +650,9 @@ export interface ThreadAction {
   done: boolean;
   /**
    * The host verb it runs in the client that shows it; the API runs none. `guard`: a guard thread's answer
-   * (`devsandbox guard keep|dismiss`).
+   * (`devsandbox guard keep|dismiss`); `access`: an ask thread's answer to a permission request (`access.decide`).
    */
-  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | 'guard' | null;
+  host: 'vscode' | 'terminal' | 'logs' | 'forward' | 'open' | 'rm' | 'guard' | 'access' | null;
   /** `false`: host-only, which `inbox.act()` refuses. */
   sends_event: boolean;
 }
@@ -690,10 +706,13 @@ export interface FeedSubmission extends FeedItemBase {
   answers: Record<string, FormAnswer | null>;
 }
 
-/** A one-line marker: the user's done/reopen, the owner's state or status change, or `gone`: a guard thread's set-aside item no longer exists. */
+/**
+ * A one-line marker: the user's done/reopen, the owner's state or status change, `gone`: a guard thread's set-aside
+ * item no longer exists, or `expired`: an ask thread's question ended unanswered.
+ */
 export interface FeedMarker extends FeedItemBase {
   type: 'marker';
-  marker: 'done' | 'reopen' | 'state' | 'status' | 'gone';
+  marker: 'done' | 'reopen' | 'state' | 'status' | 'gone' | 'expired';
   /** `state`/`status`: the value before; `null` otherwise (or no status). */
   from: string | null;
   /** `state`/`status`: the value after; `null` otherwise (or no status). */

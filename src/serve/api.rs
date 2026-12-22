@@ -435,6 +435,7 @@ fn dismiss(p: DismissParams, ctx: &Ctx) -> Answer {
             Kind::Notify => Ok(vec![Op::RemoveThread(t.id)]),
             Kind::Thread => Err(ApiError::invalid(format!("thread {} is an owner thread; only notifications are dismissed", t.id))),
             Kind::Guard => Err(ApiError::invalid(format!("only notifications are dismissed; {}", crate::inbox::guard::refusal(t)))),
+            Kind::Ask => Err(ApiError::invalid(format!("only notifications are dismissed; {}", crate::inbox::ask::refusal(t)))),
         }
     })
 }
@@ -451,6 +452,7 @@ fn notify_mark_read(p: DismissParams, ctx: &Ctx) -> Answer {
             Kind::Notify => Ok(vec![Op::MarkRead(t.id)]),
             Kind::Thread => Err(ApiError::invalid(format!("thread {} is an owner thread, not a notification", t.id))),
             Kind::Guard => Err(ApiError::invalid(format!("not a notification; {}", crate::inbox::guard::refusal(t)))),
+            Kind::Ask => Err(ApiError::invalid(format!("not a notification; {}", crate::inbox::ask::refusal(t)))),
         }
     })
 }
@@ -3437,6 +3439,7 @@ mod tests {
             archived: false,
             needs_you: false,
             changed_at: 1,
+            ask: None,
         };
         let detail = ThreadDetail {
             summary: summary(),
@@ -3542,7 +3545,7 @@ mod tests {
         assert_eq!(union_members("FormAnswer"), ["string", "string[]", "boolean"]);
         assert_eq!(
             crate::serve::dts::prop_type("FeedMarker", "marker").as_deref(),
-            Some("'done' | 'reopen' | 'state' | 'status' | 'gone'")
+            Some("'done' | 'reopen' | 'state' | 'status' | 'gone' | 'expired'")
         );
         let mut inbox = Inbox::default();
         let ask = crate::inbox::GuardAsk { key: "G-1".into(), title: "t".into(), body: "b".into() };
@@ -3553,5 +3556,30 @@ mod tests {
         let union = |iface: &str, prop: &str| crate::serve::dts::prop_type(iface, prop).unwrap_or_default();
         assert!(union("ThreadSummary", "kind").contains(&format!("'{}'", guard["kind"].as_str().unwrap())));
         assert!(union("ThreadAction", "host").contains(&format!("'{}'", guard["actions"][0]["host"].as_str().unwrap())));
+
+        let put = crate::inbox::AskPut {
+            key: "R-1".into(),
+            owner: "o-id".into(),
+            owner_name: "o".into(),
+            title: "t".into(),
+            message: vec![],
+            ask: crate::inbox::HostAsk::Access { answers: crate::inbox::AccessAnswers::Presence },
+        };
+        let mut inbox = Inbox::default();
+        inbox.ask_sync(crate::inbox::ask::Source::Access, 1, &[put], &|_| crate::inbox::AskEnd::Expired);
+        let asked = v(&ThreadDetail::of(&inbox.threads[0]));
+        assert_matches("ThreadDetail", &asked);
+        assert_matches("ThreadAction", &asked["actions"][0]);
+        assert!(union("ThreadSummary", "kind").contains(&format!("'{}'", asked["kind"].as_str().unwrap())));
+        assert!(union("ThreadAction", "host").contains(&format!("'{}'", asked["actions"][0]["host"].as_str().unwrap())));
+        assert_eq!(union_members("HostAsk"), ["AccessAsk"]);
+        assert_variant("AccessAsk", &asked["ask"]);
+        assert_eq!(union("AccessAsk", "answers"), "'scope' | 'presence' | 'login'");
+        assert_eq!(union("ThreadSummary", "ask"), "HostAsk | null");
+        inbox.ask_sync(crate::inbox::ask::Source::Access, 2, &[], &|_| crate::inbox::AskEnd::Expired);
+        let expired = v(&ThreadDetail::of(&inbox.threads[0]));
+        let marker = expired["feed"].as_array().unwrap().last().unwrap()["marker"].as_str().unwrap().to_string();
+        assert_eq!(marker, "expired");
+        assert!(union("FeedMarker", "marker").contains(&format!("'{marker}'")));
     }
 }

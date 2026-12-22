@@ -142,6 +142,10 @@ impl App {
             self.answer_guard(t, n);
             return;
         }
+        if t.kind == Kind::Ask {
+            self.status = Some(super::inbox::ANSWER_ASK.into());
+            return;
+        }
         let Some(action) = t.actions.get(n) else {
             self.status = Some(format!("no action {}", n + 1));
             return;
@@ -873,6 +877,35 @@ mod tests {
         assert!(buttons(&app).is_empty());
         app.on_key(key(KeyCode::Char('1')));
         assert_eq!((app.take_pending_guard(), app.status.as_deref()), (None, Some("no action 1")));
+    }
+
+    #[test]
+    fn an_ask_thread_shows_no_answers_yet_and_points_at_access() {
+        use crate::inbox::{ask::Source, AccessAnswers, AskEnd, AskPut, HostAsk};
+        let mut app = app_with_instances();
+        let mut inbox = Inbox::default();
+        let put = AskPut {
+            key: "R-1".into(),
+            owner: "d-id".into(),
+            owner_name: "inst0".into(),
+            title: "`inst0` (sandbox s) asks for credential `gh` (github)".into(),
+            message: vec![],
+            ask: HostAsk::Access { answers: AccessAnswers::Scope },
+        };
+        inbox.ask_sync(Source::Access, 10, &[put], &|_| AskEnd::Expired);
+        app.set_inbox(inbox);
+        app.on_key(key(KeyCode::Char('4')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.inbox.focus, InboxFocus::Thread);
+        app.take_pending_inbox();
+        assert!(buttons(&app).is_empty(), "no answers on the pane this step, and no target keys");
+        for code in [KeyCode::Enter, KeyCode::Char('1'), KeyCode::Char('d')] {
+            app.status = None;
+            app.on_key(key(code));
+            assert_eq!(app.status.as_deref(), Some("answer it with :access"), "{code:?}");
+        }
+        assert_eq!(app.take_pending_inbox(), [], "no op on it");
+        assert_eq!(app.take_pending_decide(), None);
     }
 
     #[test]

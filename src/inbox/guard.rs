@@ -83,7 +83,7 @@ fn overflow_text(n: usize, name: &str) -> (String, String) {
 
 impl Thread {
     pub fn awaits_answer(&self) -> bool {
-        self.kind == Kind::Guard && self.state != Some(State::Done)
+        self.kind.host_written() && self.state != Some(State::Done)
     }
 
     pub fn is_guard_item(&self) -> bool {

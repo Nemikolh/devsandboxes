@@ -1,6 +1,6 @@
 # Inbox model and store
 
-The Inbox's persisted half: the three kinds of thread, what each mutation
+The Inbox's persisted half: the four kinds of thread, what each mutation
 does, caps and retention, pending events, and the host-wide `inbox.json`
 every client shares. Read before changing `src/inbox/mod.rs`, `store.rs` or
 `ops.rs`, or adding a client that reads or writes the Inbox.
@@ -14,6 +14,8 @@ Code: `src/inbox/mod.rs` (`Inbox`, `Thread`, `Kind`, `Note`, `Event`,
 `src/inbox/sanitize.rs`, `src/inbox/guard.rs` (`GuardAsk`, `GuardAnswer`,
 `MAX_PENDING_GUARD`, `OVERFLOW`, `guard_sync`, `guard_put`, `guard_done`,
 `guard_gone`, `Thread::awaits_answer`, `Thread::is_guard_item`),
+`src/inbox/ask.rs` (`HostAsk`, `AccessAnswers`, `Source`, `AskPut`,
+`AskEnd`, `ask_sync`, `refusal`, `Thread::asks_from`),
 `src/git_guard/asks.rs`, `src/commands/rm.rs` (`archive_inbox`).
 
 ## Threads
@@ -23,7 +25,7 @@ back, so ids survive reloads and are never reused), an `owner` (the sending
 instance's `instance_id`, stable across stop/start/rebuild/rename) and an
 `owner_name` (the instance name at the last write: display only). `id`s,
 note ids, feed `seq`s and event `seq`s share one counter, so arrival order
-is total across the store. Three kinds share the list:
+is total across the store. Four kinds share the list:
 
 - `Kind::Notify`: `devsbd notify` records (`Record`: `level`
   info/warn/error, optional `key`, `link`, `msg`, `at`). A keyed record
@@ -73,9 +75,35 @@ is total across the store. Three kinds share the list:
   by hand) is closed with a `gone` marker, the oldest waiting items get
   their own threads as slots free up, the count follows, and the overflow
   thread turns `done` at zero.
+- `Kind::Ask`: the host asking a question a host registry owns
+  (`inbox::ask`), with a typed payload, `Thread.ask` (`HostAsk`), that
+  fixes its answers. One source so far: permission requests
+  (`HostAsk::Access`, `answers` `scope`, `presence` or `login`), keyed by
+  the request's `R-…` id and owned by the requesting instance's
+  `instance_id` (`owner_name` its name), so the thread shows which
+  sandbox asks and `rm` archives it. The registry is the truth, the
+  Inbox a mirror: `ops::ask_sync` (`Inbox::ask_sync`) recomputes one
+  source's threads (`ask::Source`) from its pending list (`AskPut`: key,
+  owner, title, message blocks, `HostAsk`). A new key opens a thread
+  `needs-you` and unread, with a title and one message from `devsandbox`,
+  both shown as plain text, never markdown (instance names, routes and
+  repos are untrusted). A key gone from the list closes its thread `done`
+  with the outcome the source reports (`AskEnd`): `Answered(<answer>)`
+  adds the answer as an `Action` item (client `host`, labelled from
+  `HostAsk::answers`) and a `done` marker, `Expired` an `expired` marker.
+  A key threaded once, open or closed, is never threaded again (ids are
+  never reused), and a sync that changes nothing writes nothing, so it
+  runs on every change of the registry. Its answers come from the
+  payload (`HostAsk::answers`: `once`, `instance`, `always`, `deny` for a
+  scope request; no `always` for a presence one; `once` and `deny` for a
+  login); `actions` stays empty. Only the source's own decide answers it
+  (`Registry::decide`): `apply` treats every user op on it as a no-op,
+  `RemoveThread` included. Every owner path matches `Kind::Thread` only,
+  as for guard threads. The daemon's sync:
+  [broker](../credentials/broker.md#permission-requests).
 
 `state` is `needs-you` | `active` (default) | `done`. `needs_you()` is a live
-owner or guard thread in `needs-you`, or an unread notify thread: what views and
+owner, guard or ask thread in `needs-you`, or an unread notify thread: what views and
 badges count ([views-and-wire.md](views-and-wire.md)). `unread` is the
 "news" flag; `changed_at()` is the later of the last put and the head
 record.
@@ -109,11 +137,12 @@ record, a put entering `needs-you`, or a new message (or a form) on a
 `Op` names targets by store id, never row index. Bookkeeping ops:
 `MarkRead`, `MarkNotifyRead` (owner threads are only read by opening
 them), `RemoveThread`, `ClearNotify` (owner threads can't be dismissed:
-they'd come back on the next put). User ops (`Op::enqueues_event`): `Act`,
+they'd come back on the next put; `RemoveThread` leaves an ask thread,
+which only its source closes). User ops (`Op::enqueues_event`): `Act`,
 `Reply`, `MarkDone`, `Reopen`, `Submit` add feed items tagged with the
 client (`tui`, `cli`, `api:<name>`) and enqueue one `Event`; `SaveDraft`
 only updates a form's draft ([forms.md](forms.md)). `apply` is
-deliberately forgiving: a notify, guard or archived target, an unknown action, a
+deliberately forgiving: a notify, guard, ask or archived target, an unknown action, a
 host-only action, an empty reply, a done on a done thread or a reopen on a
 live one is a silent no-op. Clients that must report errors go through
 `wire::decide_*` first ([views-and-wire.md](views-and-wire.md)).
@@ -137,13 +166,14 @@ and ack by id (`ack`: unknown or foreign ids are skipped). Owner side:
 
 | bound | value | what goes |
 |---|---|---|
-| `THREADS_PER_OWNER` | 200 | per owner, so a noisy container never evicts another's (`enforce_cap`, never the thread just written): archived first, then `done` without events, then least recently changed without events. Threads with unacked events stay (the cap goes soft), unless archived; a guard thread awaiting its answer (`awaits_answer`) always stays |
+| `THREADS_PER_OWNER` | 200 | per owner, so a noisy container never evicts another's (`enforce_cap`, never the thread just written): archived first, then `done` without events, then least recently changed without events. Threads with unacked events stay (the cap goes soft), unless archived; a guard or ask thread awaiting its answer (`awaits_answer`) always stays |
 | `MAX_PENDING_GUARD` | 10 | pending guard item threads per owner (`guard_sync`); the rest wait on disk, counted by the owner's one overflow thread. What keeps the exemptions below from growing the store without bound |
+| `MAX_OPEN_SCOPE_ASKS`, `MAX_OPEN_PRESENCE_ASKS` | 3, 1 | permission requests per instance still in their hold (`broker::asks`), plus one login request per secret; a request stays listed `LATE_GRANT` (5 min) past its hold, so the open ask threads, exempt as above, are bounded by those caps over the claim's `hold` plus `LATE_GRANT` |
 | `MAX_NOTES` | 300 (`MAX_FEED`) | oldest notes of a notify thread |
 | `MAX_FEED` | 300 | see [threads-and-feed.md](threads-and-feed.md#feed) |
 | `MAX_EVENTS` | 100 | oldest events of a thread |
 | `MAX_REPLY` | 2000 chars | the rest of a reply |
-| `RETENTION` | 14 days | `prune`: archived threads, and `done` ones without events, unchanged that long. Live threads never age out, nor does a guard thread awaiting its answer, archived or not |
+| `RETENTION` | 14 days | `prune`: archived threads, and `done` ones without events, unchanged that long. Live threads never age out, nor does a guard or ask thread awaiting its answer, archived or not |
 
 ## Archive
 
@@ -154,7 +184,10 @@ archived threads are history until retention drops them
 ([why](decisions.md#thread-ownership)). A guard thread awaiting its answer
 is skipped (`awaits_answer`): it stays in `needs-you` after `rm`, since the
 question is the host user's and outlives the sandbox; answered later, it
-is left to retention as a `done` thread.
+is left to retention as a `done` thread. An ask thread is archived like
+any other, awaiting or not: the question is moot once the sandbox is
+gone, and nothing of the host waits on it; it stays until its source
+closes it, then retention drops it.
 
 ## Sanitize
 
@@ -197,7 +230,7 @@ every dashboard, the daemon and the CLI ([why](decisions.md#shared-locked-store)
 Every read and mutation goes through `src/inbox/ops.rs` with an explicit
 store path (tests and the daemon pass their own): `load`, `stamp`,
 `apply`, `apply_if` (a check and its ops in one locked write), `sink`,
-`archive`, `guard_sync`, `guard_done`, `guard_gone`, `events`, `ack`, `threads`,
+`archive`, `guard_sync`, `guard_done`, `guard_gone`, `ask_sync`, `events`, `ack`, `threads`,
 `thread_id`. Times are minted inside
 the lock, so stamps follow write order. One code path per verb
 ([why](decisions.md#generic-channel)).

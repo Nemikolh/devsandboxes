@@ -17,8 +17,9 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 
+use super::ask::Source;
 use super::guard::Synced;
-use super::{store, Event, GuardAnswer, GuardAsk, Inbox, Kind, Op, Shown, SinkAction, Thread};
+use super::{store, AskEnd, AskPut, Event, GuardAnswer, GuardAsk, Inbox, Kind, Op, Shown, SinkAction, Thread};
 
 fn now() -> u64 {
     crate::state::Instance::now()
@@ -88,6 +89,16 @@ pub fn guard_gone(path: &Path, key: &str) -> Result<Vec<String>> {
 
 pub fn guard_done(path: &Path, key: &str, answer: GuardAnswer) -> Result<bool> {
     store::update_at(path, |inbox| inbox.guard_done(key, now(), answer))
+}
+
+pub fn ask_sync(
+    path: &Path,
+    source: Source,
+    live: &[AskPut],
+    end_of: &dyn Fn(&str) -> AskEnd,
+    still_current: &dyn Fn() -> bool,
+) -> Result<Vec<String>> {
+    store::update_at(path, |inbox| if still_current() { inbox.ask_sync(source, now(), live, end_of) } else { Vec::new() })
 }
 
 pub fn events(path: &Path, owner: &str) -> Result<Vec<(String, Event)>> {

@@ -19,6 +19,7 @@
 //! container and ends up as an opener's argv. Everything here is plain
 //! state, unit-testable without a store.
 
+pub mod ask;
 pub mod clock;
 pub mod feed;
 pub mod form;
@@ -37,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::devsbd::notify::{Level, Message, Record};
 
+pub use ask::{AccessAnswers, AskEnd, AskPut, HostAsk};
 pub use feed::{Block, FeedItem, Field, ItemKind, Marker, MAX_FEED};
 pub use form::{Answer, FormRecord, FormState};
 pub use guard::{GuardAnswer, GuardAsk};
@@ -82,6 +84,13 @@ pub enum Kind {
     Notify,
     Thread,
     Guard,
+    Ask,
+}
+
+impl Kind {
+    pub fn host_written(self) -> bool {
+        matches!(self, Kind::Guard | Kind::Ask)
+    }
 }
 
 const UNRESOLVED_OWNER: &str = "name:";
@@ -152,6 +161,7 @@ pub struct Thread {
     pub updated_at: u64,
     pub feed: Vec<FeedItem>,
     pub events: Vec<Event>,
+    pub ask: Option<HostAsk>,
 }
 
 impl Thread {
@@ -167,7 +177,7 @@ impl Thread {
         !self.archived
             && match self.kind {
                 Kind::Notify => self.unread,
-                Kind::Thread | Kind::Guard => self.state == Some(State::NeedsYou),
+                Kind::Thread | Kind::Guard | Kind::Ask => self.state == Some(State::NeedsYou),
             }
     }
 
@@ -325,7 +335,8 @@ impl Inbox {
 
     pub fn archive_owner(&mut self, owner: &str) -> usize {
         let mut archived = 0;
-        for t in self.threads.iter_mut().filter(|t| t.owner == owner && !t.archived && !t.awaits_answer()) {
+        let archivable = |t: &Thread| !t.awaits_answer() || t.kind == Kind::Ask;
+        for t in self.threads.iter_mut().filter(|t| t.owner == owner && !t.archived && archivable(t)) {
             t.archived = true;
             archived += 1;
         }
@@ -544,7 +555,7 @@ impl Inbox {
                     t.unread = false;
                 }
             }
-            Op::RemoveThread(id) => self.threads.retain(|t| t.id != *id),
+            Op::RemoveThread(id) => self.threads.retain(|t| t.id != *id || t.kind == Kind::Ask),
             Op::ClearNotify => self.threads.retain(|t| t.kind != Kind::Notify),
         }
     }
@@ -678,6 +689,7 @@ impl Inbox {
                     updated_at: t.updated_at,
                     feed: t.feed.clone(),
                     events: t.events.clone(),
+                    ask: t.ask.clone(),
                     notes: t
                         .notes
                         .iter()
@@ -740,6 +752,7 @@ impl Inbox {
                 updated_at: t.updated_at,
                 feed: t.feed,
                 events: t.events,
+                ask: t.ask,
             });
         }
         inbox.next_id = saved.next_id.max(inbox.max_id().map_or(0, |m| m + 1));
@@ -1023,6 +1036,8 @@ struct SavedThread {
     feed: Vec<FeedItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<Event>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ask: Option<HostAsk>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notes: Vec<SavedNote>,
 }
@@ -1147,6 +1162,7 @@ mod tests {
                     format!("status {} -> {}", from.as_deref().unwrap_or("-"), to.as_deref().unwrap_or("-"))
                 }
                 ItemKind::Marker(Marker::Gone) => "gone".into(),
+                ItemKind::Marker(Marker::Expired) => "expired".into(),
             })
             .collect()
     }

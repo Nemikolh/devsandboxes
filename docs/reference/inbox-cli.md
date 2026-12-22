@@ -1,12 +1,13 @@
 # `devsandbox inbox`
 
 Read and answer Inbox threads (owner threads from `devsbd thread put`,
-notifications from `devsbd notify`) from a shell. Read when scripting the
+notifications from `devsbd notify`) from a shell, and read the host's
+guard and ask threads. Read when scripting the
 Inbox or changing the CLI; the model behind it is in
 [architecture/inbox](../architecture/inbox/model.md).
 
 Code: `src/main.rs` (`InboxCommand`), `src/commands/inbox.rs` (`ThreadArg`,
-`locate`, `ls`, `show`, `render_detail`, `Mutation`, `mutate`,
+`locate`, `ls`, `show`, `render_detail`, `ask_how`, `Mutation`, `mutate`,
 `apply_local`, `via_daemon`, `reply_text`, `submit_answers`),
 `src/inbox/wire.rs` (`summaries`, `ThreadDetail`, `resolve`, `decide_*`),
 `src/inbox/view.rs`, `src/inbox/clock.rs`.
@@ -51,10 +52,17 @@ Header: title; state chip (` · <status>` when set); `<owner>/<key>  (thread
 <id>)`; `child:`, `link:` when set; `actions:` as `[<id>] <label>`, tagged
 `(sets done)` and/or `(dashboard only)` (a host verb that sends no event);
 `reply:` with the compose hint (or placeholder) and the `inbox reply`
-command, when the thread takes replies. Then a notification's notes, then
-the feed newest first:
+command, when the thread takes replies. A guard or ask thread shows
+`<owner>  (thread <id>, about <key>)` instead, and `answer:` with the
+commands that answer it on the host: for an ask thread still open,
+`devsandbox access approve <id>` (`--for instance` or `--for always`
+keeps a scope request's answer, `--for instance` a presence request's for
+its target; a login's stores the tokens) or `devsandbox access deny
+<id>`, or the dashboard. Then a notification's notes, then the feed
+newest first:
 
-- message: `<age>  <owner>  message <id>` (`(edited)`, `(withdrawn)`: a
+- message: `<age>  <owner>  message <id>` (`devsandbox` for a guard or
+  ask thread; `(edited)`, `(withdrawn)`: a
   withdrawn message shows no body), then its blocks indented: markdown
   source, fields as `label: value`, forms as `form <id>: <title|submit>
   (<state>)` with each question (`(required)`; a follow-up ends `· only if
@@ -68,7 +76,8 @@ the feed newest first:
   over `<question id>: <value>` per answer (`-` for `null`, lists
   comma-joined);
 - marker: `<age>  · marked done` / `reopened` / `<state|status> <from> →
-  <to>`.
+  <to>` / a guard thread's `the set-aside item is gone: nothing left to
+  answer` / an ask thread's `expired unanswered: nothing left to answer`.
 
 ## `--json`
 
@@ -92,7 +101,9 @@ thread `denied`, and a guard thread (the git guard asking about an item
 it set aside) `invalid`, naming `devsandbox guard keep <id>` and
 `devsandbox guard dismiss <id>`, which answer it (the overflow thread,
 counting the items past 10 that wait, says the next command on a terminal
-asks about each and names `devsandbox guard ls`).
+asks about each and names `devsandbox guard ls`). An ask thread (the
+host mirroring a permission request) is `invalid` too, naming
+`devsandbox access approve <id>` and `devsandbox access deny <id>`.
 
 - `reply`: `-` reads all of stdin, one trailing newline (`\n` or `\r\n`)
   dropped. Blank text is `invalid` (`empty reply`); a thread without

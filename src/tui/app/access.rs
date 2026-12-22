@@ -17,36 +17,8 @@ use super::{App, Modal};
 pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
 
 fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
-    if let Some(login) = &r.login {
-        let question = format!(
-            "`{}` (sandbox {}) logs in credential `{}` ({}, {}){}",
-            r.instance,
-            r.sandbox,
-            crate::commands::access::login_credential(r),
-            r.kind,
-            crate::commands::access::replacing(login),
-            crate::commands::access::as_account(login)
-        );
-        let mut body: Vec<String> = login.note.iter().map(|n| format!("  note     {n}")).collect();
-        body.push(format!("  request  {}", r.id));
-        return (question, body);
-    }
-    let question = format!("`{}` (sandbox {}) asks for credential `{}` ({})", r.instance, r.sandbox, r.credential, r.kind);
-    let scope = match &r.repo {
-        Some(repo) => format!("{} on {repo}", r.scope),
-        None => r.scope.clone(),
-    };
-    let held = match r.waiting {
-        0 => "no: once lets its next matching call through within 5 minutes".to_string(),
-        1 => "yes, a call waits on the answer".to_string(),
-        n => format!("yes, {n} calls wait on the answer"),
-    };
-    let mut body = vec![format!("  scope    {scope}"), format!("  call     {} {}", r.method, r.route)];
-    if let Some(target) = &r.presence {
-        body.push(format!("  target   {target} (a person approves each one)"));
-    }
-    body.extend([format!("  held     {held}"), format!("  request  {}", r.id)]);
-    (question, body)
+    let (question, fields) = crate::commands::access::request_text(r, true);
+    (question, fields.into_iter().map(|(label, value)| format!("  {label:<8} {value}")).collect())
 }
 
 impl App {

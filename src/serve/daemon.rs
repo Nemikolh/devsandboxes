@@ -877,6 +877,21 @@ impl Shared {
         }
     }
 
+    fn sync_asks(&self) {
+        use crate::inbox::AskEnd;
+        let Some(listing) = self.asks.listing() else { return };
+        let requests: Vec<api::AccessRequest> = listing.pending.iter().map(api::AccessRequest::new).collect();
+        let live: Vec<crate::inbox::AskPut> = requests.iter().map(access_ask).collect();
+        let end_of = |id: &str| match listing.decided.iter().find(|(decided, _)| decided == id) {
+            Some((_, answer)) => AskEnd::Answered(answer.marker().into()),
+            None => AskEnd::Expired,
+        };
+        let current = || !self.draining.load(Ordering::SeqCst);
+        if let Err(e) = ops::ask_sync(&self.inbox, crate::inbox::ask::Source::Access, &live, &end_of, &current) {
+            log(&format!("broker: permission requests not mirrored in the Inbox: {e:#}"));
+        }
+    }
+
     fn pin_build(&self, trigger: PinTrigger) {
         if let Some(pin) = self.pin.get() {
             let _ = pin.lock().unwrap_or_else(|e| e.into_inner()).send(trigger);
@@ -1556,11 +1571,48 @@ const OPENS_KEPT: usize = 8;
 
 fn publish_access(shared: &Arc<Shared>) {
     let weak = Arc::downgrade(shared);
+    let mirror = mirror_asks(shared);
     shared.asks.on_change(Box::new(move || {
         if let Some(shared) = weak.upgrade() {
             shared.publish(Topic::Access, |p| p.access = true);
         }
+        let _ = mirror.send(());
     }));
+}
+
+fn mirror_asks(shared: &Arc<Shared>) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let weak = Arc::downgrade(shared);
+    let spawned = std::thread::Builder::new().name("serve-asks".into()).spawn(move || {
+        while rx.recv().is_ok() {
+            while rx.try_recv().is_ok() {}
+            let Some(shared) = weak.upgrade() else { return };
+            shared.sync_asks();
+        }
+    });
+    if let Err(e) = spawned {
+        log(&format!("broker: cannot start the thread mirroring permission requests in the Inbox: {e}"));
+    }
+    tx
+}
+
+fn access_ask(r: &api::AccessRequest) -> crate::inbox::AskPut {
+    use crate::inbox::{AccessAnswers, Block, Field, HostAsk};
+    let (title, fields) = crate::commands::access::request_text(r, false);
+    let answers = match (&r.login, &r.presence) {
+        (Some(_), _) => AccessAnswers::Login,
+        (None, Some(_)) => AccessAnswers::Presence,
+        (None, None) => AccessAnswers::Scope,
+    };
+    let items = fields.into_iter().map(|(label, value)| Field { label: label.into(), value }).collect();
+    crate::inbox::AskPut {
+        key: r.id.clone(),
+        owner: r.instance_id.clone(),
+        owner_name: r.instance.clone(),
+        title,
+        message: vec![Block::Fields { items }],
+        ask: HostAsk::Access { answers },
+    }
 }
 
 fn publish_web_pairing(shared: &Arc<Shared>) {
@@ -4606,6 +4658,98 @@ pub(crate) mod tests {
         other.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         let mut line = String::new();
         assert!(other.read_line(&mut line).is_err() || line.is_empty(), "{line}");
+    }
+
+    fn access_ask_of(id: &str, instance: &str, scope: &str) -> crate::broker::asks::Ask {
+        use crate::broker::asks::{Ask, AskKey};
+        Ask {
+            key: AskKey { instance_id: format!("{instance}-id"), credential: "gh".into(), scope: scope.into(), repo: Some("o/r".into()), presence: None },
+            instance: instance.into(),
+            sandbox: "w".into(),
+            kind: "github".into(),
+            method: "POST".into(),
+            route: format!("/repos/o/r/{id}"),
+            hold: Duration::from_secs(30),
+            login: None,
+        }
+    }
+
+    fn ask_threads(shared: &Shared) -> Vec<crate::inbox::Thread> {
+        ops::load(&shared.inbox).unwrap().threads.into_iter().filter(|t| t.kind == crate::inbox::Kind::Ask).collect()
+    }
+
+    #[test]
+    fn permission_requests_are_mirrored_into_ask_threads() {
+        use crate::broker::asks::Answer;
+        use crate::inbox::{AccessAnswers, Block, HostAsk, ItemKind, Marker, State};
+        let shared = bare_shared("access-mirror");
+        let id = shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap().id().to_string();
+        shared.sync_asks();
+        let threads = ask_threads(&shared);
+        assert_eq!(threads.len(), 1);
+        let t = &threads[0];
+        assert_eq!((t.key.as_deref(), t.owner.as_str(), t.owner_name.as_str()), (Some(id.as_str()), "w-id", "w"));
+        assert_eq!(t.title, "`w` (sandbox w) asks for credential `gh` (github)", "the modal's wording");
+        assert_eq!((t.state, t.unread, t.ask.clone()), (Some(State::NeedsYou), true, Some(HostAsk::Access { answers: AccessAnswers::Scope })));
+        let ItemKind::Message { blocks, .. } = &t.feed[0].kind else { panic!("{:?}", t.feed) };
+        let Block::Fields { items } = &blocks[0] else { panic!("{blocks:?}") };
+        let rows: Vec<String> = items.iter().map(|f| format!("{}: {}", f.label, f.value)).collect();
+        assert_eq!(rows, ["scope: pr.write on o/r", "call: POST /repos/o/r/a", &format!("request: {id}")], "no held line: it changes as calls come and go");
+
+        let stamp = ops::stamp(&shared.inbox);
+        shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap();
+        shared.sync_asks();
+        assert_eq!(ops::stamp(&shared.inbox), stamp, "a joined call writes nothing");
+
+        shared.asks.answer(&id, Answer::Instance).unwrap().unwrap();
+        let kept = shared.asks.ask(&access_ask_of("b", "w", "issues.write")).unwrap().id().to_string();
+        let login = crate::broker::asks::LoginAsk { account: None, new: true, profile: None, note: None, replaces: None };
+        let mut login_ask = access_ask_of("c", "w", "login");
+        login_ask.login = Some(login);
+        let login_id = shared.asks.ask(&login_ask).unwrap().id().to_string();
+        shared.sync_asks();
+        let threads = ask_threads(&shared);
+        let answered = threads.iter().find(|t| t.key.as_deref() == Some(id.as_str())).unwrap();
+        assert_eq!(answered.state, Some(State::Done));
+        assert!(matches!(&answered.feed[1].kind, ItemKind::Action { action, label, client } if action == "instance" && label == "This instance" && client == "host"), "{:?}", answered.feed);
+        for open in [&kept, &login_id] {
+            assert!(threads.iter().any(|t| t.key.as_deref() == Some(open.as_str()) && t.state == Some(State::NeedsYou)), "{open}");
+        }
+
+        let state = shared.inbox.with_file_name("state.toml");
+        let restarted = Shared::new(v(1), shared.inbox.clone(), state, fake_join());
+        restarted.asks.load();
+        restarted.sync_asks();
+        let threads = ask_threads(&restarted);
+        let of = |key: &str| threads.iter().find(|t| t.key.as_deref() == Some(key)).unwrap();
+        assert_eq!(of(&kept).state, Some(State::NeedsYou), "a saved request outlives its daemon");
+        let t = of(&login_id);
+        assert_eq!((t.state, t.feed.last().map(|i| i.kind.clone())), (Some(State::Done), Some(ItemKind::Marker(Marker::Expired))), "a login request is memory only");
+    }
+
+    #[test]
+    fn a_draining_registry_leaves_the_inbox_alone() {
+        let shared = bare_shared("access-mirror-drain");
+        shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap();
+        shared.draining.store(true, Ordering::SeqCst);
+        shared.sync_asks();
+        assert_eq!(ops::stamp(&shared.inbox), None, "a daemon draining, its registry not yet: not written");
+        shared.asks.drain();
+        shared.sync_asks();
+        assert!(ask_threads(&shared).is_empty());
+        assert_eq!(ops::stamp(&shared.inbox), None, "not even written");
+    }
+
+    #[test]
+    fn a_registry_change_syncs_the_inbox_on_its_own_thread() {
+        let shared = bare_shared("access-mirror-hook");
+        publish_access(&shared);
+        let id = shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap().id().to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ask_threads(&shared).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ask_threads(&shared).first().and_then(|t| t.key.clone()), Some(id));
     }
 
     #[test]

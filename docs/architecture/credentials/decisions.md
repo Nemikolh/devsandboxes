@@ -868,7 +868,12 @@ lists an answered one again until it is answered again or expires, or
 misses a grant (the retry is held and asks again); a grant whose
 removal failed is not given. A login request is the exception: memory
 only, never written, so a drain releases it and a successor never
-lists it.
+lists it. The Inbox mirrors the registry (one ask thread per request),
+but a draining daemon doesn't sync it: during a handoff the
+successor's sync, from the file it loaded, is the one that counts; a
+login request's thread closes `expired` at the successor's first sync.
+The check is the daemon's drain flag, read under the Inbox's lock, so
+only a sync already writing when the drain starts can land after it.
 
 - Why: upgrades and restarts drain the daemon while agents wait on
   requests; an id the user was shown, and the answer they give it, must
@@ -883,8 +888,10 @@ lists it.
   restart loses them; writing login requests to the file too: a login
   request stands for real tokens held in the opener's memory, which a
   successor can't produce, and the file would hold what the request is
-  about.
+  about; syncing the Inbox from a draining registry too (two mirrors of
+  one file would race, and the draining one's view goes stale first).
 - Code: `broker::asks::Registry::load`, `broker::asks::Registry::drain`,
+  `broker::asks::Registry::listing`,
   `credentials::open_asks`, `broker::serve::Service::hold`
 
 ## Brokered login

@@ -1359,6 +1359,42 @@ pub(crate) fn login_credential(r: &AccessRequest) -> String {
     crate::credentials::SecretKey::parse(&r.credential).map_or_else(|_| r.credential.clone(), |k| k.name)
 }
 
+pub(crate) fn request_text(r: &AccessRequest, held: bool) -> (String, Vec<(&'static str, String)>) {
+    if let Some(login) = &r.login {
+        let question = format!(
+            "`{}` (sandbox {}) logs in credential `{}` ({}, {}){}",
+            r.instance,
+            r.sandbox,
+            login_credential(r),
+            r.kind,
+            replacing(login),
+            as_account(login)
+        );
+        let mut fields: Vec<(&'static str, String)> = login.note.iter().map(|n| ("note", n.clone())).collect();
+        fields.push(("request", r.id.clone()));
+        return (question, fields);
+    }
+    let question = format!("`{}` (sandbox {}) asks for credential `{}` ({})", r.instance, r.sandbox, r.credential, r.kind);
+    let scope = match &r.repo {
+        Some(repo) => format!("{} on {repo}", r.scope),
+        None => r.scope.clone(),
+    };
+    let mut fields = vec![("scope", scope), ("call", format!("{} {}", r.method, r.route))];
+    if let Some(target) = &r.presence {
+        fields.push(("target", format!("{target} (a person approves each one)")));
+    }
+    if held {
+        let held = match r.waiting {
+            0 => "no: once lets its next matching call through within 5 minutes".to_string(),
+            1 => "yes, a call waits on the answer".to_string(),
+            n => format!("yes, {n} calls wait on the answer"),
+        };
+        fields.push(("held", held));
+    }
+    fields.push(("request", r.id.clone()));
+    (question, fields)
+}
+
 fn what(r: &AccessRequest) -> String {
     if let Some(login) = &r.login {
         return format!(

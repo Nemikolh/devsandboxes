@@ -275,6 +275,12 @@ pub enum Outcome {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub pending: Vec<Request>,
+    pub decided: Vec<(String, Answer)>,
+}
+
 type Hook = Box<dyn Fn() + Send + Sync>;
 
 pub struct Registry {
@@ -316,6 +322,7 @@ impl Registry {
             Ok(saved) => saved,
             Err(e) => {
                 self.log(&format!("broker: {e:#}: starting with no open permission requests"));
+                self.changed();
                 return;
             }
         };
@@ -641,6 +648,17 @@ impl Registry {
         drop(g);
         self.changed_if(dropped);
         listed
+    }
+
+    pub fn listing(&self) -> Option<Listing> {
+        let (g, dropped) = self.lock((self.clock)());
+        let listing = (!g.draining).then(|| Listing {
+            pending: g.entries.iter().filter(|e| e.answer.is_none()).map(|e| e.request.clone()).collect(),
+            decided: g.decided.iter().map(|d| (d.id.clone(), d.answer)).collect(),
+        });
+        drop(g);
+        self.changed_if(dropped);
+        listing
     }
 }
 
