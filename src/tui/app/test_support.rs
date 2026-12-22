@@ -22,6 +22,25 @@ pub(super) fn key_mods(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, modifiers)
 }
 
+pub(super) fn access_ask(key: &str, answers: crate::inbox::AccessAnswers) -> crate::inbox::AskPut {
+    crate::inbox::AskPut {
+        key: key.into(),
+        owner: "d-id".into(),
+        owner_name: "inst0".into(),
+        title: format!("`inst0` (sandbox s) asks for credential `gh` (github) ({key})"),
+        message: Vec::new(),
+        ask: crate::inbox::HostAsk::Access { answers },
+    }
+}
+
+pub(super) fn access_asks(keys: &[&str]) -> crate::inbox::Inbox {
+    use crate::inbox::{ask::Source, AccessAnswers, AskEnd};
+    let mut inbox = crate::inbox::Inbox::default();
+    let live: Vec<_> = keys.iter().map(|k| access_ask(k, AccessAnswers::Scope)).collect();
+    inbox.ask_sync(Source::Access, 10, &live, &|_| AskEnd::Expired);
+    inbox
+}
+
 pub(super) fn port_rows(n: usize) -> Vec<PortRow> {
     (0..n)
         .map(|i| PortRow {

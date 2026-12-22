@@ -137,10 +137,8 @@ pub struct App {
     pending_identity: Option<IdentityReq>,
     identity_offered: bool,
     identity_note: Option<String>,
-    pub access: Vec<crate::serve::api::AccessRequest>,
-    access_quiet: BTreeSet<String>,
     pending_decide: Option<(String, crate::broker::asks::Answer)>,
-    access_guard: Option<std::time::Instant>,
+    access_in_flight: BTreeSet<String>,
     clock: Option<std::time::Instant>,
     pub code_note: Option<String>,
     pub stopping: BTreeSet<String>,
@@ -221,10 +219,8 @@ impl App {
             pending_identity: None,
             identity_offered: false,
             identity_note: None,
-            access: Vec::new(),
-            access_quiet: BTreeSet::new(),
             pending_decide: None,
-            access_guard: None,
+            access_in_flight: BTreeSet::new(),
             clock: None,
             code_note: None,
             stopping: BTreeSet::new(),
@@ -394,7 +390,7 @@ impl App {
         let modal = std::mem::discriminant(&self.modal);
         let term = (self.terms.active(), self.terms.sessions().len());
         self.dispatch_key(key);
-        self.open_access();
+        self.open_pairing();
         if std::mem::discriminant(&self.modal) != modal || (self.terms.active(), self.terms.sessions().len()) != term {
             self.clear_selection();
         }
@@ -547,7 +543,7 @@ impl App {
                 self.selection_press(ev);
             }
         }
-        self.open_access();
+        self.open_pairing();
         if std::mem::discriminant(&self.modal) != modal {
             self.clear_selection();
         }

@@ -442,9 +442,10 @@ pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option
     let key = crate::credentials::SecretKey::parse(credential).unwrap_or_else(|_| crate::credentials::SecretKey::shared(credential));
     let what = crate::credentials::tokens::login_writes(new, key.profile.as_deref(), replaces.map(printable).as_deref());
     let (instance, credential) = (printable(instance), printable(&key.name));
+    let answer = super::asks::popup_answer(id);
     match account {
-        Some(account) => format!("{instance} logs in {credential} as {account} ({what}): devsandbox access approve {id}"),
-        None => format!("a {kind} login from {instance} into {credential} ({what}): devsandbox access approve {id}"),
+        Some(account) => format!("{instance} logs in {credential} as {account} ({what}): {answer}"),
+        None => format!("a {kind} login from {instance} into {credential} ({what}): {answer}"),
     }
 }
 
@@ -1099,28 +1100,28 @@ mod tests {
     fn the_login_popup_escapes() {
         assert_eq!(
             login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com"), true, None, "R-1"),
-            "web-1\\u{1b} logs in claude as me@example.com (new): devsandbox access approve R-1"
+            "web-1\\u{1b} logs in claude as me@example.com (new): answer it in devsandbox's Inbox or with devsandbox access approve R-1"
         );
         assert_eq!(
             login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("a pasted token\u{7}"), "R-1"),
-            "web-1 logs in claude as me@example.com (replaces a pasted token\\u{7}): devsandbox access approve R-1"
+            "web-1 logs in claude as me@example.com (replaces a pasted token\\u{7}): answer it in devsandbox's Inbox or with devsandbox access approve R-1"
         );
         assert_eq!(
             login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("nothing stored"), "R-1"),
-            "web-1 logs in claude as me@example.com (fills an empty credential): devsandbox access approve R-1"
+            "web-1 logs in claude as me@example.com (fills an empty credential): answer it in devsandbox's Inbox or with devsandbox access approve R-1"
         );
         assert_eq!(
             login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, true, None, "R-1"),
-            "a mcp:linear login from web-1\\u{1b} into mcp-linear (new): devsandbox access approve R-1",
+            "a mcp:linear login from web-1\\u{1b} into mcp-linear (new): answer it in devsandbox's Inbox or with devsandbox access approve R-1",
             "an MCP server names no account"
         );
         assert_eq!(
             login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, None, "R-1"),
-            "web-1 logs in anthropic as me@example.com (adds profile personal's secret, its other secrets stay): devsandbox access approve R-1"
+            "web-1 logs in anthropic as me@example.com (adds profile personal's secret, its other secrets stay): answer it in devsandbox's Inbox or with devsandbox access approve R-1"
         );
         assert_eq!(
             login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, Some("a login, renewable"), "R-1"),
-            "web-1 logs in anthropic as me@example.com (profile personal's secret, replaces a login, renewable): devsandbox access approve R-1"
+            "web-1 logs in anthropic as me@example.com (profile personal's secret, replaces a login, renewable): answer it in devsandbox's Inbox or with devsandbox access approve R-1"
         );
     }
 

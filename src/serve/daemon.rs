@@ -1598,7 +1598,7 @@ fn mirror_asks(shared: &Arc<Shared>) -> std::sync::mpsc::Sender<()> {
 
 fn access_ask(r: &api::AccessRequest) -> crate::inbox::AskPut {
     use crate::inbox::{AccessAnswers, Block, Field, HostAsk};
-    let (title, fields) = crate::commands::access::request_text(r, false);
+    let (title, fields) = crate::commands::access::request_text(r);
     let answers = match (&r.login, &r.presence) {
         (Some(_), _) => AccessAnswers::Login,
         (None, Some(_)) => AccessAnswers::Presence,

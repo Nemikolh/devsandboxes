@@ -296,8 +296,7 @@ fills the modal if it is still the one open:
   picker (`Confirmed::Profile`: the allowed profiles listed, the current
   one marked, `↑↓`/`j`/`k` move, `enter` switches, `esc`/`q` cancel),
   and `a`'s session picker (`Confirmed::Attach`, the same keys, `enter`
-  attaching), and a permission request (`Confirmed::Access`:
-  [Permission requests](#permission-requests)), and a web device's
+  attaching), and a web device's
   revoke, the web server's stop and start (`Confirmed::DeviceRevoke`,
   `Confirmed::WebStop`, `Confirmed::WebStart`, y/n: Web UI tab), and
   the web server's reach picker (`Confirmed::WebReach`, the picker keys,
@@ -322,7 +321,7 @@ copy key over a selection, plain ctrl-c over a dashboard selection (a
 legacy terminal sends ctrl+shift+c as it; a focused shell keeps its
 SIGINT), the prompt, a stray chord (dropped), the modal, a focused
 terminal, a focused Inbox thread zone, then the dashboard bindings. After
-every key `App::on_key` opens a waiting permission request, clears the
+every key `App::on_key` opens a waiting pairing request, clears the
 selection when a modal opened or closed or the terminal tab changed (it
 would read another screen's rows), and brings the Inbox pane in line with
 the cursor.
@@ -433,50 +432,57 @@ instances drifted and their notes gone.
 
 The dashboard answers the broker's held asks
 ([../credentials/broker.md](../credentials/broker.md#permission-requests))
-through the daemon worker: it subscribes to `access` and fetches
-`access.pending` after every (re)connect and on each `access.changed`
-(`Worker::fetch_access`); `DaemonUpdate::AccessPending` hands the list to
-`App::set_access` (`app/access.rs`), and a lost connection empties it.
+in the Inbox: the daemon mirrors each pending request as an ask thread,
+and the dashboard reads it from the store like any thread
+([inbox-tab.md](inbox-tab.md#thread-actions)); nothing opens by itself
+over what the user is doing (`app/access.rs`).
 
-- **Modal.** The oldest request not answered or put off here
-  (`access_quiet`) opens a `Confirm` modal: `` `<instance>` (sandbox
-  <sandbox>) asks for credential `<credential>` (<kind>) ``, then its
-  scope (and repo), `METHOD route`, a presence request's `target` (the
-  tag or ref, `AccessRequest::presence`), whether a call is held on it
-  and its id. `o` once, `i` this instance, `a` always (not offered, and
-  ignored, on a presence request: `Confirmed::Access`'s `AccessKind`),
-  `d` deny queue `pending_decide`, sent as `access.decide`
-  (`Cmd::AccessDecide`), whose answer is a status line worded as
-  `devsandbox access approve|deny`'s (`commands::access::decided_line`);
-  `esc`/`q` put it off: it stays pending and listed. A request arriving while another modal is up, the
-  prompt is open, or keys go to a terminal or a text input waits until
-  they don't (`App::open_access`, run after every key and mouse event),
-  so typing never lands on the modal. One that opens by itself ignores
-  `o`/`i`/`a`/`d` for `ANSWER_GUARD` (400 ms, on the clock the event loop
-  passes in, `App::set_clock`): a dashboard key already typed (`a`
-  attach, `o` VS Code) would otherwise answer it; `esc`/`q` and an
-  `:access`-opened modal aren't guarded. A request gone from the list
-  (answered elsewhere, or expired) closes its modal with a status line.
-- **Login requests** (`AccessRequest::login`) read `` `<instance>`
+- **Text.** The thread's title and message are the daemon's
+  (`daemon::access_ask`, `commands::access::request_text`), plain text:
+  `` `<instance>` (sandbox <sandbox>) asks for credential `<credential>`
+  (<kind>) ``, then its scope (and repo), `METHOD route`, a presence
+  request's `target` (the tag or ref, `AccessRequest::presence`) and its
+  id. A login request (`AccessRequest::login`) reads `` `<instance>`
   (sandbox <sandbox>) logs in credential `<credential>` (<kind>,
-  <writes>) as <account> `` (no
-  `as <account>` for a claim naming none, `commands::access::as_account`;
-  `<credential>` without a profile secret's `@<profile>`,
-  `commands::access::login_credential`) (`<writes>` which secret it
-  writes, through `commands::access::replacing`: `new`, `adds profile
-  <profile>'s secret, its other secrets stay`, `profile <profile>'s
-  secret, replaces <what>` or `replaces <what>`, `<what>` the stored
-  secret as the home described it, `AccessLogin::replaces`), then
-  the claim's note and the
-  id; only `o` (confirm: `once`, no name, so a new credential takes its
-  default name) and `d` deny answer it, `i` and `a` do nothing
-  (`AccessKind::Login`). Picking another name is `devsandbox access
-  approve <request> --name`'s.
+  <writes>) as <account> `` (no `as <account>` for a claim naming none,
+  `commands::access::as_account`; `<credential>` without a profile
+  secret's `@<profile>`, `commands::access::login_credential`)
+  (`<writes>` which secret it writes, through
+  `commands::access::replacing`: `new`, `adds profile <profile>'s
+  secret, its other secrets stay`, `profile <profile>'s secret, replaces
+  <what>` or `replaces <what>`, `<what>` the stored secret as the home
+  described it, `AccessLogin::replaces`), then the claim's note and the
+  id.
+- **Buttons.** While the thread awaits its answer, its pane shows the
+  answers its `HostAsk` fixes (`HostAsk::answers`, through `app/inbox.rs` `ask_answers`),
+  never anything a container wrote: a scope request `1` once, `2` this
+  instance, `3` always, `4` deny; a presence request `1` once, `2` this
+  instance (this target), `3` deny, never always; a login request `1`
+  confirm (store the tokens: `once`, no name, so a new credential takes
+  its default name) and `2` deny (picking another name is `devsandbox
+  access approve <request> --name`'s). A number queues `pending_decide`
+  (`App::answer_ask`, status `answering <id>…`), sent as `access.decide`
+  (`Cmd::AccessDecide`); the reply (`DaemonUpdate::AccessDecided`,
+  `App::access_answered`) is a status line worded as `devsandbox access
+  approve|deny`'s (`commands::access::decided_line`), or the refusal. A
+  number past the buttons says `no action N`. Neither `enter` nor `d`
+  answers: each says which numbers do.
+- **One answer at a time.** A request whose answer is out
+  (`access_in_flight`) ignores further presses, saying `still answering
+  <id>…`, until its reply comes back.
+- **Closing.** However it is answered (here, another dashboard, the
+  CLI), or when it expires, the daemon's next sync closes the thread: its
+  buttons go, a number says `permission request <id>: no longer pending`
+  and `enter` or `d` `nothing left to answer`.
 - **Count.** While any is pending, the tab bar's right side leads with
-  `N permission request(s) (:access)` (`App::access_note`, joined with
-  the open pairing requests' count by `App::attention_note`), alone when
-  the totals don't fit beside it.
-- **`:access`** opens the oldest pending request, put off or not.
+  `N permission request(s) (Inbox)` (`App::access_note`: the Inbox's
+  access ask threads needing the user, so not an archived one, whose
+  sandbox is gone; joined with the open pairing requests' count by
+  `App::attention_note`), alone when the totals don't fit beside it.
+- **`:access`** opens the oldest pending one (`App::open_oldest_access`,
+  the lowest thread id): the Inbox tab, the Needs you view when the
+  current view hides it (`App::open_inbox_thread`), the thread selected
+  and its pane focused; with none, `no pending permission requests`.
 
 ## Pairing requests
 
@@ -503,15 +509,16 @@ through the daemon worker: the Web UI tab's `webPairing.pending` list
   code doesn't match) keeps it open with the daemon's message and the
   field cleared; `not-found` (decided elsewhere, expired) closes it with
   `that pairing request ended`; any other failure stays in the modal.
-- **Opening by itself**, as a permission request does and after them:
-  `App::open_access` tries the permission requests first (they hold a
-  sandbox's call), then the oldest pairing request not answered or put
-  off here (`pairing_quiet`), one at a time, under the same conditions
-  (no other modal, no prompt, keys not going to a terminal or a text
-  input). One that opens by itself drops every key but `esc` for
-  `ANSWER_GUARD`, so a keystroke typed for something else never lands in
-  the field. A request gone from the list closes its modal with a status
-  line, unless it was being checked (the answer says what happened).
+- **Opening by itself**: `App::open_pairing`, run after every key and
+  mouse event, opens the oldest pairing request not answered or put off
+  here (`pairing_quiet`), one at a time, only with no other modal, no
+  prompt and keys not going to a terminal or a text input, so typing
+  never lands on the modal. One that opens by itself drops every key but
+  `esc` for `ANSWER_GUARD` (400 ms, on the clock the event loop passes
+  in, `App::set_clock`), so a keystroke typed for something else (`a`
+  attach, `o` VS Code) never lands in the field. A request gone from
+  the list closes its modal with a status line, unless it was being
+  checked (the answer says what happened).
 - **One answer at a time.** A request whose answer is out
   (`pairing_in_flight`, apart from the modal) reopens showing
   `checking…` and takes only `esc`, and `d` on its row says it is
@@ -521,8 +528,7 @@ through the daemon worker: the Web UI tab's `webPairing.pending` list
   `DaemonUpdate::Down` does, through `App::pairings_lost`: the modal
   closes without a status line, answers in flight are forgotten, and
   the put-off requests stay put off, so after the reconnect they don't
-  open by themselves. Permission requests don't get this: a lost
-  connection empties their list, which drops `access_quiet` too.
+  open by themselves.
 - **`:pair`**, or `enter` on a request row, opens the oldest pending
   request, put off or not, unguarded; with none, a status line.
 

@@ -2136,27 +2136,29 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   draining) and runs `ops::ask_sync`, which writes nothing once the
   daemon is draining (`Shared::draining`, rechecked under the Inbox's
   lock, never the registry's): a new request opens a thread owned by its instance
-  (`daemon::access_ask`: titled and worded as the dashboard's modal,
-  `commands::access::request_text`, without the `held` line, which
-  changes as calls come and go), one gone from the list closes with its
+  (`daemon::access_ask`: titled and worded by
+  `commands::access::request_text`, with no line on held calls, which
+  change as calls come and go), one gone from the list closes with its
   answer when the listing has it, else `expired`. The hook is set before
   `Registry::load`, so the first sync runs at startup, where a login
   request (memory only) closes `expired`. The store's write wakes the
   `serve-watch` thread, which flags `inbox.changed`. The thread takes no
-  answer of its own: `access.decide` (or the CLI, or the dashboard's
-  modal) answers, and the next sync closes it.
+  answer of its own: `access.decide` (from the CLI or the dashboard's
+  buttons on the thread) answers, and the next sync closes it.
 - **Popup**: the call that opens a request (`Ticket::opened`, never a
   join) raises a desktop notification (`Service::raise`, through
   `desktop::notify_desktop`), titled `devsandbox: permission request`:
   "<instance> asks <credential> <scope>[ on <repo>][, for <target>]:
-  devsandbox access approve <id>", escaped by `open::printable`. A
+  <answer>", escaped by `open::printable`, `<answer>` being "answer it
+  in devsandbox's Inbox or with devsandbox access approve <id>"
+  (`asks::popup_answer`). A
   login request's is titled `devsandbox: login request`: "<instance>
-  logs in <credential> as <account> (<writes>): devsandbox
-  access approve <id>" (`exchange::login_popup`; `<writes>` as
+  logs in <credential> as <account> (<writes>): <answer>"
+  (`exchange::login_popup`; `<writes>` as
   `tokens::login_writes` words it, [Brokered login](#brokered-login)
   step 6), or for a claim naming
   no account "a <kind> login from <instance> into <credential> (…):
-  devsandbox access approve <id>". Each instance's popups go
+  <answer>". Each instance's popups go
   through a `desktop::RateLimit`, as the cap bounds a burst of asks but
   not ones answered one after another.
 - **Who answers**: the API, local clients only: `access.pending` lists
@@ -2168,10 +2170,10 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   pending`, `access approve <request> [--for …] [--name <credential>]`
   and `access deny <request>` are clients of them
   ([credentials CLI](../../reference/credentials-cli.md#permission-requests)),
-  and so is the dashboard's modal
+  and so are the dashboard's buttons on the Inbox's ask thread
   ([dashboard](../dashboard/tabs-and-actions.md#permission-requests)).
-  The Inbox's ask thread only points at them: every `inbox.*` user op
-  refuses it, naming `devsandbox access approve|deny <id>`.
+  No `inbox.*` user op answers the thread: each refuses it, naming
+  `devsandbox access approve|deny <id>`.
   `lent::admit` refuses
   `access.*`, `credentials.*` and a `subscribe` to `access` to every
   peer, under either trust.

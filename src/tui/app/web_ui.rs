@@ -3,10 +3,10 @@
 //! requests*): open pairing requests first, they want an answer, then the
 //! paired web devices, under a panel for the web server the daemon runs.
 //!
-//! A pairing request opens its modal by itself, after permission requests
-//! (they hold a sandbox's call), and keys typed within
-//! [`super::access::ANSWER_GUARD`] of it opening are dropped, so a keystroke
-//! meant for something else never lands in the code field. Approving takes
+//! A pairing request opens its modal by itself once no other modal, the
+//! prompt, a terminal or a text input takes keys, and keys typed within
+//! [`ANSWER_GUARD`] of it opening are dropped, so a keystroke meant for
+//! something else never lands in the code field. Approving takes
 //! the 6 digits the device shows, never a yes, and at most one answer per
 //! request is in flight. A lost daemon ([`App::pairings_lost`]) empties the
 //! list without saying requests ended.
@@ -23,11 +23,12 @@ use crate::daemon_config::{WebReach, WebReaches, reach_names};
 use crate::serve::api::{PairingRequest, WebDevice, WebReachChoice, WebStatus};
 use crate::tui::prompt::Prompt;
 
-use super::access::ANSWER_GUARD;
 use super::view::{ConfirmModal, Confirmed};
 use super::{App, Modal, Tab};
 
 pub const CODE_LEN: usize = 6;
+
+pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
 
 pub enum DeviceRow<'a> {
     Pairing(&'a PairingRequest),
@@ -156,7 +157,7 @@ impl App {
             }
             self.modal = Modal::None;
         }
-        self.open_access();
+        self.open_pairing();
     }
 
     pub fn set_web_server(&mut self, status: Option<WebStatus>, boot_start: bool) {
@@ -173,7 +174,7 @@ impl App {
             && matches!(view.action, Confirmed::WebReach { .. } | Confirmed::WebStart { .. })
         {
             self.modal = Modal::None;
-            self.open_access();
+            self.open_pairing();
         }
     }
 
@@ -200,7 +201,7 @@ impl App {
         if stale {
             self.modal = Modal::None;
             self.status = Some("the web dashboard changed: pick again".into());
-            self.open_access();
+            self.open_pairing();
         }
     }
 
@@ -211,7 +212,7 @@ impl App {
                 Some(_) => {}
                 None => {
                     self.modal = Modal::None;
-                    self.open_access();
+                    self.open_pairing();
                 }
             }
         }
@@ -432,7 +433,18 @@ impl App {
             .cloned()
     }
 
+    pub fn set_clock(&mut self, now: std::time::Instant) {
+        self.clock = Some(now);
+    }
+
     pub(super) fn open_pairing(&mut self) {
+        if !matches!(self.modal, Modal::None)
+            || self.prompt.is_some()
+            || self.focus == super::Focus::Terminal
+            || self.takes_raw_keys()
+        {
+            return;
+        }
         if let Some(p) = self.oldest_pairing(false) {
             self.show_pairing(&p);
             self.pairing_guard = self.clock.map(|now| now + ANSWER_GUARD);
@@ -473,7 +485,7 @@ impl App {
             self.modal = Modal::None;
             self.pairing_quiet.insert(id);
             self.status = Some(format!("{name} put off: :pair reopens it"));
-            self.open_access();
+            self.open_pairing();
             return;
         }
         if m.checking || guarded {
@@ -501,7 +513,7 @@ impl App {
                 let (id, name) = (m.id.clone(), m.name.clone());
                 self.modal = Modal::None;
                 self.deny_pairing(id, name);
-                self.open_access();
+                self.open_pairing();
             }
             _ => {}
         }
@@ -564,7 +576,7 @@ impl App {
         if matches!(&self.modal, Modal::Pairing(m) if m.id == id) {
             self.modal = Modal::None;
         }
-        self.open_access();
+        self.open_pairing();
     }
 
     pub fn pairing_note(&self) -> Option<String> {
@@ -624,15 +636,6 @@ mod tests {
             Modal::Pairing(m) => Some(m.id.as_str()),
             _ => None,
         }
-    }
-
-    fn access_request(id: &str) -> crate::serve::api::AccessRequest {
-        serde_json::from_value(serde_json::json!({
-            "id": id, "instance": "web-1", "instance_id": "i1", "sandbox": "web", "credential": "c",
-            "kind": "github", "scope": "pr.write", "repo": null, "method": "POST", "route": "/x",
-            "opened_at": 1, "held": true, "waiting": 1,
-        }))
-        .unwrap()
     }
 
     fn type_line(app: &mut App, text: &str) {
@@ -948,20 +951,6 @@ mod tests {
         type_line(&mut app, "482913");
         app.on_key(key(KeyCode::Enter));
         assert!(app.take_pending_pairing().is_some());
-    }
-
-    #[test]
-    fn permission_requests_open_before_pairing_requests() {
-        let mut app = new_app();
-        app.set_pairings(vec![pairing("P-1")]);
-        app.on_key(key(KeyCode::Esc));
-        app.on_key(key(KeyCode::Char(':')));
-        app.set_pairings(vec![pairing("P-1"), pairing("P-2")]);
-        app.set_access(vec![access_request("R-1")]);
-        app.on_key(key(KeyCode::Esc));
-        assert!(matches!(&app.modal, Modal::Confirm(m) if m.access_id() == Some("R-1")), "the access one first");
-        app.on_key(key(KeyCode::Esc));
-        assert_eq!(pairing_open(&app), Some("P-2"), "then the pairing one not put off");
     }
 
     #[test]
@@ -1545,10 +1534,10 @@ mod tests {
         assert_eq!(app.attention_note().as_deref(), Some("1 device asking to pair (:pair)"));
         app.set_pairings(vec![pairing("P-1"), pairing("P-2")]);
         assert_eq!(app.attention_note().as_deref(), Some("2 devices asking to pair (:pair)"));
-        app.access = vec![access_request("R-1")];
+        app.set_inbox(access_asks(&["R-1"]));
         assert_eq!(
             app.attention_note().as_deref(),
-            Some("1 permission request (:access) · 2 devices asking to pair (:pair)")
+            Some("1 permission request (Inbox) · 2 devices asking to pair (:pair)")
         );
     }
 }

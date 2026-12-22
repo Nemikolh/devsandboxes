@@ -353,7 +353,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 }
                 daemon::DaemonUpdate::IdentityOffer { groups, asked } => app.identity_offer(groups, asked),
                 daemon::DaemonUpdate::Identity { outcome, then } => app.identity_answered(outcome, then),
-                daemon::DaemonUpdate::AccessPending(list) => app.set_access(list),
+                daemon::DaemonUpdate::AccessDecided { request, line } => app.access_answered(&request, line),
                 daemon::DaemonUpdate::WebDevices(list) => app.set_web_devices(list),
                 daemon::DaemonUpdate::Pairings(list) => app.set_pairings(list),
                 daemon::DaemonUpdate::PairingDecided { id, outcome } => app.pairing_answered(&id, outcome),

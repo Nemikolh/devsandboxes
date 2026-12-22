@@ -87,11 +87,10 @@ modal stays this step; the Inbox tab shows the threads read-only.
   the sync (skip while `asks.draining()`), off the hook's caller thread
   if the hook runs under the registry's lock (check `Registry::changed`
   call sites: it must never take the Inbox lock under the registry's).
-  It publishes `inbox.changed` when the store moved. New ids since the
-  last sync raise a desktop popup when `shared.desktop`, through a
-  `RateLimit` like `open_limit` (`daemon.rs:799`): `` `<instance>` asks
-  for credential `<credential>` (<scope>): answer it in devsandbox's
-  Inbox or with `devsandbox access approve <id>` ``. The hook is set
+  It publishes `inbox.changed` when the store moved. (Recon was wrong:
+  the broker already raises a rate-limited desktop popup per new request,
+  `broker::serve::Service::raise` and `exchange::login_popup`; step 2
+  rewords it to point at the Inbox.) The hook is set
   before `asks.load()` (`daemon.rs:365`-`369`), so the first sync runs at
   load. Message text: reuse `access.rs` `modal_text`'s wording, moved to
   a shared place (`commands::access` already owns `login_credential`,
@@ -125,6 +124,9 @@ modal stays this step; the Inbox tab shows the threads read-only.
   `web_ui.rs` until step 3 removes its last user. `App::access` stays
   only if the tab-bar note needs it (it can count ask threads instead:
   prefer that, one source).
+- The broker's popups (`broker::serve::Service::raise`,
+  `exchange::login_popup`) say to answer it in devsandbox's Inbox or with
+  `devsandbox access approve <id>`.
 - Tab-bar note: `N permission request(s) (Inbox)`; `:access` selects the
   oldest pending access ask in the Inbox tab and opens it (`no pending
   permission requests` when none). `src/tui/spec.rs` help text.

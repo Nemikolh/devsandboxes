@@ -65,21 +65,21 @@ changed or not, so that age means collection is slow or failing.
   (client `tui`), so the dashboard is a holder. Connects lazily (starting
   a daemon if none answers; after a version handoff it waits for the
   successor first), subscribes to `inbox`, `instances`, `forwards`,
-  `opens`, `access`, `web`, and watches this root (`instances.watch` with `machines: true`) on every
+  `opens`, `web`, and watches this root (`instances.watch` with `machines: true`) on every
   (re)connect, since a watch doesn't survive the connection; a refused
   subscribe or watch fails the connect. Each (re)connect also refetches
-  the forwards, pending permission requests, web devices and pairing
+  the forwards, web devices and pairing
   requests (a new daemon may hold others) and has the loop reload the
   Inbox (changes meanwhile only reached it by the store's stamp).
   Reconnects after a `closing`, an EOF or an error on the `Backoff`
   schedule (at once, then 1 s doubling to 30 s). A lost connection, or
   one that can't be made, is a `DaemonUpdate::Down`: the tree keeps its
   last snapshot, marked stale with why, until the next push, and the
-  Ports, permission and device rows empty; the pairing requests are left
+  Ports and device rows empty; the pairing requests are left
   to the `Down` (`App::pairings_lost`), so the dashboard can tell a lost
   connection from requests that ended. Relays pushes as `DaemonUpdate`s
   (`Snapshot`, `Down`, `InboxChanged`, `InstancesChanged`, `Shown`,
-  `Ports`, `AccessPending`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
+  `Ports`, `AccessDecided`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
   `line_update`) and carries the one-shot `Cmd`s: `Fetch` (logs, config,
   inspect), `BuildLog`, `Signal`, `Rename`, `Done`, `Cancel`, `Inbox`
   ops, `ForwardAdd`/`ForwardRm`, `AccessDecide`,

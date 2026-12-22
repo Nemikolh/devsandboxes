@@ -3280,10 +3280,11 @@ fn request_popup(ask: &Ask, id: &str) -> String {
     let on = ask.key.repo.as_deref().map(|r| format!(" on {}", p(r))).unwrap_or_default();
     let target = ask.key.presence.as_ref().map(|t| format!(", for {}", p(&t.target))).unwrap_or_default();
     format!(
-        "{} asks {} {}{on}{target}: devsandbox access approve {id}",
+        "{} asks {} {}{on}{target}: {}",
         p(&ask.instance),
         p(&ask.key.credential),
-        p(&ask.key.scope)
+        p(&ask.key.scope),
+        asks::popup_answer(id)
     )
 }
 

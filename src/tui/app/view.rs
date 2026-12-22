@@ -7,7 +7,6 @@ use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKin
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
-use crate::broker::asks::Answer;
 use crate::build_log::Tail;
 use crate::commands::vscode::Goto;
 use crate::config::SandboxText;
@@ -105,7 +104,8 @@ Inbox thread (shadows the dashboard keys while focused)
   ↑/k ↓/j     scroll    pgup/pgdn  page   g / G  newest / oldest
   enter       open the thread's link (↗)
   1-9         run an action: host verbs (⌂) run now; the rest is an
-              event the dispatcher pulls with `devsbd events` (✓ = done)
+              event the dispatcher pulls with `devsbd events` (✓ = done);
+              on a git guard or permission request thread, answer it
   r / i       focus the reply input
   tab         focus the open forms (pinned under the header), else the
               reply input
@@ -169,12 +169,9 @@ Command prompt (:)
   port <instance> [--service s] [--address a] <[host:]port>
               (an instance is required; a global service is reached by
                naming any instance that references it)
-  access      the oldest pending permission request (the header counts
-              them): o once · i this instance · a always (not on a
-              presence one) · d deny · esc later (it stays pending; a
-              new one opens by itself); a login one takes o (confirm)
-              or d only
-  pair        the oldest device asking to pair (opens by itself too):
+  access      open the oldest pending permission request in the Inbox
+              (the header counts them); its numbered buttons answer it
+  pair        the oldest device asking to pair (opens by itself):
               type the 6 digits it shows, enter pairs · d deny ·
               esc later (it stays pending, :pair reopens it)
   device-rename <device> <name…>
@@ -315,9 +312,6 @@ impl ConfirmModal {
             Confirmed::Profile { .. } => "↑↓ move · enter switch · esc cancel",
             Confirmed::Attach { .. } => "↑↓ move · enter attach · esc cancel",
             Confirmed::WebReach { .. } => "↑↓ move · space on/off · enter apply · esc cancel",
-            Confirmed::Access { kind: AccessKind::Scope, .. } => "o once · i this instance · a always · d deny · esc later",
-            Confirmed::Access { kind: AccessKind::Presence, .. } => "o once · i this instance · d deny · esc later",
-            Confirmed::Access { kind: AccessKind::Login, .. } => "o confirm · d deny · esc later",
         }
     }
 
@@ -334,9 +328,6 @@ impl ConfirmModal {
             Confirmed::Profile { .. } => "[enter] switch  [esc] cancel",
             Confirmed::Attach { .. } => "[enter] attach (an attached one is taken over)  [esc] cancel",
             Confirmed::WebReach { .. } => "[space] on/off  [enter] apply  [esc] cancel",
-            Confirmed::Access { kind: AccessKind::Scope, .. } => "[o] once  [i] this instance  [a] always  [d] deny  [esc] later",
-            Confirmed::Access { kind: AccessKind::Presence, .. } => "[o] once  [i] this instance (this target)  [d] deny  [esc] later",
-            Confirmed::Access { kind: AccessKind::Login, .. } => "[o] confirm (store the tokens)  [d] deny  [esc] later",
         }
     }
 
@@ -362,13 +353,6 @@ impl ConfirmModal {
     pub fn is_identity(&self) -> bool {
         matches!(self.action, Confirmed::Identity { .. } | Confirmed::IdentityOffer(_))
     }
-
-    pub fn access_id(&self) -> Option<&str> {
-        match &self.action {
-            Confirmed::Access { id, .. } => Some(id),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -379,19 +363,11 @@ pub(super) enum Confirmed {
     IdentityOffer(Vec<Group>),
     Profile { instance: String, profiles: Vec<String>, current: Option<String>, cursor: usize },
     Attach { instance: String, sessions: Vec<(String, String)>, cursor: usize },
-    Access { id: String, kind: AccessKind },
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
     DeviceRevoke { id: String, name: String },
     WebStop,
     WebReach { choices: Vec<WebReachChoice>, base: Vec<WebReachChoice>, cursor: usize },
     WebStart { reaches: WebReaches, running: Option<WebReaches> },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AccessKind {
-    Scope,
-    Presence,
-    Login,
 }
 
 pub(super) fn session_lines(sessions: &[(String, String)], cursor: usize) -> Vec<String> {
@@ -575,7 +551,7 @@ impl App {
             Modal::Qr(_) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q' | 'c') | KeyCode::Enter) {
                     self.modal = Modal::None;
-                    self.open_access();
+                    self.open_pairing();
                 }
             }
             Modal::Config(view) => match key.code {
@@ -645,25 +621,6 @@ impl App {
                     Confirmed::IdentityOffer(groups) => self.identity_chosen(choice, IdentityOn::Groups(groups), None),
                     _ => {}
                 }
-            }
-            Modal::Confirm(view) if view.access_id().is_some() => {
-                let kind = match view.action {
-                    Confirmed::Access { kind, .. } => kind,
-                    _ => return,
-                };
-                let answer = match key.code {
-                    KeyCode::Char('o') => Some(Answer::Once),
-                    KeyCode::Char('i') if kind != AccessKind::Login => Some(Answer::Instance),
-                    KeyCode::Char('a') if kind == AccessKind::Scope => Some(Answer::Always),
-                    KeyCode::Char('d') => Some(Answer::Deny),
-                    KeyCode::Esc | KeyCode::Char('q') => None,
-                    _ => return,
-                };
-                let id = view.access_id().unwrap_or_default().to_string();
-                if answer.is_some() && self.access_guarded() {
-                    return;
-                }
-                self.access_chosen(id, answer);
             }
             Modal::Confirm(view) if matches!(view.action, Confirmed::Profile { .. }) => {
                 let Confirmed::Profile { instance, profiles, current, cursor } = &mut view.action else { return };
@@ -777,8 +734,7 @@ impl App {
                         | Confirmed::IdentityOffer(_)
                         | Confirmed::Profile { .. }
                         | Confirmed::Attach { .. }
-                        | Confirmed::WebReach { .. }
-                        | Confirmed::Access { .. },
+                        | Confirmed::WebReach { .. },
                         _,
                     ) => {}
                 }

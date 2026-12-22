@@ -360,16 +360,30 @@ const TARGET_KEYS: [(char, &str, bool); 4] =
 
 const STOPPED: &str = " (stopped)";
 
-pub(super) const ANSWER_ASK: &str = "answer it with :access";
+fn host_button(i: usize, label: &str) -> PaneLine {
+    vec![(Tone::Bold, format!("[{}] ", i + 1)), (Tone::Plain, label.to_string()), (Tone::Dim, " ⌂".into())]
+}
 
 fn guard_buttons(t: &Thread) -> Vec<PaneLine> {
     if t.state == Some(State::Done) || !t.is_guard_item() {
         return Vec::new();
     }
-    let button = |i: usize, a: crate::inbox::GuardAnswer| {
-        vec![(Tone::Bold, format!("[{}] ", i + 1)), (Tone::Plain, a.label().to_string()), (Tone::Dim, " ⌂".into())]
-    };
-    crate::inbox::GuardAnswer::ALL.into_iter().enumerate().map(|(i, a)| button(i, a)).collect()
+    crate::inbox::GuardAnswer::ALL.into_iter().enumerate().map(|(i, a)| host_button(i, a.label())).collect()
+}
+
+pub(super) fn ask_answers(t: &Thread) -> Vec<(&'static str, &'static str)> {
+    match &t.ask {
+        Some(ask) if t.kind == Kind::Ask && t.awaits_answer() => ask.answers(),
+        _ => Vec::new(),
+    }
+}
+
+fn ask_hint(t: &Thread) -> String {
+    match ask_answers(t).len() {
+        0 => "nothing left to answer".into(),
+        2 => "answer it with [1] or [2]".into(),
+        n => format!("answer it with [1]-[{n}]"),
+    }
 }
 
 pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, utc_offset: i64) -> Vec<HeaderRow> {
@@ -407,7 +421,7 @@ pub fn pane_header(t: &Thread, child: Option<&ChildInfo>, target_stopped: bool, 
     }
     let mut buttons: Vec<PaneLine> = match t.kind {
         Kind::Guard => guard_buttons(t),
-        Kind::Ask => Vec::new(),
+        Kind::Ask => ask_answers(t).into_iter().enumerate().map(|(i, (_, label))| host_button(i, label)).collect(),
         _ => t
             .actions
             .iter()
@@ -573,6 +587,29 @@ impl App {
         self.clamp_selection();
     }
 
+    pub(super) fn open_inbox_thread(&mut self, id: u64) {
+        let view = self.inbox.view;
+        let showing = self.inbox.threads().iter().find(|t| t.id == id).map(|t| match view.shows(t) {
+            true => view,
+            false if View::NeedsYou.shows(t) => View::NeedsYou,
+            false => View::All,
+        });
+        if let Some(showing) = showing.filter(|v| *v != view) {
+            self.inbox.shown = None;
+            self.inbox.view = showing;
+            self.inbox.set_list_offset(0);
+        }
+        self.reselect_inbox(Some(id));
+        if self.tab == Tab::Inbox {
+            self.sync_inbox_selection();
+        } else {
+            self.set_tab(Tab::Inbox);
+        }
+        self.close_form_edit();
+        self.inbox.reply = None;
+        self.inbox.focus = InboxFocus::Thread;
+    }
+
     pub(super) fn focus_inbox_thread(&mut self) {
         if self.selected_inbox_thread().is_some() {
             self.inbox.focus = InboxFocus::Thread;
@@ -646,7 +683,7 @@ impl App {
             KeyCode::Char('c') if ctrl => self.should_quit = true,
             KeyCode::Char(':') => self.open_prompt(),
             KeyCode::Char('?') => self.open_help(),
-            KeyCode::Enter if t.kind == Kind::Ask => self.status = Some(ANSWER_ASK.into()),
+            KeyCode::Enter if t.kind == Kind::Ask => self.status = Some(ask_hint(&t)),
             KeyCode::Enter => match link {
                 Some(link) => self.request_open_link(link),
                 None => self.status = Some("no link on this thread".into()),
@@ -680,7 +717,7 @@ impl App {
             Kind::Thread => self.mark_thread_done(&t),
             Kind::Guard if t.is_guard_item() => self.status = Some("answer it with [1] or [2]".into()),
             Kind::Guard => self.status = Some("the next command on a terminal asks about each; `devsandbox guard ls` lists them".into()),
-            Kind::Ask => self.status = Some(ANSWER_ASK.into()),
+            Kind::Ask => self.status = Some(ask_hint(&t)),
         }
     }
 

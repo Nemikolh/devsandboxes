@@ -69,7 +69,7 @@ pub enum DaemonUpdate {
     Done { status: String, failed: bool, report: bool },
     IdentityOffer { groups: Vec<Group>, asked: bool },
     Identity { outcome: Result<String, String>, then: Option<PromptAction> },
-    AccessPending(Vec<AccessRequest>),
+    AccessDecided { request: String, line: String },
     WebDevices(Vec<WebDevice>),
     Pairings(Vec<PairingRequest>),
     PairingDecided { id: String, outcome: PairingOutcome },
@@ -514,17 +514,6 @@ fn access_decide_status(request: &str, answer: asks::Answer, reply: Answer) -> S
     }
 }
 
-fn access_requests(reply: Answer) -> Result<Vec<AccessRequest>, String> {
-    #[derive(serde::Deserialize)]
-    struct Pending {
-        requests: Vec<AccessRequest>,
-    }
-    match reply {
-        Answer::Refused(msg) => Err(format!("access: {msg}")),
-        reply => reply.parse::<Pending>("access").map(|p| p.requests),
-    }
-}
-
 fn web_devices(reply: Answer) -> Result<Vec<WebDevice>, String> {
     #[derive(serde::Deserialize)]
     struct Listed {
@@ -723,7 +712,7 @@ fn watch_call(dir: &Path) -> (&'static str, Value) {
 
 fn open(connect: &Connector, dir: &Path, after_handoff: bool) -> Result<Conn> {
     let mut conn = connect(after_handoff)?;
-    let r = conn.call("subscribe", json!({ "topics": ["inbox", "instances", "forwards", "opens", "access", "web"] }))?;
+    let r = conn.call("subscribe", json!({ "topics": ["inbox", "instances", "forwards", "opens", "web"] }))?;
     if let Some(e) = r.error {
         anyhow::bail!("subscribe: {} ({})", e.message, e.code);
     }
@@ -831,7 +820,6 @@ impl Worker<'_> {
                 self.down = None;
                 self.send(DaemonUpdate::InboxChanged);
                 self.fetch_ports();
-                self.fetch_access();
                 self.fetch_devices();
                 self.fetch_pairings();
                 self.fetch_web();
@@ -853,7 +841,6 @@ impl Worker<'_> {
         self.conn = None;
         self.connected.store(false, Ordering::Release);
         self.send(DaemonUpdate::Ports(Vec::new()));
-        self.send(DaemonUpdate::AccessPending(Vec::new()));
         self.send(DaemonUpdate::WebDevices(Vec::new()));
         self.send(DaemonUpdate::Down("connection lost".into()));
         self.after_handoff = after_handoff;
@@ -872,7 +859,6 @@ impl Worker<'_> {
             "instances.snapshot" => self.send(snapshot_update(note.params)),
             "instances.changed" => self.send(DaemonUpdate::InstancesChanged),
             "forwards.changed" => self.fetch_ports(),
-            "access.changed" => self.fetch_access(),
             "webDevices.changed" => self.fetch_devices(),
             "webPairing.changed" => self.fetch_pairings(),
             "web.changed" => self.send(web_update(note.params, boot_start())),
@@ -902,17 +888,6 @@ impl Worker<'_> {
                 (None, None) => {}
             },
             Err(_) => self.lost(false),
-        }
-    }
-
-    fn fetch_access(&mut self) {
-        if self.conn.is_none() {
-            return;
-        }
-        let reply = self.one_shot("access", ("access.pending", json!({})));
-        match access_requests(reply) {
-            Ok(list) => self.send(DaemonUpdate::AccessPending(list)),
-            Err(line) => self.send(DaemonUpdate::Status(line)),
         }
     }
 
@@ -987,7 +962,8 @@ impl Worker<'_> {
 
     fn access_decide(&mut self, request: &str, answer: asks::Answer) {
         let reply = self.one_shot("access", access_decide_call(request, answer));
-        self.send(DaemonUpdate::Status(access_decide_status(request, answer, reply)));
+        let line = access_decide_status(request, answer, reply);
+        self.send(DaemonUpdate::AccessDecided { request: request.to_string(), line });
     }
 
     fn forward_add(&mut self, req: &PortRequest) {
@@ -1885,10 +1861,6 @@ mod tests {
         assert_eq!(line, "denied R-1: `web-1` `github-work` pr.write, kept until `devsandbox access revoke R-1`");
         assert_eq!(access_decide_status("R-1", asks::Answer::Once, Answer::Refused("no pending request `R-1`".into())), "R-1: no pending request `R-1`");
         assert_eq!(access_decide_status("R-1", asks::Answer::Once, Answer::Unreachable("access: needs devsandbox serve".into())), "access: needs devsandbox serve");
-
-        let listed = access_requests(Answer::Ok(json!({"requests": [request]}))).unwrap();
-        assert_eq!((listed.len(), listed[0].id.as_str()), (1, "R-1"));
-        assert_eq!(access_requests(Answer::Refused("this daemon brokers no credentials".into())), Err("access: this daemon brokers no credentials".into()));
     }
 
     #[test]

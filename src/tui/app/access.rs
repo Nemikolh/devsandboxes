@@ -1,372 +1,262 @@
 //! Permission requests (docs/architecture/dashboard/tabs-and-actions.md,
-//! *Permission requests*). A request listed while another modal is up,
-//! the prompt is open or keys go to a terminal or a text input waits for
-//! them to close, so a modal never takes keys typed for something else.
-//! One that opens by itself ignores answers for [`ANSWER_GUARD`], so a key
-//! already on its way (`a` to attach, `o` for VS Code) doesn't answer it.
+//! *Permission requests*), answered in the Inbox: the host mirrors each
+//! pending request as an ask thread, whose numbered buttons come from its
+//! `HostAsk`, never from anything a container wrote, and answer through
+//! the registry's own decide (`access.decide`). At most one answer per
+//! request is in flight. The Inbox is the one source: the tab bar counts
+//! and `:access` opens its live access ask threads, so nothing opens by
+//! itself over what the user is doing.
 //!
-//! I/O-free: the list comes in through [`App::set_access`], an answer goes
-//! out through [`App::take_pending_decide`].
+//! I/O-free: an answer goes out through [`App::take_pending_decide`] and
+//! its outcome comes back through [`App::access_answered`].
 
 use crate::broker::asks::Answer;
-use crate::serve::api::AccessRequest;
+use crate::inbox::ask::Source;
+use crate::inbox::Thread;
 
-use super::view::{AccessKind, ConfirmModal, Confirmed};
-use super::{App, Modal};
+use super::App;
 
-pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
-
-fn modal_text(r: &AccessRequest) -> (String, Vec<String>) {
-    let (question, fields) = crate::commands::access::request_text(r, true);
-    (question, fields.into_iter().map(|(label, value)| format!("  {label:<8} {value}")).collect())
+fn pending_access(t: &Thread) -> bool {
+    t.asks_from(Source::Access) && t.needs_you()
 }
 
 impl App {
-    pub fn set_access(&mut self, list: Vec<AccessRequest>) {
-        self.access_quiet.retain(|id| list.iter().any(|r| &r.id == id));
-        self.access = list;
-        if let Modal::Confirm(view) = &self.modal
-            && let Some(id) = view.access_id()
-            && !self.access.iter().any(|r| r.id == id)
-        {
+    pub(super) fn answer_ask(&mut self, t: &Thread, n: usize) {
+        let id = t.key.clone().unwrap_or_default();
+        if !t.awaits_answer() {
             self.status = Some(format!("permission request {id}: no longer pending"));
-            self.modal = Modal::None;
-        }
-        self.open_access();
-    }
-
-    pub(super) fn open_access(&mut self) {
-        if !matches!(self.modal, Modal::None)
-            || self.prompt.is_some()
-            || self.focus == super::Focus::Terminal
-            || self.takes_raw_keys()
-        {
             return;
         }
-        match self.access.iter().find(|r| !self.access_quiet.contains(&r.id)).cloned() {
-            Some(r) => {
-                self.show_access(&r);
-                self.access_guard = self.clock.map(|now| now + ANSWER_GUARD);
-            }
-            None => self.open_pairing(),
-        }
-    }
-
-    pub fn set_clock(&mut self, now: std::time::Instant) {
-        self.clock = Some(now);
-    }
-
-    pub(super) fn access_guarded(&self) -> bool {
-        matches!((self.access_guard, self.clock), (Some(until), Some(now)) if now < until)
-    }
-
-    pub(super) fn reopen_access(&mut self) {
-        match self.access.first().cloned() {
-            Some(r) => self.show_access(&r),
-            None => self.status = Some("no pending permission requests".into()),
-        }
-    }
-
-    fn show_access(&mut self, r: &AccessRequest) {
-        self.access_guard = None;
-        let (question, body) = modal_text(r);
-        let kind = match (&r.login, &r.presence) {
-            (Some(_), _) => AccessKind::Login,
-            (None, Some(_)) => AccessKind::Presence,
-            (None, None) => AccessKind::Scope,
+        let answer = super::inbox::ask_answers(t).get(n).and_then(|(marker, _)| Answer::parse(marker));
+        let Some(answer) = answer.filter(|_| !id.is_empty()) else {
+            self.status = Some(format!("no action {}", n + 1));
+            return;
         };
-        let action = Confirmed::Access { id: r.id.clone(), kind };
-        self.modal = Modal::Confirm(ConfirmModal::new(question, body, action));
-    }
-
-    pub(super) fn access_chosen(&mut self, id: String, answer: Option<Answer>) {
-        self.modal = Modal::None;
-        self.access_quiet.insert(id.clone());
-        match answer {
-            Some(answer) => {
-                self.status = Some(format!("answering {id}…"));
-                self.pending_decide = Some((id, answer));
-            }
-            None => self.status = Some(format!("{id} put off: :access reopens it")),
+        if !self.access_in_flight.insert(id.clone()) {
+            self.status = Some(format!("still answering {id}…"));
+            return;
         }
-        self.open_access();
-    }
-
-    pub fn access_note(&self) -> Option<String> {
-        match self.access.len() {
-            0 => None,
-            1 => Some("1 permission request (:access)".into()),
-            n => Some(format!("{n} permission requests (:access)")),
-        }
+        self.status = Some(format!("answering {id}…"));
+        self.pending_decide = Some((id, answer));
     }
 
     pub fn take_pending_decide(&mut self) -> Option<(String, Answer)> {
         self.pending_decide.take()
+    }
+
+    pub fn access_answered(&mut self, id: &str, line: String) {
+        self.access_in_flight.remove(id);
+        self.status = Some(line);
+    }
+
+    pub(super) fn open_oldest_access(&mut self) {
+        match self.inbox.threads().iter().filter(|t| pending_access(t)).map(|t| t.id).min() {
+            Some(id) => self.open_inbox_thread(id),
+            None => self.status = Some("no pending permission requests".into()),
+        }
+    }
+
+    pub fn access_note(&self) -> Option<String> {
+        match self.inbox.threads().iter().filter(|t| pending_access(t)).count() {
+            0 => None,
+            1 => Some("1 permission request (Inbox)".into()),
+            n => Some(format!("{n} permission requests (Inbox)")),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::broker::asks::Answer;
-    use crate::serve::api::AccessRequest;
+    use crate::inbox::{ask::Source, AccessAnswers, AskEnd, AskPut, Inbox, View};
+    use crate::tui::app::inbox::{pane_header, HeaderRow, InboxFocus};
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
 
-    fn request(id: &str) -> AccessRequest {
-        AccessRequest {
-            id: id.into(),
-            instance: "web-1".into(),
-            instance_id: "i1".into(),
-            sandbox: "web".into(),
-            credential: "github-work".into(),
-            kind: "github".into(),
-            scope: "pr.write".into(),
-            repo: Some("o/r".into()),
-            method: "POST".into(),
-            route: "/repos/o/r/pulls".into(),
-            presence: None,
-            login: None,
-            opened_at: 1,
-            held: true,
-            waiting: 1,
-        }
+    fn synced(live: &[AskPut], end: AskEnd) -> Inbox {
+        let mut inbox = Inbox::default();
+        inbox.ask_sync(Source::Access, 10, live, &|_| end.clone());
+        inbox
     }
 
-    fn shown(app: &App) -> Option<&str> {
-        match &app.modal {
-            Modal::Confirm(m) => m.access_id(),
-            _ => None,
-        }
+    fn open_one(app: &mut App, answers: AccessAnswers) -> Inbox {
+        let inbox = synced(&[access_ask("R-1", answers)], AskEnd::Expired);
+        app.set_inbox(inbox.clone());
+        app.on_key(key(KeyCode::Char('4')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.inbox.focus, InboxFocus::Thread);
+        app.take_pending_inbox();
+        inbox
     }
 
-    #[test]
-    fn a_new_request_opens_its_modal() {
-        let mut app = new_app();
-        app.set_access(vec![request("R-1")]);
-        assert_eq!(shown(&app), Some("R-1"));
-        let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert_eq!(m.question, "`web-1` (sandbox web) asks for credential `github-work` (github)");
-        assert_eq!(
-            m.body,
-            [
-                "  scope    pr.write on o/r",
-                "  call     POST /repos/o/r/pulls",
-                "  held     yes, a call waits on the answer",
-                "  request  R-1",
-            ]
-        );
-        assert_eq!(m.choices(), "[o] once  [i] this instance  [a] always  [d] deny  [esc] later");
-        assert_eq!(app.access_note().as_deref(), Some("1 permission request (:access)"));
-        app.set_access(vec![request("R-1"), request("R-2")]);
-        assert_eq!(shown(&app), Some("R-1"), "a second one waits for the first");
-        assert_eq!(app.access_note().as_deref(), Some("2 permission requests (:access)"));
+    fn buttons(app: &App) -> Vec<String> {
+        pane_header(app.selected_inbox_thread().unwrap(), None, false, 0)
+            .into_iter()
+            .filter_map(|row| match row {
+                HeaderRow::Buttons(b) => Some(b),
+                _ => None,
+            })
+            .flatten()
+            .map(|b| b.into_iter().map(|(_, s)| s).collect())
+            .collect()
     }
 
-    #[test]
-    fn a_presence_request_shows_its_target_and_takes_no_always() {
-        let mut app = new_app();
-        let tag = AccessRequest { presence: Some("v1".into()), route: "/repos/o/r/git/refs/tags/v1".into(), method: "DELETE".into(), ..request("R-1") };
-        app.set_access(vec![tag]);
-        let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert_eq!(
-            m.body,
-            [
-                "  scope    pr.write on o/r",
-                "  call     DELETE /repos/o/r/git/refs/tags/v1",
-                "  target   v1 (a person approves each one)",
-                "  held     yes, a call waits on the answer",
-                "  request  R-1",
-            ]
-        );
-        assert_eq!(m.choices(), "[o] once  [i] this instance (this target)  [d] deny  [esc] later");
-        assert!(!m.keys_hint().contains("always"), "{}", m.keys_hint());
-        app.on_key(key(KeyCode::Char('a')));
-        assert_eq!(shown(&app), Some("R-1"), "`a` does nothing");
-        assert_eq!(app.take_pending_decide(), None);
-        app.on_key(key(KeyCode::Char('i')));
-        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Instance)));
+    fn press(app: &mut App, c: char) -> Option<(String, Answer)> {
+        app.on_key(key(KeyCode::Char(c)));
+        app.take_pending_decide()
     }
 
-    #[test]
-    fn a_login_request_shows_the_account_and_takes_confirm_or_deny_only() {
-        use crate::serve::api::AccessLogin;
-        let mut app = new_app();
-        let login = |new, note: Option<&str>| AccessRequest {
-            credential: "claude".into(),
-            kind: "anthropic".into(),
-            scope: "login".into(),
-            repo: None,
-            login: Some(AccessLogin {
-                account: Some("alice@example.com (Acme)".into()),
-                new,
-                profile: None,
-                note: note.map(String::from),
-                replaces: (!new).then(|| "a login, renewable".into()),
-            }),
-            ..request("R-1")
-        };
-        app.set_access(vec![login(false, Some("consumer plan: Claude Code only"))]);
-        let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert_eq!(m.question, "`web-1` (sandbox web) logs in credential `claude` (anthropic, replaces a login, renewable) as alice@example.com (Acme)");
-        assert_eq!(m.body, ["  note     consumer plan: Claude Code only", "  request  R-1"]);
-        assert_eq!(m.choices(), "[o] confirm (store the tokens)  [d] deny  [esc] later");
-        assert_eq!(m.keys_hint(), "o confirm · d deny · esc later");
-        for c in ['i', 'a'] {
-            app.on_key(key(KeyCode::Char(c)));
-            assert_eq!(shown(&app), Some("R-1"), "`{c}` does nothing");
-            assert_eq!(app.take_pending_decide(), None);
-        }
-        app.on_key(key(KeyCode::Char('o')));
-        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Once)));
-
-        let mut app = new_app();
-        app.set_access(vec![login(true, None)]);
-        let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert!(m.question.contains("(anthropic, new)"), "{}", m.question);
-        assert_eq!(m.body, ["  request  R-1"]);
-
-        let mut app = new_app();
-        let mut mcp = login(true, None);
-        (mcp.credential, mcp.kind) = ("mcp-linear".into(), "mcp:linear".into());
-        mcp.login.as_mut().unwrap().account = None;
-        app.set_access(vec![mcp]);
-        let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert_eq!(m.question, "`web-1` (sandbox web) logs in credential `mcp-linear` (mcp:linear, new)", "an MCP server names no account");
-        app.on_key(key(KeyCode::Char('d')));
-        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Deny)));
-
-        let profile = |replaces: Option<&str>| {
-            let mut r = login(false, None);
-            r.credential = "claude@personal".into();
-            let l = r.login.as_mut().unwrap();
-            (l.profile, l.replaces) = (Some("personal".into()), replaces.map(String::from));
-            r
-        };
-        let mut app = new_app();
-        app.set_access(vec![profile(None)]);
-        let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert_eq!(
-            m.question,
-            "`web-1` (sandbox web) logs in credential `claude` (anthropic, adds profile personal's secret, its other secrets stay) as alice@example.com (Acme)"
-        );
-        let mut app = new_app();
-        app.set_access(vec![profile(Some("a login, renewable"))]);
-        let Modal::Confirm(m) = &app.modal else { unreachable!() };
-        assert_eq!(
-            m.question,
-            "`web-1` (sandbox web) logs in credential `claude` (anthropic, profile personal's secret, replaces a login, renewable) as alice@example.com (Acme)"
-        );
-    }
-
-    #[test]
-    fn not_over_another_modal_the_prompt_or_a_terminal() {
-        let mut app = new_app();
-        app.open_help();
-        app.set_access(vec![request("R-1")]);
-        assert!(matches!(app.modal, Modal::Help(_)));
-        app.on_key(key(KeyCode::Esc));
-        assert_eq!(shown(&app), Some("R-1"));
-
-        let mut app = new_app();
+    fn type_command(app: &mut App, line: &str) {
         app.on_key(key(KeyCode::Char(':')));
-        app.set_access(vec![request("R-1")]);
-        assert!(shown(&app).is_none());
-        app.on_key(key(KeyCode::Esc));
-        assert_eq!(shown(&app), Some("R-1"));
-
-        let mut app = new_app();
-        app.focus = Focus::Terminal;
-        app.set_access(vec![request("R-1")]);
-        assert!(shown(&app).is_none());
+        for c in line.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Enter));
     }
 
     #[test]
-    fn a_request_answered_elsewhere_closes_its_modal() {
+    fn an_open_request_shows_its_answers_and_a_number_answers_it() {
         let mut app = new_app();
-        app.set_access(vec![request("R-1"), request("R-2")]);
-        app.set_access(vec![request("R-2")]);
-        assert_eq!(shown(&app), Some("R-2"), "the next one opens");
-        assert_eq!(app.status.as_deref(), Some("permission request R-1: no longer pending"));
-        app.set_access(Vec::new());
-        assert!(matches!(app.modal, Modal::None));
-        assert_eq!(app.access_note(), None);
-    }
-
-    #[test]
-    fn each_key_queues_its_answer() {
-        for (c, answer) in [('o', Answer::Once), ('i', Answer::Instance), ('a', Answer::Always), ('d', Answer::Deny)] {
+        open_one(&mut app, AccessAnswers::Scope);
+        assert_eq!(buttons(&app), ["[1] Once ⌂", "[2] This instance ⌂", "[3] Always ⌂", "[4] Deny ⌂"]);
+        for (c, answer) in [('1', Answer::Once), ('2', Answer::Instance), ('3', Answer::Always), ('4', Answer::Deny)] {
             let mut app = new_app();
-            app.set_access(vec![request("R-1")]);
-            app.on_key(key(KeyCode::Char(c)));
-            assert!(matches!(app.modal, Modal::None), "{c}");
-            assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), answer)), "{c}");
-            app.set_access(vec![request("R-1")]);
-            assert!(shown(&app).is_none(), "{c}");
+            open_one(&mut app, AccessAnswers::Scope);
+            assert_eq!(press(&mut app, c), Some(("R-1".to_string(), answer)), "{c}");
+            assert_eq!(app.status.as_deref(), Some("answering R-1…"));
+            assert_eq!(app.take_pending_inbox(), [], "no op on the thread");
         }
         let mut app = new_app();
-        app.set_access(vec![request("R-1")]);
-        app.on_key(key(KeyCode::Char('y')));
-        assert_eq!(shown(&app), Some("R-1"), "other keys do nothing");
-        assert_eq!(app.take_pending_decide(), None);
+        open_one(&mut app, AccessAnswers::Scope);
+        assert_eq!(press(&mut app, '5'), None);
+        assert_eq!(app.status.as_deref(), Some("no action 5"));
     }
 
     #[test]
-    fn a_modal_that_opened_by_itself_ignores_answers_at_first() {
-        use super::ANSWER_GUARD;
-        let t0 = std::time::Instant::now();
+    fn neither_enter_nor_d_answers_it() {
         let mut app = new_app();
-        app.set_clock(t0);
-        app.set_access(vec![request("R-1")]);
-        app.set_clock(t0 + ANSWER_GUARD - std::time::Duration::from_millis(1));
-        app.on_key(key(KeyCode::Char('a')));
-        assert_eq!(shown(&app), Some("R-1"), "still open");
-        assert_eq!(app.take_pending_decide(), None);
-        app.set_clock(t0 + ANSWER_GUARD);
-        app.on_key(key(KeyCode::Char('a')));
-        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Always)));
-
-        let mut app = new_app();
-        app.set_clock(t0);
-        app.set_access(vec![request("R-1")]);
-        app.on_key(key(KeyCode::Esc));
-        assert!(matches!(app.modal, Modal::None), "esc works inside the guard");
-
-        for c in ":access".chars() {
-            app.on_key(key(KeyCode::Char(c)));
+        open_one(&mut app, AccessAnswers::Scope);
+        for code in [KeyCode::Enter, KeyCode::Char('d')] {
+            app.status = None;
+            app.on_key(key(code));
+            assert_eq!(app.status.as_deref(), Some("answer it with [1]-[4]"), "{code:?}");
         }
-        app.on_key(key(KeyCode::Enter));
-        assert_eq!(shown(&app), Some("R-1"));
-        app.on_key(key(KeyCode::Char('d')));
-        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Deny)));
+        assert_eq!(app.take_pending_decide(), None);
+        assert_eq!(app.take_pending_inbox(), []);
     }
 
     #[test]
-    fn esc_puts_off_until_access() {
+    fn a_presence_request_takes_no_always() {
         let mut app = new_app();
-        app.set_access(vec![request("R-1")]);
-        app.on_key(key(KeyCode::Esc));
-        assert!(matches!(app.modal, Modal::None));
+        open_one(&mut app, AccessAnswers::Presence);
+        assert_eq!(buttons(&app), ["[1] Once ⌂", "[2] This instance (this target) ⌂", "[3] Deny ⌂"]);
+        assert_eq!(press(&mut app, '4'), None);
+        assert_eq!(app.status.as_deref(), Some("no action 4"));
+        assert_eq!(press(&mut app, '3'), Some(("R-1".to_string(), Answer::Deny)), "3 is deny, not always");
+        let mut app = new_app();
+        open_one(&mut app, AccessAnswers::Presence);
+        assert_eq!(press(&mut app, '2'), Some(("R-1".to_string(), Answer::Instance)));
+    }
+
+    #[test]
+    fn a_login_request_takes_confirm_or_deny_only() {
+        let mut app = new_app();
+        open_one(&mut app, AccessAnswers::Login);
+        assert_eq!(buttons(&app), ["[1] Confirm (store the tokens) ⌂", "[2] Deny ⌂"]);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.status.as_deref(), Some("answer it with [1] or [2]"));
+        assert_eq!(press(&mut app, '3'), None);
+        assert_eq!(app.status.as_deref(), Some("no action 3"));
+        assert_eq!(press(&mut app, '1'), Some(("R-1".to_string(), Answer::Once)), "confirm is once, no name");
+        let mut app = new_app();
+        open_one(&mut app, AccessAnswers::Login);
+        assert_eq!(press(&mut app, '2'), Some(("R-1".to_string(), Answer::Deny)));
+    }
+
+    #[test]
+    fn one_answer_in_flight_per_request() {
+        let mut app = new_app();
+        open_one(&mut app, AccessAnswers::Scope);
+        assert_eq!(press(&mut app, '1'), Some(("R-1".to_string(), Answer::Once)));
+        assert_eq!(press(&mut app, '1'), None, "a second press while R-1 is answered is ignored");
+        assert_eq!(press(&mut app, '4'), None);
+        assert_eq!(app.status.as_deref(), Some("still answering R-1…"));
+        app.access_answered("R-1", "R-1: no pending request `R-1`".into());
+        assert_eq!(app.status.as_deref(), Some("R-1: no pending request `R-1`"), "the reply's line");
+        assert_eq!(press(&mut app, '4'), Some(("R-1".to_string(), Answer::Deny)), "answerable again once it came back");
+    }
+
+    #[test]
+    fn a_request_answered_elsewhere_closes_and_loses_its_buttons() {
+        let mut app = new_app();
+        let mut inbox = open_one(&mut app, AccessAnswers::Scope);
+        assert_eq!(app.access_note().as_deref(), Some("1 permission request (Inbox)"));
+        inbox.ask_sync(Source::Access, 20, &[], &|_| AskEnd::Answered("once".into()));
+        app.set_inbox(inbox);
+        app.take_pending_inbox();
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("R-1"), "still shown");
+        assert!(buttons(&app).is_empty(), "{:?}", buttons(&app));
+        assert_eq!(app.access_note(), None);
+        assert_eq!(press(&mut app, '1'), None);
+        assert_eq!(app.status.as_deref(), Some("permission request R-1: no longer pending"));
+        for code in [KeyCode::Enter, KeyCode::Char('d')] {
+            app.on_key(key(code));
+            assert_eq!(app.status.as_deref(), Some("nothing left to answer"), "{code:?}");
+        }
         assert_eq!(app.take_pending_decide(), None);
-        app.set_access(vec![request("R-1")]);
-        app.on_key(key(KeyCode::Down));
-        assert!(shown(&app).is_none(), "put off");
-        app.set_access(vec![request("R-1"), request("R-2")]);
-        assert_eq!(shown(&app), Some("R-2"));
-        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.take_pending_inbox(), []);
+    }
 
-        for c in ":access".chars() {
-            app.on_key(key(KeyCode::Char(c)));
-        }
-        app.on_key(key(KeyCode::Enter));
-        assert_eq!(shown(&app), Some("R-1"), "the oldest");
-        app.on_key(key(KeyCode::Char('o')));
-        assert_eq!(app.take_pending_decide(), Some(("R-1".to_string(), Answer::Once)));
-
+    #[test]
+    fn the_bar_counts_the_inboxs_pending_requests() {
         let mut app = new_app();
-        for c in ":access".chars() {
-            app.on_key(key(KeyCode::Char(c)));
-        }
-        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.access_note(), None);
+        let mut inbox = access_asks(&["R-1", "R-2"]);
+        app.set_inbox(inbox.clone());
+        assert_eq!(app.access_note().as_deref(), Some("2 permission requests (Inbox)"));
+        inbox.archive_owner("d-id");
+        app.set_inbox(inbox);
+        assert_eq!(app.access_note(), None, "an archived one asks for nothing: its sandbox is gone");
+    }
+
+    #[test]
+    fn access_opens_the_oldest_pending_request_in_the_inbox() {
+        let mut app = new_app();
+        type_command(&mut app, "access");
         assert_eq!(app.status.as_deref(), Some("no pending permission requests"));
+        assert_eq!(app.tab, Tab::Instances);
+
+        let mut inbox = access_asks(&["R-1", "R-2", "R-3"]);
+        inbox.ask_sync(Source::Access, 20, &[access_ask("R-2", AccessAnswers::Scope), access_ask("R-3", AccessAnswers::Scope)], &|_| {
+            AskEnd::Expired
+        });
+        app.set_inbox(inbox);
+        app.inbox.view = View::Done;
+        type_command(&mut app, "access");
+        assert_eq!(app.tab, Tab::Inbox);
+        assert_eq!(app.inbox.view, View::NeedsYou, "a view that hides it gives way");
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("R-2"), "the oldest still pending");
+        assert_eq!(app.inbox.focus, InboxFocus::Thread);
+        assert!(!app.selected_inbox_thread().unwrap().unread, "read as any opened thread");
+        let opened = app.selected_inbox_thread().unwrap().id;
+        let read: Vec<u64> = app.take_pending_inbox().into_iter().filter_map(|op| if let crate::inbox::Op::MarkRead(id) = op { Some(id) } else { None }).collect();
+        assert_eq!(read, [opened], "no other thread is marked read on the way");
+        assert_eq!(press(&mut app, '2'), Some(("R-2".to_string(), Answer::Instance)));
+
+        app.inbox.view = View::All;
+        app.on_key(key(KeyCode::Esc));
+        type_command(&mut app, "access");
+        assert_eq!(app.inbox.view, View::All, "a view that shows it stays");
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("R-2"));
+    }
+
+    #[test]
+    fn nothing_opens_by_itself() {
+        let mut app = new_app();
+        app.set_inbox(access_asks(&["R-1"]));
+        app.on_key(key(KeyCode::Down));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.tab, Tab::Instances);
+        assert_eq!(app.take_pending_decide(), None);
     }
 }

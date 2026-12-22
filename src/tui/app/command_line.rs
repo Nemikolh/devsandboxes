@@ -221,7 +221,7 @@ impl App {
                     }
                     if action == PromptAction::Access {
                         self.prompt = None;
-                        self.reopen_access();
+                        self.open_oldest_access();
                         return;
                     }
                     if action == PromptAction::Pair {

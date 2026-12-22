@@ -149,14 +149,14 @@ const askLanes: Lane[] = [
   { id: 'agent', label: 'zidane', sub: 'agent in web-2', tone: 'client' },
   { id: 'b', label: 'devsandbox serve', sub: 'B · broker', tone: 'serve' },
   { id: 'l', label: 'devsandbox serve', sub: 'L · credential home', tone: 'serve' },
-  { id: 'you', label: 'you', sub: 'dashboard modal · popup · CLI, on L', tone: 'notify' },
+  { id: 'you', label: 'you', sub: 'dashboard Inbox · popup · CLI, on L', tone: 'notify' },
 ];
 
 const askSteps: Step[] = [
   { from: 'agent', to: 'b', label: 'POST /repos/acme/web/issues', sub: 'gh issue create, through the helper' },
   { from: 'b', to: 'l', label: 'CRED: placement id + request', tone: 'agent' },
   { kind: 'act', at: 'l', label: 'policy → ask', sub: 'issues.write is an ask scope for this sandbox · the repo is linked' },
-  { from: 'l', to: 'you', label: 'request: web-2 wants issues.write on acme/web', sub: 'modal: once · this instance · always (a rule) · deny', tone: 'notify' },
+  { from: 'l', to: 'you', label: 'request: web-2 wants issues.write on acme/web', sub: 'Inbox: once · this instance · always (a rule) · deny', tone: 'notify' },
   { kind: 'act', at: 'l', label: 'request held', sub: "for the claim's hold (120 s default), then a 403 in GitHub's error shape naming the request" },
   { from: 'you', to: 'l', label: 'this instance', tone: 'notify' },
   { kind: 'act', at: 'l', label: 'remember the answer', sub: '(web-2, github, issues.write) until rm · listed and revocable' },

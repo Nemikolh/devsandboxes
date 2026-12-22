@@ -170,9 +170,12 @@ the host user's, not the removed owner's.
 
 An ask thread (a permission request the host mirrors,
 [model](../inbox/model.md#threads)) shows like a guard thread: its title
-and message from `devsandbox` as plain text, never markdown. It has no
-buttons, target keys or reply box here: `enter`, `d` and a number say
-`answer it with :access` (`ANSWER_ASK`), which opens the permission
-request modal ([Permission requests](tabs-and-actions.md#permission-requests)).
+and message from `devsandbox` as plain text, never markdown, no target
+keys, no reply box. Until its source closes it, its buttons are the
+answers its `HostAsk` fixes (`HostAsk::answers`), never anything a
+container wrote; a number sends that answer through the registry's own
+decide, at most one in flight per request, and neither `enter` nor `d`
+answers it ([Permission requests](tabs-and-actions.md#permission-requests)).
+A closed one has no buttons: the source's next sync records how it ended.
 
 Limitations: [status.md](../../status.md#dashboard)

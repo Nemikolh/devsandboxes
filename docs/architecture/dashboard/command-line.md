@@ -49,9 +49,9 @@ parser pure: `rebuild` on the Services tab becomes
 `PromptAction::ServiceRebuild` (`--force` dropped), and `port` becomes a
 `pending_port` request (switching to the Ports tab) rather than a
 `pending_action`. `access` reaches no event loop either: it opens the
-oldest pending permission request's modal
+oldest pending permission request's ask thread in the Inbox tab
 ([tabs-and-actions.md](tabs-and-actions.md#permission-requests)), and
-`pair` the oldest pairing request's
+`pair` the oldest pairing request's modal
 ([tabs-and-actions.md](tabs-and-actions.md#pairing-requests)).
 
 `port`'s names resolve together (`resolve_port`): the instance names the
