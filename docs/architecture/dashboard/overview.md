@@ -31,7 +31,7 @@ The dashboard reads no config and runs no runtime command for its views:
 the tree is the daemon's `instances.snapshot` push for this config root,
 processes come from `instances.procs`, modal contents from one-shot reads,
 the Ports tab from `forwards.*`, the Web UI tab from `webDevices.*` and
-`webPairing.pending`, verbs are verb requests
+`webPairing.pending`, the Credentials tab from `access.ls`, verbs are verb requests
 ([tabs-and-actions.md](tabs-and-actions.md)). It runs no autostart pass
 either; the daemon does.
 
@@ -65,25 +65,29 @@ changed or not, so that age means collection is slow or failing.
   (client `tui`), so the dashboard is a holder. Connects lazily (starting
   a daemon if none answers; after a version handoff it waits for the
   successor first), subscribes to `inbox`, `instances`, `forwards`,
-  `opens`, `web`, and watches this root (`instances.watch` with `machines: true`) on every
+  `opens`, `access`, `web`, and watches this root (`instances.watch` with `machines: true`) on every
   (re)connect, since a watch doesn't survive the connection; a refused
   subscribe or watch fails the connect. Each (re)connect also refetches
-  the forwards, web devices and pairing
-  requests (a new daemon may hold others) and has the loop reload the
-  Inbox (changes meanwhile only reached it by the store's stamp).
+  the forwards, web devices, pairing requests and credentials
+  (`access.ls`; a new daemon may hold others) and has the loop reload the
+  Inbox (changes meanwhile only reached it by the store's stamp). The
+  credentials are refetched on `access.changed` too, and on the App's ask
+  (`Cmd::Credentials`: the Credentials tab shown, then every 5 s while it
+  is, [tabs-and-actions.md](tabs-and-actions.md#tabs)).
   Reconnects after a `closing`, an EOF or an error on the `Backoff`
   schedule (at once, then 1 s doubling to 30 s). A lost connection, or
   one that can't be made, is a `DaemonUpdate::Down`: the tree keeps its
   last snapshot, marked stale with why, until the next push, and the
-  Ports and device rows empty; the pairing requests are left
+  Ports, device and credential rows empty (the Credentials tab saying
+  why); the pairing requests are left
   to the `Down` (`App::pairings_lost`), so the dashboard can tell a lost
   connection from requests that ended. Relays pushes as `DaemonUpdate`s
   (`Snapshot`, `Down`, `InboxChanged`, `InstancesChanged`, `Shown`,
-  `Ports`, `AccessDecided`, `ClaimDecided`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
+  `Ports`, `AccessDecided`, `ClaimDecided`, `Credentials`, `WebDevices`, `Pairings`, `PairingDecided`, …; `forwards.status` and `opens.done` lines are `Status`,
   `line_update`) and carries the one-shot `Cmd`s: `Fetch` (logs, config,
   inspect), `BuildLog`, `Signal`, `Rename`, `Done`, `Cancel`, `Inbox`
   ops, `ForwardAdd`/`ForwardRm`, `AccessDecide`, `ClaimDecide`,
-  `DeviceRevoke`/`DeviceRename`, `PairingDecide`. Disconnected, each answers with a
+  `Credentials`, `AccessRevoke`, `DeviceRevoke`/`DeviceRename`, `PairingDecide`. Disconnected, each answers with a
   "needs devsandbox serve" line. Its `Drop` closes the command channel,
   which ends the worker within `tui::daemon::POLL` (the latency of a
   queued write), and waits at most `tui::daemon::JOIN_TIMEOUT` before detaching one mid-connect, so

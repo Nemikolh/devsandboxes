@@ -21,18 +21,22 @@ Code: `src/tui/app/mod.rs` (`Tab`, `App`, `dispatch_key`, `PortRow`,
 `PairingAnswer`, `PairingOutcome`, `App::pairing_answered`,
 `App::answer_pairing_ask`, `App::open_oldest_pairing`,
 `App::set_web_server`, `App::web_server_lines`, `App::web_login_url`, `WebPower`),
+`src/tui/app/credentials.rs` (`credential_nodes`, `CredNode`, `CredRow`,
+`DetailLine`, `App::set_credentials`, `App::tick_credentials`,
+`App::revoke_selected_access`, `CREDENTIALS_REFRESH`),
 `src/tui/qr.rs` (`cells`, `lines`), `src/tui/ansi.rs`, `src/tui/mod.rs` (`run`,
 `spawn_verb`, `verb_call`, `verb_status`), `src/tui/daemon.rs` (`Cmd`,
 `DaemonUpdate`), `src/tui/ui.rs`.
 
 ## Tabs
 
-`Tab::ALL`: Instances, Services, Ports, Inbox, Machines, Web UI
-(`1`-`6`, `tab`/`shift-tab`, or a click on the title). Machines is listed
+`Tab::ALL`: Instances, Services, Ports, Inbox, Machines, Web UI,
+Credentials (`1`-`7`, `tab`/`shift-tab`, or a click on the title). Each
+number is its tab's place in `Tab::ALL`, listed or not. Machines is listed
 only while a machine is registered: `App::tabs` is what the bar (`ui.rs`
 `tab_spans`, `tab_hit`), cycling and `5` follow, and `App::set_machines`
-leaves the tab for Instances when the last machine goes; Web UI is
-always listed. Each keeps its own selected row.
+leaves the tab for Instances when the last machine goes; Web UI and
+Credentials are always listed. Each keeps its own selected row.
 
 - **Instances**: a tree. `visible_nodes` flattens sandboxes (config
   order) → instances → processes into `Node`s: `Sandbox`, `Instance`,
@@ -209,6 +213,60 @@ always listed. Each keeps its own selected row.
   yes queues `WebPower::Stop` (`web.stop`), both sent as `Cmd::Web`. An
   answer refreshes the panel and says `started|stopped the web
   dashboard`; a failure is a status line.
+- **Credentials**: this host's credentials as `devsandbox access ls`
+  lists them, from the daemon's `access.ls`
+  ([../../reference/credentials-cli.md](../../reference/credentials-cli.md#access-ls)),
+  a tree as the Instances tab's. `credential_nodes` flattens them into
+  `CredNode`s: a `Credential` row each (TREE `▸`/`▾` and its name, KIND,
+  SOURCE, TOKEN, EXPIRES, INSTANCES), expanded by `→`/`space` into a
+  `Secret` row per secret (`shared`, `@<profile>`: its token and expiry,
+  how many instances take it), each followed by its `Rule` rows (`rule
+  <scope>[ on <repo>][, sandbox <s>][, profile <p>] (<request id>|by
+  hand)`, under the secret of its `profile`, else the shared one) and its
+  `Answer` rows (`<this instance|deny> <scope>[ on <repo>][ for <target>]
+  · <instance> (<request id>)`, the answers kept in `access.json`). A
+  credential's TOKEN is its one secret's (`static`, `oauth`, `none
+  stored` yellow, `unreadable` or `broken` red) or `N secrets` in the
+  worst one's colour; EXPIRES the soonest secret's (`Expires`,
+  `tokens::in_days`), yellow within the warn window, red once expired,
+  `-` when unknown; INSTANCES the distinct instances taking any of its
+  secrets. `←` collapses a credential and jumps from a child to its
+  credential; which credentials are expanded (by name) survives every
+  refresh. Detail (`App::credential_detail`, `DetailLine`s drawn by
+  `ui.rs` `credential_detail_line`, `fit_detail` growing the panel): a
+  credential's kind and source, profiles, the shared secret's reach and
+  the profiles holding their own, `max`, `members`/`approvers`/
+  `delegate`/`as`, broad and orgs, then a line per approved and pending
+  claim version (`<short> (latest) · <instances running it>`, pending
+  yellow) and its instances; a secret's reach, token
+  (`commands::access::render_token`), broken mark, expiry and each
+  instance taking it (version, approved, why its credential can't be
+  told); a rule's scope and repo, sandbox, profile and request id (or
+  `written by hand in credentials.toml`); a kept answer's answer, scope,
+  presence target and call, instance, secret, request id and since when.
+  Every cell and line is plain text through `inbox::sanitize` (rule
+  repos, instance names and targets come from configs and sandboxes).
+
+  The worker fetches `access.ls` on connect and on `access.changed`
+  (topic `access`); the App asks for it (`App::take_credentials_fetch`)
+  when the tab is shown and every `CREDENTIALS_REFRESH` (5 s) while it
+  is (`App::tick_credentials`, the event loop's clock), as expiry moves
+  with time. `DaemonUpdate::Credentials` reaches `App::set_credentials`;
+  a refused or failed fetch, or a lost connection, empties the list and
+  the tab says why (`App::credentials_empty_line`: `credentials: needs
+  devsandbox serve (<why>)`, the daemon's refusal), `loading…` before
+  the first answer.
+
+  `d` on a rule or kept answer row with a request id asks `Revoke the
+  rule of request <id> on <credential>?` or `Revoke the <answer> answer
+  of request <id> on <secret>?` (`Confirmed::AccessRevoke`, the rule's
+  fields or the answer's scope and instance under it); a yes queues
+  `pending_access_revoke`, sent as `access.revoke` (`Cmd::AccessRevoke`),
+  whose reply line (`devsandbox access revoke <request>`'s) or refusal
+  is the status line. A rule with no request id says `the rule <fields>
+  of <credential> is written in credentials.toml: edit it there`; on a
+  credential or a secret `d` says it revokes rules and kept answers only,
+  a credential or a secret being `devsandbox access revoke`'s.
 
 The header's totals line (`data.rs` `totals_line`) ends with the runtime
 and its version (`docker 24.0.7`, `docker ?` while unknown), or `no
@@ -224,7 +282,7 @@ says nothing about the runtime), then
 counting the rows (a machine's included) with an un-acked identity note.
 `U` opens the offer ([Identity modals](#identity-modals)).
 
-The Instances, Services, Ports, Machines and Web UI tables keep a scroll offset
+The Instances, Services, Ports, Machines, Web UI and Credentials tables keep a scroll offset
 per tab (`App::table_offset`), moved only when the selection leaves the
 visible rows (`ui.rs` `render_table`, `scroll_offset`), and mark rows
 hidden above or below with `▲`/`▼` on the right border.
@@ -299,7 +357,9 @@ fills the modal if it is still the one open:
   and `a`'s session picker (`Confirmed::Attach`, the same keys, `enter`
   attaching), and a web device's
   revoke, the web server's stop and start (`Confirmed::DeviceRevoke`,
-  `Confirmed::WebStop`, `Confirmed::WebStart`, y/n: Web UI tab), and
+  `Confirmed::WebStop`, `Confirmed::WebStart`, y/n: Web UI tab), a rule
+  or kept answer's revoke (`Confirmed::AccessRevoke`, y/n: Credentials
+  tab), and
   the web server's reach picker (`Confirmed::WebReach`, the picker keys,
   `space` toggling, `enter` applying).
 - `Pairing`: a pairing request's code field
@@ -313,7 +373,8 @@ fills the modal if it is still the one open:
 `pending_signal`, `pending_session_rm`, `pending_done`, `pending_fetch`, `pending_cancel`,
 `pending_port`/`pending_unport`, `pending_machine_set`,
 `pending_device_revoke`, `pending_pairing`, `pending_web`, `pending_inbox`,
-`pending_open`, `pending_identity`, `pending_decide`), and the
+`pending_open`, `pending_identity`, `pending_decide`,
+`pending_access_revoke`, the `credentials_fetch` flag), and the
 event loop takes each once per pass and hands it to a thread.
 
 `App::dispatch_key` gives a key to the first of these that takes it:

@@ -26,7 +26,7 @@ use super::{App, Tab};
 const HELP_BODY: &str = "\
 Global
   q, ctrl-c   quit
-  tab / S-tab switch tab      1-6  jump to tab (5: Machines, when listed)
+  tab / S-tab switch tab      1-7  jump to tab (5: Machines, when listed)
   :           command prompt  ?    settings & help
   drag        select (copies on release with \"copy on select\" on, above)
 {copy}
@@ -82,6 +82,18 @@ Web UI tab (the web dashboard's server and the browsers paired with it)
   r           rename the selected device (prefills :device-rename)
   d           revoke the selected device, after a y/n; on a request:
               deny it
+
+Credentials tab (this host's credentials, as devsandbox access ls lists
+them; refreshed every 5 s while shown)
+  ↑/k ↓/j     move selection
+  →/space     expand a credential: its secrets (shared, @<profile>), each
+              with its rules and kept answers
+  ←           collapse / jump to the credential
+  d           on a rule or kept answer a permission request left: revoke
+              it, after a y/n (its calls are asked again); a rule written
+              by hand is edited in credentials.toml; a credential or a
+              secret is devsandbox access revoke's
+  expiry      yellow within 14 days, red once expired
 
 Inbox tab (dispatcher threads + devsbd notify records)
   The list is on the left, the selected thread on the right; selecting a
@@ -308,6 +320,7 @@ impl ConfirmModal {
             | Confirmed::CodeLeak { .. }
             | Confirmed::DeviceRevoke { .. }
             | Confirmed::ClaimDrop { .. }
+            | Confirmed::AccessRevoke { .. }
             | Confirmed::WebStop
             | Confirmed::WebStart { .. } => "y/enter yes · n/esc no",
             Confirmed::RmBranch { .. } => "y/enter yes · n no · esc cancel",
@@ -326,6 +339,7 @@ impl ConfirmModal {
             | Confirmed::CodeLeak { .. }
             | Confirmed::DeviceRevoke { .. }
             | Confirmed::ClaimDrop { .. }
+            | Confirmed::AccessRevoke { .. }
             | Confirmed::WebStop
             | Confirmed::WebStart { .. } => "[y] yes  [n] no",
             Confirmed::Identity { .. } => "[u] update  [c] continue as is (don't ask again)  [s] skip this time",
@@ -371,6 +385,7 @@ pub(super) enum Confirmed {
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
     DeviceRevoke { id: String, name: String },
     ClaimDrop { credential: String, version: String },
+    AccessRevoke { request: String, what: String },
     WebStop,
     WebReach { choices: Vec<WebReachChoice>, base: Vec<WebReachChoice>, cursor: usize },
     WebStart { reaches: WebReaches, running: Option<WebReaches> },
@@ -732,6 +747,8 @@ impl App {
                     (Confirmed::DeviceRevoke { .. }, _) => {}
                     (Confirmed::ClaimDrop { credential, version }, Some(true)) => self.claim_drop_confirmed(credential, version),
                     (Confirmed::ClaimDrop { .. }, _) => {}
+                    (Confirmed::AccessRevoke { request, what }, Some(true)) => self.access_revoke_confirmed(request, what),
+                    (Confirmed::AccessRevoke { .. }, _) => {}
                     (Confirmed::WebStop, Some(true)) => self.web_stop_confirmed(),
                     (Confirmed::WebStop, _) => {}
                     (Confirmed::WebStart { reaches, .. }, Some(true)) => self.web_start_confirmed(reaches),
@@ -1033,12 +1050,12 @@ impl App {
                 let target = service_inspect_target(&row.containers).map(|c| qualify(row.machine.as_deref(), &c));
                 (ConfigKind::Service, service_key(row), target)
             }
-            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::WebUi => return,
+            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::WebUi | Tab::Credentials => return,
         };
         let placeholder = match self.tab {
             Tab::Instances => "(no running instance)",
             Tab::Services => "(no containers)",
-            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::WebUi => "",
+            Tab::Ports | Tab::Inbox | Tab::Machines | Tab::WebUi | Tab::Credentials => "",
         };
         self.pending_fetch.push(Fetch::Config { kind, name: name.clone() });
         let (inspect, inspect_container) = match target {

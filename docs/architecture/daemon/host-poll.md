@@ -289,15 +289,18 @@ count). A stamp that moves under an already-known root wakes the poll
 `state.toml` write or the watch that added it.
 
 Each round it also runs `Shared::check_credentials`: it stamps
-`credentials.toml` (next to `state.toml`) and, when the stamp moved,
-publishes `access.changed` and wakes the `serve-asks` thread to mirror
-the pending claim versions into the Inbox
-([inbox model](../inbox/model.md#threads)). The first round only wakes
-the mirror, so a daemon's first sync closes what changed while none ran.
-Another process's `devsandbox access approve`, `revoke` or `run`
-recording a version is seen within `WATCH`; `access.claimDecide` checks
-the stamp right after its write, so the dashboard's answer closes its
-thread at once.
+`credentials.toml` and `access.json` (the kept answers), both next to
+`state.toml` (`CredentialStamps`), and, when either stamp moved,
+publishes `access.changed`; when `credentials.toml`'s moved, it also
+wakes the `serve-asks` thread to mirror the pending claim versions into
+the Inbox ([inbox model](../inbox/model.md#threads)). The first round
+only wakes the mirror, so a daemon's first sync closes what changed
+while none ran. Another process's `devsandbox access approve`, `revoke`
+or `run` recording a version, or an instance's `rm` forgetting its kept
+answers, is seen within `WATCH`; `access.claimDecide` and
+`access.revoke` check the stamps right after their write, so the
+dashboard's answer closes its thread, and its Credentials tab refetches,
+at once.
 
 Watches live with the connection: a hang-up drops them, and
 `unsubscribe` from `instances` clears them.

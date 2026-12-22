@@ -166,6 +166,8 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "access.pending" => access_pending(ctx),
         "access.decide" => access_decide(parse(params)?, ctx),
         "access.claimDecide" => access_claim_decide(parse(params)?, ctx),
+        "access.ls" => access_ls(parse(params)?, ctx),
+        "access.revoke" => access_revoke(parse(params)?, ctx),
         "web.status" => to_value(web_server(ctx)?.status()),
         "web.start" => web_start(parse(params)?, ctx),
         "web.stop" => to_value(web_server(ctx)?.stop().map_err(ApiError::internal)?),
@@ -1286,6 +1288,65 @@ fn access_claim_decide(p: ClaimDecideParams, ctx: &Ctx) -> Answer {
         }
     })?;
     to_value(ClaimDecided { line, note })
+}
+
+#[derive(Deserialize)]
+struct AccessLsParams {
+    #[serde(default)]
+    credential: Option<String>,
+}
+
+/// `access.ls`'s answer: this host's credentials as `devsandbox access ls
+/// --json` lists them, without its folders' GitHub fences and the fields
+/// it keeps on each credential for the shared secret. Rule repos, instance
+/// names and presence targets come from configs and sandboxes as they
+/// are: a client prints them as plain text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccessListing {
+    pub credentials: Vec<crate::commands::access::Credential>,
+}
+
+fn access_ls(p: AccessLsParams, ctx: &Ctx) -> Answer {
+    use crate::commands::access::{self, NoCredential};
+    let data = asking(ctx)?.data();
+    let state = load_state(&host_state(ctx)?)?;
+    let credentials = access::list_at(data, &state, p.credential.as_deref(), &mut access::config_access, access::now())
+        .map_err(|e| match e.downcast_ref::<NoCredential>() {
+            Some(_) => ApiError::not_found(crate::open::printable(&e.to_string())),
+            None => ApiError::internal(e),
+        })?;
+    to_value(AccessListing { credentials })
+}
+
+#[derive(Deserialize)]
+struct AccessRevokeParams {
+    request: String,
+}
+
+/// `access.revoke`'s answer: what was dropped, as `devsandbox access revoke
+/// <request>` says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRevoked {
+    /// `dropped the rule of request <id> on …` or `dropped the <answer>
+    /// answer of request <id> (…)`, ending `its calls are asked again`.
+    /// Control characters escaped.
+    pub line: String,
+}
+
+fn access_revoke(p: AccessRevokeParams, ctx: &Ctx) -> Answer {
+    use crate::commands::access::{self, NoAnswer};
+    let data = asking(ctx)?.data();
+    if !asks::is_request_id(&p.request) {
+        return Err(ApiError::invalid(format!(
+            "`{}` is no request id (R-…): revoking a credential, a secret or an approved claim version is `devsandbox access revoke`'s",
+            crate::open::printable(&p.request)
+        )));
+    }
+    let line = access::revoke_answer_at(data, &p.request).map_err(|e| match e.downcast_ref::<NoAnswer>() {
+        Some(_) => ApiError::not_found(e.to_string()),
+        None => ApiError::internal(e),
+    })?;
+    to_value(AccessRevoked { line: crate::open::printable(&line) })
 }
 
 /// The web dashboard's server, as `web.*` answer and `web.changed` carries.
@@ -2871,6 +2932,8 @@ mod tests {
             ("webDevices.revoke", "OkResult"),
             ("webDevices.verify", "WebDeviceVerified"),
             ("access.claimDecide", "ClaimDecided"),
+            ("access.ls", "AccessListing"),
+            ("access.revoke", "AccessRevoked"),
         ] {
             let ty = prop_type("ApiMethods", method).unwrap_or_else(|| panic!("ApiMethods lacks `{method}`"));
             assert!(ty.contains(&format!("result: {result} ")), "{method}: {ty}");
@@ -3228,6 +3291,144 @@ mod tests {
         crate::serve::dts::assert_matches("ClaimDecided", &noted);
 
         assert_eq!(code(run(&path, "access.claimDecide", json!({"credential": "s", "version": fenced_v, "answer": "drop"}))), "internal");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    const RULE_ID: &str = "R-AAAAAAAAAAAA";
+    const KEPT_ID: &str = "R-BBBBBBBBBBBB";
+
+    fn access_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use crate::credentials::answers::{self, Kind, Remembered};
+        use crate::credentials::home::{self, tests::sentry, Entry, Rule, Version};
+        let path = store_path(tag);
+        let data = path.parent().unwrap().join("data");
+        home::update(&home::path(&data), |h| {
+            let mut s = Entry::new("sentry", None);
+            s.approve(Version::of(&sentry()));
+            h.insert("s".into(), s);
+            let mut gh = Entry::new("github", None);
+            gh.rules = vec![
+                Rule { scope: "pr.write".into(), repo: Some("o/r\u{1b}[2J".into()), sandbox: Some("web".into()), profile: None, id: Some(RULE_ID.into()) },
+                Rule { scope: "issues.read".into(), repo: None, sandbox: None, profile: Some("work".into()), id: None },
+            ];
+            h.insert("gh".into(), gh);
+            Ok(())
+        })
+        .unwrap();
+        answers::update(&answers::path(&data), |a| {
+            answers::record(
+                a,
+                Remembered {
+                    id: KEPT_ID.into(),
+                    instance_id: "web-1-id".into(),
+                    instance: "web-1".into(),
+                    credential: "s".into(),
+                    scope: "other".into(),
+                    repo: None,
+                    presence: Some(asks::PresenceAt { route: "DELETE /x".into(), target: "v1".into() }),
+                    answer: Kind::Deny,
+                    at: "2026-11-23T10:00:00Z".into(),
+                },
+            )
+        })
+        .unwrap();
+        let state = path.with_file_name("state.toml");
+        crate::state::State::update_at(&state, |s| {
+            use crate::broker::policy::tests::{claims, instance};
+            s.instances.insert("web-1".into(), instance("web-1", claims(&[sentry()], &["sntrys_x"])));
+            Ok(())
+        })
+        .unwrap();
+        (path, data, state)
+    }
+
+    #[test]
+    fn access_ls_lists_this_hosts_credentials_as_the_cli_does() {
+        use crate::commands::access::{Expires, Token};
+        use crate::credentials::store::{Record, Store};
+        use crate::serve::dts::{assert_matches, assert_variant, union_members};
+        let (path, data, state) = access_fixture("access-ls");
+        let registry = Registry::new(data.clone());
+        Store::in_data(&data).put("gh", &Record::token(crate::credentials::store::Secret::new("ghp_REALSECRET".into()))).unwrap();
+        let host = HostPaths { state: &state, home: None, data: None, member: None };
+        let ls = |params: Value| {
+            call("access.ls", params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: Some(host) })
+        };
+
+        let all = ls(Value::Null).unwrap();
+        assert_matches("AccessListing", &all);
+        assert!(!all.to_string().contains("ghp_REALSECRET"), "{all}");
+        let creds = all["credentials"].as_array().unwrap();
+        assert_eq!(creds.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), ["gh", "s"]);
+        let (gh, s) = (&creds[0], &creds[1]);
+        for c in creds {
+            assert_matches("AccessCredential", c);
+            assert_matches("AccessSecret", &c["secrets"][0]);
+            assert_matches("AccessReach", &c["secrets"][0]["reach"]);
+        }
+        assert_variant("AccessTokenStatic", &gh["secrets"][0]["token"]);
+        assert_variant("AccessTokenMissing", &s["secrets"][0]["token"]);
+        assert_eq!(gh["rules"][0]["repo"], "o/r\u{1b}[2J", "as credentials.toml holds it: the client prints it plain");
+        for rule in gh["rules"].as_array().unwrap() {
+            assert_matches("AccessRule", rule);
+        }
+        assert_matches("AccessVersion", &s["approved"][0]);
+        let answer = &s["secrets"][0]["answers"][0];
+        assert_matches("AccessKeptAnswer", answer);
+        assert_matches("AccessPresence", &answer["presence"]);
+        let used = &s["secrets"][0]["instances"][0];
+        assert_matches("AccessUse", used);
+        assert_eq!(used["instance"], "web-1");
+        assert!(used["unknown"].as_str().unwrap().contains("cannot read its config"), "a config that doesn't load: {used}");
+        let mut oauth = serde_json::to_value(Token::OAuth { expires_at: Some(1), refresh_expires_at: None, refreshable: false, scope: None }).unwrap();
+        assert_variant("AccessTokenOAuth", &oauth);
+        oauth = serde_json::to_value(Token::Unreadable { error: "e".into() }).unwrap();
+        assert_variant("AccessTokenUnreadable", &oauth);
+        assert_eq!(union_members("AccessToken"), ["AccessTokenStatic", "AccessTokenOAuth", "AccessTokenMissing", "AccessTokenUnreadable"]);
+        assert_matches("AccessExpires", &serde_json::to_value(Expires { at: 1, days: 0, expired: true, warn: false }).unwrap());
+        let mut broken = s.clone();
+        broken["secrets"][0]["broken"] = json!({"at": "2026-11-21T10:00:00Z", "reason": "refused"});
+        assert_matches("AccessBroken", &broken["secrets"][0]["broken"]);
+        let listed: AccessListing = serde_json::from_value(all.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&listed).unwrap(), all, "the dashboard reads back what it is sent");
+
+        let one = ls(json!({"credential": "gh"})).unwrap();
+        assert_eq!(one["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(one["credentials"][0], *gh);
+        let e = ls(json!({"credential": "nope\u{1b}"})).unwrap_err();
+        assert_eq!(e.code, "not-found");
+        assert!(e.message.starts_with("no credential `nope\\u{1b}` in "), "{}", e.message);
+        assert_eq!(code(run(&path, "access.ls", json!({}))), "internal", "a daemon brokering no credentials");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn access_revoke_drops_what_a_request_left_and_nothing_else() {
+        use crate::credentials::{answers, home};
+        let (path, data, _) = access_fixture("access-revoke");
+        let registry = Registry::new(data.clone());
+        let revoke = |request: &str| {
+            let ctx = Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: None };
+            call("access.revoke", json!({"request": request}), &ctx)
+        };
+        for arg in ["gh", "s@work", "", "r-aaaaaaaaaaaa"] {
+            let e = revoke(arg).unwrap_err();
+            assert_eq!(e.code, "invalid", "{arg}");
+            assert!(e.message.contains("is no request id (R-…)") && e.message.contains("`devsandbox access revoke`"), "{}", e.message);
+        }
+        assert_eq!(home::load(&home::path(&data)).unwrap().len(), 2, "a credential is never revoked here");
+
+        let dropped = revoke(KEPT_ID).unwrap();
+        crate::serve::dts::assert_matches("AccessRevoked", &dropped);
+        assert_eq!(dropped["line"], format!("dropped the deny answer of request {KEPT_ID} (`s` other for instance `web-1`): its calls are asked again"));
+        assert!(answers::load(&answers::path(&data)).unwrap().answers.is_empty());
+        let dropped = revoke(RULE_ID).unwrap();
+        assert_eq!(dropped["line"], format!("dropped the rule of request {RULE_ID} on `gh` (pr.write on o/r\\u{{1b}}[2J, sandbox web): its calls are asked again"));
+        assert_eq!(home::load(&home::path(&data)).unwrap()["gh"].rules.len(), 1, "the hand-written rule stays");
+        let e = revoke(RULE_ID).unwrap_err();
+        assert_eq!((e.code, e.message), ("not-found", format!("no rule or kept answer from request {RULE_ID} on this host")));
+        assert_eq!(code(revoke("R-0000000000AB")), "not-found");
+        assert_eq!(code(run(&path, "access.revoke", json!({"request": KEPT_ID}))), "internal");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

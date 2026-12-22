@@ -44,7 +44,7 @@ use crate::style::{Role, Style};
 
 type AccessOf<'a> = dyn FnMut(&Instance) -> Result<BTreeMap<String, Access>> + 'a;
 
-fn config_access(inst: &Instance) -> Result<BTreeMap<String, Access>> {
+pub(crate) fn config_access(inst: &Instance) -> Result<BTreeMap<String, Access>> {
     let Some(dir) = &inst.config_dir else {
         bail!("the instance was recorded without its config root");
     };
@@ -52,18 +52,19 @@ fn config_access(inst: &Instance) -> Result<BTreeMap<String, Access>> {
     Ok(resolved.properties.access.unwrap_or_default())
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 pub fn ls(credential: Option<&str>, json: bool) -> Result<()> {
     let state = State::load()?;
-    let list = list_at(&data_dir()?, &state, credential, &mut config_access, now())?;
     let fences = if credential.is_none() { fences(&state) } else { Vec::new() };
     if json {
+        let list = ls_json_at(&data_dir()?, &state, credential, &mut config_access, now())?;
         let data = Listing { credentials: list, fences };
         println!("{}", serde_json::to_string_pretty(&Envelope::new(&data)).context("serialize access ls")?);
     } else {
+        let list = list_at(&data_dir()?, &state, credential, &mut config_access, now())?;
         let style = Style::stdout();
         print!("{}", render(style, &list, now()));
         print!("{}", render_fences(style, &fences));
@@ -73,7 +74,7 @@ pub fn ls(credential: Option<&str>, json: bool) -> Result<()> {
 
 #[derive(Debug, Serialize)]
 struct Listing {
-    credentials: Vec<Credential>,
+    credentials: Vec<LsJsonCredential>,
     fences: Vec<Fence>,
 }
 
@@ -165,52 +166,58 @@ pub(crate) fn forget_at(state: &Path, folder: &Path, repo: &str) -> Result<Strin
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Credential {
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub profiles: Option<Vec<String>>,
+    pub max: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegate: Vec<String>,
+    #[serde(rename = "as", default, skip_serializing_if = "Vec::is_empty")]
+    pub as_: Vec<String>,
+    pub broad: bool,
+    pub orgs: Vec<String>,
+    pub org_fence: bool,
+    pub approved: Vec<VersionRow>,
+    pub pending: Vec<VersionRow>,
+    pub rules: Vec<Rule>,
+    pub secrets: Vec<SecretRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecretRow {
+    pub key: String,
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<Reach>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untracked: bool,
+    pub token: Token,
+    pub broken: Option<Broken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<Expires>,
+    pub instances: Vec<Use>,
+    pub answers: Vec<Remembered>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reach {
+    pub profiles: Option<Vec<String>>,
+    pub except: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
-struct Credential {
-    name: String,
-    kind: String,
-    source: String,
-    profiles: Option<Vec<String>>,
-    max: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    members: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    approvers: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    delegate: Vec<String>,
-    #[serde(rename = "as", skip_serializing_if = "Vec::is_empty")]
-    as_: Vec<String>,
-    broad: bool,
-    orgs: Vec<String>,
-    org_fence: bool,
-    approved: Vec<VersionRow>,
-    pending: Vec<VersionRow>,
-    rules: Vec<Rule>,
-    secrets: Vec<SecretRow>,
+struct LsJsonCredential {
+    #[serde(flatten)]
+    credential: Credential,
     #[serde(flatten)]
     legacy: LsJsonLegacy,
-}
-
-#[derive(Debug, Serialize)]
-struct SecretRow {
-    key: String,
-    profile: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reach: Option<Reach>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    untracked: bool,
-    token: Token,
-    broken: Option<Broken>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expires: Option<Expires>,
-    instances: Vec<Use>,
-    answers: Vec<Remembered>,
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-struct Reach {
-    profiles: Option<Vec<String>>,
-    except: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -240,24 +247,24 @@ fn of_credential(key: &str, name: &str) -> bool {
     key.split_once('@').map_or(key, |(n, _)| n) == name
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct Expires {
-    at: u64,
-    days: u64,
-    expired: bool,
-    warn: bool,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Expires {
+    pub at: u64,
+    pub days: u64,
+    pub expired: bool,
+    pub warn: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct VersionRow {
-    version: String,
-    latest: bool,
-    unused: bool,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionRow {
+    pub version: String,
+    pub latest: bool,
+    pub unused: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
-enum Token {
+pub enum Token {
     Static,
     #[serde(rename = "oauth")]
     OAuth {
@@ -270,16 +277,16 @@ enum Token {
     Unreadable { error: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct Use {
-    instance: String,
-    version: String,
-    approved: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unknown: Option<String>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Use {
+    pub instance: String,
+    pub version: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
 }
 
-fn short(version: &str) -> &str {
+pub(crate) fn short(version: &str) -> &str {
     &version[..version.len().min(12)]
 }
 
@@ -396,7 +403,7 @@ fn credential(
     uses: &mut BTreeMap<String, Vec<Use>>,
     kept: &Answers,
     now: u64,
-) -> Credential {
+) -> LsJsonCredential {
     let keys = std::iter::once(SecretKey::shared(name))
         .chain(listed_profiles(store, name, entry).into_iter().map(|p| SecretKey::of_profile(name, &p)));
     let secrets: Vec<SecretRow> = keys
@@ -411,7 +418,8 @@ fn credential(
         let latest = latest == Some(v.version.as_str());
         VersionRow { version: v.version.clone(), latest, unused: !latest && !pinned(v) }
     };
-    Credential {
+    let legacy = ls_json_legacy(name, &secrets, kept);
+    let credential = Credential {
         name: name.to_string(),
         kind: entry.kind.clone(),
         source: entry.source.into(),
@@ -430,22 +438,43 @@ fn credential(
         approved: entry.approved.iter().map(row).collect(),
         pending: entry.pending.iter().map(row).collect(),
         rules: entry.rules.clone(),
-        legacy: ls_json_legacy(name, &secrets, kept),
         secrets,
+    };
+    LsJsonCredential { credential, legacy }
+}
+
+#[derive(Debug)]
+pub(crate) struct NoCredential(pub String);
+
+impl std::fmt::Display for NoCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
-fn list_at(
+impl std::error::Error for NoCredential {}
+
+pub(crate) fn list_at(
     data: &Path,
     state: &State,
     only: Option<&str>,
     access_of: &mut AccessOf,
     now: u64,
 ) -> Result<Vec<Credential>> {
+    Ok(ls_json_at(data, state, only, access_of, now)?.into_iter().map(|c| c.credential).collect())
+}
+
+fn ls_json_at(
+    data: &Path,
+    state: &State,
+    only: Option<&str>,
+    access_of: &mut AccessOf,
+    now: u64,
+) -> Result<Vec<LsJsonCredential>> {
     let path = home::path(data);
     let home = home::load(&path)?;
     if let Some(name) = only.filter(|n| !home.contains_key(*n)) {
-        bail!("no credential `{name}` in {}", path.display());
+        return Err(NoCredential(format!("no credential `{name}` in {}", path.display())).into());
     }
     let mut uses = uses(&home, state, access_of);
     let store = Store::in_data(data);
@@ -457,7 +486,7 @@ fn list_at(
         .collect())
 }
 
-fn render_token(token: &Token, login: &str, now: u64) -> String {
+pub(crate) fn render_token(token: &Token, login: &str, now: u64) -> String {
     let at = |what: &str, past: &str, t: u64| {
         let verb = if t <= now { past } else { what };
         format!("{verb} {}", crate::inbox::rfc3339(t))
@@ -499,14 +528,14 @@ fn field(out: &mut String, style: Style, indent: &str, label: &str, role: Role, 
     out.push_str(&format!("{indent}{}{value}\n", style.dim(&format!("{label:<10}"))));
 }
 
-fn login_spelling(c: &Credential, s: &SecretRow) -> String {
+pub(crate) fn login_spelling(c: &Credential, s: &SecretRow) -> String {
     match (&s.profile, c.secrets.len()) {
         (Some(_), _) | (None, 1) => s.key.clone(),
         (None, _) => format!("{} --shared", s.key),
     }
 }
 
-fn reach_text(r: &Reach) -> String {
+pub(crate) fn reach_text(r: &Reach) -> String {
     let own = r.except.join(", ");
     let hold = if r.except.len() == 1 { "holds its own" } else { "hold their own" };
     match (&r.profiles, own.is_empty()) {
@@ -648,14 +677,14 @@ fn render(style: Style, list: &[Credential], now: u64) -> String {
     blocks.join("\n")
 }
 
-fn on_repo(scope: &str, repo: Option<&str>) -> String {
+pub(crate) fn on_repo(scope: &str, repo: Option<&str>) -> String {
     match repo {
         Some(r) => format!("{scope} on {r}"),
         None => scope.to_string(),
     }
 }
 
-fn rule_fields(r: &Rule) -> String {
+pub(crate) fn rule_fields(r: &Rule) -> String {
     let mut out = on_repo(&r.scope, r.repo.as_deref());
     for (field, value) in [("sandbox", &r.sandbox), ("profile", &r.profile)] {
         if let Some(v) = value {
@@ -702,9 +731,20 @@ pub(crate) fn revoke_answer_at(data: &Path, id: &str) -> Result<String> {
     })?;
     match rule {
         Some((name, r)) => Ok(format!("dropped the rule of request {id} on `{name}` ({}): its calls are asked again", rule_fields(&r))),
-        None => bail!("no rule or kept answer from request {id} on this host"),
+        None => Err(NoAnswer(format!("no rule or kept answer from request {id} on this host")).into()),
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct NoAnswer(pub String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
 
 fn confirm_revoke(term: &mut dyn Term, yes: bool, question: &str, revoke: Choice) -> Result<()> {
     if yes {
@@ -1891,7 +1931,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            json["answers"][0],
+            json["secrets"][0]["answers"][0],
             serde_json::json!({"id": KEPT, "instance_id": "w0-id", "instance": "w0", "credential": "gh", "scope": "other",
                                "repo": "o/r", "answer": "deny", "at": "2026-11-23T10:00:00Z"})
         );
@@ -1936,7 +1976,8 @@ mod tests {
         })
         .unwrap();
         let list = list_at(&data, &state_fixture(), Some("gh"), &mut access_fixture, 0).unwrap();
-        let json = serde_json::to_value(Envelope::new(&list)).unwrap();
+        let cli = ls_json_at(&data, &state_fixture(), Some("gh"), &mut access_fixture, 0).unwrap();
+        let json = serde_json::to_value(Envelope::new(&cli)).unwrap();
         let c = &json["data"][0];
         assert_eq!(
             *c,
@@ -1968,7 +2009,7 @@ mod tests {
         let broken = Broken { at: "2026-11-21T10:00:00Z".into(), reason: "its refresh was refused".into() };
         home::mark_broken(&home::path(&data), &crate::credentials::SecretKey::shared("sentry-work"), broken).unwrap();
         let list = list_at(&data, &state_fixture(), Some("sentry-work"), &mut access_fixture, 0).unwrap();
-        let json = serde_json::to_value(&list[0]).unwrap();
+        let json = serde_json::to_value(&ls_json_at(&data, &state_fixture(), Some("sentry-work"), &mut access_fixture, 0).unwrap()[0]).unwrap();
         assert_eq!(json["broken"], serde_json::json!({"at": "2026-11-21T10:00:00Z", "reason": "its refresh was refused"}));
         let text = render(Style::plain(), &list, 0);
         assert!(
@@ -2027,7 +2068,7 @@ mod tests {
         let show = |data: &Path, now: u64| {
             let list = list_at(data, &State::default(), Some("sentry-work"), &mut access_fixture, now).unwrap();
             let text = render(Style::plain(), &list, now);
-            (serde_json::to_value(&list[0]).unwrap()["expires"].clone(), text)
+            (serde_json::to_value(&list[0]).unwrap()["secrets"][0]["expires"].clone(), text)
         };
         let (json, text) = show(&data, now);
         assert_eq!(json, serde_json::Value::Null, "a pasted token with no reported expiry");
@@ -2262,7 +2303,12 @@ mod tests {
         Store::in_data(&data).put("s@oss", &Record::token(Secret::new(STATIC.into()))).unwrap();
         let now = 1_900_000_000 - 3 * 86_400;
         let list = list_at(&data, &profiles_state(), Some("s"), &mut access_fixture, now).unwrap();
-        let json = serde_json::to_value(&list[0]).unwrap();
+        let json = serde_json::to_value(&ls_json_at(&data, &profiles_state(), Some("s"), &mut access_fixture, now).unwrap()[0]).unwrap();
+        let wire = serde_json::to_value(&list[0]).unwrap();
+        for legacy in ["token", "broken", "expires", "instances", "answers"] {
+            assert_eq!(wire.get(legacy), None, "the daemon's view keeps no legacy field: {legacy}");
+        }
+        assert_eq!(wire["secrets"], json["secrets"]);
         let ids = |v: &serde_json::Value, field: &str, key: &str| -> Vec<String> {
             v[field].as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect()
         };

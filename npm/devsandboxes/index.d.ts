@@ -1797,6 +1797,173 @@ export interface ClaimDecided {
   note: string | null;
 }
 
+/**
+ * `access.ls`'s answer: this host's credentials, sorted by name, as `devsandbox access ls --json` lists them
+ * (without its folders' GitHub fences, nor the fields it keeps on each credential for its shared secret). Never
+ * a secret's value. Rule repos, instance names and presence targets come from configs and sandboxes as they are:
+ * print them as plain text.
+ */
+export interface AccessListing {
+  credentials: AccessCredential[];
+}
+
+/** A credential in `credentials.toml`, with its secrets (`access.ls`). */
+export interface AccessCredential {
+  name: string;
+  /** Its claim kind, e.g. `github`. */
+  kind: string;
+  /** Where its secrets are kept: `file`. */
+  source: string;
+  /** The profiles its shared secret is for; `null`: every profile. */
+  profiles: string[] | null;
+  /** The scopes it may grant at most; `null`: every scope. */
+  max: string[] | null;
+  members?: string[];
+  approvers?: string[];
+  delegate?: string[];
+  as?: string[];
+  /** Its token may reach every repo the account can access (`login --broad`). */
+  broad: boolean;
+  orgs: string[];
+  /** Its latest approved claim version fences org routes (refused while `orgs` is empty). */
+  org_fence: boolean;
+  approved: AccessVersion[];
+  /** Claim versions a sandbox asked for, not approved yet (`access.claimDecide`). */
+  pending: AccessVersion[];
+  /** Its standing permissions: an always answer leaves one with its request's `id`; one without was written by hand. */
+  rules: AccessRule[];
+  /** The shared secret first, then each profile's (`<name>@<profile>`). */
+  secrets: AccessSecret[];
+}
+
+/** A claim version of a credential (`version`: the full hash). */
+export interface AccessVersion {
+  version: string;
+  /** The latest approved one. */
+  latest: boolean;
+  /** Neither latest nor taken by an instance here. */
+  unused: boolean;
+}
+
+/** A standing permission on a credential (an always answer, or written by hand in `credentials.toml`). */
+export interface AccessRule {
+  scope: string;
+  repo?: string;
+  sandbox?: string;
+  profile?: string;
+  /** The permission request (`R-…`) that left it, what `access.revoke` takes; absent: written by hand. */
+  id?: string;
+}
+
+/** One secret of a credential: its shared one (`profile` `null`) or a profile's. */
+export interface AccessSecret {
+  /** `<name>` or `<name>@<profile>`. */
+  key: string;
+  profile: string | null;
+  /** The shared secret's: the profiles it reaches. */
+  reach?: AccessReach;
+  /** A profile's secret stored without its `for.<profile>` table in `credentials.toml`: never used. */
+  untracked?: boolean;
+  token: AccessToken;
+  /** Marked broken (a refused refresh, a revoked token): `devsandbox login` replaces it. */
+  broken: AccessBroken | null;
+  /** When it stops working, when known. */
+  expires?: AccessExpires;
+  /** The instances here that take it. */
+  instances: AccessUse[];
+  /** Answers kept for it (this instance, deny), until the instance's `rm` or `access.revoke`. */
+  answers: AccessKeptAnswer[];
+}
+
+/** The profiles a shared secret reaches: `profiles` (`null`: every profile) but those in `except`, which hold their own. */
+export interface AccessReach {
+  profiles: string[] | null;
+  except: string[];
+}
+
+/** What a secret's store holds, never its value. */
+export type AccessToken = AccessTokenStatic | AccessTokenOAuth | AccessTokenMissing | AccessTokenUnreadable;
+
+/** A pasted token. */
+export interface AccessTokenStatic {
+  type: 'static';
+}
+
+/** A login's tokens. Unix seconds. */
+export interface AccessTokenOAuth {
+  type: 'oauth';
+  expires_at: number | null;
+  refresh_expires_at: number | null;
+  refreshable: boolean;
+  scope: string | null;
+}
+
+/** Nothing stored: `devsandbox login <key>`. */
+export interface AccessTokenMissing {
+  type: 'missing';
+}
+
+/** The store couldn't be read. */
+export interface AccessTokenUnreadable {
+  type: 'unreadable';
+  error: string;
+}
+
+/** Why and since when (RFC 3339) a secret is marked broken. */
+export interface AccessBroken {
+  at: string;
+  reason: string;
+}
+
+/** A secret's end (`at`, unix seconds), as of the call. */
+export interface AccessExpires {
+  at: number;
+  /** Whole days left. */
+  days: number;
+  expired: boolean;
+  /** Within the warning window (14 days), not expired yet. */
+  warn: boolean;
+}
+
+/** An instance here taking a secret, at the claim version it runs. */
+export interface AccessUse {
+  instance: string;
+  version: string;
+  /** That version is approved. */
+  approved: boolean;
+  /** Its config can't be read (the reason): the secret it takes can't be told, so it is listed under each of the kind's. */
+  unknown?: string;
+}
+
+/** An answer kept for one instance's requests (`access.json`). */
+export interface AccessKeptAnswer {
+  /** The permission request (`R-…`) that left it, what `access.revoke` takes. */
+  id: string;
+  instance_id: string;
+  instance: string;
+  /** The secret's key, `<name>` or `<name>@<profile>`. */
+  credential: string;
+  scope: string;
+  repo?: string;
+  /** A presence request's: the call and the ref or tag it acts on. */
+  presence?: AccessPresence;
+  answer: 'instance' | 'deny';
+  /** RFC 3339. */
+  at: string;
+}
+
+/** The call a presence answer was kept for, and its target. */
+export interface AccessPresence {
+  route: string;
+  target: string;
+}
+
+/** `access.revoke`'s answer: what was dropped, as `devsandbox access revoke <request>` says it. */
+export interface AccessRevoked {
+  /** `dropped the rule of request <id> on …` or `dropped the <answer> answer of request <id> (…)`, ending `its calls are asked again`. Control characters escaped. */
+  line: string;
+}
+
 /** The web dashboard's server, as `web.*` answer and `web.changed` carries. */
 export interface WebStatus {
   /** The daemon wants it running (`[web] enabled`), restarting it when it dies. */
@@ -2155,7 +2322,7 @@ export interface ApiEvents {
   'opens.done': OpensDone;
   /** What `roots.list` lists moved; needs the `roots` topic. */
   'roots.changed': {};
-  /** What `access.pending` lists changed, or `credentials.toml` did; needs the `access` topic (local clients only). */
+  /** What `access.pending` lists changed, or `credentials.toml` or `access.json` (kept answers) did; needs the `access` topic (local clients only). */
   'access.changed': {};
   /** The web server started, stopped, died or is restarting; needs the `web` topic (local clients only). */
   'web.changed': WebStatus;
@@ -2473,6 +2640,14 @@ export interface ApiMethods {
    * `access revoke --version`). Local clients only.
    */
   'access.claimDecide': { params: { credential: string; version: string; answer: ClaimAnswer }; result: ClaimDecided };
+  /** This host's credentials; `credential`: that one only (`not-found` when there is none). Local clients only. */
+  'access.ls': { params: { credential?: string }; result: AccessListing };
+  /**
+   * Drop the rule or kept answer permission request `request` (`R-…`) left: its calls are asked again.
+   * `invalid` for anything but a request id (revoking a credential, a secret or a claim version is
+   * `devsandbox access revoke`'s); `not-found` when nothing of it is left. Local clients only.
+   */
+  'access.revoke': { params: { request: string }; result: AccessRevoked };
   /** Local clients only. */
   'web.status': { params: {}; result: WebStatus };
   /**

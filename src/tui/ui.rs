@@ -25,7 +25,7 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 
 use super::app::{
     chip, form_lines, form_title, forms_offset, pane_feed, pane_header, pinned_forms, short_age, title_of, App,
-    BuildLogModal, ConfigView, ConfirmModal, DeviceRow, Extract, Focus, PairingModal, CODE_LEN, FormSpot, HeaderRow, HelpModal, InboxFocus, Modal, PaneLine, Pane, PortRow, Side, Tab,
+    BuildLogModal, ConfigView, ConfirmModal, CredRow, DetailLine, DeviceRow, Extract, Shade, Focus, PairingModal, CODE_LEN, FormSpot, HeaderRow, HelpModal, InboxFocus, Modal, PaneLine, Pane, PortRow, Side, Tab,
     TextModal, Thread, Tone, View,
 };
 use super::settings::SETTINGS;
@@ -208,6 +208,7 @@ fn draw_content(frame: &mut Frame, app: &App, area: Rect) {
         Tab::Inbox => draw_inbox(frame, app, area),
         Tab::Machines => draw_machines(frame, app, area),
         Tab::WebUi => draw_web_ui(frame, app, area),
+        Tab::Credentials => draw_credentials(frame, app, area),
     }
 }
 
@@ -864,6 +865,89 @@ fn device_row(r: &DeviceRow, now: u64, utc_offset: i64) -> Row<'static> {
             Cell::from(short_age(d.last_seen, now, utc_offset)),
         ]),
     }
+}
+
+fn draw_credentials(frame: &mut Frame, app: &App, area: Rect) {
+    let (top, detail_area, terms_area) = content_areas(app, area);
+    let panel_focused = app.focus == Focus::Terminal;
+    let rows = app.credential_rows();
+    let (top, detail_area) = if rows.is_empty() {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(dash_border_style(panel_focused))
+            .title(Tab::Credentials.title());
+        let text = Line::from(Span::styled(app.credentials_empty_line(), Style::default().add_modifier(Modifier::DIM)))
+            .alignment(Alignment::Center);
+        frame.render_widget(Paragraph::new(text).block(block), top);
+        draw_detail(frame, Vec::new(), detail_area, panel_focused);
+        (top, detail_area)
+    } else {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let lines: Vec<Line> = app.credential_detail(now).iter().map(credential_detail_line).collect();
+        let (top, detail_area) = fit_detail(top, detail_area, terms_area, lines.len());
+        draw_credentials_table(frame, app, &rows, top, panel_focused);
+        draw_detail(frame, lines, detail_area, panel_focused);
+        (top, detail_area)
+    };
+    selectable(app, RegionId::CredentialsTable, top);
+    selectable(app, RegionId::Detail, detail_area);
+    if let Some(terms_area) = terms_area {
+        draw_terminal_panel(frame, app, terms_area);
+    }
+}
+
+fn shade_style(shade: Shade) -> Style {
+    match shade {
+        Shade::Plain => Style::default(),
+        Shade::Dim => Style::default().add_modifier(Modifier::DIM),
+        Shade::Warn => Style::default().fg(Color::Yellow),
+        Shade::Danger => Style::default().fg(Color::Red),
+    }
+}
+
+fn credential_detail_line(l: &DetailLine) -> Line<'static> {
+    let label = if l.label.is_empty() { String::new() } else { format!("{}: ", l.label) };
+    Line::from(vec![
+        Span::styled(label, Style::default().add_modifier(Modifier::DIM)),
+        Span::styled(l.value.clone(), shade_style(l.shade)),
+    ])
+}
+
+fn draw_credentials_table(frame: &mut Frame, app: &App, rows: &[CredRow], area: Rect, term_focused: bool) {
+    let header = Row::new(["TREE", "KIND", "SOURCE", "TOKEN", "EXPIRES", "INSTANCES"].into_iter().map(Cell::from))
+        .style(Style::default().add_modifier(Modifier::DIM));
+    let width = |f: fn(&CredRow) -> usize, title: &str| rows.iter().map(f).max().unwrap_or(0).max(title.len()) as u16;
+    let widths = [
+        Constraint::Min(24),
+        Constraint::Length(width(|r| cols(&r.kind), "KIND")),
+        Constraint::Length(width(|r| cols(&r.source), "SOURCE")),
+        Constraint::Length(width(|r| cols(&r.token.0), "TOKEN")),
+        Constraint::Length(width(|r| cols(&r.expires.0), "EXPIRES")),
+        Constraint::Length("INSTANCES".len() as u16),
+    ];
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .map(|r| {
+            Row::new([
+                Cell::from(r.tree.clone()),
+                Cell::from(r.kind.clone()),
+                Cell::from(r.source.clone()),
+                Cell::from(Span::styled(r.token.0.clone(), shade_style(r.token.1))),
+                Cell::from(Span::styled(r.expires.0.clone(), shade_style(r.expires.1))),
+                Cell::from(r.instances.clone()),
+            ])
+        })
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(dash_border_style(term_focused))
+        .title(Tab::Credentials.title());
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .row_highlight_style(Style::default().fg(SELECTION).add_modifier(Modifier::BOLD));
+    render_table(frame, app, table, rows.len(), area, dash_border_style(term_focused));
 }
 
 fn render_table(frame: &mut Frame, app: &App, table: Table, len: usize, area: Rect, border: Style) {
@@ -2421,6 +2505,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
                 "q quit · tab switch · ↑↓ select · d stop forward · : port … · ? help".to_string()
             }
             Tab::Machines => "q quit · tab switch · ↑↓ select · a agent on/off · : cmd · ? help".to_string(),
+            Tab::Credentials => {
+                "q quit · tab switch · ↑↓ select · ←→ fold · d revoke (rule, kept answer) · : cmd · ? help".to_string()
+            }
             Tab::WebUi => {
                 "q quit · tab switch · ↑↓ select · s start web · e web reach · S stop web · c QR code · enter pair (request) · r rename · d revoke/deny · : cmd · ? help"
                     .to_string()
@@ -3626,6 +3713,62 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         app.set_inbox(inbox);
         let bar = render(&app, 160, 20).lines().next().unwrap().to_string();
         assert!(bar.contains("1 device asking to pair (Inbox)"), "{bar}");
+    }
+
+    #[test]
+    fn the_credentials_tab_draws_its_tree_its_detail_and_why_it_is_empty() {
+        use crate::commands::access::{Credential, Expires, SecretRow, Token, Use, VersionRow};
+        let mut app = phase_app(vec![("web", running(), None)]);
+        app.tab = Tab::Credentials;
+        assert!(render(&app, 160, 24).contains("loading…"));
+        app.set_credentials(Err("credentials: needs devsandbox serve (connection lost)".into()));
+        let down = render(&app, 160, 24);
+        assert!(down.contains("credentials: needs devsandbox serve (connection lost)"), "{down}");
+
+        let version = "0123456789abcdef0123456789abcdef".to_string();
+        let secret = SecretRow {
+            key: "gh".into(),
+            profile: None,
+            reach: None,
+            untracked: false,
+            token: Token::Static,
+            broken: None,
+            expires: Some(Expires { at: 1_900_000_000, days: 3, expired: false, warn: true }),
+            instances: vec![Use { instance: "web-1\u{1b}[2J".into(), version: version.clone(), approved: true, unknown: None }],
+            answers: Vec::new(),
+        };
+        let gh = Credential {
+            name: "gh".into(),
+            kind: "github".into(),
+            source: "file".into(),
+            profiles: None,
+            max: None,
+            members: Vec::new(),
+            approvers: Vec::new(),
+            delegate: Vec::new(),
+            as_: Vec::new(),
+            broad: false,
+            orgs: Vec::new(),
+            org_fence: false,
+            approved: vec![VersionRow { version, latest: true, unused: false }],
+            pending: Vec::new(),
+            rules: Vec::new(),
+            secrets: vec![secret],
+        };
+        app.set_credentials(Ok(vec![gh]));
+        let screen = render(&app, 160, 24);
+        let row = screen.lines().find(|l| l.contains("▸ gh")).unwrap_or_else(|| panic!("{screen}"));
+        assert!(row.contains(" github ") && row.contains(" file ") && row.contains(" static ") && row.contains(" in 3 days "), "{row}");
+        assert!(screen.contains("credential: gh: github, source file"), "{screen}");
+        assert!(screen.contains("approved: 0123456789ab (latest) · web-1[2J"), "plain text: {screen}");
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Right));
+        app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Down));
+        let buf = draw_buffer(&app, 160, 24);
+        let (x, y) = find_cell(&rows_of(&buf), "in 3 days");
+        assert_eq!(buf[(x, y)].fg, Color::Yellow, "within the warn window, on the unselected credential row");
+        assert!(render(&app, 160, 24).contains("  shared "), "expanded into its secret");
+        assert!(screen.lines().next().unwrap().contains("Credentials"), "{screen}");
+        assert!(screen.lines().last().unwrap().contains("d revoke (rule, kept answer)"), "{screen}");
     }
 
     #[test]

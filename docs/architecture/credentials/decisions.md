@@ -783,6 +783,8 @@ at the provider until it expires: no claim declares a revocation
 endpoint to call, so the revoke says so for every OAuth record it
 removes. `access revoke <request id>` drops a kept answer or rule
 without asking: the calls it covered are asked again, nothing is lost.
+The daemon's `access.revoke` (the dashboard's Credentials tab) does
+that one only and refuses anything but a request id.
 
 - Why: a bare name keeps naming the whole credential, so a scripted
   `revoke N --yes` drops what it dropped before profile secrets; on a
@@ -795,8 +797,13 @@ without asking: the calls it covered are asked again, nothing is lost.
   drops them); a bare name meaning the shared secret once profile
   secrets exist (a script's `revoke N --yes` would leave them behind);
   claim versions per secret (approvals are the credential's).
+  Revoking a credential, a secret or an approved claim version over the
+  API (`access.claimDecide` drops a pending one): what goes
+  (the instances losing it, where they fall back) is shown and confirmed
+  on the CLI's terminal; a request's answer loses nothing.
 - Code: `commands::access::revoke_at`, `commands::access::pick_revoke`,
-  `commands::access::drop_secret`, `commands::access::revoke_credential`
+  `commands::access::drop_secret`, `commands::access::revoke_credential`,
+  `commands::access::revoke_answer_at`, `serve::api` `access_revoke`
 
 ## Login order
 

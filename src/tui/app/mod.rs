@@ -23,6 +23,7 @@ mod access;
 mod actions;
 mod claims;
 mod command_line;
+mod credentials;
 mod forms;
 mod identity;
 mod inbox;
@@ -47,6 +48,7 @@ pub use actions::{PendingDone, VerbEnd, not_yet_code};
 pub use web_ui::{DeviceRow, PairingAnswer, PairingModal, PairingOutcome, WebPower, BOOT_NOTE, CODE_LEN, LAST_ERROR};
 pub use thread_actions::GuardRefusal;
 pub use claims::claim_key;
+pub use credentials::{CredRow, DetailLine, Shade};
 pub use identity::{IdentityOn, IdentityReq};
 pub use procs::{PendingSessionRm, PendingSignal, Signal};
 pub use selection::{copy_key_intercepted, Extract};
@@ -65,10 +67,12 @@ pub enum Tab {
     Inbox,
     Machines,
     WebUi,
+    Credentials,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Machines, Tab::WebUi];
+    pub const ALL: [Tab; 7] =
+        [Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::Machines, Tab::WebUi, Tab::Credentials];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -78,6 +82,7 @@ impl Tab {
             Tab::Inbox => "Inbox",
             Tab::Machines => "Machines",
             Tab::WebUi => "Web UI",
+            Tab::Credentials => "Credentials",
         }
     }
 
@@ -89,6 +94,7 @@ impl Tab {
             Tab::Inbox => 3,
             Tab::Machines => 4,
             Tab::WebUi => 5,
+            Tab::Credentials => 6,
         }
     }
 }
@@ -125,8 +131,8 @@ pub struct PortRequest {
 pub struct App {
     pub dir: PathBuf,
     pub tab: Tab,
-    selected: [usize; 6],
-    table_offsets: [Cell<usize>; 6],
+    selected: [usize; 7],
+    table_offsets: [Cell<usize>; 7],
     collapsed: BTreeSet<String>,
     expanded_procs: BTreeSet<String>,
     pub procs: BTreeMap<String, ProcState>,
@@ -168,6 +174,14 @@ pub struct App {
     pending_web: Option<WebPower>,
     pairing_in_flight: BTreeSet<String>,
     pending_pairing: Option<(String, String, PairingAnswer)>,
+    pub credentials: Vec<crate::commands::access::Credential>,
+    credentials_error: Option<String>,
+    credentials_loaded: bool,
+    expanded_credentials: BTreeSet<String>,
+    credentials_fetch: bool,
+    credentials_loading: bool,
+    credentials_due: Option<std::time::Instant>,
+    pending_access_revoke: Option<String>,
     pub inbox: InboxView,
     pub pending_inbox: Vec<crate::inbox::Op>,
     pub pending_open: Option<String>,
@@ -206,7 +220,7 @@ impl App {
         Self {
             dir,
             tab: Tab::Instances,
-            selected: [0; 6],
+            selected: [0; 7],
             table_offsets: Default::default(),
             collapsed: BTreeSet::new(),
             expanded_procs: BTreeSet::new(),
@@ -249,6 +263,14 @@ impl App {
             pending_web: None,
             pairing_in_flight: BTreeSet::new(),
             pending_pairing: None,
+            credentials: Vec::new(),
+            credentials_error: None,
+            credentials_loaded: false,
+            expanded_credentials: BTreeSet::new(),
+            credentials_fetch: false,
+            credentials_loading: false,
+            credentials_due: None,
+            pending_access_revoke: None,
             inbox: InboxView::default(),
             pending_inbox: Vec::new(),
             pending_open: None,
@@ -348,6 +370,7 @@ impl App {
             Tab::Inbox => self.inbox.rows().len(),
             Tab::Machines => self.machines.len(),
             Tab::WebUi => self.pairings.len() + self.web_devices.len(),
+            Tab::Credentials => self.credential_nodes().len(),
         }
     }
 
@@ -450,6 +473,7 @@ impl App {
             KeyCode::Char('4') => self.set_tab(Tab::Inbox),
             KeyCode::Char('5') if !self.machines.is_empty() => self.set_tab(Tab::Machines),
             KeyCode::Char('6') => self.set_tab(Tab::WebUi),
+            KeyCode::Char('7') => self.set_tab(Tab::Credentials),
             KeyCode::Char(']') if ctrl => self.enter_terminal(),
             KeyCode::F(12) => self.enter_terminal(),
             KeyCode::Char('o' | 't' | 'l' | 'p' | 'd' | 'u') if self.tab == Tab::Inbox => {
@@ -471,6 +495,10 @@ impl App {
             KeyCode::Right if self.tab == Tab::Instances => self.tree_expand(),
             KeyCode::Char(' ') if self.tab == Tab::Instances => self.tree_toggle(),
             KeyCode::Left if self.tab == Tab::Instances => self.tree_collapse(),
+            KeyCode::Right if self.tab == Tab::Credentials => self.credentials_expand(),
+            KeyCode::Char(' ') if self.tab == Tab::Credentials => self.credentials_toggle(),
+            KeyCode::Left if self.tab == Tab::Credentials => self.credentials_collapse(),
+            KeyCode::Char('d') if self.tab == Tab::Credentials => self.revoke_selected_access(),
             KeyCode::Enter if self.tab == Tab::Inbox => self.focus_inbox_thread(),
             KeyCode::Enter if self.tab == Tab::WebUi => self.pair_selected_request(),
             KeyCode::Char('r' | 'i') if self.tab == Tab::Inbox => self.focus_inbox_input(),
@@ -633,8 +661,12 @@ mod tests {
         app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::WebUi);
         app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.tab, Tab::Credentials);
+        app.on_key(key(KeyCode::Tab));
         assert_eq!(app.tab, Tab::Instances);
 
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(app.tab, Tab::Credentials);
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.tab, Tab::WebUi);
         app.on_key(key(KeyCode::BackTab));
@@ -654,6 +686,8 @@ mod tests {
         assert_eq!(app.tab, Tab::Inbox);
         app.on_key(key(KeyCode::Char('6')));
         assert_eq!(app.tab, Tab::WebUi);
+        app.on_key(key(KeyCode::Char('7')));
+        assert_eq!(app.tab, Tab::Credentials);
         app.on_key(key(KeyCode::Char('1')));
         assert_eq!(app.tab, Tab::Instances);
     }
@@ -665,7 +699,7 @@ mod tests {
         let start = |app: &App, tab: Tab| {
             super::super::ui::tab_spans(app).into_iter().find(|(t, _, _)| *t == tab).unwrap().2
         };
-        for tab in [Tab::Services, Tab::Ports, Tab::Inbox, Tab::WebUi, Tab::Instances] {
+        for tab in [Tab::Services, Tab::Ports, Tab::Inbox, Tab::WebUi, Tab::Credentials, Tab::Instances] {
             let r = start(&app, tab);
             app.on_mouse(&press(r.end - 1, 0), FRAME);
             assert_eq!(app.tab, tab);
@@ -689,7 +723,7 @@ mod tests {
         use crate::tui::remote::tests::sm;
         let mut app = new_app();
         let listed = |app: &App| super::super::ui::tab_spans(app).into_iter().map(|(t, _, _)| t).collect::<Vec<_>>();
-        assert_eq!(app.tabs(), vec![Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::WebUi]);
+        assert_eq!(app.tabs(), vec![Tab::Instances, Tab::Services, Tab::Ports, Tab::Inbox, Tab::WebUi, Tab::Credentials]);
         assert_eq!(listed(&app), app.tabs());
         app.on_key(key(KeyCode::Char('5')));
         assert_eq!(app.tab, Tab::Instances);

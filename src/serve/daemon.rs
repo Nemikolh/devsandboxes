@@ -802,7 +802,7 @@ struct Shared {
     pin_skipped: Mutex<Option<String>>,
     asks: Arc<crate::broker::asks::Registry>,
     asks_mirror: OnceLock<std::sync::mpsc::Sender<crate::inbox::ask::Source>>,
-    credentials_stamp: Mutex<Option<Option<(std::time::SystemTime, u64)>>>,
+    credentials_stamp: Mutex<Option<CredentialStamps>>,
     broker: OnceLock<Arc<crate::broker::serve::Service>>,
     web_devices: Arc<crate::web_devices::devices::Devices>,
     pairings: Arc<crate::web_devices::pairing::Pairings>,
@@ -814,6 +814,14 @@ struct Shared {
 }
 
 type PinTrigger = Option<(String, String)>;
+
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CredentialStamps {
+    credentials: FileStamp,
+    answers: FileStamp,
+}
 
 impl Shared {
     fn new(version: Version, inbox: PathBuf, state: PathBuf, join: Join) -> Self {
@@ -916,7 +924,10 @@ impl Shared {
 
     fn check_credentials(&self) {
         let Some(data) = self.state.parent() else { return };
-        let now = crate::inbox::store::stamp_at(&crate::credentials::home::path(data));
+        let now = CredentialStamps {
+            credentials: crate::inbox::store::stamp_at(&crate::credentials::home::path(data)),
+            answers: crate::inbox::store::stamp_at(&crate::credentials::answers::path(data)),
+        };
         let before = self.credentials_stamp.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
         if before == Some(now) {
             return;
@@ -924,7 +935,9 @@ impl Shared {
         if before.is_some() {
             self.publish(Topic::Access, |p| p.access = true);
         }
-        if let Some(mirror) = self.asks_mirror.get() {
+        if before.is_none_or(|b| b.credentials != now.credentials)
+            && let Some(mirror) = self.asks_mirror.get()
+        {
             let _ = mirror.send(crate::inbox::ask::Source::Claim);
         }
     }
@@ -2870,7 +2883,7 @@ fn local_call(method: &str, params: Value, shared: &Shared, conn: &ConnState) ->
     let data = shared.data_dir().filter(|_| (shared.installed)());
     let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref() });
     let answer = api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), web_server: Some(shared), host });
-    if method == "access.claimDecide" {
+    if matches!(method, "access.claimDecide" | "access.revoke") {
         shared.check_credentials();
     }
     answer
@@ -5019,6 +5032,26 @@ pub(crate) mod tests {
         assert_eq!((n["method"].as_str(), &n["params"]), (Some("access.changed"), &json!({})), "a change is told to access subscribers");
         shared.check_credentials();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_kept_answer_change_is_told_and_leaves_the_claim_mirror_asleep() {
+        use crate::inbox::ask::Source;
+        let shared = bare_shared("answers-stamp");
+        let (tx, rx) = std::sync::mpsc::channel::<Source>();
+        shared.asks_mirror.set(tx).unwrap();
+        shared.check_credentials();
+        assert_eq!(rx.try_recv(), Ok(Source::Claim));
+        let path = crate::credentials::answers::path(shared.state.parent().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut access = subscribed(&shared, 1, json!(["access"]));
+        std::fs::write(&path, "").unwrap();
+        shared.check_credentials();
+        let mut line = String::new();
+        access.read_line(&mut line).unwrap();
+        let n: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((n["method"].as_str(), &n["params"]), (Some("access.changed"), &json!({})), "access.json is told to access subscribers");
+        assert!(rx.try_recv().is_err(), "only credentials.toml wakes the claim mirror");
     }
 
     fn pairing_thread(shared: &Shared, id: &str) -> Option<crate::inbox::Thread> {

@@ -38,8 +38,11 @@ use crate::build_log::Tail;
 use crate::config::SandboxText;
 use crate::inbox::{self, Op};
 use crate::broker::asks;
-use crate::commands::access::ClaimAnswer;
-use crate::serve::api::{AccessRequest, ClaimDecided, InstancesList, PairingDecided, PairingRequest, WebDevice, WebStatus};
+use crate::commands::access::{ClaimAnswer, Credential};
+use crate::serve::api::{
+    AccessListing, AccessRequest, AccessRevoked, ClaimDecided, InstancesList, PairingDecided, PairingRequest, WebDevice,
+    WebStatus,
+};
 use crate::serve::client::{self, Conn};
 use crate::serve::forwards::{Added, ForwardRow};
 use crate::serve::endpoint;
@@ -72,6 +75,7 @@ pub enum DaemonUpdate {
     Identity { outcome: Result<String, String>, then: Option<PromptAction> },
     AccessDecided { request: String, line: String },
     ClaimDecided { key: String, line: String },
+    Credentials(Result<Vec<Credential>, String>),
     WebDevices(Vec<WebDevice>),
     Pairings(Vec<PairingRequest>),
     PairingDecided { id: String, outcome: PairingOutcome },
@@ -95,6 +99,8 @@ enum Cmd {
     Identity(IdentityReq),
     AccessDecide { request: String, answer: asks::Answer },
     ClaimDecide { credential: String, version: String, answer: ClaimAnswer },
+    Credentials,
+    AccessRevoke(String),
     DeviceRevoke { id: String, name: String },
     DeviceRename { id: String, name: String },
     PairingDecide { id: String, name: String, answer: PairingAnswer },
@@ -183,6 +189,14 @@ impl DaemonWorker {
 
     pub fn claim_decide(&self, credential: String, version: String, answer: ClaimAnswer) {
         self.send(Cmd::ClaimDecide { credential, version, answer });
+    }
+
+    pub fn credentials(&self) {
+        self.send(Cmd::Credentials);
+    }
+
+    pub fn access_revoke(&self, request: String) {
+        self.send(Cmd::AccessRevoke(request));
     }
 
     pub fn device_revoke(&self, id: String, name: String) {
@@ -533,6 +547,24 @@ fn claim_decide_status(reply: Answer) -> String {
     }
 }
 
+fn credentials_reply(reply: Answer) -> Result<Vec<Credential>, String> {
+    match reply {
+        Answer::Refused(msg) => Err(format!("credentials: {msg}")),
+        reply => reply.parse::<AccessListing>("credentials").map(|l| l.credentials),
+    }
+}
+
+fn access_revoke_call(request: &str) -> (&'static str, Value) {
+    ("access.revoke", json!({ "request": request }))
+}
+
+fn access_revoke_status(reply: Answer) -> String {
+    match reply.parse::<AccessRevoked>("revoke") {
+        Ok(AccessRevoked { line }) => line,
+        Err(line) => line,
+    }
+}
+
 fn web_devices(reply: Answer) -> Result<Vec<WebDevice>, String> {
     #[derive(serde::Deserialize)]
     struct Listed {
@@ -731,7 +763,7 @@ fn watch_call(dir: &Path) -> (&'static str, Value) {
 
 fn open(connect: &Connector, dir: &Path, after_handoff: bool) -> Result<Conn> {
     let mut conn = connect(after_handoff)?;
-    let r = conn.call("subscribe", json!({ "topics": ["inbox", "instances", "forwards", "opens", "web"] }))?;
+    let r = conn.call("subscribe", json!({ "topics": ["inbox", "instances", "forwards", "opens", "access", "web"] }))?;
     if let Some(e) = r.error {
         anyhow::bail!("subscribe: {} ({})", e.message, e.code);
     }
@@ -814,6 +846,8 @@ fn run(dir: &Path, connector: &Connector, rx: Receiver<Cmd>, utx: Sender<DaemonU
             Ok(Cmd::Identity(req)) => w.identity(req),
             Ok(Cmd::AccessDecide { request, answer }) => w.access_decide(&request, answer),
             Ok(Cmd::ClaimDecide { credential, version, answer }) => w.claim_decide(&credential, &version, answer),
+            Ok(Cmd::Credentials) => w.fetch_credentials(),
+            Ok(Cmd::AccessRevoke(request)) => w.access_revoke(&request),
             Ok(Cmd::DeviceRevoke { id, name }) => w.device_revoke(&id, &name),
             Ok(Cmd::DeviceRename { id, name }) => w.device_rename(&id, &name),
             Ok(Cmd::PairingDecide { id, name, answer }) => w.pairing_decide(id, &name, &answer),
@@ -843,10 +877,12 @@ impl Worker<'_> {
                 self.fetch_devices();
                 self.fetch_pairings();
                 self.fetch_web();
+                self.fetch_credentials();
             }
             Err(e) => {
                 self.down = Some(format!("{e:#}"));
                 self.send(DaemonUpdate::Down(format!("{e:#}")));
+                self.send(DaemonUpdate::Credentials(Err(needs_serve("credentials", self.down.as_deref()))));
                 let msg = format!("host daemon unavailable: {e:#}");
                 if self.last_error.as_ref() != Some(&msg) {
                     self.send(DaemonUpdate::Status(msg.clone()));
@@ -862,6 +898,7 @@ impl Worker<'_> {
         self.connected.store(false, Ordering::Release);
         self.send(DaemonUpdate::Ports(Vec::new()));
         self.send(DaemonUpdate::WebDevices(Vec::new()));
+        self.send(DaemonUpdate::Credentials(Err(needs_serve("credentials", Some("connection lost")))));
         self.send(DaemonUpdate::Down("connection lost".into()));
         self.after_handoff = after_handoff;
         self.next_attempt = Instant::now() + self.backoff.next();
@@ -881,6 +918,7 @@ impl Worker<'_> {
             "forwards.changed" => self.fetch_ports(),
             "webDevices.changed" => self.fetch_devices(),
             "webPairing.changed" => self.fetch_pairings(),
+            "access.changed" => self.fetch_credentials(),
             "web.changed" => self.send(web_update(note.params, boot_start())),
             "forwards.status" | "opens.done" | "inbox.shown" => {
                 if let Some(update) = line_update(&note.method, &note.params) {
@@ -931,6 +969,16 @@ impl Worker<'_> {
             Ok(list) => self.send(DaemonUpdate::Pairings(list)),
             Err(line) => self.send(DaemonUpdate::Status(line)),
         }
+    }
+
+    fn fetch_credentials(&mut self) {
+        let reply = self.one_shot("credentials", ("access.ls", json!({})));
+        self.send(DaemonUpdate::Credentials(credentials_reply(reply)));
+    }
+
+    fn access_revoke(&mut self, request: &str) {
+        let line = access_revoke_status(self.one_shot("revoke", access_revoke_call(request)));
+        self.send(DaemonUpdate::Status(line));
     }
 
     fn fetch_web(&mut self) {
@@ -1288,6 +1336,40 @@ mod tests {
         assert_eq!(pairing_decide_call("P-1", &PairingAnswer::Deny), ("webPairing.decide", json!({"id": "P-1", "deny": true})));
         assert_eq!(device_revoke_call("D-1"), ("webDevices.revoke", json!({"id": "D-1"})));
         assert_eq!(device_rename_call("D-1", "my phone"), ("webDevices.rename", json!({"id": "D-1", "name": "my phone"})));
+    }
+
+    #[test]
+    fn credentials_and_revoke_calls_reach_the_api_and_their_answers_render() {
+        use crate::serve::api::{self, Ctx, HostPaths};
+        let (tx, rx) = mpsc::channel();
+        let (_utx, updates) = mpsc::channel();
+        let worker = DaemonWorker { tx: Some(tx), updates, connected: Arc::default(), handle: None };
+        worker.credentials();
+        worker.access_revoke("R-AAAAAAAAAAAA".into());
+        assert_eq!(rx.try_recv().unwrap(), Cmd::Credentials);
+        assert_eq!(rx.try_recv().unwrap(), Cmd::AccessRevoke("R-AAAAAAAAAAAA".into()));
+
+        let dir = std::env::temp_dir().join(format!("devsandbox-tui-credentials-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let registry = crate::broker::asks::Registry::new(dir.join("data"));
+        let (inbox, state) = (dir.join("inbox.json"), dir.join("state.toml"));
+        let host = HostPaths { state: &state, home: None, data: None, member: None };
+        let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: Some(host) };
+        let ask = |(method, params): (&str, Value)| match api::call(method, params, &ctx) {
+            Ok(v) => Answer::Ok(v),
+            Err(e) => Answer::Refused(e.message),
+        };
+        assert_eq!(credentials_reply(ask(("access.ls", json!({})))), Ok(Vec::new()));
+        assert_eq!(
+            access_revoke_status(ask(access_revoke_call("R-AAAAAAAAAAAA"))),
+            "no rule or kept answer from request R-AAAAAAAAAAAA on this host",
+            "the daemon's refusal is the status line"
+        );
+        assert_eq!(access_revoke_status(Answer::Ok(json!({"line": "dropped the rule of request R-AAAAAAAAAAAA on `gh` (x): its calls are asked again"}))), "dropped the rule of request R-AAAAAAAAAAAA on `gh` (x): its calls are asked again");
+        assert_eq!(credentials_reply(Answer::Refused("invalid credentials.toml".into())), Err("credentials: invalid credentials.toml".into()));
+        let down = Answer::Unreachable(needs_serve("credentials", Some("down")));
+        assert_eq!(credentials_reply(down), Err("credentials: needs devsandbox serve (down)".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

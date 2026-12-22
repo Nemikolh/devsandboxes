@@ -514,6 +514,9 @@ impl App {
         if tab == Tab::Instances && self.tab != tab {
             self.needs_proc_fetch = true;
         }
+        if tab == Tab::Credentials && self.tab != tab {
+            self.credentials_shown();
+        }
         self.tab = tab;
         self.sync_inbox_selection();
     }

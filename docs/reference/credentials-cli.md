@@ -674,9 +674,15 @@ profiles it reaches, `null` for every one, `except` those holding
 their own; `untracked`: a record with no `for` table). A
 credential's `token`, `broken` and `expires` are its shared secret's,
 its `instances` and `answers` those of all its secrets
-(`ls_json_legacy`). Full version hashes; `oauth` carries `expires_at`,
+(`ls_json_legacy`, `LsJsonCredential`). Full version hashes; `oauth` carries `expires_at`,
 `refresh_expires_at`, `refreshable`, `scope`; `expires.at` is unix
 seconds; `org_fence`: the latest approved claim has an `orgs` field.
+
+The daemon's `access.ls` answers the same credentials, without the
+fences and those shared-secret fields
+([api](api.md#accessls)); the dashboard's Credentials tab shows them as
+a tree, credential → secrets → rules and kept answers
+([tabs](../architecture/dashboard/tabs-and-actions.md#tabs)).
 
 ## `access revoke`
 
@@ -748,6 +754,10 @@ cancel keeps; `--yes` revokes; off a terminal without `--yes`, refused):
   request R-… on `gh` (pr.write on o/r, sandbox web): its calls are
   asked again". None left: "no rule or kept answer from request R-… on
   this host". `--version` or `--shared` with a request id is refused.
+  The dashboard's Credentials tab does the same with `d` on a rule or
+  kept answer row, after a confirm, through the daemon's
+  `access.revoke` ([api](api.md#accessrevoke)), which takes request ids
+  only.
 
 ## `access forget`
 

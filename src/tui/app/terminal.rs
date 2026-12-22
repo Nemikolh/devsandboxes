@@ -381,6 +381,7 @@ impl App {
             Tab::Inbox => Err("terminal: not available on the Inbox tab".to_string()),
             Tab::Machines => Err("terminal: not available on the Machines tab".to_string()),
             Tab::WebUi => Err("terminal: not available on the Web UI tab".to_string()),
+            Tab::Credentials => Err("terminal: not available on the Credentials tab".to_string()),
         }
     }
 

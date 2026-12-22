@@ -13,7 +13,8 @@ method), `src/inbox/wire.rs` (Inbox views, `ApiError`, `decide_*`),
 `src/serve/endpoint_open.rs` (`endpoint.open`),
 `src/serve/forwards.rs` (`forwards.*`),
 `src/broker/asks.rs` (`access.*`), `src/commands/access.rs`
-(`claim_decide`: `access.claimDecide`),
+(`claim_decide`: `access.claimDecide`; `list_at`, `Credential`:
+`access.ls`; `revoke_answer_at`: `access.revoke`),
 `src/serve/machines/api.rs` (`machines.*`), `src/serve/machines/forward.rs`
 (`QUICK`, federation), `src/serve/fleet/member.rs` (`member.*`),
 `src/serve/fleet/membership_api.rs` (`membership.*`),
@@ -36,7 +37,7 @@ checks the typings against the wire structs).
 | | `roots.list` | no |
 | bridges, forwards | `bridges.ensure`, `helper.call`, `forwards.list\|add\|rm` | no |
 | endpoints | `endpoint.open` (local clients only) | its own (a fleet `ENDPOINT` stream, never forwarded) |
-| access | `access.pending\|decide\|claimDecide` (local only) | no |
+| access | `access.pending\|decide\|claimDecide\|ls\|revoke` (local only) | no |
 | web | `web.status\|start\|stop`, `webPairing.open\|wait\|pending\|decide`, `webDevices.list\|rename\|revoke\|verify` (local only) | no |
 | verbs | `run`, `rebuild`, `start`, `stop`, `rm`, `services.rebuild`, `gc` | yes (own `API` stream) |
 | machines | `machines.probe\|add\|list\|get\|rm`, `member.get\|set`, `membership.get\|adopt\|sign\|propose\|pending\|approve\|deny\|rotate\|controlPlane`, `graph.get`, `capacity.get`, `code.haves`, `instances.fetch` and `open.deliver` (peers only), `mesh.folders`, `placements.fetch` (local only) | no (`placements.fetch` names the machine it fetches from) |
@@ -1175,6 +1176,50 @@ that is approved: dropping an approved version, which instances may pin,
 stays the CLI's `access revoke --version`), `internal`
 (`credentials.toml` doesn't read or write).
 
+### `access.ls`
+
+This host's credentials, as `devsandbox access ls --json` lists them
+([credentials-cli.md](credentials-cli.md#access-ls)): what
+`credentials.toml`, the store and `state.toml` hold, never a secret's
+value. Params: `{"credential"?: "<name>"}`, that one only. Result:
+`{"credentials": [credential, …]}`, sorted by name, each `{name, kind,
+source, profiles, max, members?, approvers?, delegate?, as?, broad,
+orgs, org_fence, approved, pending, rules, secrets}` as the CLI's JSON
+has it: `approved`/`pending` `{version, latest, unused}`, `rules` the
+credential's (`id` the request an always answer came from, absent for
+one written by hand), `secrets` the shared one first then each
+profile's, `{key, profile, reach?, untracked?, token, broken, expires?,
+instances, answers}` (`token` `{"type": "static" | "oauth" | "missing"
+| "unreadable", …}`, `expires` `{at, days, expired, warn}` as of the
+call, `instances` `{instance, version, approved, unknown?}` the
+instances here taking it, `unknown` why their config doesn't load,
+`answers` the answers kept for it in `access.json`). The daemon reads
+each instance's config as the CLI does to tell which credential it
+takes. The CLI's folders' GitHub fences and the fields it keeps on each
+credential for its shared secret (`token`, `broken`, `expires`,
+`instances`, `answers`) aren't part of it. Rule repos, instance names
+and presence targets are as configs and sandboxes wrote them: a client
+prints them as plain text.
+
+Errors: `not-found` (``no credential `<name>` in <path>``), `internal`
+(`credentials.toml`, `access.json` or `state.toml` doesn't read).
+
+### `access.revoke`
+
+Params: `{"request": "R-…"}`. Drops the rule (in `credentials.toml`)
+or the kept answer (in `access.json`) that permission request left, as
+`devsandbox access revoke <request>` does: its calls are asked again.
+Result: `{"line"}`, what was dropped as the CLI says it (``dropped the
+rule of request <id> on `<credential>` (<fields>): its calls are asked
+again``, ``dropped the deny|this-instance answer of request <id> …``),
+control characters escaped. The daemon checks the files' stamps right
+after, so `access.changed` goes out at once.
+
+Errors: `invalid` (anything but a request id: revoking a credential, a
+secret or a claim version stays the CLI's `access revoke`),
+`not-found` (``no rule or kept answer from request <id> on this
+host``), `internal` (a file doesn't read or write).
+
 ## Web server
 
 The web dashboard's server, `devsandbox serve-web`, run by the daemon as
@@ -2022,7 +2067,7 @@ between.
 | `forwards.status` | `forwards` | `{"line": "…"}` | a one-line status: a configured forward started (`forwarding 127.0.0.1:3000 -> api:3000`) or failed, a connection note (`3000: connection refused`). Latest only, like `inbox.shown` |
 | `opens.done` | `opens` | `{"instance": "<name>", "url": "…", "profile": "<p>" \| null, "outcome": "opened" \| "refused" \| "failed", "why": "…" \| null, "line": "…"}` | what became of one URL a container opened ([bridges](../architecture/helper/bridges.md#opening-urls-kind-open)), from the host that knows: the instance's host for a refusal at intake (control characters, scheme, too old, rate limit; `profile` `null`), a brokered login's authorize URL it refused ([broker](../architecture/credentials/broker.md#brokered-login); `profile` `null`) or a failed delivery to a fleet member (the member's refusal included), the opening host when it opened it or couldn't (no display, the URL's own loopback port not forwarded, no opener, a failed spawn). `instance` is `machine/name` for an open delivered from another member; `url` the one opened (rewritten to a forward's port), else the one given; `why` the refusal or failure, or for `opened` the callback ports that couldn't be forwarded (`cannot forward callback port 8085`). `line` is the dashboard's status-line text (`web: opened https://… (work)`, `web: open refused: rate limit (5 per 10s)`, `web: open failed: no display on this host`; a URL past 120 characters is cut there with `…`). Every open is its own: up to the last 8 unwritten are kept |
 | `roots.changed` | `roots` | `{}` | what `roots.list` lists here moved (checked every 0.5 s, on a write of `state.toml`, `member.toml` or the signed copies' `installed.toml`, or `~/.devsandboxes` appearing or going): an instance's root recorded or its last instance removed, a root picked or dropped (`machine roots add\|rm`), a signed copy installed. A write that leaves the set as it was isn't one |
-| `access.changed` | `access` (local only) | `{}` | what `access.pending` lists changed: a request opened, a call joined or left it (answered, its hold ended), it was answered, or it left past its late window (seen within a container poll, at most 60 s); or `credentials.toml` changed (its mtime or size, seen within 500 ms, [host poll](../architecture/daemon/host-poll.md)) |
+| `access.changed` | `access` (local only) | `{}` | what `access.pending` lists changed: a request opened, a call joined or left it (answered, its hold ended), it was answered, or it left past its late window (seen within a container poll, at most 60 s); or `credentials.toml` or `access.json` (the kept answers) changed (its mtime or size, seen within 500 ms, [host poll](../architecture/daemon/host-poll.md)) |
 | `web.changed` | `web` (local only) | web status | the web server started, was spawned, began listening, died, or stopped (wanted or not) |
 | `webPairing.changed` | `web` (local only) | `{}` | what `webPairing.pending` lists changed: a request opened, was decided, or expired (noticed by the next call on the requests) |
 | `webDevices.changed` | `web` (local only) | `{}` | a web device was paired (an approval), renamed or revoked; a `webDevices.verify` is none |

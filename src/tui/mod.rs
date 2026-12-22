@@ -312,6 +312,13 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
         if let Some(power) = app.take_pending_web() {
             daemon.web(power);
         }
+        app.tick_credentials(Instant::now());
+        if app.take_credentials_fetch() {
+            daemon.credentials();
+        }
+        if let Some(request) = app.take_pending_access_revoke() {
+            daemon.access_revoke(request);
+        }
         while let Some(update) = daemon.try_recv() {
             match update {
                 daemon::DaemonUpdate::InboxChanged => reload_inbox = true,
@@ -355,6 +362,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
                 daemon::DaemonUpdate::Identity { outcome, then } => app.identity_answered(outcome, then),
                 daemon::DaemonUpdate::AccessDecided { request, line } => app.access_answered(&request, line),
                 daemon::DaemonUpdate::ClaimDecided { key, line } => app.claim_answered(&key, line),
+                daemon::DaemonUpdate::Credentials(list) => app.set_credentials(list),
                 daemon::DaemonUpdate::WebDevices(list) => app.set_web_devices(list),
                 daemon::DaemonUpdate::Pairings(list) => app.set_pairings(list),
                 daemon::DaemonUpdate::PairingDecided { id, outcome } => app.pairing_answered(&id, outcome),
