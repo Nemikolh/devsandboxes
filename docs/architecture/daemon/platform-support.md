@@ -17,7 +17,9 @@ subcommands, `detach_needs_daemon`), `src/commands/mod.rs` (`mod machine`),
 `src/serve/` and `src/tui/` are gated in `main.rs`; so are the `serve`,
 `api` and `machine` subcommands, which don't exist off unix. In
 `src/devsbd.rs`, `bridge`, `desktop` (popups), `forward` (the host
-forwarder) and `mux` are unix-only too. `endpoint.rs` is the seam a named-pipe transport would plug
+forwarder) and `mux` are unix-only too, and so is `src/notifier.rs`, whose
+session-bus `Notifier` and the `src/dbus/` client it uses are Linux-only
+([notifications](notifications.md)). `endpoint.rs` is the seam a named-pipe transport would plug
 into (`Listener`, `connect`, `Stream`); today it's a `UnixListener`.
 
 ## Off unix

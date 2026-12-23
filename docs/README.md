@@ -50,6 +50,7 @@ User-facing docs live in `site/` (and the config reference in
   [machines](architecture/daemon/machines.md),
   [package cache](architecture/daemon/package-cache.md),
   [fleet](architecture/daemon/fleet.md),
+  [notifications](architecture/daemon/notifications.md),
   [platform support](architecture/daemon/platform-support.md)
 - **Helper**: [overview](architecture/helper/overview.md),
   [protocol](architecture/helper/protocol.md),

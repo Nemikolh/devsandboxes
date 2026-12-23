@@ -699,3 +699,33 @@ stay on `identity` and one connection per request
 - Code: `broker::upstream::Request::passthrough`, `broker::upstream::pool`,
   `broker::packages::pass`
 
+## Notifications over our own D-Bus client
+
+The broker's permission and login popups go to the desktop notification
+spec over the session bus through devsandbox's own D-Bus client
+(`src/dbus/`), Linux only, owned by one notifier thread in the daemon.
+The client is the fixed subset those popups need: `Hello`,
+`AddMatch`, `GetNameOwner`, `GetCapabilities`, `Notify`,
+`CloseNotification`, and the `ActionInvoked`, `NotificationClosed`
+and `NameOwnerChanged` signals. A signal counts only from the server's
+current unique name, or for `NameOwnerChanged` from the bus driver
+(`org.freedesktop.DBus`). No bus or no server falls back to `notify-send`; every
+other popup keeps it.
+
+- Why: an answer from the popup needs its actions' signals, which GNOME
+  Shell sends only to the connection that called `Notify`, and a popup
+  must be closable once its request is answered elsewhere. That subset
+  is small, with no new dependency and nothing for musl, macOS
+  or Windows; the tree already hand-rolls HTTP and WebSockets. Any peer
+  can send us a signal, so one counts only from the server's owner or
+  the bus driver. Other popups keep `notify-send`: their CLI-process
+  callers would hold a bus connection for nothing.
+- Rejected: `zbus` 6 (no blocking API; an async runtime and its own
+  helper thread in a daemon built on std threads, +16 crates, +2 MB);
+  `zbus` 5's blocking API (+43 crates, +3 MB, a major version no longer
+  developed); shelling out to `gdbus` or `dbus-send` (a short-lived
+  child never sees the signals); `notify-send --action` (libnotify
+  0.7.10, newer than Ubuntu 22.04's; one child per popup, and no way to
+  close a popup whose request was answered elsewhere).
+- Code: `notifier::Notifier`, `dbus::Conn`, `dbus::wire`,
+  `broker::serve::Service::with_notify`

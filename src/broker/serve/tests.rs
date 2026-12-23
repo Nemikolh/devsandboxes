@@ -719,7 +719,7 @@ fn a_draining_broker_raises_no_request_and_no_popup() {
     let shown = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let sink = shown.clone();
     let rig = Rig::with_service("ask-draining", port, state_with(claim.clone()), home_with(&claim), "sentry-work", &claim, |s| {
-        s.with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+        s.with_notify(move |_, p| sink.lock().unwrap().push((p.title, p.body)))
     });
     rig.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.sentry]\nask = [\"issues.read\"]\n");
     rig.service.asks().drain();
@@ -739,17 +739,22 @@ fn a_new_request_pops_up_once_and_a_join_doesnt() {
     let mut claim = private(sentry());
     claim.pinned.hold = Some(1);
     let shown = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-    let sink = shown.clone();
+    let keys = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let (sink, keyed) = (shown.clone(), keys.clone());
     let rig = Rig::with_service("ask-popup", port, state_with(claim.clone()), home_with(&claim), "sentry-work", &claim, |s| {
-        s.with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+        s.with_notify(move |key, p| {
+            keyed.lock().unwrap().push(key.map(str::to_string));
+            sink.lock().unwrap().push((p.title, p.body))
+        })
     });
     rig.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.sentry]\nask = [\"issues.read\"]\n");
     let mut first = rig.connect("sentry.io");
     let opener = thread::spawn(move || first.call("GET", "/api/0/issues/1/", &bearer(OWN), b"").status);
-    first_pending(rig.service.asks());
+    let request = first_pending(rig.service.asks());
     let mut retry = rig.connect("sentry.io");
     assert_eq!(retry.call("GET", "/api/0/issues/2/", &bearer(OWN), b"").status, 403);
     assert_eq!(opener.join().unwrap(), 403);
+    assert_eq!(*keys.lock().unwrap(), [Some(request.id)], "keyed by its request");
     let shown = shown.lock().unwrap();
     assert_eq!(
         *shown,
@@ -1534,7 +1539,7 @@ fn an_agents_mcp_login_is_exchanged_with_devsandboxs_client_confirmed_stored_and
     let shown = Shown::default();
     let sink = shown.clone();
     let rig = mcp_rig_of("mcp-login", port, mcp_home(&mcp_registered()), mcp_registered(), |_| {}, |s| {
-        s.with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+        s.with_notify(move |_, p| sink.lock().unwrap().push((p.title, p.body)))
     });
     let data = rig.dir.join("data");
     Store::in_data(&data).remove("mcp-example-work").unwrap();
@@ -1653,7 +1658,7 @@ fn an_agents_login_on_the_shipped_mcp_linear_claim_creates_a_credential_granted_
     let sink = shown.clone();
     let authority = format!("localhost:{port}");
     let rig = Rig::with_service("mcp-linear-new", port, state, Home::new(), "unused", &claim, |s| {
-        s.with_private_host(LINEAR, &authority).with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+        s.with_private_host(LINEAR, &authority).with_notify(move |_, p| sink.lock().unwrap().push((p.title, p.body)))
     });
     MemberCa::load_or_create(&rig.dir.join("data")).unwrap().ensure_hosts(&BTreeSet::from([LINEAR.to_string()])).unwrap();
     let call = |path: &str, extra: &str, body: &[u8]| rig.intercept_to(LINEAR, 443, Some(LINEAR), &[b"http/1.1"]).unwrap().call("POST", path, extra, body);
@@ -2342,7 +2347,7 @@ fn login_rig_on(tag: &str, port: u16, home: Home, instances: &[(&str, &str, &str
     let shown = Shown::default();
     let sink = shown.clone();
     let rig = Rig::with_service(tag, port, state, home, "unused", &claim, |s| {
-        s.with_notify(move |subject, body| sink.lock().unwrap().push((subject.to_string(), body.to_string())))
+        s.with_notify(move |_, p| sink.lock().unwrap().push((p.title, p.body)))
     });
     rig.service.leaf("platform.claude.com").unwrap();
     (rig, shown)
@@ -4562,9 +4567,9 @@ fn a_pasted_tokens_reported_expiry_is_recorded_and_noticed_once_a_day() {
         let shown = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = shown.clone();
         let rig = Rig::with_service(tag, port, state, creds, credential, &claim, |s| {
-            s.with_notify(move |subject, body| {
-                assert_eq!(subject, "credentials");
-                sink.lock().unwrap().push(body.to_string())
+            s.with_notify(move |key, p| {
+                assert_eq!((key, p.title.as_str()), (None, "credentials"));
+                sink.lock().unwrap().push(p.body)
             })
         });
         let mut c = git_client(&rig);

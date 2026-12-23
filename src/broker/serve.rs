@@ -56,6 +56,7 @@ use crate::credentials::tokens::{self, Notices};
 use crate::credentials::store::{OAuthToken, Record, Secret, Store};
 use crate::devsbd::bridge::{Broker, Caller};
 use crate::devsbd::proto::ProxyHeader;
+use crate::notifier::Popup;
 use crate::state::{Instance, State};
 
 const HOP_BY_HOP: &[&str] =
@@ -192,7 +193,7 @@ enum At<'a> {
     Placed(&'a dyn Placement),
 }
 
-type Notify = Box<dyn Fn(&str, &str) + Send + Sync>;
+type Notify = Box<dyn Fn(Option<&str>, Popup) + Send + Sync>;
 
 impl Service {
     pub fn new(state: PathBuf, upstream: std::result::Result<Upstream, String>) -> Result<Service> {
@@ -218,14 +219,7 @@ impl Service {
             orgs: Mutex::default(),
             log: |_| {},
             notices: Mutex::default(),
-            notify: Box::new(|subject, body| {
-                let popup = crate::inbox::ShownPopup {
-                    key: None,
-                    level: crate::devsbd::notify::Level::Warn,
-                    body: body.to_string(),
-                };
-                crate::devsbd::desktop::notify_desktop(subject, &popup);
-            }),
+            notify: Box::new(|_, popup| crate::notifier::desktop(&popup)),
             popups: Mutex::default(),
             lulls: Mutex::default(),
             max_session: websocket::MAX_SESSION,
@@ -302,8 +296,8 @@ impl Service {
         self
     }
 
-    #[cfg(test)]
-    pub fn with_notify(mut self, notify: impl Fn(&str, &str) + Send + Sync + 'static) -> Service {
+    #[cfg_attr(not(any(test, target_os = "linux")), expect(dead_code, reason = "only the Linux daemon replaces the desktop popup"))]
+    pub fn with_notify(mut self, notify: impl Fn(Option<&str>, Popup) + Send + Sync + 'static) -> Service {
         self.notify = Box::new(notify);
         self
     }
@@ -844,7 +838,7 @@ impl Service {
         let id = ticket.id().to_string();
         line.request = Some(id.clone());
         if ticket.opened() {
-            self.raise(ask);
+            self.raise(&id, ask);
         }
         let answer = self.asks.wait(ticket);
         let released = answer.is_none() && self.asks.draining();
@@ -861,12 +855,12 @@ impl Service {
         }
     }
 
-    fn raise(&self, ask: &Ask) {
+    fn raise(&self, id: &str, ask: &Ask) {
         let now = std::time::Instant::now();
         let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&ask.key.instance_id, None, now);
         if shown {
             let (title, body) = request_popup(ask);
-            (self.notify)(&title, &body);
+            (self.notify)(Some(id), Popup::new(title, body));
         }
     }
 
@@ -1091,7 +1085,7 @@ impl Service {
             let now = std::time::Instant::now();
             if self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, None, now) {
                 let (title, body) = exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.expect == home::Expect::New, x.replaces.as_deref());
-                (self.notify)(&title, &body);
+                (self.notify)(Some(&id), Popup::new(title, body));
             }
         }
         let answer = self.asks.wait_login(ticket);
@@ -1502,7 +1496,7 @@ impl Service {
         let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, Some(key), now);
         if shown {
             let instance = crate::open::printable(&caller.instance);
-            (self.notify)("credentials", &format!("{instance}: {why}"));
+            (self.notify)(None, Popup::new("credentials", format!("{instance}: {why}")));
         }
     }
 
@@ -1927,7 +1921,7 @@ impl Service {
         let Some(end) = end else { return };
         let due = self.notices.lock().unwrap_or_else(|e| e.into_inner()).due(&inj.credential, end, Instance::now());
         if let Some(body) = due {
-            (self.notify)("credentials", &body);
+            (self.notify)(None, Popup::new("credentials", body));
         }
     }
 

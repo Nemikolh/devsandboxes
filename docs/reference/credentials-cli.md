@@ -910,7 +910,7 @@ with a numeric offset, `tokens::parse_expiry`) is recorded when it
 differs, on the secret the call injected (`home::set_expires_at`).
 Within 7 days of a secret's end (`tokens::NOTICE_DAYS`) the broker's
 injected calls also raise a desktop notice
-(`devsbd::desktop::notify_desktop`), at most once per secret key per
+(the broker's popups' path, `Service::with_notify`), at most once per secret key per
 UTC day (`tokens::Notices`, in the daemon's memory: a restarted daemon
 may repeat it that day).
 

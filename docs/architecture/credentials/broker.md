@@ -2002,8 +2002,9 @@ its `for.<profile>` table's for a profile secret), recorded there
 (`home::set_expires_at`; a failed write is logged, the call answered
 either way). The secret's end is that, or an OAuth record's refresh token's expiry (`Fresh::ends`,
 `tokens::ends_at`). Within 7 days of it the daemon shows a desktop
-notice (`devsbd::desktop::notify_desktop`) naming `devsandbox login
-<credential>`, at most once per secret key per UTC day
+notice (through the broker's popup path, *Popup* below, with no key)
+naming `devsandbox login <credential>`, at most once per secret key
+per UTC day
 (`tokens::Notices`, in memory): the broker sees every call a credential
 serves, whichever instance makes it. `access ls` shows the same end and
 warns 14 days ahead ([credentials CLI](../../reference/credentials-cli.md#access-ls)).
@@ -2146,8 +2147,11 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   answer of its own: `access.decide` (from the CLI or the dashboard's
   buttons on the thread) answers, and the next sync closes it.
 - **Popup**: the call that opens a request (`Ticket::opened`, never a
-  join) raises a desktop notification (`Service::raise`, through
-  `desktop::notify_desktop`), titled "<instance> asks for <credential>
+  join) raises a desktop notification (`Service::raise`) keyed by the
+  request's id, through the value `Service::with_notify` sets: on
+  Linux the daemon's notifier, which shows it over the session bus
+  ([notifications](../daemon/notifications.md)), else
+  `desktop::notify_desktop`. It's titled "<instance> asks for <credential>
   · <scope>", its body "[on <repo>][, for <target>]" over the line
   "Answer it in devsandbox's Inbox" (`asks::POPUP_ANSWER`), escaped by
   `open::printable`. A login request's is titled "<instance> logs in

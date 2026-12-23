@@ -22,6 +22,8 @@ mod config;
 mod config_identity;
 mod credentials;
 mod daemon_config;
+#[cfg(target_os = "linux")]
+mod dbus;
 mod devsbd;
 #[cfg(unix)]
 mod devsbts;
@@ -34,6 +36,8 @@ mod json_stdout;
 mod key_guard;
 #[cfg(unix)]
 mod nofollow;
+#[cfg(unix)]
+mod notifier;
 #[cfg(unix)]
 mod open;
 mod render;

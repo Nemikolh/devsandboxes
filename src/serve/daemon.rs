@@ -471,6 +471,11 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         let logins = Arc::new(crate::broker::logins::Logins::new());
         let broker = match crate::broker::serve::Service::from_host(log, Arc::clone(&asks), Arc::clone(&logins)) {
             Ok(service) => {
+                #[cfg(target_os = "linux")]
+                let service = {
+                    let notifier = crate::notifier::Notifier::spawn(Box::new(|_, _| {}));
+                    service.with_notify(move |key, popup| notifier.show(key, popup))
+                };
                 let service = match &data {
                     Some(data) => service
                         .with_peers(fleet::packages::peers(data.clone(), dir.to_path_buf()))

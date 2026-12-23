@@ -19,10 +19,7 @@ use crate::inbox::ShownPopup;
 pub fn desktop_argv(os: &str, title: &str, popup: &ShownPopup) -> Option<Vec<String>> {
     match os {
         "linux" => {
-            let urgency = match popup.level {
-                Level::Info | Level::Warn => "normal",
-                Level::Error => "critical",
-            };
+            let urgency = if critical(popup.level) { "critical" } else { "normal" };
             Some(vec![
                 "notify-send".into(),
                 "--app-name=devsandbox".into(),
@@ -43,6 +40,10 @@ pub fn desktop_argv(os: &str, title: &str, popup: &ShownPopup) -> Option<Vec<Str
         }
         _ => None,
     }
+}
+
+pub fn critical(level: Level) -> bool {
+    level == Level::Error
 }
 
 fn applescript_string(s: &str) -> String {
