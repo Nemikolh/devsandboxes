@@ -262,6 +262,9 @@ is frozen: no new work on it.
   rebuilds less. → [explore](plans/explore/crate-split.md)
 - **machines**: k3s-style join tokens as an alternative to ssh first
   contact. → [explore](plans/explore/join-tokens.md)
+- **credentials**: answering a permission request from its desktop
+  popup (Approve once, Deny, Open Inbox), best effort on Linux.
+  → [explore](plans/explore/notification-actions.md)
 - **packages**: packuments kept by the daemon and revalidated upstream,
   so a new instance's cold install refetches no metadata bodies.
   → [explore](plans/explore/metadata-cache.md)
