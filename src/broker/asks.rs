@@ -110,6 +110,7 @@ pub enum Answer {
     Instance,
     Always,
     Deny,
+    DenyOnce,
 }
 
 impl Answer {
@@ -119,11 +120,12 @@ impl Answer {
             Answer::Instance => "instance",
             Answer::Always => "always",
             Answer::Deny => "deny",
+            Answer::DenyOnce => "deny-once",
         }
     }
 
     pub fn allows(self) -> bool {
-        self != Answer::Deny
+        !matches!(self, Answer::Deny | Answer::DenyOnce)
     }
 
     pub fn parse(s: &str) -> Option<Answer> {
@@ -593,6 +595,21 @@ impl Registry {
         Ok(Some(request))
     }
 
+    #[cfg_attr(not(any(test, target_os = "linux")), expect(dead_code, reason = "only the Linux notifier's popups carry buttons"))]
+    pub fn answer_from_popup(&self, id: &str, action: &str) {
+        let answer = match action {
+            POPUP_APPROVE => Answer::Once,
+            POPUP_DENY => Answer::DenyOnce,
+            _ => return,
+        };
+        let marker = answer.marker();
+        match self.decide(id, answer, None) {
+            Ok(Some(_)) => self.log(&format!("broker: request {id} answered `{marker}` from its popup")),
+            Ok(None) => self.log(&format!("broker: request {id}: `{marker}` from its popup, but it is no longer pending")),
+            Err(e) => self.log(&format!("broker: request {id}: `{marker}` from its popup failed: {e:#}")),
+        }
+    }
+
     fn name_unused(&self, entries: &[Entry], id: &str, name: &str) -> Result<(), BadAnswer> {
         let path = home::path(&self.data);
         let home = home::load(&path).map_err(|e| BadAnswer(format!("request {id}: cannot check the name `{name}`: {e:#}")))?;
@@ -733,7 +750,7 @@ fn remember(data: &Path, request: &Request, answer: Answer) -> Result<()> {
     }
     let key = &request.key;
     let kind = match answer {
-        Answer::Once => return Ok(()),
+        Answer::Once | Answer::DenyOnce => return Ok(()),
         Answer::Always => {
             return home::update(&home::path(data), |h| {
                 let (name, profile) = match crate::credentials::SecretKey::parse(&key.credential) {
@@ -770,9 +787,23 @@ fn remember(data: &Path, request: &Request, answer: Answer) -> Result<()> {
 
 pub const POPUP_ANSWER: &str = "Answer it in devsandbox's Inbox";
 
+const POPUP_APPROVE: &str = "once";
+
+const POPUP_DENY: &str = "deny";
+
+pub fn popup_actions(approve: bool) -> Vec<(String, String)> {
+    let approve = approve.then_some((POPUP_APPROVE, "Approve once"));
+    approve.into_iter().chain([(POPUP_DENY, "Deny")]).map(|(key, label)| (key.to_string(), label.to_string())).collect()
+}
+
 pub fn denied(id: &str) -> Refusal {
     Refusal { request: Some(id.to_string()), ..Refusal::new(403, "denied", format!("denied for this instance (request {id})")) }
         .todo(format!("devsandbox access revoke {id}"))
+}
+
+pub fn denied_once(id: &str) -> Refusal {
+    let reason = format!("denied from its popup, for this request only (request {id}): a retry asks again");
+    Refusal { request: Some(id.to_string()), ..Refusal::new(403, "denied", reason) }
 }
 
 pub fn pending(id: &str, reason: String) -> Refusal {
@@ -814,6 +845,7 @@ pub fn serve_wait(asks: Option<&Registry>, instance_id: &str, req: &control::Req
                 }
             };
             let body = match outcome {
+                Outcome::Answered(Answer::DenyOnce) => Answer::Deny.marker(),
                 Outcome::Answered(a) => a.marker(),
                 Outcome::Pending => control::ACCESS_PENDING,
                 Outcome::Unknown => control::ACCESS_UNKNOWN,

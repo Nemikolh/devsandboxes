@@ -299,6 +299,74 @@ fn answers_parse_from_their_markers() {
         assert_eq!(Answer::parse(a.marker()), Some(a));
     }
     assert_eq!(Answer::parse("yes"), None);
+    assert_eq!(Answer::parse("deny-once"), None, "the popup's own: no client sends it");
+}
+
+#[test]
+fn a_popup_deny_refuses_every_waiter_keeps_nothing_and_leaves_no_grant() {
+    let (r, clock) = manual("deny-once");
+    let r = Arc::new(r);
+    let tickets = [r.ask(&ask("pr.write", Some("o/r"), LONG)).unwrap(), r.ask(&ask("pr.write", Some("o/r"), LONG)).unwrap()];
+    let id = tickets[0].id.clone();
+    let waiters: Vec<_> = tickets
+        .into_iter()
+        .map(|t| {
+            let r = Arc::clone(&r);
+            thread::spawn(move || r.wait(t))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(r.answer(&id, Answer::DenyOnce).unwrap().unwrap().waiting, 2);
+    for w in waiters {
+        assert_eq!(w.join().unwrap(), Some(Answer::DenyOnce), "the joined call too");
+    }
+    assert!(!Answer::DenyOnce.allows());
+    assert!(!answers::path(&r.data).exists(), "nothing kept");
+    assert_eq!(served(Some(&r), "web-1-id", &wait_request(&id, None), LONG), "status ok\nbody deny\n", "access wait reads a deny");
+    let retry = r.ask(&ask("pr.write", Some("o/r"), LONG)).unwrap();
+    assert!(retry.opened() && retry.id != id, "a retry asks again");
+
+    let late = ask("pr.write", Some("o/s"), Duration::from_secs(1));
+    let t = r.ask(&late).unwrap();
+    let id = t.id.clone();
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(r.wait(t), None);
+    r.answer(&id, Answer::DenyOnce).unwrap().unwrap();
+    assert!(!r.granted(&late.key), "no late grant");
+    assert!(!answers::path(&r.data).exists());
+    assert!(open_asks::load(&open_asks::path(&r.data)).unwrap().requests.iter().all(|o| o.id != id), "answered: gone from asks.json");
+}
+
+static POPUP_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn popup_log(line: &str) {
+    POPUP_LOG.lock().unwrap().push(line.to_string());
+}
+
+#[test]
+fn a_popup_button_answers_once_or_deny_once_and_logs_each_click() {
+    let r = Arc::new(registry("popup-buttons"));
+    r.log_to(popup_log);
+    let t = r.ask(&login_ask("web-1-id", "claude", true, LONG)).unwrap();
+    let id = t.id.clone();
+    let waiter = wait_login_on(&r, t);
+    r.answer_from_popup(&id, "default");
+    assert_eq!(r.pending().len(), 1, "an unknown action is ignored");
+    r.answer_from_popup(&id, "deny");
+    assert_eq!(waiter.join().unwrap(), Some(LoginAnswer::Deny), "a login's deny");
+    r.answer_from_popup(&id, "once");
+    let t = r.ask(&ask("pr.write", None, LONG)).unwrap();
+    let scope_id = t.id.clone();
+    r.answer_from_popup(&scope_id, "once");
+    assert_eq!(r.wait(t), Some(Answer::Once));
+    assert_eq!(
+        *POPUP_LOG.lock().unwrap(),
+        [
+            format!("broker: request {id} answered `deny-once` from its popup"),
+            format!("broker: request {id}: `once` from its popup, but it is no longer pending"),
+            format!("broker: request {scope_id} answered `once` from its popup"),
+        ]
+    );
 }
 
 #[test]

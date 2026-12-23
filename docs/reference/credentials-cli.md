@@ -1092,7 +1092,7 @@ take the file past 10 MiB. Never a token or a phantom.
 | `phantom` | whose phantom the call carried: `own`, `other-claim`, `foreign`; `bare` for a call to a claim's `bare` route sending none of its slots, decided as carrying its own; `replaced` for one sending its slot with anything but its phantom, decided as a bare one, the slot's value replaced on injection; `null` for none |
 | `refreshed` | `true` when the call renewed the credential's token; absent otherwise |
 | `request` | the permission request (`R-…`) the call was held on, or the one a refusal names (past the cap, a kept deny); absent otherwise |
-| `decided` | how the call's last hold ended: `once`, `instance`, `always`, `deny`, `timeout`, `drain` (released by a draining daemon); absent for a call never held |
+| `decided` | how the call's last hold ended: `once`, `instance`, `always`, `deny`, `deny-once` (a scope or presence request denied from its desktop popup, for that request only; a login denied there logs `deny`), `timeout`, `drain` (released by a draining daemon); absent for a call never held |
 | `refs` | a push's refs its presence asks named (`refs/tags/v1`), in the order asked; absent otherwise |
 | `ms`, `bytes` | a `packages` line's: milliseconds from its request's head to its answer's end, and the bytes sent back to the tool; absent otherwise |
 

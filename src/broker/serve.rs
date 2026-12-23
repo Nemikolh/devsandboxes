@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{Context as _, Result, bail};
 use rustls::{ServerConnection, StreamOwned};
 
-use super::asks::{self, Ask, AskKey, Grants, LoginAnswer, LoginAsk, Registry};
+use super::asks::{self, Answer, Ask, AskKey, Grants, LoginAnswer, LoginAsk, Registry};
 use super::device;
 use super::exchange;
 use super::register;
@@ -849,6 +849,7 @@ impl Service {
         });
         match answer {
             Some(a) if a.allows() => Ok(()),
+            Some(Answer::DenyOnce) => Err(named(asks::denied_once(&id))),
             Some(_) => Err(named(asks::denied(&id))),
             None if released => Err(named(asks::released(&id, waiting(&id, &ask.key)))),
             None => Err(named(asks::pending(&id, waiting(&id, &ask.key)))),
@@ -859,8 +860,7 @@ impl Service {
         let now = std::time::Instant::now();
         let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&ask.key.instance_id, None, now);
         if shown {
-            let (title, body) = request_popup(ask);
-            (self.notify)(Some(id), Popup::new(title, body));
+            (self.notify)(Some(id), request_popup(ask));
         }
     }
 
@@ -1084,8 +1084,8 @@ impl Service {
         if ticket.opened() {
             let now = std::time::Instant::now();
             if self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, None, now) {
-                let (title, body) = exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.expect == home::Expect::New, x.replaces.as_deref());
-                (self.notify)(Some(&id), Popup::new(title, body));
+                let popup = exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.expect == home::Expect::New, x.replaces.as_deref());
+                (self.notify)(Some(&id), popup);
             }
         }
         let answer = self.asks.wait_login(ticket);
@@ -3271,14 +3271,14 @@ fn waiting(id: &str, key: &AskKey) -> String {
     }
 }
 
-fn request_popup(ask: &Ask) -> (String, String) {
-    let p = crate::open::printable;
+fn request_popup(ask: &Ask) -> Popup {
+    let p = |s: &str| exchange::visible(&crate::open::printable(s));
     let title = format!("{} asks for {} · {}", p(&ask.instance), p(&ask.key.credential), p(&ask.key.scope));
     let on = ask.key.repo.as_deref().map(|r| format!("on {}", p(r)));
     let target = ask.key.presence.as_ref().map(|t| format!("for {}", p(&t.target)));
     let what = [on, target].into_iter().flatten().collect::<Vec<_>>().join(", ");
     let body = if what.is_empty() { asks::POPUP_ANSWER.to_string() } else { format!("{what}\n{}", asks::POPUP_ANSWER) };
-    (title, body)
+    Popup { actions: asks::popup_actions(true), ..Popup::new(title, body) }
 }
 
 #[cfg(test)]

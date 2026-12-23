@@ -473,7 +473,9 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             Ok(service) => {
                 #[cfg(target_os = "linux")]
                 let service = {
-                    let notifier = crate::notifier::Notifier::spawn(Box::new(|_, _| {}));
+                    let answering = Arc::clone(&asks);
+                    let notifier = crate::notifier::Notifier::spawn(Box::new(move |id, action| answering.answer_from_popup(id, action)));
+                    let _ = shared.popups.set(notifier.clone());
                     service.with_notify(move |key, popup| notifier.show(key, popup))
                 };
                 let service = match &data {
@@ -583,6 +585,10 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         web.shutdown();
     }
     shared.drain(DRAIN_TIMEOUT);
+    #[cfg(target_os = "linux")]
+    if let Some(popups) = shared.popups.get() {
+        popups.stop();
+    }
     drop(watcher);
     drop(cred_sync);
     drop(agent_routes);
@@ -807,6 +813,8 @@ struct Shared {
     pin_skipped: Mutex<Option<String>>,
     asks: Arc<crate::broker::asks::Registry>,
     asks_mirror: OnceLock<std::sync::mpsc::Sender<crate::inbox::ask::Source>>,
+    #[cfg(target_os = "linux")]
+    popups: OnceLock<crate::notifier::Notifier>,
     credentials_stamp: Mutex<Option<CredentialStamps>>,
     broker: OnceLock<Arc<crate::broker::serve::Service>>,
     web_devices: Arc<crate::web_devices::devices::Devices>,
@@ -882,6 +890,8 @@ impl Shared {
             pin_skipped: Mutex::default(),
             asks: Arc::new(crate::broker::asks::Registry::new(data)),
             asks_mirror: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            popups: OnceLock::new(),
             credentials_stamp: Mutex::default(),
             broker: OnceLock::new(),
             pairings: Arc::new(crate::web_devices::pairing::Pairings::new(Arc::clone(&web_devices))),
@@ -1652,6 +1662,11 @@ fn publish_access(shared: &Arc<Shared>) {
     shared.asks.on_change(Box::new(move || {
         if let Some(shared) = weak.upgrade() {
             shared.publish(Topic::Access, |p| p.access = true);
+            #[cfg(target_os = "linux")]
+            if let Some(popups) = shared.popups.get() {
+                let asks = Arc::clone(&shared.asks);
+                popups.retain(move || asks.pending().into_iter().map(|r| r.id).collect());
+            }
         }
         let _ = mirror.send(crate::inbox::ask::Source::Access);
     }));
@@ -4918,6 +4933,67 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(ask_threads(&shared).first().and_then(|t| t.key.clone()), Some(id));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_popup_closes_once_its_request_is_answered_anywhere_and_its_buttons_answer_it() {
+        use crate::broker::asks::Answer;
+        use crate::dbus::wire::Value;
+        use crate::notifier::{Notifier, Popup};
+        let shared = bare_shared("access-popups");
+        let (client, bus) = crate::dbus::fake::Bus::start(":1.2", &[]);
+        let answering = Arc::clone(&shared.asks);
+        let popups = Notifier::over(client, Box::new(move |id, action| answering.answer_from_popup(id, action)));
+        assert!(shared.popups.set(popups.clone()).is_ok());
+        publish_access(&shared);
+        let first = shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap().id().to_string();
+        let second = shared.asks.ask(&access_ask_of("b", "w", "issues.write")).unwrap().id().to_string();
+        let buttons = Popup { actions: crate::broker::asks::popup_actions(true), ..Popup::new("w asks", "on o/r") };
+        popups.show(Some(&first), buttons.clone());
+        popups.show(Some(&second), buttons);
+        bus.next("Notify");
+        bus.next("Notify");
+        shared.asks.answer(&first, Answer::Instance).unwrap().unwrap();
+        assert_eq!(bus.next("CloseNotification").body, [Value::U32(1)], "answered from the API");
+        bus.signal(":1.2", "org.freedesktop.Notifications", "ActionInvoked", vec![Value::U32(2), Value::Str("deny".into())]);
+        assert_eq!(bus.next("CloseNotification").body, [Value::U32(2)], "answered from its own button");
+        let decided = shared.asks.listing().unwrap().decided;
+        assert!(decided.contains(&(second.clone(), Answer::DenyOnce)), "{decided:?}");
+        assert!(shared.asks.pending().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_popup_closes_once_its_request_expires_unanswered() {
+        use crate::broker::asks::{LATE_GRANT, Registry};
+        use crate::dbus::wire::Value;
+        use crate::notifier::{Notifier, Popup};
+        use std::sync::atomic::AtomicU64;
+        let store = scratch("access-popups-expire");
+        let (base, offset) = (Instant::now(), Arc::new(AtomicU64::new(0)));
+        let read = Arc::clone(&offset);
+        let clock = Box::new(move || base + Duration::from_millis(read.load(Ordering::SeqCst)));
+        let shared = Arc::new(Shared {
+            asks: Arc::new(Registry::with_clock(store.clone(), clock)),
+            ..Shared::new(v(1), store.join("inbox.json"), store.join("state.toml"), fake_join())
+        });
+        let advance = |by: Duration| offset.fetch_add(by.as_millis() as u64, Ordering::SeqCst);
+        let (client, bus) = crate::dbus::fake::Bus::start(":1.2", &[]);
+        let popups = Notifier::over(client, Box::new(|_, _| {}));
+        assert!(shared.popups.set(popups.clone()).is_ok());
+        publish_access(&shared);
+        let ticket = shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap();
+        let id = ticket.id().to_string();
+        popups.show(Some(&id), Popup::new("w asks", "on o/r"));
+        bus.next("Notify");
+        advance(Duration::from_secs(30));
+        assert_eq!(shared.asks.wait(ticket), None);
+        assert!(bus.idle().is_empty(), "past its hold, still answerable late: kept");
+        advance(LATE_GRANT);
+        shared.asks.prune();
+        assert_eq!(bus.next("CloseNotification").body, [Value::U32(1)], "dropped unanswered");
+        assert!(shared.asks.pending().is_empty());
     }
 
     fn settle_claims(shared: &Shared, done: &dyn Fn(&Shared) -> bool) -> bool {

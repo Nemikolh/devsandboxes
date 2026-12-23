@@ -12,14 +12,16 @@ versions, fleet) and every popup off Linux keeps
 
 Code: `src/notifier.rs` (`Popup`, `desktop`),
 `src/notifier/session.rs` (`Notifier`, `Notifier::spawn`,
-`Notifier::show`, `Notifier::close`, `OnAction`, `Owner`,
+`Notifier::show`, `Notifier::retain`, `Notifier::stop`, `OnAction`,
+`Owner`,
 `notify_call`, `escape`, `OWNER_RULE`, `SIGNAL_RULE`,
 `CALL_TIMEOUT`), `src/dbus/mod.rs` (`address`, `Address`, `Conn`,
 `Conn::accept_from`, `Event`, `read_message`, `MAX_FRAME`), `src/dbus/wire.rs`
 (`Message`, `Value`, `frame_len`, `decode`, `MAX_MESSAGE`),
 `src/devsbd/desktop.rs` (`critical`), `src/broker/serve.rs`
-(`Service::with_notify`, `Service::raise`), `src/serve/daemon.rs`
-(`run`).
+(`Service::with_notify`, `Service::raise`), `src/broker/asks.rs`
+(`popup_actions`, `Registry::answer_from_popup`), `src/serve/daemon.rs`
+(`run`, `publish_access`).
 
 ## Wiring
 
@@ -30,13 +32,25 @@ or login request (`Service::raise`, the login popup in
 (`notice_login`, the expiry notice). `Service::new` sets it to
 `notifier::desktop`; on Linux the daemon replaces it
 (`Service::with_notify`) with a `Notifier`'s `show`, built next to
-`Service::from_host`. The popups' `RateLimit` applies before either.
+`Service::from_host` and kept in `Shared::popups`. The popups'
+`RateLimit` applies before either.
+
+A permission or login popup carries the buttons `asks::popup_actions`
+lists: "Approve once" (`once`) and "Deny" (`deny`), "Deny" alone on a
+login whose account can't be approved from a popup, the cases *Popup* lists ([broker](../credentials/broker.md#permission-requests),
+*Popup*). The daemon's `OnAction` is `Registry::answer_from_popup`:
+the key is the request id, `once` answers `once`, `deny` answers
+`deny-once`, any other action does nothing. It runs on the notifier's
+thread and never calls back into it: the answer's registry change
+reaches the notifier as one more queued command. The `"credentials"`
+notices carry no button.
 
 ## The notifier
 
 `Notifier::spawn` starts one thread owning the bus connection.
-`show(key, Popup { title, body, level, actions })` and `close(key)`
-only queue a command on its channel, so no caller waits on the bus. The
+`show(key, Popup { title, body, level, actions })` and
+`retain(pending)` only queue a command on its channel, so no caller
+waits on the bus. The
 thread blocks on that channel, and the connection's reader thread on the
 socket: an idle daemon costs no wakeups, and one that raises no popup
 never connects.
@@ -55,10 +69,12 @@ body's `&`, `<` and `>` are escaped; the title is plain text by the
 spec. A keyed popup is remembered (key → notification id, and the popup
 itself while it's wanted); showing a key again replaces its popup
 (`replaces_id`). `ActionInvoked` for a remembered id calls the
-`OnAction` callback set at construction with the key and the action;
-`NotificationClosed` forgets it. `close(key)` forgets it and sends
-`CloseNotification`. Calls the bus routes to us get
-`UnknownMethod`.
+`OnAction` callback set at construction with the key and the action,
+only when the action is one of the popup's own: any other is dropped,
+so a server can't press a button the popup didn't show;
+`NotificationClosed` forgets it. Closing a key ([Closing](#closing))
+forgets it and sends `CloseNotification`. Calls the bus routes to us
+get `UnknownMethod`.
 
 Each call waits for its reply at most `CALL_TIMEOUT` (5 s). A write or
 read error, a timeout or the connection closing drops the connection;
@@ -73,6 +89,28 @@ so the wanted ones are shown again on the new one.
 
 No session bus, a refused authentication or no notification server: the
 popup goes to `notifier::desktop`, and isn't remembered.
+
+## Closing
+
+A popup is closed once its request stops being pending, wherever it was
+answered, and when the daemon exits, so no dead buttons linger.
+
+`retain(pending)` closes every remembered key not in the list
+`pending` returns. `pending` is a function run on the notifier's thread
+when the command comes up, not a list taken by the caller: a list
+read before a request opened, then queued after its `show`, would close
+its popup. With nothing remembered, `pending` isn't run. The registry's
+change hook (`daemon::publish_access`, set by `Registry::on_change`)
+queues `retain` with `Registry::pending`'s ids on every change. A
+request answered before its popup is shown still gets it closed: its
+held call raised it and then waits, and that waiter's leaving is one
+more change, queued after the `show`.
+
+`stop` closes every popup shown on the live connection, then ends the
+thread; it waits at most `STOP_WAIT` (2 s). `daemon::run` calls it once
+the registry is drained and the held calls released, before it exits:
+the process may end before the notifier's last handle drops. Dropping
+the last handle does the same without waiting.
 
 ## The D-Bus client
 

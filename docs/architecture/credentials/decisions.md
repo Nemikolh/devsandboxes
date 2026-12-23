@@ -9,7 +9,8 @@ ship in devsandbox, which built-ins every sandbox gets with no feature,
 how a sandbox's own login is brokered, why a placed
 sandbox's home is the member that placed it, where its logins run,
 which of its calls that member decides, how
-permission requests outlive their daemon, where a secret is stored,
+permission requests outlive their daemon, what a request's popup may
+answer, where a secret is stored,
 which WebSockets the broker switches, how a push's refs are asked
 and refused, which calls carrying no phantom are injected, which
 names are devsandbox's own, how a vendor's several OAuth servers map
@@ -1394,6 +1395,64 @@ taken only for a new credential, never for an added profile secret.
   login of one credential would wait on each other for nothing).
 - Code: `broker::asks::LoginAsk`, `broker::asks::Registry::decide`,
   `broker::asks::Registry::wait_login`
+
+## Answering from a popup
+
+A permission request's desktop popup answers it with two buttons:
+"Approve once" answers `once`, never `instance` or `always`; "Deny"
+denies that request only (`Answer::DenyOnce`, marker `deny-once`):
+nothing is kept, no late grant is left, the calls held on it are
+refused naming no `access revoke`, and a retry asks again. The CLI's
+and the Inbox's `deny` stay kept for the instance. `deny-once` is the
+daemon's own: `Answer::parse` doesn't take it, so no client, CLI or
+dashboard sends it. A login request's popup offers "Approve once" only
+when the login names an account (one the provider named), and puts it
+in the title ("web-1 logs in claude as me@example.com"), the body
+opening with what the login writes or replaces; one naming none, or
+one the provider didn't name, offers "Deny" only, and so does one whose
+account holds an invisible formatting character (a bidi control, a
+zero-width or tag character, …), which the popup shows escaped
+(`\u{202e}`) in its title and body. A permission request's popup shows
+them escaped too, so a repo or a target can't make Approve read as
+another. The notifier passes on only an action the popup offered. Deny on a login is
+the login's `deny`, never kept anyway.
+
+- Why: a popup is one click away from a reflex, so it takes only the
+  answers whose damage ends with the request; a broader one is a
+  decision for the Inbox or the CLI, where the request is read whole. A
+  popup deny that stuck would lock out an instance on a misclick, with
+  only `access revoke` to undo it. A login gets Approve, though, since
+  the user usually just started it and is waiting on this popup, and
+  switching to the Inbox is the friction removed; but not blind:
+  1. account planting: in a device-flow login whoever enters the code
+     picks the account, so a compromised sandbox can finish a login with
+     an attacker's account, and one click would make it the account
+     every instance of the profile uses ([Login
+     requests](#login-requests));
+  2. clipping: a collapsed banner shows the title and one body line, so
+     an account or a "replaces a pasted token, expires …" further down
+     can be cut off, hence the account in the title and what is written
+     on the first line;
+  3. a login naming no account (every `mcp:` login) would be approved
+     blind;
+  4. a login popup the user didn't expect is the attack's signature, and
+     a button invites the reflex.
+
+  The account string is the attacker's pick in account planting: a bidi
+  override or a zero-width character makes the title read as another
+  account, so such an account is shown escaped and never approved from
+  the popup. An action the popup didn't offer (an `ActionInvoked` for
+  "once" on a Deny-only popup, from a buggy or hostile server) is
+  dropped, so the button set is the rule, not a hint.
+- Rejected: `instance` and `always` buttons (a kept grant from a
+  reflex); a kept deny from the popup (a misclick locks out the
+  instance); Approve on an account-less login (approved blind, reasons 1
+  and 3); escaping only control characters and whitespace in the title
+  (`open::printable` alone lets a bidi override reorder it).
+- Code: `broker::asks::popup_actions`,
+  `broker::asks::Registry::answer_from_popup`, `broker::asks::denied_once`,
+  `broker::exchange::login_popup`, `broker::exchange::invisible`,
+  `notifier::session::Owner`
 
 ## A login says what it replaces
 

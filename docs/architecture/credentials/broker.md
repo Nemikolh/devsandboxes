@@ -2118,15 +2118,18 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   (`Registry::decide`), so a wait started after the answer still reads
   it. The wait lasts up to `MAX_WAIT` (300 s, the default), pinging
   every 30 s, and prints `once`, `instance`, `always` (exit 0), `deny`
-  (3), `pending` (4: the timeout passed, or the daemon is draining) or
-  `unknown` (5: no such request for this instance, or it expired).
+  (3; a deny from the popup too), `pending` (4: the timeout passed, or
+  the daemon is draining) or `unknown` (5: no such request for this
+  instance, or it expired).
 - **Changes**: `Registry::on_change` sets the hook every open, join,
   answer and waiter leaving calls, outside the registry's lock, and a
   request dropped past its late window: by whichever call locks the
   registry next, else by `Registry::prune`, which the host poll
   (`serve::host`) calls every pass. The daemon's hook
   (`daemon::publish_access`) flags `access.changed` for `access`
-  subscribers and wakes the Inbox mirror.
+  subscribers, wakes the Inbox mirror and has the notifier close the
+  popups of requests no longer pending (`Notifier::retain`,
+  [notifications](../daemon/notifications.md#closing)).
 - **Inbox mirror**: every request also shows as an ask thread
   (`Kind::Ask`, [Inbox model](../inbox/model.md#threads)), so every
   client lists it. The hook only wakes the daemon's `serve-asks` thread
@@ -2154,13 +2157,27 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   `desktop::notify_desktop`. It's titled "<instance> asks for <credential>
   · <scope>", its body "[on <repo>][, for <target>]" over the line
   "Answer it in devsandbox's Inbox" (`asks::POPUP_ANSWER`), escaped by
-  `open::printable`. A login request's is titled "<instance> logs in
-  <credential>", its body "as <account> (<writes>)" over that line
-  (`exchange::login_popup`; `<writes>` as
-  `tokens::login_writes` words it, [Brokered login](#brokered-login)
-  step 6), or for a claim naming no account "<kind> login (…)". Each
-  instance's popups go through a `desktop::RateLimit`, as the cap
-  bounds a burst of asks but not ones answered one after another.
+  `open::printable` then `exchange::visible` (below), with two buttons (`asks::popup_actions`): "Approve
+  once" (`once`) and "Deny" (`deny`), for a scope and a presence
+  request alike (`serve::request_popup`). A login request's
+  (`exchange::login_popup`; `<writes>` as `tokens::login_writes`
+  words it, [Brokered login](#brokered-login) step 6) depends on its
+  account: one the provider named puts it in the title, "<instance> logs
+  in <credential> as <account>", over "<writes>" and that line, with
+  both buttons, but "Deny" only when the account holds an invisible
+  formatting character (bidi controls and isolates, zero-width and word
+  joiners, the byte order mark, a soft hyphen, tag characters,
+  interlinear annotation marks: `exchange::invisible`); a claim naming
+  no account gets "<instance> logs in <credential>" over "<kind> login
+  (<writes>)", and one the provider didn't name "as an account the
+  provider didn't name (<writes>)", each with "Deny" only. Both kinds
+  of popup show those characters escaped, `\u{202e}` as
+  `open::printable` writes the ones it escapes (`exchange::visible`), so
+  a repo, target or account can't reorder or hide what Approve answers.
+  Each instance's popups go through a `desktop::RateLimit`, as the cap bounds a burst of asks but not ones
+  answered one after another, so it also bounds a sandbox retrying after
+  each popup deny.
+  ([decisions](decisions.md#answering-from-a-popup))
 - **Who answers**: the API, local clients only: `access.pending` lists
   the requests (`api::AccessRequest`: what the sandbox's call chose,
   method, route, repo, a presence request's target and a login
@@ -2172,6 +2189,19 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   ([credentials CLI](../../reference/credentials-cli.md#permission-requests)),
   and so are the dashboard's buttons on the Inbox's ask thread
   ([dashboard](../dashboard/tabs-and-actions.md#permission-requests)).
+  A popup's button is the daemon's own client of `Registry::decide`
+  (`Registry::answer_from_popup`, called with the request id and the
+  button's key on the notifier's thread): `once` answers `once`,
+  `deny` answers `Answer::DenyOnce` (marker `deny-once`, which
+  `Answer::parse` doesn't take, so no client sends it), any other key
+  does nothing, and a request no longer pending is left alone. Each
+  click is one log line naming the request and the answer. `deny-once`
+  keeps nothing (`remember`) and leaves no late grant; the held calls
+  it wakes are refused `403` `denied` "denied from its popup, for this
+  request only (request <id>): a retry asks again"
+  (`asks::denied_once`, naming no `access revoke`), and the next
+  matching call opens a new request. On a login request it is the
+  login's `deny` (`Registry::wait_login`).
   No `inbox.*` user op answers the thread: each refuses it, naming
   `devsandbox access approve|deny <id>`.
   `lent::admit` refuses
@@ -2285,7 +2315,8 @@ call sent to its placer ([Placed instances](#placed-instances)); for kind `packa
 request, `hit`, `stored`, `peer`, `missed`, `passed`), `reason`, `status`, `phantom` (`own`, `bare`, `replaced`,
 `other-claim`, `foreign`), `refreshed: true` when the call renewed the token, and for a
 held call `request` (its id) and `decided` (`once`, `instance`,
-`always`, `deny`, `timeout`, `drain`), and for a push `refs`: the refs
+`always`, `deny`, `deny-once` for a scope or presence request denied
+from its popup (a login denied there logs `deny`), `timeout`, `drain`), and for a push `refs`: the refs
 its presence asks named; a `packages` line also carries `ms` (from its
 head read to its answer's end) and `bytes` (what the client was sent). A switched WebSocket's line is
 written when it opens (status `101`), nothing at its close. An

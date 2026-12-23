@@ -118,7 +118,9 @@ is total across the store. Four kinds share the list:
   scope request; no `always` for a presence one; `once` and `deny` for a
   login; `approve` and `deny` for a pairing request, an `approve`
   recorded as "Approve"; `approve` and `drop` for a claim version, a
-  `drop` recorded as "Drop"); `actions` stays empty. Only the source's own
+  `drop` recorded as "Drop"; a request denied from its desktop popup
+  closes with `deny-once`, recorded as "Deny, this request only (from its
+  popup)", an answer no client sends); `actions` stays empty. Only the source's own
   decide answers it (`Registry::decide`, `Pairings::decide`,
   `commands::access::claim_decide` or the CLI's `access approve|revoke`): `apply`
   treats every user op on it as a no-op, `RemoveThread` included. Every

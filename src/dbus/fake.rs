@@ -61,6 +61,10 @@ impl Bus {
         }
     }
 
+    pub fn sent(&self) -> Vec<Message> {
+        self.calls.try_iter().collect()
+    }
+
     pub fn idle(&self) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(200));
         self.calls.try_iter().filter_map(|m| m.member).collect()

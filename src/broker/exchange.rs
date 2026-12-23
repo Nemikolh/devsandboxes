@@ -29,6 +29,7 @@ use crate::credentials::instance::{ID_TOKEN, REFRESH_TOKEN};
 use crate::credentials::jwt;
 use crate::credentials::oauth::{self, OAuthError};
 use crate::credentials::store::OAuthToken;
+use crate::notifier::Popup;
 use crate::open::printable;
 
 pub const MAX_BODY: u64 = 64 * 1024;
@@ -438,16 +439,57 @@ pub fn provider_error(status: u16, e: &OAuthError, kind: &str, secrets: &[&str],
     (status, body)
 }
 
-pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option<&str>, new: bool, replaces: Option<&str>) -> (String, String) {
+pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option<&str>, new: bool, replaces: Option<&str>) -> Popup {
     let key = crate::credentials::SecretKey::parse(credential).unwrap_or_else(|_| crate::credentials::SecretKey::shared(credential));
     let what = crate::credentials::tokens::login_writes(new, key.profile.as_deref(), replaces.map(printable).as_deref());
     let (instance, credential) = (printable(instance), printable(&key.name));
     let answer = super::asks::POPUP_ANSWER;
-    let body = match account {
-        Some(account) => format!("as {account} ({what})\n{answer}"),
-        None => format!("{kind} login ({what})\n{answer}"),
+    let named = account.filter(|a| *a != UNNAMED);
+    let (title, body) = match (named, account) {
+        (Some(account), _) => (format!("{instance} logs in {credential} as {}", printable(account)), format!("{what}\n{answer}")),
+        (None, Some(account)) => (format!("{instance} logs in {credential}"), format!("as {account} ({what})\n{answer}")),
+        (None, None) => (format!("{instance} logs in {credential}"), format!("{kind} login ({what})\n{answer}")),
     };
-    (format!("{instance} logs in {credential}"), body)
+    let approvable = named.is_some_and(|a| !a.chars().any(invisible));
+    Popup { actions: super::asks::popup_actions(approvable), ..Popup::new(visible(&title), visible(&body)) }
+}
+
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+pub(crate) fn visible(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if invisible(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub fn stored_as(key: &crate::credentials::SecretKey, added: bool) -> String {
@@ -1100,31 +1142,62 @@ mod tests {
     #[test]
     fn the_login_popup_escapes() {
         let popup = |title: &str, body: &str| (title.to_string(), format!("{body}\nAnswer it in devsandbox's Inbox"));
+        let shown = |p: Popup| (p.title, p.body);
         assert_eq!(
-            login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com"), true, None),
-            popup("web-1\\u{1b} logs in claude", "as me@example.com (new)")
+            shown(login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com\u{1b}[2J"), true, None)),
+            popup("web-1\\u{1b} logs in claude as me@example.com\\u{1b}[2J", "new")
         );
         assert_eq!(
-            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("a pasted token\u{7}")),
-            popup("web-1 logs in claude", "as me@example.com (replaces a pasted token\\u{7})")
+            shown(login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("a pasted token\u{7}"))),
+            popup("web-1 logs in claude as me@example.com", "replaces a pasted token\\u{7}")
         );
         assert_eq!(
-            login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("nothing stored")),
-            popup("web-1 logs in claude", "as me@example.com (fills an empty credential)")
+            shown(login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("nothing stored"))),
+            popup("web-1 logs in claude as me@example.com", "fills an empty credential")
         );
         assert_eq!(
-            login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, true, None),
+            shown(login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, true, None)),
             popup("web-1\\u{1b} logs in mcp-linear", "mcp:linear login (new)"),
             "an MCP server names no account"
         );
         assert_eq!(
-            login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, None),
-            popup("web-1 logs in anthropic", "as me@example.com (adds profile personal's secret, its other secrets stay)")
+            shown(login_popup("web-1", "claude", "anthropic", Some(UNNAMED), true, None)),
+            popup("web-1 logs in claude", "as an account the provider didn't name (new)")
         );
         assert_eq!(
-            login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, Some("a login, renewable")),
-            popup("web-1 logs in anthropic", "as me@example.com (profile personal's secret, replaces a login, renewable)")
+            shown(login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, None)),
+            popup("web-1 logs in anthropic as me@example.com", "adds profile personal's secret, its other secrets stay")
         );
+        assert_eq!(
+            shown(login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, Some("a login, renewable"))),
+            popup("web-1 logs in anthropic as me@example.com", "profile personal's secret, replaces a login, renewable")
+        );
+    }
+
+    #[test]
+    fn a_login_popup_offers_approve_only_when_it_names_the_account() {
+        let actions = |account: Option<&str>| {
+            let p = login_popup("web-1", "claude", "anthropic", account, true, None);
+            p.actions.into_iter().map(|(key, label)| format!("{key}: {label}")).collect::<Vec<_>>()
+        };
+        assert_eq!(actions(Some("me@example.com")), ["once: Approve once", "deny: Deny"]);
+        assert_eq!(actions(None), ["deny: Deny"], "an account-less login would be approved blind");
+        assert_eq!(actions(Some(UNNAMED)), ["deny: Deny"], "nor one the provider didn't name");
+    }
+
+    #[test]
+    fn an_account_hiding_formatting_characters_is_shown_escaped_and_never_approvable() {
+        for (account, shown) in [
+            ("me@example.com\u{202e}moc.live", "me@example.com\\u{202e}moc.live"),
+            ("me@exa\u{200b}mple.com", "me@exa\\u{200b}mple.com"),
+            ("\u{2067}me\u{2069}\u{feff}@x\u{e0041}", "\\u{2067}me\\u{2069}\\u{feff}@x\\u{e0041}"),
+        ] {
+            let p = login_popup("web-1", "claude", "anthropic", Some(account), false, Some("a pasted token\u{ad}"));
+            assert_eq!(p.title, format!("web-1 logs in claude as {shown}"));
+            assert_eq!(p.body, "replaces a pasted token\\u{ad}\nAnswer it in devsandbox's Inbox", "the body too");
+            assert_eq!(p.actions, [("deny".to_string(), "Deny".to_string())], "{account:?}");
+        }
+        assert!(visible("web-1 · me@example.com, Acme").eq("web-1 · me@example.com, Acme"), "visible characters stay");
     }
 
     #[test]

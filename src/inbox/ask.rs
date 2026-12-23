@@ -94,6 +94,7 @@ impl HostAsk {
         match (self, answer) {
             (HostAsk::Pairing, "approve") => return "Approve".into(),
             (HostAsk::Claim { .. }, "drop") => return "Drop".into(),
+            (HostAsk::Access { .. }, "deny-once") => return "Deny, this request only (from its popup)".into(),
             _ => {}
         }
         self.answers().into_iter().find(|(id, _)| *id == answer).map_or_else(|| answer.to_string(), |(_, label)| label.to_string())
@@ -321,6 +322,14 @@ mod tests {
         assert_eq!(inbox.to_json().unwrap(), closed, "closed once");
         sync(&mut inbox, 7, &[scope("R-3")], AskEnd::Expired);
         assert_eq!(inbox.to_json().unwrap(), closed, "an id is never threaded twice");
+    }
+
+    #[test]
+    fn a_request_denied_from_its_popup_closes_saying_so() {
+        let mut inbox = Inbox::default();
+        sync(&mut inbox, 1, &[scope("R-1")], AskEnd::Expired);
+        sync(&mut inbox, 2, &[], AskEnd::Answered("deny-once".into()));
+        assert_eq!(feed_of(&ask(&inbox, "R-1").unwrap()), ["message", "deny-once: Deny, this request only (from its popup) [host]", "done [host]"]);
     }
 
     #[test]

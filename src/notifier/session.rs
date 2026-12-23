@@ -8,7 +8,7 @@
 //! again. Only the current server's signals count, as an id it hands out
 //! may be one the old server used.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, mpsc};
@@ -26,6 +26,8 @@ const APP_NAME: &str = "devsandbox";
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
 const NO_REPLY_EXPECTED: u8 = 1;
 
 const OWNER_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
@@ -39,18 +41,20 @@ type Dial = Box<dyn FnMut() -> io::Result<UnixStream> + Send>;
 
 type Fallback = Box<dyn Fn(&Popup) + Send>;
 
+type Pending = Box<dyn FnOnce() -> Vec<String> + Send>;
+
 enum Command {
     Show(Option<String>, Popup),
-    Close(String),
+    Retain(Pending),
     Bus(u64, Event),
-    Stop,
+    Stop(Option<mpsc::Sender<()>>),
 }
 
 struct Handle(mpsc::Sender<Command>);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let _ = self.0.send(Command::Stop);
+        let _ = self.0.send(Command::Stop(None));
     }
 }
 
@@ -64,6 +68,13 @@ impl Notifier {
             None => Err(io::Error::new(io::ErrorKind::NotFound, "no session bus address")),
         });
         Notifier::with(dial, unsafe { libc::getuid() }, Box::new(desktop), on_action)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn over(stream: UnixStream, on_action: OnAction) -> Notifier {
+        let mut stream = Some(stream);
+        let dial = Box::new(move || stream.take().ok_or_else(|| io::ErrorKind::NotFound.into()));
+        Notifier::with(dial, 1000, Box::new(|_| {}), on_action)
     }
 
     fn with(dial: Dial, uid: u32, fallback: Fallback, on_action: OnAction) -> Notifier {
@@ -88,9 +99,15 @@ impl Notifier {
         let _ = self.0.0.send(Command::Show(key.map(str::to_string), popup));
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "no popup is closed by key yet"))]
-    pub fn close(&self, key: &str) {
-        let _ = self.0.0.send(Command::Close(key.to_string()));
+    pub fn retain(&self, pending: impl FnOnce() -> Vec<String> + Send + 'static) {
+        let _ = self.0.0.send(Command::Retain(Box::new(pending)));
+    }
+
+    pub fn stop(&self) {
+        let (done, stopped) = mpsc::channel();
+        if self.0.0.send(Command::Stop(Some(done))).is_ok() {
+            let _ = stopped.recv_timeout(STOP_WAIT);
+        }
     }
 }
 
@@ -123,9 +140,19 @@ impl Owner {
     fn run(mut self, rx: mpsc::Receiver<Command>) {
         while let Ok(command) = rx.recv() {
             match command {
-                Command::Stop => break,
+                Command::Stop(done) => {
+                    self.retain(Vec::new());
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                    break;
+                }
                 Command::Show(key, popup) => self.show(key, popup),
-                Command::Close(key) => self.close(&key),
+                Command::Retain(pending) => {
+                    if !self.wanted.is_empty() || !self.shown.is_empty() {
+                        self.retain(pending());
+                    }
+                }
                 Command::Bus(generation, event) => {
                     if self.session.as_ref().is_some_and(|s| s.generation == generation) {
                         self.on_bus(event);
@@ -152,6 +179,13 @@ impl Owner {
             }
         }
         (self.fallback)(&popup);
+    }
+
+    fn retain(&mut self, pending: Vec<String>) {
+        let keys: BTreeSet<String> = self.wanted.keys().chain(self.shown.keys()).cloned().collect();
+        for key in keys.iter().filter(|k| !pending.contains(k)) {
+            self.close(key);
+        }
     }
 
     fn close(&mut self, key: &str) {
@@ -285,7 +319,8 @@ impl Owner {
         }
         match (m.interface.as_deref(), m.member.as_deref(), m.body.as_slice()) {
             (Some(NOTIFICATIONS), Some("ActionInvoked"), [Value::U32(id), Value::Str(action)]) => {
-                if let Some(key) = key_of(*id) {
+                let offered = |key: &String| self.wanted.get(key).is_some_and(|p| p.actions.iter().any(|(k, _)| k == action));
+                if let Some(key) = key_of(*id).filter(offered) {
                     (self.on_action)(&key, action);
                 }
             }

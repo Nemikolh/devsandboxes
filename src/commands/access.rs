@@ -1562,7 +1562,7 @@ pub(crate) fn decided_line(r: &AccessRequest, answer: Answer, name: Option<&str>
         let credential = name.unwrap_or(&r.credential);
         let whose = whose(r, login);
         return match answer {
-            Answer::Deny => format!("denied login {id}: `{}` {whose}, nothing stored", r.instance),
+            Answer::Deny | Answer::DenyOnce => format!("denied login {id}: `{}` {whose}, nothing stored", r.instance),
             _ if login.new => format!("confirmed login {id}: `{}` creates credential `{credential}` {whose}", r.instance),
             _ if adds(login) => format!(
                 "confirmed login {id}: `{}` adds profile `{}`'s secret to credential `{}` {whose}",
@@ -1596,6 +1596,7 @@ pub(crate) fn decided_line(r: &AccessRequest, answer: Answer, name: Option<&str>
             r.sandbox
         ),
         Answer::Deny => format!("denied {id}: {covers}, kept until `devsandbox access revoke {id}`"),
+        Answer::DenyOnce => format!("denied {id} once: {covers}, nothing kept"),
     }
 }
 
@@ -2813,6 +2814,7 @@ mod tests {
              (a pasted token, expires 2027-06-01T00:00:00Z), as alice@example.com (Acme)"
         );
         assert_eq!(line(Answer::Deny), "denied login R-7Q2M9XK4TB0D: `web-1` as alice@example.com (Acme), nothing stored");
+        assert_eq!(line(Answer::DenyOnce), line(Answer::Deny), "a login's deny is never kept either way");
         let mut empty = login_request(false);
         empty.login.as_mut().unwrap().replaces = Some("nothing stored".into());
         assert_eq!(
@@ -2943,6 +2945,7 @@ mod tests {
             line(Answer::Deny, request(Some("o/r"), 1)),
             "denied R-7Q2M9XK4TB0D: `web-1` `gh` pr.write on o/r, kept until `devsandbox access revoke R-7Q2M9XK4TB0D`"
         );
+        assert_eq!(line(Answer::DenyOnce, request(Some("o/r"), 1)), "denied R-7Q2M9XK4TB0D once: `web-1` `gh` pr.write on o/r, nothing kept");
     }
 
     #[test]

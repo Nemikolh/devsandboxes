@@ -35,7 +35,7 @@ fn with_no_bus_a_popup_falls_back_to_the_desktop_path() {
     let (n, _, fell) = notifier(vec![]);
     n.show(Some("R-1"), popup("on o/r"));
     assert_eq!(fell.recv_timeout(WAIT).unwrap(), popup("on o/r"));
-    n.close("R-1");
+    n.retain(Vec::new);
     n.show(None, Popup::new("credentials", "web-1: why"));
     assert_eq!(fell.recv_timeout(WAIT).unwrap().title, "credentials");
 }
@@ -87,7 +87,7 @@ fn a_popup_is_shown_answered_from_its_server_only_and_closed_on_the_bus() {
 
     n.show(Some("R-1"), popup("again"));
     assert_eq!(bus.next("Notify").body[1], Value::U32(1), "the same key replaces its popup");
-    n.close("R-1");
+    n.retain(Vec::new);
     assert_eq!(bus.next("CloseNotification").body, [Value::U32(2)]);
     n.show(None, Popup::new("credentials", "a notice"));
     assert_eq!(bus.next("Notify").body[1], Value::U32(0));
@@ -120,7 +120,7 @@ fn a_lost_connection_reconnects_closes_the_dead_popups_and_shows_the_wanted_ones
     n.show(Some("R-2"), popup("two"));
     bus.next("Notify");
     bus.next("Notify");
-    n.close("R-2");
+    n.retain(|| vec!["R-1".to_string()]);
     bus.next("CloseNotification");
     bus.hang_up();
     assert_eq!(again.next("Hello").destination.as_deref(), Some(BUS));
@@ -193,6 +193,90 @@ fn a_server_that_dies_is_adopted_again_on_the_next_show() {
     bus.signal(":1.9", NOTIFICATIONS, "ActionInvoked", invoked(2, "once"));
     assert_eq!(acted.recv_timeout(WAIT).unwrap(), ("R-1".to_string(), "once".to_string()));
     assert!(fell.try_recv().is_err());
+}
+
+#[test]
+fn a_popup_whose_key_is_no_longer_pending_is_closed_and_the_others_stay() {
+    let (client, bus) = fake::Bus::start(":1.2", &[]);
+    let (n, _, _) = notifier(vec![Ok(client)]);
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&asked);
+    n.retain(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Vec::new()
+    });
+    n.show(Some("R-1"), popup("one"));
+    n.show(Some("R-2"), popup("two"));
+    n.show(None, Popup::new("credentials", "a notice"));
+    for _ in 0..3 {
+        bus.next("Notify");
+    }
+    assert!(!asked.load(std::sync::atomic::Ordering::SeqCst), "nothing shown yet: the pending list isn't read");
+    n.retain(|| vec!["R-2".to_string(), "R-9".to_string()]);
+    assert_eq!(bus.next("CloseNotification").body, [Value::U32(1)]);
+    assert!(bus.idle().is_empty(), "R-2 is still pending, and the notice has no key");
+    n.retain(|| vec!["R-2".to_string()]);
+    assert!(bus.idle().is_empty(), "R-1 is closed once");
+}
+
+#[test]
+fn an_action_the_popup_did_not_offer_is_dropped() {
+    let (client, bus) = fake::Bus::start(":1.2", &[]);
+    let (n, acted, _) = notifier(vec![Ok(client)]);
+    let deny_only = Popup { actions: vec![("deny".into(), "Deny".into())], ..Popup::new("web-1 logs in mcp-linear", "mcp:linear login (new)") };
+    n.show(Some("R-1"), deny_only);
+    n.show(Some("R-2"), Popup::new("web-1 asks for github · pr.write", "no buttons"));
+    bus.next("Notify");
+    bus.next("Notify");
+    bus.signal(":1.2", NOTIFICATIONS, "ActionInvoked", invoked(1, "once"));
+    bus.signal(":1.2", NOTIFICATIONS, "ActionInvoked", invoked(2, "deny"));
+    bus.signal(":1.2", NOTIFICATIONS, "ActionInvoked", invoked(1, "deny"));
+    assert_eq!(acted.recv_timeout(WAIT).unwrap(), ("R-1".to_string(), "deny".to_string()));
+    assert!(acted.try_recv().is_err(), "an Approve the login popup never showed, and a button on one with none, are dropped");
+}
+
+#[test]
+fn a_retain_queued_before_a_show_reads_the_pending_list_when_it_runs() {
+    let (client, bus) = fake::Bus::start(":1.2", &[]);
+    let (n, _, _) = notifier(vec![Ok(client)]);
+    let pending = Arc::new(std::sync::Mutex::new(vec!["R-1".to_string()]));
+    n.show(Some("R-1"), popup("one"));
+    bus.next("Notify");
+    bus.hold(true);
+    n.show(Some("R-1"), popup("one again"));
+    bus.next("Notify");
+    let read = Arc::clone(&pending);
+    n.retain(move || read.lock().unwrap().clone());
+    *pending.lock().unwrap() = vec!["R-2".to_string()];
+    n.show(Some("R-2"), popup("two"));
+    bus.hold(false);
+    assert_eq!(bus.next("CloseNotification").body, [Value::U32(2)], "R-1 answered after the retain was queued: closed all the same");
+    assert_eq!(bus.next("Notify").body[4], Value::Str("two".into()));
+    assert!(bus.idle().is_empty(), "the popup shown after the retain stays");
+}
+
+#[test]
+fn stopping_closes_every_keyed_popup_before_the_thread_ends() {
+    let (client, bus) = fake::Bus::start(":1.2", &[]);
+    let (n, _, _) = notifier(vec![Ok(client)]);
+    n.show(Some("R-1"), popup("one"));
+    n.show(Some("R-2"), popup("two"));
+    n.show(None, Popup::new("credentials", "a notice"));
+    for _ in 0..3 {
+        bus.next("Notify");
+    }
+    n.stop();
+    let closed: Vec<Vec<Value>> = bus.sent().into_iter().filter(|m| m.member.as_deref() == Some("CloseNotification")).map(|m| m.body).collect();
+    assert_eq!(closed, [vec![Value::U32(1)], vec![Value::U32(2)]], "closed by the time stop returns");
+    n.show(Some("R-3"), popup("three"));
+    assert!(bus.idle().is_empty(), "the thread is gone");
+
+    let (client, bus) = fake::Bus::start(":1.2", &[]);
+    let (n, _, _) = notifier(vec![Ok(client)]);
+    n.show(Some("R-1"), popup("one"));
+    bus.next("Notify");
+    drop(n);
+    assert_eq!(bus.next("CloseNotification").body, [Value::U32(1)], "the last handle dropped");
 }
 
 #[test]
@@ -271,7 +355,7 @@ fn a_popup_round_trips_through_a_real_session_bus() {
         }
     }
     assert_eq!(acted.recv_timeout(WAIT).unwrap(), ("R-1".to_string(), "once".to_string()));
-    n.close("R-1");
+    n.retain(Vec::new);
     let closed = calls.recv_timeout(WAIT).unwrap();
     assert_eq!((closed.member.as_deref(), closed.body.clone()), (Some("CloseNotification"), vec![Value::U32(42)]));
     server.send(Message::reply(&closed, vec![])).unwrap();

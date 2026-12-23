@@ -763,15 +763,58 @@ fn a_new_request_pops_up_once_and_a_join_doesnt() {
 }
 
 #[test]
+fn a_popups_buttons_answer_its_held_call_once_or_deny_only_that_request() {
+    let (port, seen) = upstream_server(echo);
+    let mut claim = private(sentry());
+    claim.pinned.hold = Some(30);
+    let clicks = Arc::new(Mutex::new(vec!["deny", "deny", "once"]));
+    let rig = Rig::with_service("ask-popup-buttons", port, state_with(claim.clone()), home_with(&claim), "sentry-work", &claim, |s| {
+        let asks = Arc::clone(s.asks());
+        s.with_notify(move |key, p| {
+            let (Some(id), Some(action)) = (key.map(str::to_string), clicks.lock().unwrap().pop()) else { return };
+            assert!(p.actions.iter().any(|(k, _)| k == action), "{:?}", p.actions);
+            let asks = Arc::clone(&asks);
+            thread::spawn(move || asks.answer_from_popup(&id, action));
+        })
+    });
+    rig.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.sentry]\nask = [\"issues.read\"]\n");
+    let mut c = rig.connect("sentry.io");
+    assert_eq!(c.call("GET", "/api/0/issues/1/", &bearer(OWN), b"").status, 200, "approved once");
+    let mut denied = Vec::new();
+    for _ in 0..2 {
+        let a = c.call("GET", "/api/0/issues/1/", &bearer(OWN), b"");
+        assert_eq!(a.status, 403, "{a:?}");
+        let v = a.json();
+        let id = v["devsandbox"]["request"].as_str().unwrap().to_string();
+        assert_eq!(v["detail"], format!("devsandbox: denied from its popup, for this request only (request {id}): a retry asks again"));
+        assert_eq!((v["devsandbox"]["verdict"].as_str(), &v["devsandbox"]["do"]), (Some("denied"), &Value::Null), "no revoke to run");
+        denied.push(id);
+    }
+    assert_ne!(denied[0], denied[1], "the retry asked again");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(!crate::credentials::answers::path(&rig.dir.join("data")).exists(), "nothing kept");
+    assert!(rig.service.asks().pending().is_empty());
+    let log = rig.log(3);
+    let decided: Vec<_> = log.iter().map(|l| l["decided"].as_str()).collect();
+    assert_eq!(decided, [Some("once"), Some("deny-once"), Some("deny-once")]);
+}
+
+#[test]
 fn request_popups_escape_and_name_the_repo() {
     let key = AskKey { instance_id: "i".into(), credential: "github-work".into(), scope: "pr.write".into(), repo: Some("o/r\u{1b}[2J".into()), presence: None };
     let ask = Ask { key, instance: "web-1".into(), sandbox: "web".into(), kind: "github".into(), method: "POST".into(), route: "/x".into(), hold: Duration::from_secs(1), login: None };
     let title = "web-1 asks for github-work · pr.write".to_string();
-    assert_eq!(request_popup(&ask), (title.clone(), "on o/r\\u{1b}[2J\nAnswer it in devsandbox's Inbox".to_string()));
+    let shown = |p: Popup| (p.title, p.body);
+    assert_eq!(shown(request_popup(&ask)), (title.clone(), "on o/r\\u{1b}[2J\nAnswer it in devsandbox's Inbox".to_string()));
     let mut tag = ask.clone();
     tag.key.repo = Some("o/r".into());
     tag.key.presence = Some(asks::PresenceAt { route: "DELETE /repos/o/r/git/refs/tags/v1".into(), target: "v1\u{7}".into() });
-    assert_eq!(request_popup(&tag), (title, "on o/r, for v1\\u{7}\nAnswer it in devsandbox's Inbox".to_string()));
+    assert_eq!(shown(request_popup(&tag)), (title.clone(), "on o/r, for v1\\u{7}\nAnswer it in devsandbox's Inbox".to_string()));
+    let mut hidden = tag.clone();
+    hidden.key.presence = Some(asks::PresenceAt { route: "DELETE /repos/o/r/git/refs/tags/v1".into(), target: "v1\u{202e}x\u{200b}".into() });
+    assert_eq!(shown(request_popup(&hidden)), (title, "on o/r, for v1\\u{202e}x\\u{200b}\nAnswer it in devsandbox's Inbox".to_string()), "a target can't reorder or hide what Approve answers");
+    let buttons = vec![("once".to_string(), "Approve once".to_string()), ("deny".to_string(), "Deny".to_string())];
+    assert_eq!((request_popup(&ask).actions, request_popup(&tag).actions), (buttons.clone(), buttons), "a scope and a presence request alike");
     assert_eq!(
         waiting("R-1", &tag.key),
         "`DELETE /repos/o/r/git/refs/tags/v1` on `v1\u{7}` (scope `pr.write` on `o/r` of credential `github-work`) \
@@ -2445,7 +2488,7 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let entry = &home::load(&home::path(&data)).unwrap()["claude"];
     let shipped = crate::credentials::builtin::by_kind("anthropic").unwrap();
     assert_eq!(entry.approved.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(), [shipped.version().as_str()]);
-    assert_eq!(*shown.lock().unwrap(), [("web-1 logs in claude".to_string(), "as me@example.com, Acme (replaces a pasted token)\nAnswer it in devsandbox's Inbox".to_string())]);
+    assert_eq!(*shown.lock().unwrap(), [("web-1 logs in claude as me@example.com, Acme".to_string(), "replaces a pasted token\nAnswer it in devsandbox's Inbox".to_string())]);
 
     let log = rig.log(1);
     no_secrets_in(&serde_json::to_string(&log).unwrap());
@@ -2786,8 +2829,8 @@ fn a_personal_login_next_to_a_shared_work_secret_adds_its_own_and_its_refresh_re
     assert_eq!(work(), "sk-ant-oat01-work", "the shared secret untouched");
     let entry = &home::load(&home::path(&data)).unwrap()["anthropic"];
     assert_eq!((entry.profiles.clone(), entry.for_.keys().map(String::as_str).collect::<Vec<_>>()), (None, vec!["personal"]));
-    let popup = "as me@example.com, Acme (adds profile personal's secret, its other secrets stay)\nAnswer it in devsandbox's Inbox".to_string();
-    assert_eq!(*shown.lock().unwrap(), [("web-1 logs in anthropic".to_string(), popup)]);
+    let popup = "adds profile personal's secret, its other secrets stay\nAnswer it in devsandbox's Inbox".to_string();
+    assert_eq!(*shown.lock().unwrap(), [("web-1 logs in anthropic as me@example.com, Acme".to_string(), popup)]);
     let log = rig.log(1);
     assert_eq!(
         (log[0]["credential"].as_str(), log[0]["reason"].as_str()),
@@ -2903,7 +2946,9 @@ fn a_single_profile_credentials_re_login_replaces_it_in_place() {
     );
     assert_eq!(Store::in_data(&data).token_now("anthropic").unwrap().unwrap().expose(), REAL_ACCESS);
     assert!(home::load(&home::path(&data)).unwrap()["anthropic"].for_.is_empty(), "no profile secret made");
-    assert!(shown.lock().unwrap()[0].1.starts_with("as me@example.com, Acme (replaces a pasted token)"));
+    let shown = shown.lock().unwrap();
+    assert_eq!(shown[0].0, "web-1 logs in anthropic as me@example.com, Acme");
+    assert!(shown[0].1.starts_with("replaces a pasted token\n"), "{}", shown[0].1);
     assert_eq!(rig.log(1)[0]["reason"], "stored as credential `anthropic`");
 }
 
