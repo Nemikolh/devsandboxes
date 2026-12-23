@@ -12,10 +12,6 @@ limitation means editing this file in the same commit.
 
 ## In progress
 
-- **credentials**: answering a permission or login request from its
-  desktop popup (Approve once, Deny, a click opens the Inbox), best
-  effort on Linux over the session bus.
-  → [plan](plans/active/notification-actions.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
@@ -569,6 +565,16 @@ is frozen: no new work on it.
 
 ### credentials
 
+- `devsbd access wait` reports a request denied from its popup
+  (`deny-once`) as `deny`, so an agent can't tell it from a kept deny
+  (`asks::serve_wait`).
+  → [broker](architecture/credentials/broker.md)
+- Only the popups escape invisible formatting characters (bidi controls,
+  zero-width characters: `exchange::visible`); `open::printable`, used
+  by `access pending`, Inbox threads, refusals and `api::AccessRequest`,
+  escapes control characters and whitespace only, so a bidi override in
+  a repo, target or account can reorder what those show.
+  → [broker](architecture/credentials/broker.md); `open::printable`
 - Sentry's `sentry` CLI shows its own "permission denied" for a call the
   broker refuses, not the broker's reason; only `access.log` has it. The
   sentry claim takes any token prefix (its device-flow tokens have none),
@@ -1160,6 +1166,23 @@ is frozen: no new work on it.
 
 ### daemon
 
+- Popups carry buttons (Approve once, Deny, a click opening the Inbox)
+  only on Linux with a session bus and a notification server that
+  advertises actions; macOS and the `notify-send` fallback show them
+  plain (`notifier::Notifier` is Linux-only).
+  → [notifications](architecture/daemon/notifications.md)
+- A request reloaded from `asks.json` at daemon start gets no popup:
+  only the call that opens a request raises one (`Service::raise` on
+  `Ticket::opened`). Its Inbox thread still answers it.
+  → [notifications](architecture/daemon/notifications.md)
+- Open Inbox needs one of the terminals `notifier::terminal::argv`
+  lists; with none, popups offer no click. GNOME and mako dismiss a
+  popup once it's clicked, so its buttons are gone after Open Inbox.
+  → [notifications](architecture/daemon/notifications.md#open-inbox)
+- The real-bus notifier test runs only by hand (`#[ignore]`,
+  `a_popup_round_trips_through_a_real_session_bus`, needs
+  `dbus-daemon`); CI runs the fake-bus tests only.
+  → [notifications](architecture/daemon/notifications.md)
 - Unix-only: the daemon and everything that needs it (dashboard, `api`,
   `machine`, `port`, `-d`, `--machine`, the ssh-agent relay). Off unix,
   verbs run in the CLI process. → [platform support](architecture/daemon/platform-support.md)
