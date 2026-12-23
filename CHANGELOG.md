@@ -56,6 +56,8 @@ A web dashboard, run by the daemon, drives every sandbox from a browser or a pho
 
 - **The npm package's `devsandbox` no longer launches itself forever when `DEVSANDBOX_BINARY` points at an npm wrapper** (its own, or `node_modules/.bin/devsandbox` from any install). Each copy started the next until the machine ran out of processes. It now stops at once and says to point the variable at the native binary, or to unset it.
 
+- **Clearer permission and login popups.** The desktop popup for a sandbox's permission request or login is titled with who asks for what (`web-1 logs in anthropic`), with the details and "Answer it in devsandbox's Inbox" on their own lines. It no longer shows the request id and command, which a notification can't copy, or a `devsandbox:` title prefix the app name already shows.
+
 ### Internal
 
 - **Smaller binary.** The embedded Tailscale sidecar is built with only the features the web dashboard uses: 5.6 MB instead of 7.3 MB, with no code for ssh, taildrop, serve or exit nodes.
@@ -63,6 +65,11 @@ A web dashboard, run by the daemon, drives every sandbox from a browser or a pho
 
 <details><summary>Commits</summary>
 
+- ddcf3dd5 fix(ci): require the web page and sidecar off windows only, since '' is falsy in an expression and made the windows release build require them
+- 10227db9 docs(status): list the notification actions idea with its explore plan
+- abe096a6 docs(notify): explore answering permission requests from their popup with approve, deny and open inbox buttons
+- d7b54521 fix(broker): title permission and login popups with who asks for what and put the details and the inbox hint on their own lines, dropping the request id and command a notification can't copy and the devsandbox: title prefix the app name already shows
+- 716016a9 docs(changelog): notes for the next release
 - e985c20a fix(access): list mcp credentials after the others, each group by name, so access ls and the credentials tab do not bury the hand-made credentials among the mcp ones
 - 620b602a fix(tui): word credentials rules and kept answers as what they allow, for whom and how long, since "this instance" out of its permission request named nothing
 - 9b83c339 fix(tui): name the credentials tab's first column, align its detail and colour it like the instances tab and access ls, so names, shared secrets and profiles read apart at a glance
