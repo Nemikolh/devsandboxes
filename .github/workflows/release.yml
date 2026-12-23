@@ -124,8 +124,8 @@ jobs:
           RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
           DEVSANDBOX_DEVSBD_DIR: ${{ runner.temp }}/devsbd
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
-          DEVSANDBOX_WEB_REQUIRED: ${{ contains(matrix.target, 'windows') && '' || '1' }}
-          DEVSANDBOX_DEVSBTS_REQUIRED: ${{ contains(matrix.target, 'windows') && '' || '1' }}
+          DEVSANDBOX_WEB_REQUIRED: ${{ !contains(matrix.target, 'windows') && '1' || '' }}
+          DEVSANDBOX_DEVSBTS_REQUIRED: ${{ !contains(matrix.target, 'windows') && '1' || '' }}
           DEVSANDBOX_PUBLISHED: "1"
       - name: Check the fleet stamp
         if: ${{ !contains(matrix.target, 'windows') }}
