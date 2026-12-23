@@ -844,7 +844,7 @@ impl Service {
         let id = ticket.id().to_string();
         line.request = Some(id.clone());
         if ticket.opened() {
-            self.raise(ask, &id);
+            self.raise(ask);
         }
         let answer = self.asks.wait(ticket);
         let released = answer.is_none() && self.asks.draining();
@@ -861,11 +861,12 @@ impl Service {
         }
     }
 
-    fn raise(&self, ask: &Ask, id: &str) {
+    fn raise(&self, ask: &Ask) {
         let now = std::time::Instant::now();
         let shown = self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&ask.key.instance_id, None, now);
         if shown {
-            (self.notify)("permission request", &request_popup(ask, id));
+            let (title, body) = request_popup(ask);
+            (self.notify)(&title, &body);
         }
     }
 
@@ -1089,7 +1090,8 @@ impl Service {
         if ticket.opened() {
             let now = std::time::Instant::now();
             if self.popups.lock().unwrap_or_else(|e| e.into_inner()).allow(&caller.instance_id, None, now) {
-                (self.notify)("login request", &exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.expect == home::Expect::New, x.replaces.as_deref(), &id));
+                let (title, body) = exchange::login_popup(&caller.instance, &x.credential, kind, shown, x.expect == home::Expect::New, x.replaces.as_deref());
+                (self.notify)(&title, &body);
             }
         }
         let answer = self.asks.wait_login(ticket);
@@ -3275,17 +3277,14 @@ fn waiting(id: &str, key: &AskKey) -> String {
     }
 }
 
-fn request_popup(ask: &Ask, id: &str) -> String {
+fn request_popup(ask: &Ask) -> (String, String) {
     let p = crate::open::printable;
-    let on = ask.key.repo.as_deref().map(|r| format!(" on {}", p(r))).unwrap_or_default();
-    let target = ask.key.presence.as_ref().map(|t| format!(", for {}", p(&t.target))).unwrap_or_default();
-    format!(
-        "{} asks {} {}{on}{target}: {}",
-        p(&ask.instance),
-        p(&ask.key.credential),
-        p(&ask.key.scope),
-        asks::popup_answer(id)
-    )
+    let title = format!("{} asks for {} · {}", p(&ask.instance), p(&ask.key.credential), p(&ask.key.scope));
+    let on = ask.key.repo.as_deref().map(|r| format!("on {}", p(r)));
+    let target = ask.key.presence.as_ref().map(|t| format!("for {}", p(&t.target)));
+    let what = [on, target].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let body = if what.is_empty() { asks::POPUP_ANSWER.to_string() } else { format!("{what}\n{}", asks::POPUP_ANSWER) };
+    (title, body)
 }
 
 #[cfg(test)]

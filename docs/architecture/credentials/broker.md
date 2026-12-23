@@ -2147,20 +2147,16 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   buttons on the thread) answers, and the next sync closes it.
 - **Popup**: the call that opens a request (`Ticket::opened`, never a
   join) raises a desktop notification (`Service::raise`, through
-  `desktop::notify_desktop`), titled `devsandbox: permission request`:
-  "<instance> asks <credential> <scope>[ on <repo>][, for <target>]:
-  <answer>", escaped by `open::printable`, `<answer>` being "answer it
-  in devsandbox's Inbox or with devsandbox access approve <id>"
-  (`asks::popup_answer`). A
-  login request's is titled `devsandbox: login request`: "<instance>
-  logs in <credential> as <account> (<writes>): <answer>"
+  `desktop::notify_desktop`), titled "<instance> asks for <credential>
+  · <scope>", its body "[on <repo>][, for <target>]" over the line
+  "Answer it in devsandbox's Inbox" (`asks::POPUP_ANSWER`), escaped by
+  `open::printable`. A login request's is titled "<instance> logs in
+  <credential>", its body "as <account> (<writes>)" over that line
   (`exchange::login_popup`; `<writes>` as
   `tokens::login_writes` words it, [Brokered login](#brokered-login)
-  step 6), or for a claim naming
-  no account "a <kind> login from <instance> into <credential> (…):
-  <answer>". Each instance's popups go
-  through a `desktop::RateLimit`, as the cap bounds a burst of asks but
-  not ones answered one after another.
+  step 6), or for a claim naming no account "<kind> login (…)". Each
+  instance's popups go through a `desktop::RateLimit`, as the cap
+  bounds a burst of asks but not ones answered one after another.
 - **Who answers**: the API, local clients only: `access.pending` lists
   the requests (`api::AccessRequest`: what the sandbox's call chose,
   method, route, repo, a presence request's target and a login

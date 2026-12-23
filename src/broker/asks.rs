@@ -768,9 +768,7 @@ fn remember(data: &Path, request: &Request, answer: Answer) -> Result<()> {
     answers::update(&answers::path(data), |a| answers::record(a, kept))
 }
 
-pub fn popup_answer(id: &str) -> String {
-    format!("answer it in devsandbox's Inbox or with devsandbox access approve {id}")
-}
+pub const POPUP_ANSWER: &str = "Answer it in devsandbox's Inbox";
 
 pub fn denied(id: &str) -> Refusal {
     Refusal { request: Some(id.to_string()), ..Refusal::new(403, "denied", format!("denied for this instance (request {id})")) }

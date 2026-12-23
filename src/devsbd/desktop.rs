@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::notify::Level;
 use crate::inbox::ShownPopup;
 
-pub fn desktop_argv(os: &str, instance: &str, popup: &ShownPopup) -> Option<Vec<String>> {
+pub fn desktop_argv(os: &str, title: &str, popup: &ShownPopup) -> Option<Vec<String>> {
     match os {
         "linux" => {
             let urgency = match popup.level {
@@ -29,7 +29,7 @@ pub fn desktop_argv(os: &str, instance: &str, popup: &ShownPopup) -> Option<Vec<
                 "-u".into(),
                 urgency.into(),
                 "--".into(),
-                format!("devsandbox: {instance}"),
+                title.into(),
                 popup.body.clone(),
             ])
         }
@@ -37,7 +37,7 @@ pub fn desktop_argv(os: &str, instance: &str, popup: &ShownPopup) -> Option<Vec<
             let script = format!(
                 "display notification {} with title \"devsandbox\" subtitle {}",
                 applescript_string(&popup.body),
-                applescript_string(instance)
+                applescript_string(title)
             );
             Some(vec!["osascript".into(), "-e".into(), script])
         }
@@ -58,8 +58,8 @@ fn applescript_string(s: &str) -> String {
     out
 }
 
-pub fn notify_desktop(instance: &str, popup: &ShownPopup) {
-    let Some(argv) = desktop_argv(std::env::consts::OS, instance, popup) else { return };
+pub fn notify_desktop(title: &str, popup: &ShownPopup) {
+    let Some(argv) = desktop_argv(std::env::consts::OS, title, popup) else { return };
     let spawned = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
@@ -170,7 +170,7 @@ mod tests {
         let argv = desktop_argv("linux", "web-pr-1", &popup(Level::Info, "PR 1 needs you")).unwrap();
         assert_eq!(
             argv,
-            strs(&["notify-send", "--app-name=devsandbox", "-u", "normal", "--", "devsandbox: web-pr-1", "PR 1 needs you"])
+            strs(&["notify-send", "--app-name=devsandbox", "-u", "normal", "--", "web-pr-1", "PR 1 needs you"])
         );
         let warn = desktop_argv("linux", "web-pr-1", &popup(Level::Warn, "m")).unwrap();
         assert_eq!(warn[3], "normal");

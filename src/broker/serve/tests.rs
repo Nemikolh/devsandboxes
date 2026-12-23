@@ -746,14 +746,14 @@ fn a_new_request_pops_up_once_and_a_join_doesnt() {
     rig.config("[sandbox.web]\nfolder = \".\"\n[sandbox.web.access.sentry]\nask = [\"issues.read\"]\n");
     let mut first = rig.connect("sentry.io");
     let opener = thread::spawn(move || first.call("GET", "/api/0/issues/1/", &bearer(OWN), b"").status);
-    let id = first_pending(rig.service.asks()).id;
+    first_pending(rig.service.asks());
     let mut retry = rig.connect("sentry.io");
     assert_eq!(retry.call("GET", "/api/0/issues/2/", &bearer(OWN), b"").status, 403);
     assert_eq!(opener.join().unwrap(), 403);
     let shown = shown.lock().unwrap();
     assert_eq!(
         *shown,
-        [("permission request".to_string(), format!("web-1 asks sentry-work issues.read: answer it in devsandbox's Inbox or with devsandbox access approve {id}"))]
+        [("web-1 asks for sentry-work · issues.read".to_string(), "Answer it in devsandbox's Inbox".to_string())]
     );
 }
 
@@ -761,11 +761,12 @@ fn a_new_request_pops_up_once_and_a_join_doesnt() {
 fn request_popups_escape_and_name_the_repo() {
     let key = AskKey { instance_id: "i".into(), credential: "github-work".into(), scope: "pr.write".into(), repo: Some("o/r\u{1b}[2J".into()), presence: None };
     let ask = Ask { key, instance: "web-1".into(), sandbox: "web".into(), kind: "github".into(), method: "POST".into(), route: "/x".into(), hold: Duration::from_secs(1), login: None };
-    assert_eq!(request_popup(&ask, "R-1"), "web-1 asks github-work pr.write on o/r\\u{1b}[2J: answer it in devsandbox's Inbox or with devsandbox access approve R-1");
+    let title = "web-1 asks for github-work · pr.write".to_string();
+    assert_eq!(request_popup(&ask), (title.clone(), "on o/r\\u{1b}[2J\nAnswer it in devsandbox's Inbox".to_string()));
     let mut tag = ask.clone();
     tag.key.repo = Some("o/r".into());
     tag.key.presence = Some(asks::PresenceAt { route: "DELETE /repos/o/r/git/refs/tags/v1".into(), target: "v1\u{7}".into() });
-    assert_eq!(request_popup(&tag, "R-1"), "web-1 asks github-work pr.write on o/r, for v1\\u{7}: answer it in devsandbox's Inbox or with devsandbox access approve R-1");
+    assert_eq!(request_popup(&tag), (title, "on o/r, for v1\\u{7}\nAnswer it in devsandbox's Inbox".to_string()));
     assert_eq!(
         waiting("R-1", &tag.key),
         "`DELETE /repos/o/r/git/refs/tags/v1` on `v1\u{7}` (scope `pr.write` on `o/r` of credential `github-work`) \
@@ -1575,7 +1576,7 @@ fn an_agents_mcp_login_is_exchanged_with_devsandboxs_client_confirmed_stored_and
     assert_eq!(home::load(&home::path(&data)).unwrap()["mcp-example-work"].profiles, Some(vec!["work".to_string()]));
     assert_eq!(
         *shown.lock().unwrap(),
-        [("login request".to_string(), format!("a mcp:example login from web-1 into mcp-example-work (fills an empty credential): answer it in devsandbox's Inbox or with devsandbox access approve {id}"))]
+        [("web-1 logs in mcp-example-work".to_string(), "mcp:example login (fills an empty credential)\nAnswer it in devsandbox's Inbox".to_string())]
     );
 
     let mut c = rig.intercept_to(MCP_HOST, 443, Some(MCP_HOST), &[b"http/1.1"]).unwrap();
@@ -1698,7 +1699,7 @@ fn an_agents_login_on_the_shipped_mcp_linear_claim_creates_a_credential_granted_
         ("resource", RESOURCE),
     ]);
     let a = call("/token", FORM_BODY, exchange.as_bytes());
-    let id = approver.join().unwrap();
+    approver.join().unwrap();
     assert_eq!(a.status, 200, "{a:?}");
     let v = a.json();
     assert_eq!(v["access_token"], PHANTOM, "the instance's phantom");
@@ -1722,7 +1723,7 @@ fn an_agents_login_on_the_shipped_mcp_linear_claim_creates_a_credential_granted_
     assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (MCP_ACCESS, Some(MCP_REFRESH)));
     assert_eq!((t.client_id.as_str(), t.client_secret.as_ref().map(Secret::expose)), (REAL_CLIENT, Some(REAL_CLIENT_SECRET)));
     assert_eq!((t.token_url.as_str(), t.resource.as_deref(), t.body), ("https://mcp.linear.app/token", Some(RESOURCE), claim::Body::Form));
-    assert_eq!(*shown.lock().unwrap(), [("login request".to_string(), format!("a mcp:linear login from web-1 into mcp:linear (new): answer it in devsandbox's Inbox or with devsandbox access approve {id}"))]);
+    assert_eq!(*shown.lock().unwrap(), [("web-1 logs in mcp:linear".to_string(), "mcp:linear login (new)\nAnswer it in devsandbox's Inbox".to_string())]);
 
     for path in ["/mcp", "/mcp/readonly"] {
         assert_eq!(call(path, JSON_BODY, INITIALIZE).status, 200, "{path}");
@@ -2439,7 +2440,7 @@ fn a_brokered_login_is_exchanged_with_the_hosts_verifier_confirmed_stored_and_an
     let entry = &home::load(&home::path(&data)).unwrap()["claude"];
     let shipped = crate::credentials::builtin::by_kind("anthropic").unwrap();
     assert_eq!(entry.approved.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(), [shipped.version().as_str()]);
-    assert_eq!(*shown.lock().unwrap(), [("login request".to_string(), format!("web-1 logs in claude as me@example.com, Acme (replaces a pasted token): answer it in devsandbox's Inbox or with devsandbox access approve {id}"))]);
+    assert_eq!(*shown.lock().unwrap(), [("web-1 logs in claude".to_string(), "as me@example.com, Acme (replaces a pasted token)\nAnswer it in devsandbox's Inbox".to_string())]);
 
     let log = rig.log(1);
     no_secrets_in(&serde_json::to_string(&log).unwrap());
@@ -2780,8 +2781,8 @@ fn a_personal_login_next_to_a_shared_work_secret_adds_its_own_and_its_refresh_re
     assert_eq!(work(), "sk-ant-oat01-work", "the shared secret untouched");
     let entry = &home::load(&home::path(&data)).unwrap()["anthropic"];
     assert_eq!((entry.profiles.clone(), entry.for_.keys().map(String::as_str).collect::<Vec<_>>()), (None, vec!["personal"]));
-    let popup = format!("web-1 logs in anthropic as me@example.com, Acme (adds profile personal's secret, its other secrets stay): answer it in devsandbox's Inbox or with devsandbox access approve {}", r.id);
-    assert_eq!(*shown.lock().unwrap(), [("login request".to_string(), popup)]);
+    let popup = "as me@example.com, Acme (adds profile personal's secret, its other secrets stay)\nAnswer it in devsandbox's Inbox".to_string();
+    assert_eq!(*shown.lock().unwrap(), [("web-1 logs in anthropic".to_string(), popup)]);
     let log = rig.log(1);
     assert_eq!(
         (log[0]["credential"].as_str(), log[0]["reason"].as_str()),
@@ -2897,7 +2898,7 @@ fn a_single_profile_credentials_re_login_replaces_it_in_place() {
     );
     assert_eq!(Store::in_data(&data).token_now("anthropic").unwrap().unwrap().expose(), REAL_ACCESS);
     assert!(home::load(&home::path(&data)).unwrap()["anthropic"].for_.is_empty(), "no profile secret made");
-    assert!(shown.lock().unwrap()[0].1.contains("logs in anthropic as me@example.com, Acme (replaces a pasted token)"));
+    assert!(shown.lock().unwrap()[0].1.starts_with("as me@example.com, Acme (replaces a pasted token)"));
     assert_eq!(rig.log(1)[0]["reason"], "stored as credential `anthropic`");
 }
 
