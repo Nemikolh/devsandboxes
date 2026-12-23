@@ -95,6 +95,21 @@ fn a_popup_is_shown_answered_from_its_server_only_and_closed_on_the_bus() {
 }
 
 #[test]
+fn a_click_on_a_popup_reaches_on_action_only_when_it_offers_the_default_action() {
+    let (client, bus) = fake::Bus::start(":1.2", &[]);
+    let (n, acted, _) = notifier(vec![Ok(client)]);
+    n.show(Some("R-1"), popup("plain"));
+    let open = vec![("once".into(), "Approve once".into()), ("default".into(), "Open Inbox".into())];
+    n.show(Some("R-2"), Popup { actions: open, ..popup("with open") });
+    bus.next("Notify");
+    assert_eq!(bus.next("Notify").body[5], wire::strs(&["once", "Approve once", "default", "Open Inbox"]));
+    bus.signal(":1.2", NOTIFICATIONS, "ActionInvoked", invoked(1, "default"));
+    bus.signal(":1.2", NOTIFICATIONS, "ActionInvoked", invoked(2, "default"));
+    assert_eq!(acted.recv_timeout(WAIT).unwrap(), ("R-2".to_string(), "default".to_string()));
+    assert!(acted.try_recv().is_err(), "R-1 offered no default");
+}
+
+#[test]
 fn a_popup_closed_by_the_server_is_not_shown_again_after_a_reconnect() {
     let (first, bus) = fake::Bus::start(":1.2", &[]);
     let (second, again) = fake::Bus::start(":1.2", &[]);

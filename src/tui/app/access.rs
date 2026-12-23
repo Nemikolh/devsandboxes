@@ -5,7 +5,9 @@
 //! the registry's own decide (`access.decide`). At most one answer per
 //! request is in flight. The Inbox is the one source: the tab bar counts
 //! and `:access` opens its live access ask threads, so nothing opens by
-//! itself over what the user is doing.
+//! itself over what the user is doing. The one exception is asked for: a
+//! dashboard a popup's Open Inbox started opens on that request when its
+//! Inbox first loads, and never later ([`App::open_request`]).
 //!
 //! I/O-free: an answer goes out through [`App::take_pending_decide`] and
 //! its outcome comes back through [`App::access_answered`].
@@ -47,6 +49,24 @@ impl App {
     pub fn access_answered(&mut self, id: &str, line: String) {
         self.access_in_flight.remove(id);
         self.status = Some(line);
+    }
+
+    pub fn open_request(&mut self, id: String) {
+        self.opening_request = Some(id);
+    }
+
+    pub fn inbox_not_loaded(&mut self, why: String) {
+        self.opening_request = None;
+        self.status = Some(why);
+    }
+
+    pub(super) fn open_requested(&mut self) {
+        let Some(id) = self.opening_request.take() else { return };
+        let keyed = self.inbox.threads().iter().find(|t| pending_access(t) && t.key.as_deref() == Some(id.as_str())).map(|t| t.id);
+        match keyed {
+            Some(thread) => self.open_inbox_thread(thread),
+            None => self.open_oldest_access(),
+        }
     }
 
     pub(super) fn open_oldest_access(&mut self) {
@@ -248,6 +268,52 @@ mod tests {
         type_command(&mut app, "access");
         assert_eq!(app.inbox.view, View::All, "a view that shows it stays");
         assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("R-2"));
+    }
+
+    #[test]
+    fn a_request_from_a_popup_opens_once_its_inbox_arrives() {
+        let mut app = new_app();
+        app.open_request("R-2".into());
+        assert_eq!(app.tab, Tab::Instances, "no inbox yet");
+        let inbox = access_asks(&["R-1", "R-2", "R-3"]);
+        app.set_inbox(inbox.clone());
+        assert_eq!(app.tab, Tab::Inbox);
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("R-2"));
+        assert_eq!(app.inbox.focus, InboxFocus::Thread);
+        assert_eq!(app.status, None);
+        app.set_tab(Tab::Instances);
+        app.set_inbox(inbox);
+        assert_eq!(app.tab, Tab::Instances, "once");
+    }
+
+    #[test]
+    fn a_request_gone_from_a_popup_opens_the_oldest_pending_one_or_says_none_is() {
+        let mut app = new_app();
+        app.open_request("R-9".into());
+        app.set_inbox(access_asks(&["R-1", "R-2"]));
+        assert_eq!((app.tab, app.selected_inbox_thread().unwrap().key.as_deref()), (Tab::Inbox, Some("R-1")), "not found");
+
+        let mut app = new_app();
+        app.open_request("R-1".into());
+        let mut inbox = access_asks(&["R-1", "R-2"]);
+        inbox.ask_sync(Source::Access, 20, &[access_ask("R-2", AccessAnswers::Scope)], &|_| AskEnd::Answered("once".into()));
+        app.set_inbox(inbox);
+        assert_eq!(app.selected_inbox_thread().unwrap().key.as_deref(), Some("R-2"), "answered since");
+
+        let mut app = new_app();
+        app.open_request("R-1".into());
+        app.set_inbox(Inbox::default());
+        assert_eq!((app.tab, app.status.as_deref()), (Tab::Instances, Some("no pending permission requests")));
+    }
+
+    #[test]
+    fn a_request_from_a_popup_is_dropped_when_the_first_inbox_load_fails() {
+        let mut app = new_app();
+        app.open_request("R-1".into());
+        app.inbox_not_loaded("inbox not loaded: bad".into());
+        assert_eq!(app.status.as_deref(), Some("inbox not loaded: bad"));
+        app.set_inbox(access_asks(&["R-1"]));
+        assert_eq!(app.tab, Tab::Instances, "never later, over what the user is doing");
     }
 
     #[test]

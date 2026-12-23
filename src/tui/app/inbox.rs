@@ -482,6 +482,7 @@ impl App {
         self.reselect_inbox(selected);
         self.sync_inbox_selection();
         self.check_form_edit();
+        self.open_requested();
     }
 
     pub(super) fn request_inbox(&mut self, op: Op) {

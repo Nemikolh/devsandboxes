@@ -576,6 +576,19 @@ over what the user is doing (`app/access.rs`).
   the lowest thread id): the Inbox tab, the Needs you view when the
   current view hides it (`App::open_inbox_thread`), the thread selected
   and its pane focused; with none, `no pending permission requests`.
+- **Opened from a popup.** A click on a request's desktop popup (Open
+  Inbox, [notifications](../daemon/notifications.md#open-inbox)) runs
+  `devsandbox -C <dir> --open-request <id>` in a terminal: a hidden
+  top-level flag (`Cli::open_request` in `src/main.rs`), read only when
+  the dashboard opens, and left out of the CLI skill as `--in-process`
+  is. `tui::dashboard` hands it to `App::open_request`, which keeps it
+  for the Inbox's first load from the store, as the dashboard starts:
+  once it is installed (`App::set_inbox`), `App::open_requested` opens
+  that request's access ask thread while it's pending, as `:access`
+  opens one, else the oldest pending one (`App::open_oldest_access`,
+  the same status line when there is none). A first load that fails
+  drops it (`App::inbox_not_loaded`), so a later load never opens it
+  over what the user is doing.
 
 ## Pairing requests
 

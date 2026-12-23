@@ -4,13 +4,19 @@
 //! carry actions, report the one invoked to the callback set at construction,
 //! and be closed by key once its request is gone, which `notify-send` can't.
 //! Elsewhere, and on Linux with no session bus or no notification server, a
-//! popup goes to [`desktop`], today's `notify-send` or `osascript`.
+//! popup goes to [`desktop`], today's `notify-send` or `osascript`. On
+//! Linux, a click on a request's popup opens the dashboard on it in a
+//! terminal, through [`Launcher`].
 
 #[cfg(target_os = "linux")]
 mod session;
+#[cfg(target_os = "linux")]
+mod terminal;
 
 #[cfg(target_os = "linux")]
-pub use session::Notifier;
+pub use session::{Notifier, OnAction};
+#[cfg(target_os = "linux")]
+pub use terminal::Launcher;
 
 use crate::devsbd::notify::Level;
 use crate::inbox::ShownPopup;

@@ -473,8 +473,17 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
             Ok(service) => {
                 #[cfg(target_os = "linux")]
                 let service = {
-                    let answering = Arc::clone(&asks);
-                    let notifier = crate::notifier::Notifier::spawn(Box::new(move |id, action| answering.answer_from_popup(id, action)));
+                    let launcher = crate::notifier::Launcher::probe(log);
+                    let service = if launcher.is_some() { service.with_open_inbox() } else { service };
+                    let (opening, state, home) = (Arc::clone(&asks), shared.state.clone(), shared.home.clone());
+                    let open_inbox = move |id: &str| {
+                        let Some(launcher) = &launcher else { return };
+                        match inbox_dir(request_root(&opening, &state, id), home.as_deref(), Path::is_dir) {
+                            Some(dir) => launcher.open(&dir, id),
+                            None => log(&format!("broker: request {id}: no config dir nor home to open the Inbox in")),
+                        }
+                    };
+                    let notifier = crate::notifier::Notifier::spawn(popup_action(Arc::clone(&asks), open_inbox));
                     let _ = shared.popups.set(notifier.clone());
                     service.with_notify(move |key, popup| notifier.show(key, popup))
                 };
@@ -1670,6 +1679,31 @@ fn publish_access(shared: &Arc<Shared>) {
         }
         let _ = mirror.send(crate::inbox::ask::Source::Access);
     }));
+}
+
+#[cfg(target_os = "linux")]
+fn popup_action(asks: Arc<crate::broker::asks::Registry>, open_inbox: impl Fn(&str) + Send + Sync + 'static) -> crate::notifier::OnAction {
+    let open_inbox = Arc::new(open_inbox);
+    Box::new(move |id, action| match action {
+        crate::broker::asks::POPUP_OPEN => {
+            let (open_inbox, id) = (Arc::clone(&open_inbox), id.to_string());
+            std::thread::spawn(move || open_inbox(&id));
+        }
+        _ => asks.answer_from_popup(id, action),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn request_root(asks: &crate::broker::asks::Registry, state: &Path, id: &str) -> Option<PathBuf> {
+    let instance_id = asks.pending().into_iter().find(|r| r.id == id)?.key.instance_id;
+    let state = crate::state::State::load_at(state).ok()?;
+    state.instances.into_values().find(|i| i.instance_id == instance_id)?.config_dir
+}
+
+#[cfg(target_os = "linux")]
+fn inbox_dir(config_dir: Option<PathBuf>, home: Option<&Path>, is_dir: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let own = home.map(|h| h.join(".devsandboxes"));
+    config_dir.filter(|d| is_dir(d)).or_else(|| own.filter(|d| is_dir(d))).or_else(|| home.map(Path::to_path_buf))
 }
 
 fn mirror_asks(shared: &Arc<Shared>) -> std::sync::mpsc::Sender<crate::inbox::ask::Source> {
@@ -4949,7 +4983,7 @@ pub(crate) mod tests {
         publish_access(&shared);
         let first = shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap().id().to_string();
         let second = shared.asks.ask(&access_ask_of("b", "w", "issues.write")).unwrap().id().to_string();
-        let buttons = Popup { actions: crate::broker::asks::popup_actions(true), ..Popup::new("w asks", "on o/r") };
+        let buttons = Popup { actions: crate::broker::asks::popup_actions(true, false), ..Popup::new("w asks", "on o/r") };
         popups.show(Some(&first), buttons.clone());
         popups.show(Some(&second), buttons);
         bus.next("Notify");
@@ -4994,6 +5028,76 @@ pub(crate) mod tests {
         shared.asks.prune();
         assert_eq!(bus.next("CloseNotification").body, [Value::U32(1)], "dropped unanswered");
         assert!(shared.asks.pending().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_popups_click_opens_the_inbox_on_its_request_and_answers_nothing() {
+        use crate::dbus::wire::Value;
+        use crate::notifier::{Notifier, Popup};
+        let shared = bare_shared("access-popups-open");
+        let (client, bus) = crate::dbus::fake::Bus::start(":1.2", &[]);
+        let (opened_tx, opened) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        let (opened_tx, release, entered_tx) = (Mutex::new(opened_tx), Mutex::new(release), Mutex::new(entered_tx));
+        let open_inbox = move |id: &str| {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            opened_tx.lock().unwrap().send(id.to_string()).unwrap();
+        };
+        let popups = Notifier::over(client, popup_action(Arc::clone(&shared.asks), open_inbox));
+        assert!(shared.popups.set(popups.clone()).is_ok());
+        publish_access(&shared);
+        let id = shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap().id().to_string();
+        popups.show(Some(&id), Popup { actions: crate::broker::asks::popup_actions(true, true), ..Popup::new("w asks", "on o/r") });
+        bus.next("Notify");
+        bus.signal(":1.2", "org.freedesktop.Notifications", "ActionInvoked", vec![Value::U32(1), Value::Str("default".into())]);
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        popups.show(None, Popup::new("credentials", "a notice"));
+        assert_eq!(bus.next("Notify").body[3], Value::Str("credentials".into()), "shown while the open still blocks");
+        assert!(opened.try_recv().is_err());
+        release_tx.send(()).unwrap();
+        assert_eq!(opened.recv_timeout(Duration::from_secs(5)).unwrap(), id);
+        assert!(bus.idle().is_empty(), "neither answered nor closed by the daemon");
+        assert_eq!(shared.asks.pending().into_iter().map(|r| r.id).collect::<Vec<_>>(), [id], "still pending");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_inbox_opens_in_the_asking_instances_config_dir() {
+        let shared = bare_shared("access-popups-root");
+        let config = scratch("access-popups-root-config");
+        std::fs::create_dir_all(&config).unwrap();
+        let toml = |dir: &Path| {
+            format!(
+                "[instance.w]\nsandbox = \"w\"\ninstance_id = \"w-id\"\ncontainer = \"devsandbox-w\"\nfolder = \"/src/w\"\n\
+                 workspace = \"/workspaces/w\"\ncreated_unix = 1\nconfig_dir = \"{}\"\n",
+                dir.display()
+            )
+        };
+        std::fs::create_dir_all(shared.state.parent().unwrap()).unwrap();
+        std::fs::write(&shared.state, toml(&config)).unwrap();
+        let id = shared.asks.ask(&access_ask_of("a", "w", "pr.write")).unwrap().id().to_string();
+        let other = shared.asks.ask(&access_ask_of("b", "v", "pr.write")).unwrap().id().to_string();
+        assert_eq!(request_root(&shared.asks, &shared.state, &id), Some(config.clone()));
+        assert_eq!(request_root(&shared.asks, &shared.state, &other), None, "an instance not in state.toml");
+        assert_eq!(request_root(&shared.asks, &shared.state, "R-NONE"), None, "no longer pending");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_inbox_opens_in_the_config_dir_else_the_home_config_root_else_home() {
+        let home = Path::new("/home/u");
+        let dot = home.join(".devsandboxes");
+        let cfg = PathBuf::from("/src/cfg");
+        let exists = |dirs: &'static [&'static str]| move |d: &Path| dirs.iter().any(|x| Path::new(x) == d);
+        let both = exists(&["/src/cfg", "/home/u/.devsandboxes"]);
+        assert_eq!(inbox_dir(Some(cfg.clone()), Some(home), both), Some(cfg.clone()));
+        assert_eq!(inbox_dir(Some(cfg.clone()), Some(home), exists(&["/home/u/.devsandboxes"])), Some(dot.clone()), "a config dir that's gone");
+        assert_eq!(inbox_dir(None, Some(home), both), Some(dot), "an instance not in state.toml");
+        assert_eq!(inbox_dir(None, Some(home), exists(&[])), Some(home.to_path_buf()), "no ~/.devsandboxes");
+        assert_eq!(inbox_dir(Some(cfg), None, exists(&[])), None);
     }
 
     fn settle_claims(shared: &Shared, done: &dyn Fn(&Shared) -> bool) -> bool {

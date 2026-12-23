@@ -791,9 +791,12 @@ const POPUP_APPROVE: &str = "once";
 
 const POPUP_DENY: &str = "deny";
 
-pub fn popup_actions(approve: bool) -> Vec<(String, String)> {
+pub const POPUP_OPEN: &str = "default";
+
+pub fn popup_actions(approve: bool, open_inbox: bool) -> Vec<(String, String)> {
     let approve = approve.then_some((POPUP_APPROVE, "Approve once"));
-    approve.into_iter().chain([(POPUP_DENY, "Deny")]).map(|(key, label)| (key.to_string(), label.to_string())).collect()
+    let open = open_inbox.then_some((POPUP_OPEN, "Open Inbox"));
+    approve.into_iter().chain([(POPUP_DENY, "Deny")]).chain(open).map(|(key, label)| (key.to_string(), label.to_string())).collect()
 }
 
 pub fn denied(id: &str) -> Refusal {

@@ -475,7 +475,7 @@ pub fn session_display_env(show_environment: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn display_env(os: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn display_env(os: &str) -> Option<Vec<(String, String)>> {
     if has_display(os, |k| std::env::var_os(k)) {
         return Some(Vec::new());
     }

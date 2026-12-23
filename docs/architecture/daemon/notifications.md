@@ -19,9 +19,12 @@ Code: `src/notifier.rs` (`Popup`, `desktop`),
 `Conn::accept_from`, `Event`, `read_message`, `MAX_FRAME`), `src/dbus/wire.rs`
 (`Message`, `Value`, `frame_len`, `decode`, `MAX_MESSAGE`),
 `src/devsbd/desktop.rs` (`critical`), `src/broker/serve.rs`
-(`Service::with_notify`, `Service::raise`), `src/broker/asks.rs`
-(`popup_actions`, `Registry::answer_from_popup`), `src/serve/daemon.rs`
-(`run`, `publish_access`).
+(`Service::with_notify`, `Service::with_open_inbox`, `Service::raise`),
+`src/broker/asks.rs` (`popup_actions`, `POPUP_OPEN`,
+`Registry::answer_from_popup`), `src/notifier/terminal.rs` (`argv`,
+`command`, `Launcher`, `Launcher::probe`, `Launcher::open`),
+`src/open.rs` (`display_env`), `src/serve/daemon.rs` (`run`,
+`publish_access`, `popup_action`, `request_root`, `inbox_dir`).
 
 ## Wiring
 
@@ -38,12 +41,54 @@ or login request (`Service::raise`, the login popup in
 A permission or login popup carries the buttons `asks::popup_actions`
 lists: "Approve once" (`once`) and "Deny" (`deny`), "Deny" alone on a
 login whose account can't be approved from a popup, the cases *Popup* lists ([broker](../credentials/broker.md#permission-requests),
-*Popup*). The daemon's `OnAction` is `Registry::answer_from_popup`:
-the key is the request id, `once` answers `once`, `deny` answers
+*Popup*), and `default` "Open Inbox" ([Open Inbox](#open-inbox)) when
+the daemon found a terminal: three actions at most. The daemon's
+`OnAction` is `daemon::popup_action`: the key is the request id,
+`default` opens the Inbox on it on a thread of its own, so the
+notifier's thread never waits on it, and every other action goes to
+`Registry::answer_from_popup`: `once` answers `once`, `deny` answers
 `deny-once`, any other action does nothing. It runs on the notifier's
 thread and never calls back into it: the answer's registry change
 reaches the notifier as one more queued command. The `"credentials"`
 notices carry no button.
+
+## Open Inbox
+
+A click on a permission or login popup opens the dashboard on its
+request, in a terminal. `daemon::run` probes once, next to
+`Service::from_host` (`Launcher::probe`): when no terminal is found
+it logs one `serve.log` line and the popups never offer `default`;
+when one is, `Service::with_open_inbox` makes both kinds offer it.
+
+The terminal is the first of these that exists (`terminal::argv`, a
+name on `PATH` as `runtime::installed::on_path` finds it, or a path):
+`xdg-terminal-exec <cmd…>`, `$TERMINAL -e <cmd…>` (unset or empty is
+skipped), `x-terminal-emulator -e`, `ptyxis --`, `gnome-terminal --`,
+`konsole -e`, `kitty`, `alacritty -e`, `wezterm start --`. The
+command is `<devsandbox> -C <dir> --open-request <id>`
+(`terminal::command`, the binary from `exe::devsandbox`), which the
+dashboard opens on that request
+([dashboard](../dashboard/tabs-and-actions.md#permission-requests),
+*Opened from a popup*). `<dir>` is the asking instance's `config_dir`
+in `state.toml` while the request is pending (`daemon::request_root`)
+when that directory exists, else `~/.devsandboxes` when it exists (the
+config root the daemon lists as the user's own, `lent::listed_roots`),
+else the user's home (`daemon::inbox_dir`): the dashboard's instance
+tree is the tree of the config root it runs in, and the daemon's own
+directory is its socket directory, no config root.
+
+`Launcher::open` runs it with the display env `open::display_env`
+gives (the daemon's own `DISPLAY` or `WAYLAND_DISPLAY`, else the
+session's from `systemctl --user show-environment`, for a daemon
+started outside the session), in its own process group, stdio null,
+reaped on its own thread. Each open is one `serve.log` line naming the
+request, the terminal and the directory; no devsandbox executable
+(`exe::devsandbox` failing), no terminal found any more, no display or
+a failed spawn is one line too, and nothing opens. The daemon neither
+answers nor closes the popup on the click; the server may dismiss it
+itself (GNOME and mako destroy a non-resident notification once it is
+activated). The request is answered in the dashboard, or from the
+popup's buttons while it is still shown.
 
 ## The notifier
 

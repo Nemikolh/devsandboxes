@@ -2174,6 +2174,12 @@ hands it to `Service::from_host` and, for the bridges' worker, to
   of popup show those characters escaped, `\u{202e}` as
   `open::printable` writes the ones it escapes (`exchange::visible`), so
   a repo, target or account can't reorder or hide what Approve answers.
+  When the daemon found a terminal at start (`Service::with_open_inbox`),
+  both kinds also carry the spec's `default` action labelled "Open
+  Inbox" (`asks::POPUP_OPEN`, last in `asks::popup_actions`): a click
+  on the popup opens the dashboard on the request
+  ([notifications](../daemon/notifications.md#open-inbox)), and neither
+  answers nor closes it.
   Each instance's popups go through a `desktop::RateLimit`, as the cap bounds a burst of asks but not ones
   answered one after another, so it also bounds a sandbox retrying after
   each popup deny.

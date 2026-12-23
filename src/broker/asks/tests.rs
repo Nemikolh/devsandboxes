@@ -370,6 +370,16 @@ fn a_popup_button_answers_once_or_deny_once_and_logs_each_click() {
 }
 
 #[test]
+fn a_popup_offers_open_inbox_only_when_asked_and_never_more_than_three_actions() {
+    for approve in [false, true] {
+        let keys = |open: bool| popup_actions(approve, open).into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+        assert!(!keys(false).iter().any(|k| k == POPUP_OPEN), "approve {approve}");
+        assert_eq!(keys(true), [keys(false), vec![POPUP_OPEN.to_string()]].concat(), "approve {approve}");
+        assert!(keys(true).len() <= 3, "GNOME shows at most 3 buttons");
+    }
+}
+
+#[test]
 fn a_call_keeps_the_grants_it_took() {
     let (r, clock) = manual("keeps");
     let key = ask("pr.write", None, LONG).key;

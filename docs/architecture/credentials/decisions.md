@@ -1415,7 +1415,11 @@ zero-width or tag character, …), which the popup shows escaped
 (`\u{202e}`) in its title and body. A permission request's popup shows
 them escaped too, so a repo or a target can't make Approve read as
 another. The notifier passes on only an action the popup offered. Deny on a login is
-the login's `deny`, never kept anyway.
+the login's `deny`, never kept anyway. A click on either kind opens
+the dashboard on the request in a terminal (the spec's `default`
+action, labelled "Open Inbox", offered only when the daemon found a
+terminal), which answers nothing; this one is to revisit once it has
+been lived with.
 
 - Why: a popup is one click away from a reflex, so it takes only the
   answers whose damage ends with the request; a broader one is a
@@ -1443,16 +1447,22 @@ the login's `deny`, never kept anyway.
   account, so such an account is shown escaped and never approved from
   the popup. An action the popup didn't offer (an `ActionInvoked` for
   "once" on a Deny-only popup, from a buggy or hostile server) is
-  dropped, so the button set is the rule, not a hint.
+  dropped, so the button set is the rule, not a hint. Open Inbox is the
+  `default` action rather than a third button: GNOME shows at most 3
+  buttons (`MAX_NOTIFICATION_BUTTONS`) and `default` takes none there,
+  as most servers (GNOME, KDE, mako, swaync) invoke it on a click on the
+  body; xfce4-notifyd draws it as a button, hence its real label.
 - Rejected: `instance` and `always` buttons (a kept grant from a
   reflex); a kept deny from the popup (a misclick locks out the
   instance); Approve on an account-less login (approved blind, reasons 1
   and 3); escaping only control characters and whitespace in the title
-  (`open::printable` alone lets a bidi override reorder it).
-- Code: `broker::asks::popup_actions`,
+  (`open::printable` alone lets a bidi override reorder it); opening
+  the web dashboard on a click instead of a terminal (it has no Inbox
+  yet).
+- Code: `broker::asks::popup_actions`, `broker::asks::POPUP_OPEN`,
   `broker::asks::Registry::answer_from_popup`, `broker::asks::denied_once`,
   `broker::exchange::login_popup`, `broker::exchange::invisible`,
-  `notifier::session::Owner`
+  `notifier::session::Owner`, `notifier::terminal::Launcher`
 
 ## A login says what it replaces
 

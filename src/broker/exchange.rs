@@ -439,7 +439,7 @@ pub fn provider_error(status: u16, e: &OAuthError, kind: &str, secrets: &[&str],
     (status, body)
 }
 
-pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option<&str>, new: bool, replaces: Option<&str>) -> Popup {
+pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option<&str>, new: bool, replaces: Option<&str>, open_inbox: bool) -> Popup {
     let key = crate::credentials::SecretKey::parse(credential).unwrap_or_else(|_| crate::credentials::SecretKey::shared(credential));
     let what = crate::credentials::tokens::login_writes(new, key.profile.as_deref(), replaces.map(printable).as_deref());
     let (instance, credential) = (printable(instance), printable(&key.name));
@@ -451,7 +451,7 @@ pub fn login_popup(instance: &str, credential: &str, kind: &str, account: Option
         (None, None) => (format!("{instance} logs in {credential}"), format!("{kind} login ({what})\n{answer}")),
     };
     let approvable = named.is_some_and(|a| !a.chars().any(invisible));
-    Popup { actions: super::asks::popup_actions(approvable), ..Popup::new(visible(&title), visible(&body)) }
+    Popup { actions: super::asks::popup_actions(approvable, open_inbox), ..Popup::new(visible(&title), visible(&body)) }
 }
 
 fn invisible(c: char) -> bool {
@@ -1144,45 +1144,47 @@ mod tests {
         let popup = |title: &str, body: &str| (title.to_string(), format!("{body}\nAnswer it in devsandbox's Inbox"));
         let shown = |p: Popup| (p.title, p.body);
         assert_eq!(
-            shown(login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com\u{1b}[2J"), true, None)),
+            shown(login_popup("web-1\u{1b}", "claude", "anthropic", Some("me@example.com\u{1b}[2J"), true, None, false)),
             popup("web-1\\u{1b} logs in claude as me@example.com\\u{1b}[2J", "new")
         );
         assert_eq!(
-            shown(login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("a pasted token\u{7}"))),
+            shown(login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("a pasted token\u{7}"), false)),
             popup("web-1 logs in claude as me@example.com", "replaces a pasted token\\u{7}")
         );
         assert_eq!(
-            shown(login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("nothing stored"))),
+            shown(login_popup("web-1", "claude", "anthropic", Some("me@example.com"), false, Some("nothing stored"), false)),
             popup("web-1 logs in claude as me@example.com", "fills an empty credential")
         );
         assert_eq!(
-            shown(login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, true, None)),
+            shown(login_popup("web-1\u{1b}", "mcp-linear", "mcp:linear", None, true, None, false)),
             popup("web-1\\u{1b} logs in mcp-linear", "mcp:linear login (new)"),
             "an MCP server names no account"
         );
         assert_eq!(
-            shown(login_popup("web-1", "claude", "anthropic", Some(UNNAMED), true, None)),
+            shown(login_popup("web-1", "claude", "anthropic", Some(UNNAMED), true, None, false)),
             popup("web-1 logs in claude", "as an account the provider didn't name (new)")
         );
         assert_eq!(
-            shown(login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, None)),
+            shown(login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, None, false)),
             popup("web-1 logs in anthropic as me@example.com", "adds profile personal's secret, its other secrets stay")
         );
         assert_eq!(
-            shown(login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, Some("a login, renewable"))),
+            shown(login_popup("web-1", "anthropic@personal", "anthropic", Some("me@example.com"), false, Some("a login, renewable"), false)),
             popup("web-1 logs in anthropic as me@example.com", "profile personal's secret, replaces a login, renewable")
         );
     }
 
     #[test]
     fn a_login_popup_offers_approve_only_when_it_names_the_account() {
-        let actions = |account: Option<&str>| {
-            let p = login_popup("web-1", "claude", "anthropic", account, true, None);
+        let actions = |account: Option<&str>, open_inbox: bool| {
+            let p = login_popup("web-1", "claude", "anthropic", account, true, None, open_inbox);
             p.actions.into_iter().map(|(key, label)| format!("{key}: {label}")).collect::<Vec<_>>()
         };
-        assert_eq!(actions(Some("me@example.com")), ["once: Approve once", "deny: Deny"]);
-        assert_eq!(actions(None), ["deny: Deny"], "an account-less login would be approved blind");
-        assert_eq!(actions(Some(UNNAMED)), ["deny: Deny"], "nor one the provider didn't name");
+        assert_eq!(actions(Some("me@example.com"), false), ["once: Approve once", "deny: Deny"]);
+        assert_eq!(actions(None, false), ["deny: Deny"], "an account-less login would be approved blind");
+        assert_eq!(actions(Some(UNNAMED), false), ["deny: Deny"], "nor one the provider didn't name");
+        assert_eq!(actions(Some("me@example.com"), true), ["once: Approve once", "deny: Deny", "default: Open Inbox"]);
+        assert_eq!(actions(None, true), ["deny: Deny", "default: Open Inbox"], "a click opens the Inbox either way");
     }
 
     #[test]
@@ -1192,10 +1194,10 @@ mod tests {
             ("me@exa\u{200b}mple.com", "me@exa\\u{200b}mple.com"),
             ("\u{2067}me\u{2069}\u{feff}@x\u{e0041}", "\\u{2067}me\\u{2069}\\u{feff}@x\\u{e0041}"),
         ] {
-            let p = login_popup("web-1", "claude", "anthropic", Some(account), false, Some("a pasted token\u{ad}"));
+            let p = login_popup("web-1", "claude", "anthropic", Some(account), false, Some("a pasted token\u{ad}"), true);
             assert_eq!(p.title, format!("web-1 logs in claude as {shown}"));
             assert_eq!(p.body, "replaces a pasted token\\u{ad}\nAnswer it in devsandbox's Inbox", "the body too");
-            assert_eq!(p.actions, [("deny".to_string(), "Deny".to_string())], "{account:?}");
+            assert_eq!(p.actions, [("deny".to_string(), "Deny".to_string()), ("default".to_string(), "Open Inbox".to_string())], "{account:?}");
         }
         assert!(visible("web-1 · me@example.com, Acme").eq("web-1 · me@example.com, Acme"), "visible characters stay");
     }

@@ -770,9 +770,10 @@ fn a_popups_buttons_answer_its_held_call_once_or_deny_only_that_request() {
     let clicks = Arc::new(Mutex::new(vec!["deny", "deny", "once"]));
     let rig = Rig::with_service("ask-popup-buttons", port, state_with(claim.clone()), home_with(&claim), "sentry-work", &claim, |s| {
         let asks = Arc::clone(s.asks());
-        s.with_notify(move |key, p| {
+        s.with_open_inbox().with_notify(move |key, p| {
             let (Some(id), Some(action)) = (key.map(str::to_string), clicks.lock().unwrap().pop()) else { return };
             assert!(p.actions.iter().any(|(k, _)| k == action), "{:?}", p.actions);
+            assert_eq!(p.actions.last().map(|(k, l)| (k.as_str(), l.as_str())), Some(("default", "Open Inbox")));
             let asks = Arc::clone(&asks);
             thread::spawn(move || asks.answer_from_popup(&id, action));
         })
@@ -805,16 +806,18 @@ fn request_popups_escape_and_name_the_repo() {
     let ask = Ask { key, instance: "web-1".into(), sandbox: "web".into(), kind: "github".into(), method: "POST".into(), route: "/x".into(), hold: Duration::from_secs(1), login: None };
     let title = "web-1 asks for github-work · pr.write".to_string();
     let shown = |p: Popup| (p.title, p.body);
-    assert_eq!(shown(request_popup(&ask)), (title.clone(), "on o/r\\u{1b}[2J\nAnswer it in devsandbox's Inbox".to_string()));
+    assert_eq!(shown(request_popup(&ask, false)), (title.clone(), "on o/r\\u{1b}[2J\nAnswer it in devsandbox's Inbox".to_string()));
     let mut tag = ask.clone();
     tag.key.repo = Some("o/r".into());
     tag.key.presence = Some(asks::PresenceAt { route: "DELETE /repos/o/r/git/refs/tags/v1".into(), target: "v1\u{7}".into() });
-    assert_eq!(shown(request_popup(&tag)), (title.clone(), "on o/r, for v1\\u{7}\nAnswer it in devsandbox's Inbox".to_string()));
+    assert_eq!(shown(request_popup(&tag, false)), (title.clone(), "on o/r, for v1\\u{7}\nAnswer it in devsandbox's Inbox".to_string()));
     let mut hidden = tag.clone();
     hidden.key.presence = Some(asks::PresenceAt { route: "DELETE /repos/o/r/git/refs/tags/v1".into(), target: "v1\u{202e}x\u{200b}".into() });
-    assert_eq!(shown(request_popup(&hidden)), (title, "on o/r, for v1\\u{202e}x\\u{200b}\nAnswer it in devsandbox's Inbox".to_string()), "a target can't reorder or hide what Approve answers");
+    assert_eq!(shown(request_popup(&hidden, false)), (title, "on o/r, for v1\\u{202e}x\\u{200b}\nAnswer it in devsandbox's Inbox".to_string()), "a target can't reorder or hide what Approve answers");
     let buttons = vec![("once".to_string(), "Approve once".to_string()), ("deny".to_string(), "Deny".to_string())];
-    assert_eq!((request_popup(&ask).actions, request_popup(&tag).actions), (buttons.clone(), buttons), "a scope and a presence request alike");
+    assert_eq!((request_popup(&ask, false).actions, request_popup(&tag, false).actions), (buttons.clone(), buttons.clone()), "a scope and a presence request alike");
+    let open = [buttons, vec![("default".to_string(), "Open Inbox".to_string())]].concat();
+    assert_eq!((request_popup(&ask, true).actions, request_popup(&tag, true).actions), (open.clone(), open), "a click opens the Inbox once a terminal was found");
     assert_eq!(
         waiting("R-1", &tag.key),
         "`DELETE /repos/o/r/git/refs/tags/v1` on `v1\u{7}` (scope `pr.write` on `o/r` of credential `github-work`) \

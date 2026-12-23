@@ -80,6 +80,11 @@ struct Cli {
     #[arg(long, global = true, hide = true)]
     in_process: bool,
 
+    /// Open the dashboard on this permission or login request in the
+    /// Inbox: what a popup's Open Inbox runs
+    #[arg(long, hide = true, value_name = "REQUEST")]
+    open_request: Option<String>,
+
     /// Run a command without a name (`ps`, `ls`, `gc`,
     /// `service ls|rebuild`, `stop|start|rebuild --all`, `port --service
     /// <global-svc>`) on this machine
@@ -1199,7 +1204,7 @@ fn run() -> Result<()> {
         }
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             #[cfg(unix)]
-            return tui::dashboard(&cli.dir);
+            return tui::dashboard(&cli.dir, cli.open_request);
             #[cfg(not(unix))]
             anyhow::bail!("the dashboard needs devsandbox serve (unix only for now)");
         }
@@ -1596,6 +1601,15 @@ mod tests {
         assert_eq!(rm_flag(&["--keep-branch"]).unwrap(), Some(false));
         let err = rm_flag(&["--delete-branch", "--keep-branch"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn open_request_parses_for_the_dashboard_and_stays_out_of_help() {
+        let cli = Cli::try_parse_from(["devsandbox", "-C", "/home/u/cfg", "--open-request", "R-1"]).unwrap();
+        assert_eq!((cli.open_request.as_deref(), cli.command.is_none()), (Some("R-1"), true));
+        assert_eq!(Cli::try_parse_from(["devsandbox"]).unwrap().open_request, None);
+        let help = <Cli as clap::CommandFactory>::command().render_long_help().to_string();
+        assert!(!help.contains("open-request"), "{help}");
     }
 
     #[test]

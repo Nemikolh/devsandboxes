@@ -71,11 +71,15 @@ type Term = Terminal<CrosstermBackend<Stdout>>;
 static KITTY: AtomicBool = AtomicBool::new(false);
 static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
 
-pub fn dashboard(dir: &Path) -> Result<()> {
+pub fn dashboard(dir: &Path, open_request: Option<String>) -> Result<()> {
     install_panic_hook();
     let mut terminal = setup().context("failed to set up terminal")?;
 
-    let result = run(&mut terminal, App::new(dir.to_path_buf()));
+    let mut app = App::new(dir.to_path_buf());
+    if let Some(id) = open_request {
+        app.open_request(id);
+    }
+    let result = run(&mut terminal, app);
 
     restore();
     result
@@ -139,7 +143,7 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
     }
     match inbox::store::path().and_then(|p| inbox::ops::load(&p)) {
         Ok(inbox) => app.set_inbox(inbox),
-        Err(e) => app.status = Some(format!("inbox not loaded: {e:#}")),
+        Err(e) => app.inbox_not_loaded(format!("inbox not loaded: {e:#}")),
     }
     let mut inbox_stamp = inbox::store::path().ok().and_then(|p| inbox::ops::stamp(&p));
     let mut reload_inbox = false;
