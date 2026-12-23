@@ -12,6 +12,10 @@ limitation means editing this file in the same commit.
 
 ## In progress
 
+- **credentials**: answering a permission or login request from its
+  desktop popup (Approve once, Deny, a click opens the Inbox), best
+  effort on Linux over the session bus.
+  → [plan](plans/active/notification-actions.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
@@ -262,9 +266,6 @@ is frozen: no new work on it.
   rebuilds less. → [explore](plans/explore/crate-split.md)
 - **machines**: k3s-style join tokens as an alternative to ssh first
   contact. → [explore](plans/explore/join-tokens.md)
-- **credentials**: answering a permission request from its desktop
-  popup (Approve once, Deny, Open Inbox), best effort on Linux.
-  → [explore](plans/explore/notification-actions.md)
 - **packages**: packuments kept by the daemon and revalidated upstream,
   so a new instance's cold install refetches no metadata bodies.
   → [explore](plans/explore/metadata-cache.md)
