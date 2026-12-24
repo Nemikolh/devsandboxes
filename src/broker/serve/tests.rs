@@ -3926,7 +3926,11 @@ fn codex_auth() -> Value {
 }
 
 fn codex_access() -> String {
-    let claims = serde_json::json!({ "https://api.openai.com/auth": codex_auth(), "exp": Instance::now() + 3600 });
+    codex_access_until(Instance::now() + 3600)
+}
+
+fn codex_access_until(exp: u64) -> String {
+    let claims = serde_json::json!({ "https://api.openai.com/auth": codex_auth(), "exp": exp });
     crate::credentials::jwt::tests::token(claims, "REALaccesssignature")
 }
 
@@ -4163,7 +4167,9 @@ fn a_brokered_device_login_leaves_the_sandbox_only_phantoms_and_stores_the_real_
         assert_eq!((r.key.credential.as_str(), r.key.scope.as_str(), r.route.as_str()), ("chatgpt", "login", "/oauth/token"));
         service.asks().decide(&r.id, asks::Answer::Once, None).unwrap();
     });
+    let before = Instance::now();
     let a = codex.exchange(&code, &verifier);
+    let issued_within = before..=Instance::now();
     approver.join().unwrap();
     assert_eq!(a.status, 200, "{a:?}");
     let v = a.json();
@@ -4191,7 +4197,9 @@ fn a_brokered_device_login_leaves_the_sandbox_only_phantoms_and_stores_the_real_
 
     let data = rig.dir.join("data");
     let Some(Record::OAuth(t)) = Store::in_data(&data).get("chatgpt").unwrap() else { panic!("no OAuth record") };
-    assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (codex_access().as_str(), Some(REAL_CODEX_REFRESH)));
+    let exp = crate::credentials::jwt::parse(t.access_token.expose()).unwrap().claims["exp"].as_u64().unwrap();
+    assert!(issued_within.contains(&(exp - 3600)), "{exp} isn't an hour from {issued_within:?}");
+    assert_eq!((t.access_token.expose(), t.refresh_token.as_ref().map(Secret::expose)), (codex_access_until(exp).as_str(), Some(REAL_CODEX_REFRESH)));
     assert_eq!(
         (t.token_url.as_str(), t.client_id.as_str(), t.body),
         ("https://auth.openai.com/oauth/token", CODEX_CLIENT, claim::Body::Json),

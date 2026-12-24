@@ -1812,6 +1812,9 @@ mod tests {
         }
         assert_eq!(call(&pair.l_dir, "membership.controlPlane", json!({"name": "lap", "later": 1})).unwrap_err().0, "invalid");
 
+        let mut linked_to_k = connect(&pair.k_dir);
+        let r = linked_to_k.call("links.inbound", json!({"peer": "witness", "version": "0.6.0 a dev x/y member box"})).unwrap();
+        assert!(r.error.is_none(), "{r:?}");
         let before = dials();
         let r = call(&pair.l_dir, "membership.controlPlane", json!({"name": "lap"})).unwrap();
         crate::serve::dts::assert_variant("MembershipControlPlaneSigned", &r);
@@ -1821,6 +1824,10 @@ mod tests {
             assert_eq!(test_support::read(toml).unwrap().log.membership().unwrap().control_plane, "lap");
         }
         redialed(before);
+        let k_follows = linked_to_k.next_notification(Duration::from_secs(10)).unwrap().expect("K ends its links once its answer has left");
+        assert_eq!(k_follows.method, crate::commands::fleet_link::LINKS_CYCLE);
+        drop(linked_to_k);
+        pair.redial_from_both_ends_down();
         assert_eq!(call(&pair.l_dir, "membership.controlPlane", json!({"name": "lap"})).unwrap_err().0, "invalid", "the control plane already");
 
         let propose_box_retried_across_the_last_link_cycle = |what: &str| {

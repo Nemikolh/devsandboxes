@@ -338,9 +338,14 @@ pub(crate) mod tests {
         pub ends: Mutex<Vec<UnixStream>>,
         pub peers: Mutex<Vec<String>>,
         pub count: AtomicUsize,
+        dialing: Mutex<()>,
     }
 
     impl Dialed {
+        fn no_dial(&self) -> std::sync::MutexGuard<'_, ()> {
+            self.dialing.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
         pub(crate) fn cut(&self) {
             for end in self.ends.lock().unwrap().drain(..) {
                 let _ = end.shutdown(Shutdown::Both);
@@ -355,6 +360,7 @@ pub(crate) mod tests {
             let ["fleet-link", "--peer", peer] = args.iter().map(String::as_str).collect::<Vec<_>>()[..] else {
                 anyhow::bail!("not a peer link: {args:?}");
             };
+            let _dialing = seen.no_dial();
             seen.count.fetch_add(1, Ordering::SeqCst);
             seen.peers.lock().unwrap().push(peer.to_string());
             let (ours, theirs) = UnixStream::pair()?;
@@ -486,6 +492,16 @@ pub(crate) mod tests {
                 hit
             });
             row_matched_before_a_link_retry_clears_it.unwrap()
+        }
+
+        pub(crate) fn redial_from_both_ends_down(&self) {
+            let no_dial = self.dialed.no_dial();
+            self.dialed.cut();
+            wait_for("box down on L", Duration::from_secs(10), || !connected(&self.box_row()));
+            wait_for("lap down on K", Duration::from_secs(10), || !lap_on_k(self).is_some_and(|r| connected(&r)));
+            drop(no_dial);
+            self.wait_box("box connected on a new link", connected);
+            wait_for("lap connected on K on a new link", Duration::from_secs(10), || lap_on_k(self).is_some_and(|r| connected(&r)));
         }
 
         pub(crate) fn finish(self) {

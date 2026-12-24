@@ -459,6 +459,7 @@ mod tests {
 
     use WebReach::{Local, Network, Tailscale};
     use std::net::{SocketAddr, TcpStream};
+    use std::os::fd::{FromRawFd, OwnedFd};
 
     const NODE: Option<&str> = Some("devsandbox-mac.tail1.ts.net");
 
@@ -638,12 +639,30 @@ mod tests {
         address(set(&[Local, Network]), None, || lan.address(), 7690)
     }
 
+    fn loopback_port_kept_from_listeners() -> (OwnedFd, u16) {
+        let mut at: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        at.sin_family = libc::AF_INET as libc::sa_family_t;
+        at.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+        let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        let held = unsafe { OwnedFd::from_raw_fd(fd) };
+        assert_eq!(unsafe { libc::bind(fd, (&raw const at).cast(), len) }, 0, "{}", io::Error::last_os_error());
+        assert_eq!(unsafe { libc::getsockname(fd, (&raw mut at).cast(), &mut len) }, 0, "{}", io::Error::last_os_error());
+        (held, u16::from_be(at.sin_port))
+    }
+
     #[test]
     fn the_network_listener_alone_leaves_127_0_0_1_unanswered() {
         let Some(address) = lan_now() else { return };
-        let port = TcpListener::bind((address, 0)).unwrap().local_addr().unwrap().port();
-        let (serve, mut lan) = (ok(), LanListener::new(port, Box::new(bind)));
-        assert_eq!(lan.follow(Some(address), &serve), Ok(()));
+        let serve = ok();
+        let free_on_the_lan_too = (0..20).find_map(|_| {
+            let (held, port) = loopback_port_kept_from_listeners();
+            let mut lan = LanListener::new(port, Box::new(bind));
+            lan.follow(Some(address), &serve).is_ok().then_some((held, port, lan))
+        });
+        let (_held, port, _lan) = free_on_the_lan_too.expect("a port free on the LAN address while 127.0.0.1's is held");
+        assert_eq!(bind(address, 0).unwrap().local_addr().unwrap().ip(), address, "bound to that address alone");
         assert!(get(SocketAddr::from((address, port))).unwrap().starts_with("HTTP/1.1 200 "));
         assert_eq!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(|e| e.kind()).err(), Some(io::ErrorKind::ConnectionRefused));
     }
@@ -804,6 +823,7 @@ mod tests {
         let held = sidecar_listener(&dir, Duration::ZERO).unwrap_err().to_string();
         assert!(held.contains("still held by another serve-web"), "{held}");
         assert!(std::os::unix::net::UnixStream::connect(&path).is_ok(), "the holder's socket left alone");
+        lock.unlock().unwrap();
         drop((listener, lock));
         let (_listener, again, _lock) = sidecar_listener(&dir, Duration::ZERO).unwrap();
         assert!(std::os::unix::net::UnixStream::connect(&again).is_ok(), "the stale socket replaced");

@@ -5583,6 +5583,7 @@ pub(crate) mod tests {
         assert_eq!(kept, "# mine\n[web]\nenabled = false\nport = 7699\nreach = [\"local\"]\n");
         let r = conn.call("web.start", json!({"port": 7700})).unwrap();
         assert_eq!((&r.result.as_ref().unwrap()["port"], &r.result.as_ref().unwrap()["reaches"]), (&json!(7700), &json!(["local"])), "{r:?}");
+        web_status_until(&mut conn, "running on 7700", |s| s["running"] == true);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "# mine\n[web]\nenabled = true\nport = 7700\nreach = [\"local\"]\n", "the saved reaches");
         conn.call("web.stop", json!({})).unwrap();
         let before = std::fs::read_to_string(&config).unwrap();
@@ -5594,6 +5595,7 @@ pub(crate) mod tests {
         let r = conn.call("web.start", json!({})).unwrap();
         assert_eq!(r.result.as_ref().unwrap()["reaches"], json!(["local"]), "{r:?}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "[web]\nenabled = true\nreach = [\"local\"]\n", "a start keeps the default it used");
+        web_status_until(&mut conn, "running on the default port", |s| s["running"] == true);
         let r = conn.call("web.stop", json!({})).unwrap();
         assert!(r.error.is_none(), "{r:?}");
         drop(conn);
