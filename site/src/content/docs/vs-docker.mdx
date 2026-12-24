@@ -25,6 +25,7 @@ The rest is close to what you know: devcontainer images and Features, compose-st
 | `-p 3000:3000`, decided up front              | `devsandbox port web 3000`, opened on demand                             |
 | Root-owned files in your checkout             | Your host uid/gid inside, on every runtime                               |
 | No browser in the container                   | Links open in your desktop browser                                       |
+| `--runtime` on each command                   | [`isolation = "gvisor"`](/docs/security/isolation), refused where the host can't |
 | `--gpus all` on each command                  | `hostRequirements.gpu = true`                                            |
 | `docker compose up` a second time             | `devsandbox run web` again, with its own containers, worktree and branch |
 | `docker ps`                                   | `devsandbox ps`, or the dashboard                                        |

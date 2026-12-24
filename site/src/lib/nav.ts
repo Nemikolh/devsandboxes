@@ -16,6 +16,7 @@ export interface NavGroup {
 export const GUIDES: NavLink[] = [
   { href: '/docs/security/github', label: 'GitHub & Git', sub: 'Security' },
   { href: '/docs/security/agent-secrets', label: 'Agent secrets', sub: 'Security' },
+  { href: '/docs/security/isolation', label: 'Isolation', sub: 'Security' },
   { href: '/docs/features', label: 'Features' },
   { href: '/docs/profiles', label: 'Profiles, links & ports' },
   { href: '/docs/services-and-caches', label: 'Services & caches' },

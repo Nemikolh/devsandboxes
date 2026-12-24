@@ -1,0 +1,57 @@
+---
+title: Isolation
+description: Run a sandbox under gVisor, so the code in it talks to a kernel of its own instead of your host's.
+eyebrow: SECURITY
+order: 5.5
+---
+
+A container shares your host's kernel: code that exploits a kernel bug from inside one is out of it. [gVisor](https://gvisor.dev) puts a second kernel, running as an ordinary program, between the two. Ask for it on a sandbox that runs code you trust less than your own.
+
+```toml title="devsandboxes.toml"
+[sandbox.untrusted]
+folder = "../some-repo"
+image = "node:22"
+isolation = "gvisor"
+```
+
+If the host can't provide it, `run` refuses and says why. The sandbox never runs with less.
+
+## Set up gVisor
+
+It works with docker on Linux. [Install gVisor](https://gvisor.dev/docs/user_guide/install/), then register it with docker:
+
+```bash
+sudo runsc install -- --overlay2=none
+sudo systemctl restart docker   # stops your running containers
+```
+
+`--overlay2=none` matters: without it, gVisor drops everything a sandbox wrote outside its mounts when it stops, so devsandbox refuses to use it.
+
+Check it from a sandbox:
+
+```bash
+devsandbox run untrusted
+devsandbox exec untrusted cat /proc/version   # 4.19.0-gvisor
+```
+
+Podman isn't supported yet, and Apple `container` is refused: it already runs each container in its own VM, which isn't gVisor. macOS and rootless docker are untested.
+
+## Turn it on for an existing sandbox
+
+Add `isolation` to its config, then `devsandbox rebuild` it. Until you do, a running sandbox stays as it is, and a stopped one refuses to start.
+
+## What stays outside
+
+gVisor covers the sandbox's container. It doesn't cover:
+
+- Image builds and feature installs, which run on docker's usual runtime.
+- The sandbox's [services](/docs/services-and-caches).
+- What you share with the sandbox: it can still change the files in its folder and mounts, use the network, and use the [credentials](/docs/security/agent-secrets) you allow it.
+
+`privileged` is refused with it, a feature's included, so docker-in-docker doesn't work.
+
+## What changes
+
+- Starting a process is slower, about 7 times in our test. File work took a little longer and plain computation the same. Expect it in builds and test suites that start many small programs.
+- When docker restarts a sandbox with services on its own, after a reboot for example, names don't resolve in it until you run `devsandbox start`.
+- GPUs are untested.

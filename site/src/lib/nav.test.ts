@@ -31,11 +31,12 @@ describe('sidebarGroups', () => {
   });
 
   it('opens the guides with the security pages, under one sub-heading', () => {
-    expect(GUIDES.slice(0, 2).map((l) => [l.href, l.sub])).toEqual([
+    expect(GUIDES.slice(0, 3).map((l) => [l.href, l.sub])).toEqual([
       ['/docs/security/github', 'Security'],
       ['/docs/security/agent-secrets', 'Security'],
+      ['/docs/security/isolation', 'Security'],
     ]);
-    expect(GUIDES.slice(2).every((l) => l.sub === undefined)).toBe(true);
+    expect(GUIDES.slice(3).every((l) => l.sub === undefined)).toBe(true);
   });
 
   it('ends with the changelog', () => {
