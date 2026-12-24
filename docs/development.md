@@ -173,7 +173,10 @@ Tests that need a container runtime or the embedded helper
 (`#[test_utils::docker_test]`, `#[test_utils::helper_test]`) skip when
 it is missing, and fail when the `CI` variable is set. They run against
 the runtime `DEVSANDBOX_RUNTIME` selects (`docker`, `podman`, or
-`container` for Apple container). `cargo test --test docs_links` checks every `docs/…` path
+`container` for Apple container). Those marked `docker_test(gvisor)` also
+need gVisor registered with docker, and pass as not applicable under
+another runtime: `scripts/install-runsc.sh` installs the release CI tests
+against (x86_64 Linux; it uses `sudo` and restarts docker). `cargo test --test docs_links` checks every `docs/…` path
 cited in code and every relative link in the docs.
 
 ## CI
@@ -182,7 +185,7 @@ cited in code and every relative link in the docs.
 requests:
 
 - `test` builds the helper, the page and the sidecar (*Building*),
-  then runs `cargo test --workspace` with `DEVSANDBOX_DEVSBD_REQUIRED=1`,
+  installs gVisor (`scripts/install-runsc.sh`), then runs `cargo test --workspace` with `DEVSANDBOX_DEVSBD_REQUIRED=1`,
   `DEVSANDBOX_WEB_REQUIRED=1` and `DEVSANDBOX_DEVSBTS_REQUIRED=1`: the
   helper-gated tests (*Checks*) have a helper to install, and the binary
   under test embeds the page and the sidecar.

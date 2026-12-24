@@ -89,7 +89,8 @@ identity and working tree:
    instance's `folder` was created with (`run::clone::switch`); a
    worktree instance, or a new base another instance binds directly, is
    refused here, the container left ([worktrees](worktrees.md#clones)).
-5. `recreate`: `remove_force` the container, apply the switch to the
+5. `recreate`: check the [isolation](lifecycle.md#isolation), whose
+   refusal leaves the container, `remove_force` it, apply the switch to the
    record (`run::clone::apply`), then `run::materialize` with the recorded
    folder, base folder, checkout, worktree, branch and `branch_created`,
    under a `Tracker` in phase `building`, output into the instance's build

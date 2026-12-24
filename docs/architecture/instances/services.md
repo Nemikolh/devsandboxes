@@ -116,8 +116,42 @@ A sandbox reaches a service as `<name>:<port>`.
 - Apple `container`: all networks at `run`; `wire_service_dns` writes each
   service's IPv4 into the sandbox's `/etc/hosts`, after `run`, on every
   `start` and on `service rebuild`.
+- docker, sandbox under gVisor: all networks at `run`, and
+  `wire_service_dns` writes `/etc/hosts` and `/etc/resolv.conf`
+  ([below](#under-gvisor)).
 
 See [runtimes](../runtimes.md).
+
+### Under gVisor
+
+A sandbox with `isolation = "gvisor"` can't reach docker's DNS on its
+services' networks ([why](../runtimes.md#gvisor)).
+`Dockerlike::wire_service_dns` is called where it is for every runtime
+(after `run`, on every `start`, on `service rebuild`) and reads from the
+container itself whether to act: `inspect`'s `HostConfig.Runtime` is
+`runsc`. Then:
+
+1. Each service's IPv4, from `inspect`, on a network the sandbox is on
+   too. A service that shares no network with it was added to the config
+   after the sandbox was created: a warning naming `rebuild`, and the
+   others are still wired. One that has no address (it isn't running) is
+   an error.
+2. The nameservers. A throwaway container from the sandbox's own image, under
+   runsc and on docker's default network, prints its `/etc/resolv.conf`,
+   where docker puts servers a container can reach. This host's own file
+   isn't read: the engine may be on another one.
+   `names::resolv_conf` keeps `nameserver` lines holding an IP address
+   and plain `search`, `domain` and `options` lines, and drops the rest. A
+   loopback nameserver is dropped too; none left is an error.
+3. One root exec rewrites `/etc/hosts` (`names::hosts_script`, one line per
+   alias, replaced when it is there) and `/etc/resolv.conf` (over stdin),
+   in place: both are mounts docker makes.
+
+An error fails the `run`, `start` or `service rebuild`. docker writes both
+files again at each container start, which is why `start` rewires.
+
+The services themselves run on the engine's ordinary runtime, outside
+gVisor.
 
 ## Lifecycle with the instance
 

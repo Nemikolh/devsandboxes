@@ -84,6 +84,30 @@ warn, fall back). Mechanism: [runtimes](runtimes.md).
 - Code: `runtime::Backend`, `runtime::Backend::supports_file_binds`,
   `runtime::Dockerlike`, `runtime::AppleContainer`
 
+## Isolation is a requirement
+
+`isolation` on a sandbox states the boundary around its container, never
+which engine makes it. The engine is chosen apart from it
+(`DEVSANDBOX_RUNTIME`, else the host's default). A host whose engine can't
+give the boundary refuses the `run`, saying why and, where there is one,
+the fix. Mechanism: [lifecycle](instances/lifecycle.md#isolation).
+
+- Why two questions: gVisor is an OCI runtime inside an engine, so one key
+  listing `docker`, `podman` and `gvisor` couldn't say which engine runs
+  it, and naming an engine says nothing about safety.
+- Why refuse: someone who asked for gVisor trusts the sandbox with code
+  they'd not run otherwise; a warning scrolls by, and the code runs on the
+  host's kernel.
+- Why `privileged` is refused with it: it gives the container the host's
+  devices. A feature asking for it is refused too, not skipped, since the
+  feature wouldn't work.
+- Rejected: falling back to the ordinary runtime with a warning; counting
+  Apple `container`'s VM as gVisor (the config names a specific boundary);
+  accepting any runtime registered with docker by name (an unknown one may
+  isolate less, or lose files at a stop).
+- Code: `config::Isolation`, `commands::run::isolation::isolation_decision`,
+  `runtime::Backend::gvisor_support`
+
 ## Exec umask
 
 Every exec devsandbox starts in an instance runs its command with umask

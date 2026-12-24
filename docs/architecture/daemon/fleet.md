@@ -4007,13 +4007,15 @@ and none of it applies under `trust = "full"` ([Trust](#trust)).
   `services rebuild` all create service containers through. Only the flags
   devsandbox writes pass (`-d`, `--name`, `--label`, `-w`, `--init`,
   `--restart`, `-e`, `--user`, `-p`, `--network-alias`, `-v`, `--mount`,
-  `--network`, `--userns`, `--security-opt`, `--privileged`, `--gpus all`
+  `--network`, `--userns`, `--security-opt`, `--privileged`, `--runtime
+  runsc`, `--gpus all`
   and `--device nvidia.com/gpu=all`, both needing `gpus`), so anything
   else (`--cap-add`, any other `--gpus` or `--device`, `--pid`, `--ipc`,
   `--volumes-from`, a combined `-it`) is refused with no allowance, as are a `-p` whose host
   side isn't bound to loopback (`127.0.0.1:` / `[::1]:`; `publish`
   permits it), `--userns` other than `keep-id…`, `--security-opt` other than devsandbox's own seccomp
-  profile (`seccomp-*.json` in the data dir) and networks other than
+  profile (`seccomp-*.json` in the data dir), `--runtime` other than
+  `runsc` (gVisor needs no allowance, as it only adds isolation) and networks other than
   devsandbox's (`devsandbox-net-…`; `host` needs `host-network`). The
   first positional is the image; what follows is its command.
   `Policy::check_build` checks a sandbox's or service's `build` argv

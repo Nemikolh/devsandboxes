@@ -103,6 +103,7 @@ pub(super) struct MemberCert {
 
 pub(super) struct Proxying<'a> {
     pub(super) image: &'a str,
+    pub(super) isolation_args: &'a [String],
     pub(super) proxy_env: Vec<(String, String)>,
     pub(super) aliases: Vec<String>,
     pub(super) run_env_keys: Vec<String>,
@@ -206,7 +207,7 @@ pub(super) fn wire(
             git: planned.git,
             lfs: planned.lfs,
             proxy_env: proxying.proxy_env,
-            bundle: probe_bundle(proxying.image),
+            bundle: probe_bundle(proxying.image, proxying.isolation_args),
             installed: None,
         };
         wired.env.extend(side_env(&intercept, &kept, &proxying.aliases));
@@ -235,17 +236,18 @@ fn data_dir() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(unix)]
-fn probe_bundle(image: &str) -> String {
+fn probe_bundle(image: &str, isolation_args: &[String]) -> String {
     use crate::credentials::trust;
     let script = crate::runtime::fixed_path(trust::PROBE_SCRIPT);
-    let args =
-        ["run", "--rm", "--pull=never", "--network=none", "--user", "0:0", "--entrypoint", crate::runtime::SH, image, "-c", &script];
+    let mut args = vec!["run", "--rm", "--pull=never", "--network=none"];
+    args.extend(isolation_args.iter().map(String::as_str));
+    args.extend(["--user", "0:0", "--entrypoint", crate::runtime::SH, image, "-c", &script]);
     let found = backend().output_quiet(&args).ok().and_then(|out| trust::parse_probe(&out));
     found.unwrap_or(trust::DEFAULT_BUNDLE).to_string()
 }
 
 #[cfg(not(unix))]
-fn probe_bundle(_: &str) -> String {
+fn probe_bundle(_: &str, _: &[String]) -> String {
     unreachable!("neither claims (`brokered_here`) nor cache hosts are wired off unix")
 }
 

@@ -2303,6 +2303,15 @@ pub(crate) mod tests {
 
     #[test_utils::docker_test(helper)]
     fn relays_host_agent_into_container_with_docker() -> Result<(), &'static str> {
+        relays_host_agent_into_container(&[])
+    }
+
+    #[test_utils::docker_test(gvisor, helper)]
+    fn relays_host_agent_into_a_gvisor_container_with_docker() -> Result<(), &'static str> {
+        relays_host_agent_into_container(&crate::runtime::gvisor::GvisorSupport::Runsc.run_args())
+    }
+
+    fn relays_host_agent_into_container(run_args: &[String]) -> Result<(), &'static str> {
         if !ok(Command::new("ssh-agent").arg("-h")) && !ok(Command::new("which").arg("ssh-agent")) {
             return Err("no host ssh-agent");
         }
@@ -2334,7 +2343,8 @@ pub(crate) mod tests {
                 .arg(&key)));
             assert!(ok(Command::new("ssh-add").arg(&key).env("SSH_AUTH_SOCK", &sock)));
 
-            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
+            let run = ["run", "-d", "--name", &name];
+            assert!(ok(crate::test_support::runtime_cmd().args(run).args(run_args).args(["alpine:3.20", "sleep", "300"])));
             if !ok(crate::test_support::runtime_cmd().args(["exec", &name, "apk", "add", "--no-cache", "-q", "openssh-client-default"])) {
                 return Err("apk add failed (no network?)");
             }

@@ -136,6 +136,7 @@ fn recreate(
 ) -> Result<()> {
     let info = state.instances.get(key).expect("key came from state");
     let instance_id = info.instance_id.clone();
+    run::check_rebuild(dir, &sandbox.properties)?;
     let _ = backend().remove_force(&info.container);
 
     let mut tracker = run::Tracker::new(&instance_id, Phase::Building);

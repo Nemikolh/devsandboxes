@@ -69,7 +69,9 @@ every instance shares the dir), checks it lies under `shared-volumes/`
 (`run::creatable_feature_source`), and creates it when missing, past a
 worker policy's check (`run::guard_create`, `run::provision_bind_source`).
 
-`update_argv`: `run --rm --pull=never`, the sandbox's identity plan
+`update_argv`: `run --rm --pull=never`, the sandbox's isolation flags
+(`run::isolation_decision`: a host without gVisor refuses the update of a
+sandbox with `isolation = "gvisor"`), its identity plan
 (`run::plan_for` with that image's facts, never privileged, then
 `run::create_args`: the identity label, `--user`, `--userns`, the seccomp
 profile, the dir's `--mount` read-write and relabeled per the plan), the

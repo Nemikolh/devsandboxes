@@ -12,8 +12,9 @@ limitation means editing this file in the same commit.
 
 ## In progress
 
-- **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
-  docker, refused where the host can't), then a `runtime` key pinning a
+- **runtimes**: a sandbox's boundary and engine. Built: `isolation =
+  "gvisor"` on a sandbox or template (runsc on docker, refused where the
+  host can't). Next: its page on the site, a `runtime` key pinning a
   sandbox to docker, podman or Apple `container` (one process talks to one
   runtime today); then `isolation = "vm"`, a VM per sandbox.
   → [plan](plans/active/isolation.md)
@@ -1114,6 +1115,33 @@ is frozen: no new work on it.
 - gVisor on podman: refused. `runsc exec` has no `--tty` flag, which podman
   passes, so no terminal opens. → [runtimes](architecture/runtimes.md#gvisor);
   `Dockerlike::gvisor_support`
+- gVisor covers the sandbox's container only: image builds, feature
+  installs and its services run on the engine's ordinary runtime.
+  → [runtimes](architecture/runtimes.md#gvisor)
+- gVisor with services: a container docker restarts by itself (`autostart =
+  "runtime"`, a reboot, a daemon restart) resolves neither service nor
+  outside names until `devsandbox start`, since docker writes `/etc/hosts`
+  and `/etc/resolv.conf` afresh; so does one started while its config
+  doesn't resolve. A service that comes back at another address outside
+  `start` and `service rebuild` stays unreachable by name until then too.
+  → [services](architecture/instances/services.md#under-gvisor);
+  `Dockerlike::wire_service_dns`
+- gVisor with services in both scopes puts the sandbox on two networks at
+  create, which docker takes from version 25 on; an older one fails the
+  create. `run::isolation::network_args`
+- gVisor: GPUs under it were never run (`hostRequirements.gpu` passes its
+  flags all the same), nor were a bound host socket or a container runtime
+  inside the sandbox. `run::isolation::isolation_decision`
+- gVisor: `runsc`'s registration is checked at `run`, `rebuild` and
+  `update`, not at `start`. One changed later to keep the root overlay
+  drops the files outside mounts at the next stop.
+  `runtime::gvisor::docker`
+- gVisor: adding `isolation` to the config of a running sandbox leaves it
+  running as it is until `rebuild` (`start` refuses it once stopped), and
+  a `start` whose config doesn't resolve can't tell that it was asked for.
+  `run::isolation::check_start`
+- gVisor: `run --place` doesn't look at whether a machine has it; the run
+  is refused there. `run::isolation::isolation_decision`
 - GPU count in the capacity report: unknown (`gpu.count` `null`) on any
   engine that isn't native Linux (a VM's or a remote engine's devices
   aren't seen here). `capacity::HostFacts::read`

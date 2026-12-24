@@ -289,6 +289,7 @@ mod tests {
                 vec![format!("--volume={source}:/h")],
                 vec!["--mount".to_string(), format!("type=bind,source={source},target=/h,readonly")],
                 vec!["--mount".to_string(), format!("src={source},dst=/h")],
+                vec!["--runtime".to_string(), "runsc".into(), "-v".into(), format!("{source}:/h")],
             ] {
                 let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
                 let err = g.check_argv(&run(&extra)).unwrap_err();

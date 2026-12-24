@@ -15,12 +15,12 @@ mod apple;
 pub mod bounded;
 mod dockerlike;
 pub mod gpu;
-#[cfg_attr(not(test), allow(dead_code, reason = "no `run` asks for gVisor yet"))]
 pub mod gvisor;
 #[cfg(unix)]
 pub mod events;
 pub mod identity;
 pub mod installed;
+mod names;
 #[cfg_attr(not(unix), allow(dead_code, reason = "only the unix daemon and dashboard list processes; `exec --attach` parses sessions everywhere"))]
 pub mod procs;
 pub mod seccomp;
@@ -46,6 +46,10 @@ pub const FIXED_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 pub fn fixed_path(script: &str) -> String {
     format!("PATH={FIXED_PATH}; export PATH; {script}")
+}
+
+pub(crate) fn every_network(networks: &[String]) -> Vec<String> {
+    networks.iter().flat_map(|n| ["--network".to_string(), n.clone()]).collect()
 }
 
 fn split_env(entries: Vec<String>) -> Vec<(String, String)> {
@@ -276,7 +280,7 @@ pub trait Backend: Send + Sync {
 
     fn image_labels(&self, image: &str) -> Result<Option<BTreeMap<String, String>>>;
 
-    fn image_passwd(&self, image: &str) -> Result<Option<String>>;
+    fn image_passwd(&self, image: &str, isolation_args: &[String]) -> Result<Option<String>>;
 
     fn remove_volume(&self, name: &str) -> Result<bool>;
 
@@ -286,10 +290,17 @@ pub trait Backend: Send + Sync {
 
     fn gpu_support(&self) -> Result<gpu::GpuSupport>;
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "no `run` asks for gVisor yet"))]
     fn gvisor_support(&self) -> Result<gvisor::GvisorSupport>;
 
-    fn identity_canary(&self, image: &str, dir: &std::path::Path, relabel: bool) -> Result<identity::Canary>;
+    fn under_gvisor(&self, container: &str) -> Result<bool>;
+
+    fn identity_canary(
+        &self,
+        image: &str,
+        dir: &std::path::Path,
+        relabel: bool,
+        isolation_args: &[String],
+    ) -> Result<identity::Canary>;
 }
 
 pub(crate) fn is_missing_volume(err: &str) -> bool {

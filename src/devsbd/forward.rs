@@ -729,6 +729,15 @@ mod tests {
 
     #[test_utils::docker_test(helper)]
     fn forwards_into_a_container_with_docker() -> Result<(), &'static str> {
+        forwards_into_a_container(&[])
+    }
+
+    #[test_utils::docker_test(gvisor, helper)]
+    fn forwards_into_a_gvisor_container_with_docker() -> Result<(), &'static str> {
+        forwards_into_a_container(&crate::runtime::gvisor::GvisorSupport::Runsc.run_args())
+    }
+
+    fn forwards_into_a_container(run_args: &[String]) -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let name = format!("devsandbox-fwd-{stamp}");
         let serve = "busybox nc -lk -s 127.0.0.1 -p 8080 -e cat";
@@ -736,7 +745,8 @@ mod tests {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
         };
         crate::test_support::with_cleanup(cleanup, || {
-            assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sh", "-c", serve])));
+            let run = ["run", "-d", "--name", &name];
+            assert!(ok(crate::test_support::runtime_cmd().args(run).args(run_args).args(["alpine:3.20", "sh", "-c", serve])));
             let arch = install(&name, None).unwrap();
             forwards_to_a_loopback_echo_server(&name, arch);
             listening_process_comes_from_the_helper(&name, arch)?;

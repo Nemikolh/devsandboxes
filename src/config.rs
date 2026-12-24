@@ -260,6 +260,12 @@ pub struct SandboxProperties {
     /// `privileged` (as the official CLI does), so `false` cannot veto a
     /// feature that needs it.
     pub privileged: Option<bool>,
+    /// What must stand between the container and the host. A requirement: a
+    /// host that can't give it refuses the `run`
+    /// (`commands::run::isolation_decision`), and so does `privileged`, the
+    /// sandbox's or a feature's. Unset: the runtime's ordinary container.
+    /// Changes how the container is created, so it stays in `config_hash`.
+    pub isolation: Option<Isolation>,
     /// Ports the daemon forwards to the host while their owner runs
     /// (docs/architecture/daemon/forwards.md, _Configured forwards (`forwardPorts`)_). Host-side only, so
     /// excluded from `config_hash`.
@@ -324,6 +330,32 @@ pub enum Checkout {
     Bind,
     /// A clone of the checkout, seeded once and kept until you delete it.
     Clone,
+}
+
+/// `isolation`: the boundary around a sandbox's container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    /// No container at all. Not built: refused at resolve.
+    None,
+    /// A userspace kernel per container (gVisor's `runsc`), on docker.
+    Gvisor,
+    /// A VM per sandbox. Not built: refused at resolve.
+    Vm,
+}
+
+impl Isolation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Isolation::None => "none",
+            Isolation::Gvisor => "gvisor",
+            Isolation::Vm => "vm",
+        }
+    }
+
+    pub fn unsupported(self) -> anyhow::Error {
+        anyhow!("`isolation = \"{}\"`: {}", self.as_str(), crate::NOT_SUPPORTED_YET)
+    }
 }
 
 /// `placement`: where a placed `run` may put the sandbox. Only `"home"`
@@ -1418,6 +1450,14 @@ impl Config {
                 bail!("sandbox `{name}`: profile `{p}` in `profiles` isn't declared (no [profiles.{p}])");
             }
         }
+        match properties.isolation {
+            Some(other @ (Isolation::None | Isolation::Vm)) => bail!("sandbox `{name}`: {}", other.unsupported()),
+            Some(Isolation::Gvisor) if properties.privileged == Some(true) => bail!(
+                "sandbox `{name}`: `privileged = true` can't go with `isolation = \"gvisor\"`: a privileged container \
+                 is given the host's devices; drop one of the two"
+            ),
+            Some(Isolation::Gvisor) | None => {}
+        }
         for (kind, access) in properties.access.iter_mut().flatten() {
             let key = crate::credentials::toml_key(kind);
             crate::credentials::claim::check_kind(kind).with_context(|| format!("sandbox `{name}`: `access.{key}`"))?;
@@ -1992,6 +2032,36 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert_eq!(entry(clone, r#""../lib""#), entry(clone, r#"{ path = "../lib", checkout = "clone" }"#), "restating the sandbox's");
         assert_ne!(entry(clone, r#""../lib""#), entry(clone, r#"{ path = "../lib", checkout = "bind" }"#), "overriding it");
         assert!(Config::parse("[sandbox.s]\nfolder = \".\"\ncheckout = \"copy\"\n").and_then(|c| c.resolve_sandbox("s")).is_err());
+    }
+
+    #[test]
+    fn isolation_is_inherited_drift_and_refuses_what_it_cant_give() {
+        let resolve = |template: &str, sandbox: &str| {
+            Config::parse(&format!(
+                "[template.t]\nimage = \"i\"\n{template}\n[sandbox.app]\nextends = \"t\"\nfolder = \".\"\n{sandbox}\n"
+            ))
+            .unwrap()
+            .resolve_sandbox("app")
+        };
+        let gvisor = "isolation = \"gvisor\"";
+        let plain = resolve("", "").unwrap();
+        assert_eq!(plain.properties.isolation, None);
+        let inherited = resolve(gvisor, "").unwrap();
+        assert_eq!(inherited.properties.isolation, Some(Isolation::Gvisor));
+        assert_ne!(plain.config_hash, inherited.config_hash);
+        assert_eq!(inherited.config_hash, resolve("", gvisor).unwrap().config_hash);
+
+        let err = |template: &str, sandbox: &str| format!("{:#}", resolve(template, sandbox).unwrap_err());
+        for other in ["none", "vm"] {
+            let e = err("", &format!("isolation = \"{other}\""));
+            assert!(e.contains(&format!("sandbox `app`: `isolation = \"{other}\"`")) && e.contains(crate::NOT_SUPPORTED_YET), "{e}");
+        }
+        assert!(resolve("", "isolation = \"GVisor\"").is_err());
+        assert!(resolve("", "isolation = true").is_err());
+        let e = err(gvisor, "privileged = true");
+        assert!(e.contains("`privileged = true`") && e.contains(gvisor), "{e}");
+        assert!(resolve(gvisor, "privileged = false").is_ok());
+        assert!(resolve("", "privileged = true").is_ok());
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub(crate) mod git;
 mod gpu;
 mod identity;
 mod image;
+mod isolation;
 mod lifecycle;
 mod mounts;
 mod native;
@@ -56,6 +57,7 @@ pub(crate) use editor::write_vscode_name_config;
 pub(crate) use git::{check_repo, host_git, host_git_bare, host_git_new, read_origin};
 pub(crate) use origin::{fetch_trusted_origin, Fetched, Refs};
 pub(crate) use gpu::gpu_decision;
+pub(crate) use isolation::{check_rebuild, check_start, isolation_decision};
 pub(crate) use lifecycle::{exec_lifecycle, hook_steps, Hook};
 pub(crate) use ssh_agent::{
     ssh_agent_dir, ssh_agent_link_path, ssh_agent_refresh, SSH_AGENT_TARGET,
@@ -639,6 +641,7 @@ pub(crate) fn materialize(
 
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
 
+    let isolation_args = isolation_decision(props.isolation, || backend().gvisor_support())?;
     let (gpu_args, warnings) = gpu_decision(
         props.host_requirements.as_ref().and_then(|h| h.gpu_need()),
         || backend().gpu_support(),
@@ -761,7 +764,7 @@ pub(crate) fn materialize(
     };
     tracker.enter(Phase::Building)?;
     let image = image_for(dir, &project, sandbox)?;
-    let facts = facts::image_facts(&image);
+    let facts = facts::image_facts(&image, &isolation_args);
     let container_env =
         ContainerEnv::resolve(props.container_env.as_ref(), facts.env.clone(), facts::home(props, &facts), &var_ctx);
     let var_ctx = MountContext { container_env: Some(&container_env), ..var_ctx };
@@ -826,6 +829,7 @@ pub(crate) fn materialize(
     let own_volumes = volumes.clone();
     let sandbox_hooks = hooks_dir.and_then(|dir| crate::git_guard::hooks::Sandbox::existing(dir, &hook_sites, false));
     sort_parents_first(&mut mounts);
+    isolation::refuse_privileged(&isolation_args, &feature.privileged_by)?;
     let (privileged, warnings) = privileged_decision(
         props.privileged == Some(true),
         &feature.privileged_by,
@@ -867,7 +871,14 @@ pub(crate) fn materialize(
     for warning in warnings {
         notes::warn(warning);
     }
-    let (plan, seccomp) = identity::plan_for(&image, facts::accounts(props, &facts), props, extras.reprobe, privileged);
+    let (plan, seccomp) = identity::plan_for(
+        &image,
+        facts::accounts(props, &facts),
+        props,
+        extras.reprobe,
+        privileged,
+        &isolation_args,
+    );
     let root_plan = tool_env::root_plan(plan.exec_user.as_deref());
     let owner = plan.exec_user.as_deref().or(plan.create_user.as_deref()).or(facts.user.as_deref()).unwrap_or("root");
     for warning in instance_bind_warnings(&plan, owner, instance, &instance_bind_targets, &preexisting_binds, &own_dirs) {
@@ -876,6 +887,7 @@ pub(crate) fn materialize(
     let layers = facts.env.iter().map(|(k, v)| (k, v)).chain(&container_env.sandbox).chain(&run_env);
     let proxying = claims::Proxying {
         image: &image,
+        isolation_args: &isolation_args,
         proxy_env: crate::credentials::instance::original_proxy_env(layers),
         aliases: endpoints.iter().map(|e| e.alias.clone()).collect(),
         run_env_keys: run_env.keys().cloned().collect(),
@@ -940,6 +952,7 @@ pub(crate) fn materialize(
         &extra_env,
         &networks,
         privileged,
+        &isolation_args,
         &gpu_args,
         restart,
         dispatcher.as_deref(),
@@ -948,7 +961,7 @@ pub(crate) fn materialize(
     )?;
     let after_lifecycle = crate::git_guard::After::new(instance, instance_id, &guarded, &github, sandbox_hooks.as_ref());
     let container = container_name.clone();
-    backend().connect_networks(&container, &networks)?;
+    isolation::connect_networks(&isolation_args, &container, &networks)?;
     backend().wire_service_dns(&container, &endpoints)?;
     let broker = crate::credentials::instance::broker_spec(&wired.claims, wired.intercept.as_ref());
     let (devsbd_arch, devsbd_error) = match crate::devsbd::prepare(&container, None, broker.as_ref()) {
@@ -1235,6 +1248,7 @@ fn run_container(
     extra_env: &[(String, String)],
     networks: &[String],
     privileged: bool,
+    isolation_args: &[String],
     gpu_args: &[String],
     restart: Option<&str>,
     dispatcher: Option<&str>,
@@ -1266,7 +1280,7 @@ fn run_container(
     if privileged {
         args.push("--privileged".into());
     }
-    args.extend(gpu_args.iter().cloned());
+    args.extend(isolation_args.iter().chain(gpu_args).cloned());
     if let Some(policy) = restart {
         args.push("--restart".into());
         args.push(policy.into());
@@ -1281,7 +1295,7 @@ fn run_container(
         notes::warn(warning);
     }
     args.extend(identity_args);
-    args.extend(backend().network_run_args(networks));
+    args.extend(isolation::network_args(isolation_args, networks));
     for (key, value) in container_env {
         args.push("-e".into());
         args.push(format!("{key}={value}"));
@@ -2062,6 +2076,137 @@ mod tests {
                 let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
                 assert_eq!(out.trim(), "/run/devsandbox/bin/chromium");
             }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test_utils::docker_test(gvisor, helper)]
+    fn a_gvisor_sandbox_writes_as_you_and_keeps_its_files_across_a_stop_with_docker() -> Result<(), String> {
+        isolated("gvisor_child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_child() {
+        let Some(root) = isolated_root("gvisor_child") else { return };
+        let (repo, cfg) = (root.join("repo"), root.join("cfg"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let name = format!("gvisor-{}", std::process::id());
+        std::fs::write(cfg.join("Dockerfile"), "FROM alpine:3.20\nRUN adduser -D -u 1000 dev\n").unwrap();
+        std::fs::write(
+            cfg.join(CONFIG_FILE),
+            format!(
+                "[sandbox.{name}]\nfolder = \"../repo\"\nbuild.dockerfile = \"Dockerfile\"\nremoteUser = \"dev\"\n\
+                 isolation = \"gvisor\"\n"
+            ),
+        )
+        .unwrap();
+        let project = services::project_id(&cfg).unwrap();
+        let container = format!("{NAME_PREFIX}{name}");
+        let image = image::sandbox_image(&project, &name);
+        let cleanup = || {
+            crate::commands::rm::remove_container(&container, &project, &name);
+            let _ = backend().output_quiet(&["rmi", "-f", &image]);
+        };
+        let restart = || {
+            crate::commands::stop::stop(Some(name.clone()), false).unwrap();
+            assert_eq!(backend().is_running(&container).unwrap(), Some(false));
+            crate::commands::start::start(&cfg, Some(name.clone()), false).unwrap();
+        };
+        let as_root = |script: &str| backend().output_quiet(&["exec", "-u", "root", &container, "sh", "-c", script]).unwrap();
+        crate::test_support::with_cleanup(cleanup, || {
+            run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
+            let version = as_root("cat /proc/version");
+            assert!(version.to_lowercase().contains("gvisor"), "{version}");
+            let state = State::load().unwrap();
+            let info = state.instances.get(&name).expect("instance recorded");
+            assert!(info.devsbd_arch.is_some(), "{:?}", info.devsbd_error);
+            let probes: Vec<&String> = state.identity_probes.keys().collect();
+            assert!(probes.iter().all(|k| k.ends_with(" --runtime runsc")) && !probes.is_empty(), "{probes:?}");
+
+            let touch = ["sh".to_string(), "-c".into(), "touch owned-by-me".into()];
+            let argv = crate::commands::exec::exec_argv_with(info, false, false, &touch, false);
+            backend().run_checked(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            let owner = std::fs::metadata(repo.join("owned-by-me")).unwrap().uid();
+            assert_eq!(owner, unsafe { libc::getuid() });
+
+            as_root("mkdir -p /opt && echo kept > /opt/kept");
+            restart();
+            assert_eq!(as_root("cat /opt/kept"), "kept");
+
+            let config = std::fs::read_to_string(cfg.join(CONFIG_FILE)).unwrap();
+            let late = "services = [\"late\"]\n[services.late]\nimage = \"alpine:3.20\"\ncommand = [\"sleep\", \"300\"]\n";
+            std::fs::write(cfg.join(CONFIG_FILE), format!("{config}{late}")).unwrap();
+            restart();
+            assert!(!as_root("cat /etc/hosts").contains("late"), "a service on a network it was not created on");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test_utils::docker_test(gvisor, helper)]
+    fn a_gvisor_sandbox_reaches_services_and_the_outside_by_name_with_docker() -> Result<(), String> {
+        use std::net::ToSocketAddrs;
+        ("github.com", 443).to_socket_addrs().map_err(|e| format!("this host can't resolve github.com: {e}"))?;
+        isolated("gvisor_services_child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gvisor_services_child() {
+        let Some(root) = isolated_root("gvisor_services_child") else { return };
+        let name = format!("gvsvc-{}", std::process::id());
+        let (repo, cfg) = (root.join("repo"), root.join("cfg"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join(CONFIG_FILE),
+            format!(
+                "[sandbox.{name}]\nfolder = \"../repo\"\nimage = \"alpine:3.20\"\nisolation = \"gvisor\"\n\
+                 services = [\"everyones\", \"own\"]\n\
+                 [services.everyones]\nscope = \"global\"\nimage = \"alpine:3.20\"\n\
+                 command = [\"nc\", \"-lk\", \"-p\", \"8080\", \"-e\", \"echo\", \"from-everyones\"]\n\
+                 [services.own]\nimage = \"alpine:3.20\"\n\
+                 command = [\"nc\", \"-lk\", \"-p\", \"8080\", \"-e\", \"echo\", \"from-own\"]\n"
+            ),
+        )
+        .unwrap();
+        let project = services::project_id(&cfg).unwrap();
+        let container = format!("{NAME_PREFIX}{name}");
+        let (global, global_net) = (services::service_container(&project, "everyones"), services::network_name(&project));
+        let cleanup = || {
+            crate::commands::rm::remove_container(&container, &project, &name);
+            let _ = backend().output_quiet(&["rm", "-f", &global]);
+            let _ = backend().output_quiet(&["network", "rm", &global_net]);
+        };
+        let answers = |script: &str, want: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let out = crate::test_support::runtime_cmd().args(["exec", &container, "sh", "-c", script]).output().unwrap();
+                let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                if stdout.contains(want) {
+                    return;
+                }
+                if std::time::Instant::now() > deadline {
+                    let files = backend().output_quiet(&["exec", &container, "cat", "/etc/hosts", "/etc/resolv.conf"]);
+                    panic!("`{script}` never said {want:?}: {stdout}{stderr}\n{files:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        };
+        let names_work = || {
+            answers("nc -w 5 everyones 8080 </dev/null", "from-everyones");
+            answers("nc -w 5 own 8080 </dev/null", "from-own");
+            answers("getent hosts github.com", "github.com");
+        };
+        crate::test_support::with_cleanup(cleanup, || {
+            run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
+            answers("cat /proc/version | tr A-Z a-z", "gvisor");
+            names_work();
+            crate::commands::stop::stop(Some(name.clone()), false).unwrap();
+            crate::commands::start::start(&cfg, Some(name.clone()), false).unwrap();
+            names_work();
         });
     }
 

@@ -8,7 +8,8 @@ Code: `src/runtime/mod.rs` (`Backend`, `backend()`, `default_backend_name`,
 (`Dockerlike::DOCKER`/`PODMAN`), `src/runtime/apple.rs` (`AppleContainer`),
 `src/runtime/bounded.rs`, `src/runtime/procs.rs`, `src/runtime/events.rs`,
 `src/runtime/identity.rs`, `src/runtime/gpu.rs`, `src/runtime/gvisor.rs`,
-`src/commands/run/identity.rs`.
+`src/runtime/names.rs`, `src/commands/run/identity.rs`,
+`src/commands/run/isolation.rs`.
 
 ## Backend
 
@@ -61,8 +62,9 @@ The `ps --format {{json .}}` parser accepts both docker's strings and
 podman's arrays/maps.
 
 - Networks: the first one at `run` (`--network`), the rest via
-  `network connect`.
-- Services are reached by `--network-alias`; `wire_service_dns` is a no-op.
+  `network connect`; all of them at `run` under [gVisor](#gvisor).
+- Services are reached by `--network-alias`; `wire_service_dns` only acts
+  on a docker container running under [gVisor](#gvisor).
 - `proc_list` prefers `exec ps -eo pid,ppid,args` (container-namespace pids,
   signalable); images without `ps` fall back to `top`, whose host pids are
   shown but flagged not signalable (`ProcList::container_pids`).
@@ -81,7 +83,7 @@ differs:
   `network connect`, so `connect_networks` is a no-op.
 - No `--network-alias`: `wire_service_dns` inspects each service
   container's IPv4 and rewrites the sandbox's `/etc/hosts` in place (as root,
-  `fixed_path` script). Called after `run`, on `start`, and when
+  `fixed_path` script, `names::hosts_script`). Called after `run`, on `start`, and when
   `services rebuild` rewires running sandboxes. See
   [services](instances/services.md).
 - `proc_list` always uses `exec ps` (no `top`).
@@ -209,7 +211,7 @@ who knows where), creates one file as `--user 0:0` and one as `1000:1000`
 `runtime::identity::classify` maps the owners (and the backend's engine)
 to a mode; an unknown outcome is an error. It compares only uids: gids
 follow them, and a squashing share may not translate groups the same
-way. The dir sits next to `state.toml` (`identity-probe-<pid>`), under
+way. It runs under gVisor when the sandbox does. The dir sits next to `state.toml` (`identity-probe-<pid>`), under
 `$HOME`, which VM file shares cover by default, and is removed after. An image without `/bin/sh`, or an
 engine whose binds don't reach this host's filesystem, fails the canary
 with an error. The canary never tests SELinux: that flag always comes from
@@ -223,6 +225,7 @@ the machine that asked (a machine probes for itself, with its own
 `~/.docker/config.json`), else `docker:context=default`;
 `podman:host=<CONTAINER_HOST>`, else
 `podman:connection=<CONTAINER_CONNECTION>`, else `podman:default`. A
+sandbox under gVisor adds ` --runtime runsc`: its answer is kept apart. A
 changed key is a fresh probe. A change behind the same key (a reinstalled
 engine, podman's default connection switched) needs `--reprobe`.
 
@@ -247,7 +250,8 @@ names none) and `Backend::image_passwd` (its `/etc/passwd`: the adopted
 account's real ids and home). The passwd comes from a throwaway container,
 like the canary (`dockerlike.rs` `passwd_argv`: `--pull=never`,
 `--network=none`, `--user 0:0`, `sh` as the entrypoint, `cat
-/etc/passwd`); exit 126/127 (no `sh`, no `cat`) reads as no passwd. Apple
+/etc/passwd`, under gVisor when the sandbox is); exit 126/127 (no `sh`, no
+`cat`) reads as no passwd. Apple
 `container` has none (a VM per run).
 
 They're cached in `state.toml` (`State::image_facts`) by image id
@@ -311,6 +315,28 @@ that is an error, not a missing `runsc`.
 podman answers `None` without running a command: `runsc exec` has no `--tty`
 flag, which podman passes, so no terminal opens. Apple `container` answers
 `None` too: it runs each container in a VM of its own, not under gVisor.
+
+A sandbox asks for it with `isolation = "gvisor"`.
+`commands::run::isolation_decision` turns that into the flags, or refuses
+([lifecycle](instances/lifecycle.md#isolation)). With the flags, a run
+differs in four ways:
+
+- **Throwaway containers** that run the image's own programs run under
+  runsc too: the [canary](#mode-detection), the passwd read
+  ([image facts](#image-facts)), the CA bundle probe
+  (`claims::probe_bundle`) and `devsandbox update`'s container.
+- **Networks** are all passed at `run`, as repeated `--network`
+  (`run::isolation::network_args`): gVisor never sees one connected later.
+- **Names**: docker answers DNS on its own networks at `127.0.0.11`, which
+  gVisor's network stack doesn't reach, so neither service nor outside
+  names resolve there. `Dockerlike::wire_service_dns` writes both files
+  instead ([services](instances/services.md#under-gvisor)). A sandbox
+  without services is on docker's default network, where docker puts real
+  nameservers in `/etc/resolv.conf`, and needs nothing.
+- **`privileged`** is refused, the sandbox's or a feature's.
+
+Outside the boundary, on the engine's ordinary runtime: image builds,
+feature installs (they are builds), and the sandbox's services.
 
 ## Adding a runtime
 

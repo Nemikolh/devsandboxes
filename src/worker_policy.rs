@@ -421,6 +421,12 @@ impl Policy {
                         return Err(Refusal::new("GPUs", "gpus = true"));
                     }
                 }
+                "--runtime" => {
+                    let v = value()?;
+                    if v != crate::runtime::gvisor::RUNTIME {
+                        return Err(Refusal::always(format!("`--runtime {v}`")));
+                    }
+                }
                 "-v" | "--volume" => self.check_volume(&value()?)?,
                 "--mount" => self.check_mount(&value()?)?,
                 _ => return Err(Refusal::always(format!("runtime flag `{flag}`"))),
@@ -800,6 +806,8 @@ mod tests {
             vec!["--network=devsandbox-net-abc".into()],
             vec!["--userns".into(), "keep-id:uid=1000,gid=1000".into()],
             vec!["--security-opt".into(), seccomp.clone()],
+            argv(&["--runtime", "runsc", "--network", "devsandbox-net-abc", "--network", "devsandbox-net-abc-x"]),
+            argv(&["--runtime=runsc"]),
             vec!["--init".into(), "--restart".into(), "unless-stopped".into(), "-e".into(), "A=--privileged".into()],
             vec!["--user".into(), "root".into(), "-p".into(), "127.0.0.1::5432".into(), "--network-alias".into(), "db".into()],
             vec!["-p".into(), "127.0.0.1:5432:5432".into(), "--publish=[::1]:8080:80".into()],
@@ -914,6 +922,11 @@ mod tests {
             &["--pid", "host"],
             &["--ipc=host"],
             &["--userns", "host"],
+            &["--runtime", "runc"],
+            &["--runtime=runc"],
+            &["--runtime", "runsc-debug"],
+            &["--runtime="],
+            &["--runtime", "runsc", "--runtime", "runc"],
             &["--security-opt", "seccomp=unconfined"],
             &["--security-opt", "apparmor=unconfined"],
             &["--security-opt", "seccomp=/tmp/seccomp-1.json"],

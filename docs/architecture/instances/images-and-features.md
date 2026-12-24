@@ -148,7 +148,9 @@ Order (install order) and the lack of arguments are the same.
   read-only, and so is each one `customizations.devsandbox.readonlyMounts`
   lists.
 - `privileged`: OR-ed with the sandbox's `privileged` (`false` can't veto a
-  feature). Skipped with a warning where the runtime has no `--privileged`.
+  feature). Skipped with a warning where the runtime has no `--privileged`;
+  an error under `isolation = "gvisor"`
+  ([lifecycle](lifecycle.md#isolation)).
 
 - `customizations.devsandbox.credentials`: the feature's credential
   claims (`FeatureMetadata::credentials`), collected for `run`

@@ -54,16 +54,18 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     let image = run::features_image(&project, &sandbox.name);
     eprintln!("update `{name}`: from `{image}` (sandbox `{}`)", sandbox.name);
 
-    let bind = host_dir(dir, baked)?;
     let props = &sandbox.properties;
-    let facts = run::image_facts(&image);
-    let (plan, seccomp) = run::plan_for(&image, run::accounts(props, &facts), props, false, false);
+    let isolation_args = run::isolation_decision(props.isolation, || b.gvisor_support())?;
+    let bind = host_dir(dir, baked)?;
+    let facts = run::image_facts(&image, &isolation_args);
+    let (plan, seccomp) = run::plan_for(&image, run::accounts(props, &facts), props, false, false, &isolation_args);
     let (identity_args, warning) =
         run::create_args(&plan, b.name() == "podman", seccomp.as_deref(), &[], std::slice::from_ref(&bind));
     if let Some(warning) = warning {
         crate::warning!("{warning}");
     }
-    let argv = update_argv(&image, identity_args, &baked.update.command, args)?;
+    let create_args = [isolation_args, identity_args].concat();
+    let argv = update_argv(&image, create_args, &baked.update.command, args)?;
     crate::key_guard::check_argv(&argv)?;
     run::check_bind_argv(dir, &argv, "")?;
     crate::worker_policy::enforce_argv(dir, &argv)?;
@@ -230,10 +232,10 @@ fn host_dir(dir: &Path, baked: &Baked) -> Result<String> {
     Ok(mount.to_arg())
 }
 
-fn update_argv(image: &str, identity_args: Vec<String>, command: &[String], extra: &[String]) -> Result<Vec<String>> {
+fn update_argv(image: &str, create_args: Vec<String>, command: &[String], extra: &[String]) -> Result<Vec<String>> {
     let (program, args) = command.split_first().context("the update's command is empty")?;
     let mut argv: Vec<String> = ["run", "--rm", "--pull=never"].map(String::from).into();
-    argv.extend(identity_args);
+    argv.extend(create_args);
     argv.extend(["--entrypoint".to_string(), program.clone(), image.to_string()]);
     argv.extend(args.iter().chain(extra).cloned());
     Ok(argv)

@@ -85,6 +85,7 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
     crate::git_guard::guard_instance(key, info);
     match resolved_sandbox(dir, info) {
         Some((config, sandbox)) => {
+            run::check_start(sandbox.properties.isolation, || backend().under_gvisor(&info.container), key)?;
             run::warn_on_drift(dir, &info.container, &sandbox)?;
             backend().run_checked(&["start", &info.container])?;
             autostart::apply_restart_policy(&info.container, key, sandbox.properties.autostart);

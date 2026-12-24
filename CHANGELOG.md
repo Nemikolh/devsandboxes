@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Sandboxes under gVisor.** `isolation = "gvisor"` on a sandbox or template runs its container under [gVisor](https://gvisor.dev), a kernel of its own in userspace instead of the host's, for code you trust less than your own. Docker only: install gVisor, run `sudo runsc install -- --overlay2=none` and restart docker. A host that can't give it refuses the `run` and says why, never running with less, and `privileged`, a feature's included, is refused with it. Services are reached by name as usual. Image builds, feature installs and the sandbox's services stay on docker's ordinary runtime, outside gVisor.
+
+  ```toml
+  [sandbox.untrusted]
+  folder = "../some-repo"
+  image = "node:22"
+  isolation = "gvisor"
+  ```
+
 ## 0.14.0
 
 A web dashboard, run by the daemon, drives every sandbox from a browser or a phone, reached on this machine, your network or your tailnet as its own Tailscale device, with devices paired by a typed code. Linear's, Notion's, Sentry's, Cloudflare's, Intercom's, PayPal's, Stripe's and Atlassian's MCP servers work in every sandbox with the host's login, an agent's own MCP login included, and one credential can hold an account per profile. Permission requests, pairing requests and new claim versions are answered in the Inbox instead of modals, and a new Credentials tab shows what access exists.

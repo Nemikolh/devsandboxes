@@ -6,11 +6,9 @@
 //!
 //! There is no `top`, so a process list asks `ps` inside the container (pids
 //! then live in the container's namespace and can be signalled). Every
-//! network is attached at `run`. A service alias is wired by rewriting
-//! `/etc/hosts` in place (no rename, so it works when the file is a mount)
-//! from a shell script, which is why aliases and addresses must pass
-//! `shell_safe_hosts_token`. Every container is its own VM, so facts are read
-//! fresh and there is no engine host to report.
+//! network is attached at `run`. A service alias is wired through the
+//! container's `/etc/hosts` ([`super::names`]). Every container is its own
+//! VM, so facts are read fresh and there is no engine host to report.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use super::{
-    human_bytes, identity, without_self_ps, Backend, ContainerRow, ProcList, ServiceEndpoint, StatsRow,
+    human_bytes, identity, names, without_self_ps, Backend, ContainerRow, ProcList, ServiceEndpoint, StatsRow,
     PROC_PS_ARGS,
 };
 
@@ -156,20 +154,6 @@ fn parse_version(json: &str) -> Result<String> {
         .context("empty version list")
 }
 
-fn shell_safe_hosts_token(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
-}
-
-fn hosts_script(entries: &[(String, String)]) -> String {
-    let mut script = String::from("set -e; h=/etc/hosts; ");
-    for (ip, alias) in entries {
-        script.push_str(&format!(
-            "t=$(grep -v '[[:space:]]{alias}$' $h || true); printf '%s\\n{ip} {alias}\\n' \"$t\" > $h; "
-        ));
-    }
-    script
-}
-
 impl Backend for AppleContainer {
     fn name(&self) -> &'static str {
         "container"
@@ -242,10 +226,7 @@ impl Backend for AppleContainer {
     }
 
     fn network_run_args(&self, networks: &[String]) -> Vec<String> {
-        networks
-            .iter()
-            .flat_map(|n| ["--network".to_string(), n.clone()])
-            .collect()
+        super::every_network(networks)
     }
 
     fn connect_networks(&self, _container: &str, _networks: &[String]) -> Result<()> {
@@ -268,12 +249,9 @@ impl Backend for AppleContainer {
             let ip = service.ipv4().with_context(|| {
                 format!("service container `{}` has no IPv4 address yet", endpoint.container)
             })?;
-            if !shell_safe_hosts_token(&endpoint.alias) || !shell_safe_hosts_token(ip) {
-                bail!("cannot map service `{}` to `{ip}` in /etc/hosts", endpoint.alias);
-            }
-            entries.push((ip.to_string(), endpoint.alias.clone()));
+            entries.push(names::hosts_entry(ip, &endpoint.alias)?);
         }
-        let script = super::fixed_path(&hosts_script(&entries));
+        let script = super::fixed_path(&names::hosts_script(&entries));
         self.run_checked(&["exec", "-u", "root", container, super::SH, "-c", &script])
     }
 
@@ -332,7 +310,7 @@ impl Backend for AppleContainer {
         Ok(None)
     }
 
-    fn image_passwd(&self, _image: &str) -> Result<Option<String>> {
+    fn image_passwd(&self, _image: &str, _isolation_args: &[String]) -> Result<Option<String>> {
         Ok(None)
     }
 
@@ -362,7 +340,17 @@ impl Backend for AppleContainer {
         ))
     }
 
-    fn identity_canary(&self, _image: &str, _dir: &std::path::Path, _relabel: bool) -> Result<identity::Canary> {
+    fn under_gvisor(&self, _container: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn identity_canary(
+        &self,
+        _image: &str,
+        _dir: &std::path::Path,
+        _relabel: bool,
+        _isolation_args: &[String],
+    ) -> Result<identity::Canary> {
         bail!("no identity canary on Apple `container`: it is always VM-backed")
     }
 }
@@ -551,14 +539,5 @@ mod tests {
             AppleContainer.network_run_args(&nets),
             vec!["--network", "a", "--network", "b"]
         );
-    }
-
-    #[test]
-    fn hosts_script_replaces_alias_line() {
-        let script = hosts_script(&[("192.168.64.3".into(), "db".into())]);
-        assert!(script.contains("grep -v '[[:space:]]db$'"));
-        assert!(script.contains("192.168.64.3 db"));
-        assert!(shell_safe_hosts_token("db-primary.local"));
-        assert!(!shell_safe_hosts_token("db; rm -rf /"));
     }
 }

@@ -588,6 +588,7 @@ mod tests {
         assert_eq!(fence.check_argv(&argv(&["-v", &primary, "-v", "vol-a:/v"])), Ok(()));
         let bad = format!("{}:/workspaces/cfg", s(&cfg));
         assert_eq!(fence.check_argv(&argv(&["-v", &bad])).unwrap_err().fenced, Fenced::ConfigRoot);
+        assert_eq!(fence.check_argv(&argv(&["--runtime", "runsc", "-v", &bad])).unwrap_err().fenced, Fenced::ConfigRoot);
         assert_eq!(fence.check_argv(&argv(&[&format!("--volume={bad}:ro")])).unwrap_err().fenced, Fenced::ConfigRoot);
         assert_eq!(fence.check_argv(&argv(&["-v", "vol-b:/v"])).unwrap_err().fenced, Fenced::NamedVolume("b".into()));
         let sv = format!("type=bind,source={},target=/s,readonly", s(&cfg.join("shared-volumes")));

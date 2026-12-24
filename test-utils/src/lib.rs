@@ -13,7 +13,8 @@ use syn::{Ident, ItemFn, ReturnType, parse_macro_input, punctuated::Punctuated, 
 /// `DEVSANDBOX_RUNTIME` selects, docker by default). `#[docker_test(helper)]`
 /// also needs the embedded devsbd helper for the host arch;
 /// `#[docker_test(docker_only)]` is out of scope (passes with a note) under
-/// any other runtime.
+/// any other runtime. `#[docker_test(gvisor)]` is docker only the same way,
+/// and needs docker to have gVisor registered as a sandbox needs it.
 ///
 /// The function takes no arguments and returns `Result<(), E: Display>`.
 /// `Err(why)` means "environment can't run this" (no network, missing host
@@ -27,8 +28,9 @@ pub fn docker_test(attr: TokenStream, item: TokenStream) -> TokenStream {
         match flag.to_string().as_str() {
             "helper" => needs.push(quote!(Helper)),
             "docker_only" => needs.push(quote!(DockerOnly)),
+            "gvisor" => needs.push(quote!(Gvisor)),
             other => {
-                let msg = format!("unknown docker_test flag `{other}` (expected `helper` or `docker_only`)");
+                let msg = format!("unknown docker_test flag `{other}` (expected `helper`, `docker_only` or `gvisor`)");
                 return syn::Error::new(flag.span(), msg).to_compile_error().into();
             }
         }

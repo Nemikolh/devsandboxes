@@ -145,7 +145,7 @@ values win over `containerEnv` on a duplicate key and are recorded
 (`effective_extra_env`), so a rebuild, which passes none, keeps them; they
 passed the `run` boundary's checks when first given and aren't re-checked.
 
-1. The GPU decision (below), then `initializeCommand` on the host (in the
+1. The [isolation](#isolation) and [GPU](#gpus) decisions, then `initializeCommand` on the host (in the
    config dir).
 2. `worktree-link` store and links, `.worktreeinclude` copies, `folders`
    worktrees, worktree locks ([worktrees](worktrees.md)).
@@ -161,10 +161,11 @@ passed the `run` boundary's checks when first given and aren't re-checked.
    covering their hosts;
    [images and features](images-and-features.md#credential-claims)).
    Phase `creating`: `run_container`
-   (`run -d`, labels, `--privileged`, the GPU flags, the plan's
+   (`run -d`, labels, `--privileged`, the isolation and GPU flags, the plan's
    `--user`/`--userns` and relabeled binds,
    `--mount`s, env, first network (runtimes differ in how many networks a
-   container can start on; the backend attaches the rest after creation);
+   container can start on; the backend attaches the rest after creation;
+   under gVisor every network is passed here);
    the final argv passes the key guard and the worker policy's bind check; command
    `sh -c '[ -x /run/devsandbox/bin/devsbd ] && /run/devsandbox/bin/devsbd boot & exec sleep infinity'`,
    `container_command`), then
@@ -199,10 +200,34 @@ passed the `run` boundary's checks when first given and aren't re-checked.
    `exec_env` (the tool env and the plan's `HOME`, `remoteEnv`, `extra_env`), the
    ssh-agent socket and umask 022 ([exec umask](../runtimes.md#exec-umask)). Then `progress` is cleared.
 
+## Isolation
+
+`isolation::isolation_decision` turns the sandbox's `isolation` into `run`
+flags, first thing in `materialize`, so a host that can't give the boundary
+refuses before `initializeCommand`, anything built or pulled. Unset: no
+flags, and `Backend::gvisor_support` isn't called. `"gvisor"`: the flags of
+`GvisorSupport::run_args` (`--runtime runsc`,
+[runtimes](../runtimes.md#gvisor)), or an error naming the key and the
+probe's reason, a failed probe included. It never runs with less
+([why](../decisions.md#isolation-is-a-requirement)). `"none"` and `"vm"`
+parse, and `resolve_sandbox` refuses them as not supported yet.
+
+`privileged` can't go with it. `resolve_sandbox` refuses the sandbox's own;
+a feature's is only known once the features are resolved, so
+`isolation::refuse_privileged` refuses it, by name, before the container is
+created (its image is built by then).
+
+A `rebuild` checks both before it removes the old container
+(`isolation::check_rebuild`), so a refusal leaves that one as it was.
+`start` restarts the container with its create flags and doesn't probe
+again, but it refuses a container created without the isolation its config
+asks for, naming `rebuild` (`isolation::check_start`): the drift warning
+other keys get would let it run with less.
+
 ## GPUs
 
 `gpu::gpu_decision` turns `hostRequirements.gpu` (`HostRequirements::gpu_need`)
-into `run` flags, first thing in `materialize`, so a required GPU fails
+into `run` flags, right after the isolation, so a required GPU fails
 before anything is built or pulled. Nothing asked: no flags, and
 `Backend::gpu_support` isn't called. Else, when the worker policy lends
 GPUs (no policy for the config dir, or `[allow] gpus = true`), the
@@ -212,7 +237,8 @@ No usable GPU (`GpuSupport::None`'s reason, a failed detection, or the
 policy): a required one fails the run naming why, with the hint to set
 `hostRequirements.gpu = "optional"`; an optional one is one warning and
 the container runs without. `run_container` puts the flags right after
-`--privileged`. `start` restarts the container with its create flags.
+`--privileged` and the isolation's. `start` restarts the container with its
+create flags.
 
 ## Phases and failure
 

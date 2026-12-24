@@ -1308,10 +1308,21 @@ mod tests {
 
     #[test_utils::docker_test(helper)]
     fn a_session_client_outlives_its_callers_hang_up_with_docker() -> Result<(), &'static str> {
+        a_session_client_outlives_its_callers_hang_up("client-docker", &[])
+    }
+
+    #[test_utils::docker_test(gvisor, helper)]
+    fn a_session_client_outlives_its_callers_hang_up_under_gvisor_with_docker() -> Result<(), &'static str> {
+        a_session_client_outlives_its_callers_hang_up("client-gvisor", &crate::runtime::gvisor::GvisorSupport::Runsc.run_args())
+    }
+
+    fn a_session_client_outlives_its_callers_hang_up(tag: &str, run_args: &[String]) -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let name = format!("devsandbox-pty-client-test-{stamp}");
         let up = crate::test_support::runtime_cmd()
-            .args(["run", "-d", "--rm", "--name", &name, "alpine:3.20", "sleep", "300"])
+            .args(["run", "-d", "--rm", "--name", &name])
+            .args(run_args)
+            .args(["alpine:3.20", "sleep", "300"])
             .output()
             .unwrap();
         assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
@@ -1320,7 +1331,7 @@ mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             crate::devsbd::install(&name, None).unwrap();
-            let base = scratch("client-docker");
+            let base = scratch(tag);
             let text = format!(
                 "[instance.c]\ninstance_id = \"id-c\"\nsandbox = \"c\"\ncontainer = {name:?}\nfolder = \"/w\"\n\
                  workspace = \"/\"\ncreated_unix = 1\nremote_user = \"nobody\"\ndevsbd_arch = \"x86_64\"\n"

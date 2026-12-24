@@ -26,6 +26,7 @@ use serde::Deserialize;
 use super::gpu;
 use super::gvisor;
 use super::identity::{self, Canary, FastPath, Ids};
+use super::names;
 use super::{
     split_kv, without_self_ps, Backend, ContainerRow, ProcList, ServiceEndpoint, StatsRow,
     PROC_PS_ARGS,
@@ -49,6 +50,10 @@ impl Dockerlike {
             return Ok(None);
         }
         Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    }
+
+    fn inspected(&self, container: &str) -> Result<names::Inspected> {
+        names::Inspected::parse(&self.output_quiet(&["inspect", "--format", names::INSPECT_FORMAT, container])?)
     }
 }
 
@@ -170,8 +175,38 @@ impl Backend for Dockerlike {
         vec!["--network-alias".into(), alias.to_string()]
     }
 
-    fn wire_service_dns(&self, _container: &str, _endpoints: &[ServiceEndpoint]) -> Result<()> {
-        Ok(())
+    fn wire_service_dns(&self, container: &str, endpoints: &[ServiceEndpoint]) -> Result<()> {
+        if endpoints.is_empty() || self.name == "podman" {
+            return Ok(());
+        }
+        let sandbox = self.inspected(container)?;
+        if !sandbox.under_gvisor() {
+            return Ok(());
+        }
+        let mut entries = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            let service = self.inspected(&endpoint.container)?;
+            if !service.shares_a_network_with(&sandbox) {
+                crate::warning!(
+                    "`{container}` can't reach service `{}`: it was created before the config asked for it, and gVisor \
+                     only sees the networks it was created on; `devsandbox rebuild` adds it",
+                    endpoint.alias
+                );
+                continue;
+            }
+            let ip = service.ipv4_shared_with(&sandbox).with_context(|| {
+                format!("service `{}` has no address: is it running? (`docker logs {}`)", endpoint.alias, endpoint.container)
+            })?;
+            entries.push(names::hosts_entry(ip, &endpoint.alias)?);
+        }
+        let argv = resolv_argv(&sandbox.image);
+        let given = self
+            .output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>())
+            .and_then(|text| names::resolv_conf(&text))
+            .with_context(|| format!("cannot take nameservers for `{container}` from docker's default network"))?;
+        let script = super::fixed_path(&format!("{}{}", names::hosts_script(&entries), names::RESOLV_CONF_FROM_STDIN));
+        self.run_with_stdin(&["exec", "-i", "-u", "root", container, super::SH, "-c", &script], given.as_bytes())
+            .with_context(|| format!("cannot write the services' addresses and nameservers into `{container}`"))
     }
 
     fn supports_cache_from(&self) -> bool {
@@ -239,8 +274,8 @@ impl Backend for Dockerlike {
         parse_image_labels(&out).map(Some)
     }
 
-    fn image_passwd(&self, image: &str) -> Result<Option<String>> {
-        let args = passwd_argv(image);
+    fn image_passwd(&self, image: &str, isolation_args: &[String]) -> Result<Option<String>> {
+        let args = passwd_argv(image, isolation_args);
         let out = std::process::Command::new(self.bin)
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -304,14 +339,24 @@ impl Backend for Dockerlike {
         gvisor::docker(&self.output_quiet(&["info", "--format", "{{json .}}"])?)
     }
 
-    fn identity_canary(&self, image: &str, dir: &std::path::Path, relabel: bool) -> Result<Canary> {
+    fn under_gvisor(&self, container: &str) -> Result<bool> {
+        Ok(self.name == "docker" && self.inspected(container)?.under_gvisor())
+    }
+
+    fn identity_canary(
+        &self,
+        image: &str,
+        dir: &std::path::Path,
+        relabel: bool,
+        isolation_args: &[String],
+    ) -> Result<Canary> {
         let host_dir = dir.to_str().context("identity canary dir is not UTF-8")?;
         if host_dir.contains([':', ',']) {
             bail!("identity canary dir `{host_dir}` has a `:` or `,`");
         }
         let root = Ids { uid: 0, gid: 0 };
         for user in [root, identity::ASSUMED] {
-            let args = canary_argv(image, host_dir, user, relabel);
+            let args = canary_argv(image, host_dir, user, relabel, isolation_args);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             self.output_quiet(&refs)
                 .with_context(|| format!("identity canary as uid {} from `{image}` (it needs {})", user.uid, super::SH))?;
@@ -347,13 +392,11 @@ fn parse_image_labels(json: &str) -> Result<BTreeMap<String, String>> {
 
 const CANARY_TARGET: &str = "/devsandbox-probe";
 
-fn canary_argv(image: &str, host_dir: &str, user: Ids, relabel: bool) -> Vec<String> {
+fn canary_argv(image: &str, host_dir: &str, user: Ids, relabel: bool, isolation_args: &[String]) -> Vec<String> {
     let relabel = if relabel { ":z" } else { "" };
-    vec![
-        "run".into(),
-        "--rm".into(),
-        "--pull=never".into(),
-        "--network=none".into(),
+    let mut args: Vec<String> = ["run", "--rm", "--pull=never", "--network=none"].map(String::from).into();
+    args.extend(isolation_args.iter().cloned());
+    args.extend([
         "--user".into(),
         format!("{}:{}", user.uid, user.gid),
         "--entrypoint".into(),
@@ -363,13 +406,22 @@ fn canary_argv(image: &str, host_dir: &str, user: Ids, relabel: bool) -> Vec<Str
         image.into(),
         "-c".into(),
         format!(": > {CANARY_TARGET}/{}", user.uid),
-    ]
+    ]);
+    args
 }
 
-fn passwd_argv(image: &str) -> Vec<String> {
-    ["run", "--rm", "--pull=never", "--network=none", "--user", "0:0", "--entrypoint", super::SH, image, "-c", "cat /etc/passwd"]
-        .map(String::from)
-        .into()
+fn passwd_argv(image: &str, isolation_args: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = ["run", "--rm", "--pull=never", "--network=none"].map(String::from).into();
+    args.extend(isolation_args.iter().cloned());
+    args.extend(["--user", "0:0", "--entrypoint", super::SH, image, "-c", "cat /etc/passwd"].map(String::from));
+    args
+}
+
+fn resolv_argv(image: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["run", "--rm", "--pull=never"].map(String::from).into();
+    args.extend(gvisor::GvisorSupport::Runsc.run_args());
+    args.extend(["--user", "0:0", "--entrypoint", super::SH, image, "-c", "cat /etc/resolv.conf"].map(String::from));
+    args
 }
 
 fn passwd_outcome(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Option<String>> {
@@ -642,7 +694,7 @@ mod tests {
 
     #[test]
     fn canary_argv_per_user() {
-        let root = canary_argv("devsandbox-web:abc", "/home/u/.local/share/devsandbox/identity-probe-7", Ids { uid: 0, gid: 0 }, false);
+        let root = canary_argv("devsandbox-web:abc", "/home/u/.local/share/devsandbox/identity-probe-7", Ids { uid: 0, gid: 0 }, false, &[]);
         assert_eq!(
             root,
             [
@@ -651,17 +703,24 @@ mod tests {
                 ": > /devsandbox-probe/0",
             ]
         );
-        let user = canary_argv("img", "/d", identity::ASSUMED, true);
+        let user = canary_argv("img", "/d", identity::ASSUMED, true, &[]);
         assert_eq!(user[5], "1000:1000");
         assert_eq!(user[9], "/d:/devsandbox-probe:z");
         assert_eq!(user[12], ": > /devsandbox-probe/1000");
+        let isolated = canary_argv("img", "/d", identity::ASSUMED, false, &gvisor::GvisorSupport::Runsc.run_args());
+        assert_eq!(isolated[..6], ["run", "--rm", "--pull=never", "--network=none", "--runtime", "runsc"]);
+        assert_eq!(isolated[6..], canary_argv("img", "/d", identity::ASSUMED, false, &[])[4..]);
     }
 
     #[test]
     fn passwd_run_and_outcome() {
         assert_eq!(
-            passwd_argv("img"),
+            passwd_argv("img", &[]),
             ["run", "--rm", "--pull=never", "--network=none", "--user", "0:0", "--entrypoint", "/bin/sh", "img", "-c", "cat /etc/passwd"]
+        );
+        assert_eq!(
+            passwd_argv("img", &gvisor::GvisorSupport::Runsc.run_args())[3..8],
+            ["--network=none", "--runtime", "runsc", "--user", "0:0"]
         );
         assert_eq!(passwd_outcome(Some(0), "root:x:0:0::/root:/bin/sh\n", "").unwrap().as_deref(), Some("root:x:0:0::/root:/bin/sh\n"));
         assert_eq!(passwd_outcome(Some(127), "", "exec: \"/bin/sh\": stat /bin/sh: no such file").unwrap(), None);
@@ -671,13 +730,31 @@ mod tests {
         assert!(passwd_outcome(None, "", "").is_err());
     }
 
+    #[test]
+    fn nameservers_are_read_on_dockers_default_network_from_the_sandboxs_own_image() {
+        assert_eq!(
+            resolv_argv("sha256:ab"),
+            [
+                "run", "--rm", "--pull=never", "--runtime", "runsc", "--user", "0:0", "--entrypoint", "/bin/sh", "sha256:ab",
+                "-c", "cat /etc/resolv.conf",
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_to_wire_runs_nothing() {
+        let endpoint = ServiceEndpoint { alias: "db".into(), container: "no-such-container".into() };
+        assert!(Dockerlike::DOCKER.wire_service_dns("no-such-container", &[]).is_ok());
+        assert!(Dockerlike::PODMAN.wire_service_dns("no-such-container", &[endpoint]).is_ok());
+    }
+
     #[test_utils::docker_test]
     fn image_passwd_and_id_from_alpine() -> Result<(), &'static str> {
         let image = "alpine:3.20";
         if crate::runtime::backend().image_id(image).ok().flatten().is_none() {
             crate::runtime::backend().output_quiet(&["pull", "-q", image]).map_err(|_| "cannot pull alpine:3.20")?;
         }
-        let passwd = crate::runtime::backend().image_passwd(image).unwrap().expect("alpine has sh");
+        let passwd = crate::runtime::backend().image_passwd(image, &[]).unwrap().expect("alpine has sh");
         assert_eq!(identity::account(&passwd, "root").map(|a| (a.uid, a.home)), Some((0, "/root".into())));
         let id = crate::runtime::backend().image_id(image).unwrap().expect("an id");
         let hex = id.strip_prefix("sha256:").unwrap_or(&id);
@@ -720,7 +797,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         let canary = crate::test_support::with_cleanup(
             || drop(std::fs::remove_dir_all(&dir)),
-            || crate::runtime::backend().identity_canary(image, &dir, false),
+            || crate::runtime::backend().identity_canary(image, &dir, false, &[]),
         )
         .unwrap();
         let host = Ids { uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() } };

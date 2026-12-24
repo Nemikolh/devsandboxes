@@ -35,6 +35,7 @@ jobs:
           dir="/run/user/$(id -u)"
           for _ in $(seq 100); do [ -S "$dir/systemd/private" ] && break; sleep 0.1; done
           echo "XDG_RUNTIME_DIR=$dir" >> "$GITHUB_ENV"
+      - run: scripts/install-runsc.sh
       - run: cargo test --workspace
         env:
           DEVSANDBOX_DEVSBD_REQUIRED: "1"

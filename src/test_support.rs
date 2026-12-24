@@ -23,23 +23,31 @@ use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::process::Command;
 
+use crate::runtime::gvisor::GvisorSupport;
+
 pub enum Need {
     Runtime,
     DockerOnly,
+    Gvisor,
     Helper,
 }
 
 impl Need {
-    fn missing(&self) -> Option<&'static str> {
+    fn missing(&self) -> Option<String> {
         match self {
             Need::Runtime => {
                 let up = matches!(runtime_cmd().arg("info").output(), Ok(o) if o.status.success());
-                (!up).then_some("container runtime unavailable")
+                (!up).then(|| "container runtime unavailable".into())
             }
             Need::DockerOnly => None,
+            Need::Gvisor => match crate::runtime::backend().gvisor_support() {
+                Ok(GvisorSupport::Runsc) => None,
+                Ok(GvisorSupport::None(why)) => Some(why),
+                Err(e) => Some(format!("{e:#}")),
+            },
             Need::Helper => {
                 use crate::devsbd::{Arch, hash};
-                hash(Arch::host()).is_none().then_some("no devsbd helper embedded")
+                hash(Arch::host()).is_none().then(|| "no devsbd helper embedded".into())
             }
         }
     }
@@ -47,11 +55,11 @@ impl Need {
 
 pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Result<(), E>) {
     let runtime = crate::runtime::backend().name();
-    if needs.iter().any(|n| matches!(n, Need::DockerOnly)) && runtime != "docker" {
+    if needs.iter().any(|n| matches!(n, Need::DockerOnly | Need::Gvisor)) && runtime != "docker" {
         return eprintln!("{test}: docker only, not applicable under {runtime}");
     }
     if let Some(why) = needs.iter().find_map(Need::missing) {
-        return skip(test, why);
+        return skip(test, &why);
     }
     if let Err(why) = body() {
         skip(test, &why.to_string());

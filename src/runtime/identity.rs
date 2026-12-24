@@ -292,10 +292,11 @@ pub fn podman_engine_info(info: &str, endpoint: Option<&str>, linux_host: bool) 
 
 pub fn context_key(
     backend: &str,
+    isolation_args: &[String],
     env: impl Fn(&str) -> Option<String>,
     current_context: impl FnOnce() -> Option<String>,
 ) -> String {
-    match backend {
+    let context = match backend {
         "docker" => match (env("DOCKER_HOST"), env("DOCKER_CONTEXT")) {
             (Some(host), _) => format!("docker:host={host}"),
             (None, Some(context)) => format!("docker:context={context}"),
@@ -307,7 +308,8 @@ pub fn context_key(
             (None, None) => "podman:default".into(),
         },
         other => other.into(),
-    }
+    };
+    std::iter::once(&context).chain(isolation_args).map(String::as_str).collect::<Vec<_>>().join(" ")
 }
 
 pub fn docker_current_context(config_json: &str) -> Option<String> {
@@ -954,6 +956,9 @@ mod tests {
             move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| v.to_string())
         };
         let never = || -> Option<String> { panic!("config read with the env set") };
+        fn context_key(b: &str, env: impl Fn(&str) -> Option<String>, current: impl FnOnce() -> Option<String>) -> String {
+            super::context_key(b, &[], env, current)
+        }
         let host = &[("DOCKER_HOST", "unix:///run/user/1000/docker.sock"), ("DOCKER_CONTEXT", "x")];
         assert_eq!(context_key("docker", env(host), never), "docker:host=unix:///run/user/1000/docker.sock");
         assert_eq!(context_key("docker", env(&[("DOCKER_CONTEXT", "colima")]), never), "docker:context=colima");
@@ -965,6 +970,8 @@ mod tests {
         assert_eq!(context_key("podman", env(&[("DOCKER_HOST", "tcp://x")]), never), "podman:default");
         assert_eq!(context_key("docker", env(&[("CONTAINER_HOST", "unix:///x")]), || None), "docker:context=default");
         assert_eq!(context_key("container", env(host), never), "container");
+        let runsc = ["--runtime".to_string(), "runsc".into()];
+        assert_eq!(super::context_key("docker", &runsc, env(&[]), || None), "docker:context=default --runtime runsc");
     }
 
     #[test]

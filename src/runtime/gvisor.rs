@@ -10,6 +10,8 @@
 
 use serde::Deserialize;
 
+pub const RUNTIME: &str = "runsc";
+
 const REGISTER: &str = "`sudo runsc install -- --overlay2=none`, then restart docker";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +23,7 @@ pub enum GvisorSupport {
 impl GvisorSupport {
     pub fn run_args(&self) -> Vec<String> {
         let args: &[&str] = match self {
-            GvisorSupport::Runsc => &["--runtime", "runsc"],
+            GvisorSupport::Runsc => &["--runtime", RUNTIME],
             GvisorSupport::None(_) => &[],
         };
         args.iter().map(|a| a.to_string()).collect()
