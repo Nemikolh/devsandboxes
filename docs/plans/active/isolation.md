@@ -1,7 +1,7 @@
 # Isolation and runtimes per sandbox
 
 Status: gVisor, then runtime pinning, agreed with the two keys below;
-nothing built. The VM is proposed, its direction not agreed yet; no
+nothing built. For the VM, one per sandbox is agreed, how is proposed; no
 container at all is its own exploration ([host-sandboxes](../explore/host-sandboxes.md)).
 
 Every sandbox today gets the runtime's default isolation: runc on
@@ -21,12 +21,11 @@ it runs on when that matters. A host that can't satisfy it refuses the
 | no container | none: your user, your files | native | none |
 | docker, podman | a kernel shared by every container of the engine: the host's on Linux, the engine VM's on macOS | engine's VM | the default |
 | gVisor | a userspace kernel per container, on docker or podman | only inside the engine's VM, set up by hand | slower syscalls, memory per sandbox |
-| Apple `container` | a VM per container | Apple silicon, macOS 26 | memory per sandbox |
-| a VM (VirtualBox, Lima) | a whole guest between the sandboxes and the host; containers in it share its kernel | yes | slowest start, memory and disk held by the VM |
+| a VM | a guest kernel per sandbox, on the CPU's virtualization | yes | the safest and slowest: a boot, memory and disk per sandbox |
 
-A VM shared by every sandbox protects the host best, but not the sandboxes
-from each other: there Apple `container` and gVisor are stronger. Only a VM
-per sandbox is the strongest on both counts.
+A VM is always one sandbox's own, never shared by two: it keeps the sandbox
+from the host and from every other sandbox. Apple `container` is already
+that.
 
 ## Two keys, not one
 
@@ -45,7 +44,8 @@ isolation = "gvisor"      # none | gvisor | vm; absent: the runtime's own
 ```
 
 - `runtime` pins, and claims nothing about safety.
-- `isolation` is a requirement on the boundary.
+- `isolation` is a requirement on the boundary, the sandbox's own: `vm` is
+  one VM for this sandbox.
 - A VM's provider (VirtualBox, Lima) belongs to the host that has it, not
   to a config shared with people on other hosts.
 - Refused at config load: `isolation = "gvisor"` with `runtime = "apple"`
@@ -122,46 +122,50 @@ tests, about 15 of them splicing `backend().bin()` into a command line.
   rootless podman's `--userns keep-id`, which the identity plan relies on
   and runsc long didn't support (gVisor issue 9918, closed in 2025).
 
-Kata follows the same steps, on docker only: it doesn't support podman.
+## A VM per sandbox
 
-## A VM
+`isolation = "vm"`: one sandbox, one VM, vagrant style. `run` creates it,
+`stop` and `start` halt and boot it, `rm` deletes it with its disk. It is an
+instance of this host like any other, not a
+[machine](../../architecture/daemon/machines.md): same row, same worktree
+on the host, same record, no fleet membership, no devsandbox inside.
 
-`isolation = "vm"`: the sandbox runs on a VM this host manages, vagrant
-style. Proposed: **the VM is a machine, not a `Backend`**. A Linux guest
-with docker and devsandbox in it is what `machine add ssh://…` already
-drives, so terminals, port forwards, the ssh-agent, credentials kept on
-this host and moving code exist
-([machines](../../architecture/daemon/machines.md),
-[fleet](../../architecture/daemon/fleet.md)). What's new is the VM's own
-life: create, start, stop on idle, delete, resize.
+What gives a sandbox its VM depends on the host, so the config only says
+`vm`:
 
-- **Code goes in as a placement does**, copied over the link and fetched
-  back, never as a shared folder: the guest sees no host path, and
-  VirtualBox's shared folders are out of the picture. The cost: a host
-  editor doesn't see the sandbox's files live, and VS Code on a machine's
-  row is parked ([status](../../status.md#parked)).
-- **The guest is a `worker`** and is assumed hostile: it holds no
-  credential, and what it may ask of this host over the link is what any
-  worker may. That surface is the real boundary, so it needs a review
-  before this is sold as the safest option.
-- **One VM for all of them first**, as asked; a VM per sandbox (or per
-  named group) later, for sandboxes that mustn't reach each other.
-- **Provider**: VirtualBox runs on Linux, Windows and macOS (Intel, and ARM
-  guests only on Apple silicon). Lima is built to be scripted, brings
-  docker templates, uses the OS's own hypervisor on macOS and can mount
-  nothing (`--mount-none`). Proposed: Lima first, VirtualBox second behind
-  the same few operations.
-- **On macOS** docker already sits in a VM, but that VM is given your
-  files. What this adds there is a guest that isn't.
-- **By hand today**: any VM with ssh and docker, added with
-  `devsandbox machine add`. That is the experiment to run first.
+| provider | how | where |
+|---|---|---|
+| Apple `container` | nothing to add: every container is a VM | Apple silicon, macOS 26 |
+| Kata | an OCI runtime, on docker (not podman) | Linux with KVM |
+| krun | an OCI runtime, on podman | Linux with KVM |
+| VirtualBox | a guest created per sandbox, an engine in it running the one container | Linux, macOS (Intel; ARM guests on Apple silicon) |
+| Lima | the same, on the OS's own hypervisor on macOS | macOS, Linux |
+
+- **The first three are small**: the first is an answer to a capability
+  question, and Kata and krun follow gVisor's shape, a probe and a flag.
+- **VirtualBox and Lima are a guest devsandbox manages**: a base image with
+  docker, cloned per sandbox. The sandbox's image, features and container
+  user still mean what they do elsewhere, as its container runs on the
+  engine in its own guest. The instance's `Backend` is then docker at that
+  guest's endpoint, so `exec`, the helper's bridge, forwards and the broker
+  work as on any docker. This is what step 5 has to leave room for.
+- **Files**: the guest is given the instance's binds and nothing else (its
+  worktree, the companion `.git`, its caches), so the host's editor sees
+  the files live. `checkout = "clone"` keeps your `.git` out of it.
+- **Services**: a sandbox's own run in its VM, beside it. A `global` one is
+  outside every VM: refused at first.
+- **Cost to measure**: boot time, memory held per sandbox, images pulled
+  once per guest unless the base has them, shared-folder speed on big
+  trees.
 
 ## Rollout
 
 One step is one reviewed commit. Steps 1-4 are gVisor, 5-9 pinning; the VM
 comes after, once agreed. The development machine has no runtime, so each
 step is checked there with `cargo check` and its own unit tests, and by the
-whole suite on CI before the next one starts.
+whole suite on CI before the next one starts. CI runs on the `isolation` branch,
+with no pull request: `ci.yml` lists the branch until the work lands, and
+the last step takes it out again.
 
 ### Step 1: does runsc carry a sandbox at all
 
@@ -214,6 +218,10 @@ slows, the macOS route marked untested.
 ### Step 5: the runtime on the instance
 
 `Instance.runtime` in `state.rs`, written by `run`, and `Instance::backend`.
+The record is a runtime and, later, where its engine is, so a sandbox whose
+engine sits in its own VM fits without another pass over the call sites:
+the places that splice `backend().bin()` into a `Command` get one from the
+`Backend` instead (`Backend::command`), which is where an endpoint would go.
 Calls acting on one instance go through it (`exec`, `start`, `stop`, `rm`,
 `rebuild`, `logs`, `inspect`, `port`, `vscode`, the helper's install and
 bridges, `cred_sync`, `pty`); `backend()` stays for what has no instance.
@@ -244,16 +252,17 @@ alone. Runs where both are installed, as on GitHub's Ubuntu runners.
 
 ### Later: the VM
 
-By hand first, a Lima and a VirtualBox guest as machines: write down what
-hurts, and review what a hostile worker can ask of this host. Then the
-guest's life under devsandbox and `isolation = "vm"` placing work there.
+Not part of steps 1-9. Once those land: `isolation = "vm"` where the runtime
+gives it (Apple `container`, then Kata and krun behind a probe), then a
+VirtualBox or Lima guest per sandbox, first by hand to measure the costs
+above.
 
 ## Open questions
 
 - Apple `container`: refuse `gvisor` (proposed: the user asked for a
   specific runtime), or accept its VM as at least as strong?
-- `isolation = "vm"` on Apple `container`: satisfied by its VM per
-  container? It shares only the binds, but they are live host folders.
+- `isolation = "vm"`: Kata and krun as providers of it (proposed), or
+  VirtualBox and Lima only, or a value each?
 - Per sandbox only, or per instance (a dispatcher's children stricter
   than the dispatcher)?
 - Does an isolated sandbox also mean default-deny egress
