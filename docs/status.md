@@ -100,7 +100,9 @@ is frozen: no new work on it.
   networking; each paired from a phone, IPv6 included).
   → [plan](plans/active/web-tsnet.md)
 - **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
-  docker/podman, refused where the host can't), Kata after.
+  docker/podman, refused where the host can't), Kata after. Proposed
+  beside it: a `runtime` key pinning a sandbox to docker, podman or Apple
+  `container` (one process talks to one runtime today), and a managed VM.
   → [plan](plans/active/isolation.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
@@ -196,7 +198,7 @@ is frozen: no new work on it.
   docker and podman, behind a test gate of its own (the `CI` rule would
   fail every other job). → [GPU requirements](architecture/instances/decisions.md#gpu-requirements)
 - **runtimes**: GPU device selection (some GPUs, not every one), other
-  vendors, and GPUs under gVisor (`runsc --nvproxy`,
+  vendors, and GPUs under gVisor (never tried,
   [isolation](plans/active/isolation.md)).
 - **machines**: `machine add` asking what this host lends too when it
   joins the target's fleet or starts one with it (today it only prints a
@@ -255,6 +257,9 @@ is frozen: no new work on it.
   Remote-SSH to the machine plus attach through its docker context, or
   Remote-SSH into the container through the helper; nothing depends on
   it. → `machines::cli::route`, `not_yet_code`
+- **instances**: host sandboxes: an instance with no container, for work
+  that must run on the Mac itself, keeping worktrees, terminals and
+  brokered logins. → [explore](plans/explore/host-sandboxes.md)
 - **agents**: a Claude Code plugin under which every shell command and
   file edit Claude Code makes happens in an instance, with tools that set
   sandboxes up. → [explore](plans/explore/claude-code-plugin.md)

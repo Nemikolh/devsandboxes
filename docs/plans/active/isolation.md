@@ -1,30 +1,99 @@
-# Isolation (gVisor)
+# Isolation and runtimes per sandbox
 
-Status: planned, nothing built.
+Status: gVisor agreed, nothing built. Runtime pinning and the VM are
+proposed, their direction not agreed yet; no container at all is its own
+exploration ([host-sandboxes](../explore/host-sandboxes.md)).
 
 Every sandbox today gets the runtime's default isolation: runc on
-docker/podman (shared host kernel), a lightweight VM per container on Apple
+docker/podman (shared kernel), a lightweight VM per container on Apple
 `container`. A sandbox running untrusted code or an unsupervised agent gets
-the same boundary as one you're editing by hand.
+the same boundary as one you're editing by hand. And one process talks to
+one runtime (`runtime::backend`), so two sandboxes can't use two.
 
 ## Goal
 
-A sandbox or template names the OCI runtime that isolates it,
-`isolation = "gvisor"` (Kubernetes' RuntimeClass analog,
-[kubernetes.md](../../reference/kubernetes.md)). gVisor first; Kata
-(`isolation = "kata"`) is a later follow-up. Absent means the runtime's
-own default (runc, or Apple `container`'s VM). A host that can't satisfy
-it refuses the `run`, never falls back silently.
+A sandbox or template says how strongly it is isolated, and which runtime
+it runs on when that matters. A host that can't satisfy it refuses the
+`run`, never falls back silently.
 
-## Shape
+| wanted | boundary | on macOS | cost |
+|---|---|---|---|
+| no container | none: your user, your files | native | none |
+| docker, podman | a kernel shared by every container of the engine: the host's on Linux, the engine VM's on macOS | engine's VM | the default |
+| gVisor | a userspace kernel per container, on docker or podman | only inside the engine's VM, set up by hand | slower syscalls, memory per sandbox |
+| Apple `container` | a VM per container | Apple silicon, macOS 26 | memory per sandbox |
+| a VM (VirtualBox, Lima) | a whole guest between the sandboxes and the host; containers in it share its kernel | yes | slowest start, memory and disk held by the VM |
+
+A VM shared by every sandbox protects the host best, but not the sandboxes
+from each other: there Apple `container` and gVisor are stronger. Only a VM
+per sandbox is the strongest on both counts.
+
+## Proposed: two keys, not one
+
+`isolation = "docker" | "podman" | "apple" | "gvisor" | "virtualbox" |
+"none"` mixes two questions: which engine creates the container, and what
+stands between it and the host. gVisor runs on docker *or* podman, so one
+key can't say "gVisor, on podman". Proposed:
+
+```toml
+[sandbox.web]
+runtime = "podman"        # docker | podman | apple; absent: the host's default
+
+[sandbox.untrusted]
+runtime = "docker"        # optional
+isolation = "gvisor"      # none | gvisor | vm; absent: the runtime's own
+```
+
+- `runtime` pins, and claims nothing about safety.
+- `isolation` is a requirement on the boundary.
+- A VM's provider (VirtualBox, Lima) belongs to the host that has it, not
+  to a config shared with people on other hosts.
+- Refused at config load: `isolation = "gvisor"` with `runtime = "apple"`
+  or `privileged = true`; `isolation = "none"` with `runtime`.
+- Both are hashed: changing either is drift (`rebuild`).
+
+## Runtime pinning
+
+What it takes is not the key but ending "one backend per process".
+`backend()` is a `OnceLock` read at about 140 places in 40 files outside
+tests, about 15 of them splicing `backend().bin()` into a command line.
+
+- **The instance records its runtime** (`Instance` in `state.rs`), pinned
+  or not. Everything acting on an instance asks the instance for its
+  `Backend`; `backend()` stays as the default for a new, unpinned one.
+  Worth having without the key: today changing `DEVSANDBOX_RUNTIME`, or
+  installing docker on a Mac that used Apple `container`, makes existing
+  instances look gone.
+- **`DEVSANDBOX_RUNTIME`** picks the default only; it never overrides a pin
+  or a record.
+- **The poll** lists every runtime in use (the default's and the recorded
+  ones), each with its own errors, version and event stream. One runtime
+  down must not read as its instances being gone, nor hold up the others.
+  `RuntimeView` holds one name and version today.
+- **Services**: `isolated` ones follow their sandbox's runtime. A `global`
+  one can't share a network across engines, so it is keyed by runtime: one
+  container per runtime using it, with separate data. `run` says so when it
+  makes a second one.
+- **Changing the pin** and rebuilding removes the container from the old
+  runtime before creating it on the new one. Images are built again; named
+  volumes live in the old engine and don't follow, so `rebuild` refuses
+  when the instance has some, unless told to drop them.
+- **`gc`, `update`, `ls`, `installed`** go over every runtime in use.
+- **Placement**: a member's capacity report lists its runtimes, and a
+  pinned sandbox is placed only where its runtime is.
+
+## gVisor
+
+`isolation = "gvisor"` is Kubernetes' RuntimeClass analog
+([kubernetes.md](../../reference/kubernetes.md)).
 
 - **gVisor is an OCI runtime** (`runsc`): docker runs it with
   `--runtime=runsc` once registered under `runtimes` in
   `/etc/docker/daemon.json`, podman with `--runtime <path to runsc>`.
-- **Linux only** (x86_64, arm64). Platforms: systrap (the default, best
-  inside VMs), KVM (bare metal or nested virtualization), ptrace. On macOS
-  only by installing `runsc` inside Docker Desktop's Linux VM
-  (community-reported, not officially documented).
+- **Linux only** (x86_64, arm64, kernel 5.9+). Platforms: systrap (the
+  default, best inside VMs), KVM (best on bare metal), ptrace. On macOS
+  only by installing `runsc` inside the engine's VM: reported to work on
+  Docker Desktop, untested on OrbStack, documented by neither.
 - **Apple `container`** already runs a VM per container; `gvisor` there is
   refused, not treated as satisfied (open question below).
 - **A probe, a `Backend` capability**
@@ -33,31 +102,64 @@ it refuses the `run`, never falls back silently.
   runtimes; podman: a `runsc` it can find). Callers branch on the
   capability, never on the runtime name; the `run` argv gains the
   runtime flag in one place.
-- **Hashed config**: `isolation` is part of the merged table, so changing
-  it is drift (`rebuild`).
-- **`privileged = true` with `isolation = "gvisor"`** conflicts: refused
-  at config load.
-- **Fleet**: `member.toml`'s `[allow]` already gates what a worker accepts;
-  the worker policy, which refuses flags it doesn't know, has to let the
-  runtime flag through (it only adds isolation), and a worker could later
-  require it for placed work.
+- **Fleet**: the worker policy refuses flags it doesn't know, so it has to
+  let this runtime flag through, for `runsc` only (it only adds isolation);
+  a worker could later require it for placed work.
 - **What runsc changes**: networking is its own netstack by default
-  (`--network=host` is the opt-out); GPUs need `--nvproxy` and a supported
-  host driver ([GPUs](../../architecture/runtimes.md#gpus)); `runsc checkpoint|restore` exists, which
-  runc can't do for fleet step 14 ([fleet](fleet.md)).
+  (`--network=host` is the opt-out); GPU support turns itself on when the
+  container has NVIDIA devices (`--nvproxy` is a legacy flag) and needs a
+  supported host driver ([GPUs](../../architecture/runtimes.md#gpus));
+  `runsc checkpoint|restore` exists, which runc can't do for fleet step 14
+  ([fleet](fleet.md)).
 - **Cost**: CPU-bound work is near native; syscall-heavy work (`git
   status` on big trees, `npm install`, many forks) is noticeably slower;
   each sandbox carries a fixed memory overhead.
 - **Friction to verify under runsc**: the helper's `exec` path (install
   and `devsbd bridge`), the ssh-agent relay, sessions, bind-mount
   performance (the workspace is a bind), some `/proc`/`/sys` and `ioctl`
-  gaps, docker-in-docker features (and `privileged`, refused above).
+  gaps, docker-in-docker features, devsandbox's own seccomp profile, and
+  rootless podman's `--userns keep-id`, which the identity plan relies on
+  and runsc long didn't support (gVisor issue 9918, closed in 2025).
+
+Kata follows the same steps, on docker only: it doesn't support podman.
+
+## A VM
+
+`isolation = "vm"`: the sandbox runs on a VM this host manages, vagrant
+style. Proposed: **the VM is a machine, not a `Backend`**. A Linux guest
+with docker and devsandbox in it is what `machine add ssh://…` already
+drives, so terminals, port forwards, the ssh-agent, credentials kept on
+this host and moving code exist
+([machines](../../architecture/daemon/machines.md),
+[fleet](../../architecture/daemon/fleet.md)). What's new is the VM's own
+life: create, start, stop on idle, delete, resize.
+
+- **Code goes in as a placement does**, copied over the link and fetched
+  back, never as a shared folder: the guest sees no host path, and
+  VirtualBox's shared folders are out of the picture. The cost: a host
+  editor doesn't see the sandbox's files live, and VS Code on a machine's
+  row is parked ([status](../../status.md#parked)).
+- **The guest is a `worker`** and is assumed hostile: it holds no
+  credential, and what it may ask of this host over the link is what any
+  worker may. That surface is the real boundary, so it needs a review
+  before this is sold as the safest option.
+- **One VM for all of them first**, as asked; a VM per sandbox (or per
+  named group) later, for sandboxes that mustn't reach each other.
+- **Provider**: VirtualBox runs on Linux, Windows and macOS (Intel, and ARM
+  guests only on Apple silicon). Lima is built to be scripted, brings
+  docker templates, uses the OS's own hypervisor on macOS and can mount
+  nothing (`--mount-none`). Proposed: Lima first, VirtualBox second behind
+  the same few operations.
+- **On macOS** docker already sits in a VM, but that VM is given your
+  files. What this adds there is a guest that isn't.
+- **By hand today**: any VM with ssh and docker, added with
+  `devsandbox machine add`. That is the experiment to run first.
 
 ## Rollout
 
-1. **Probe**: the `Backend` capability for gVisor on docker and podman,
-   with its parser unit-tested; Apple `container` answers no.
-2. **Config key and refusal**: `isolation` on `[sandbox.*]` and
+1. **gVisor probe**: the `Backend` capability on docker and podman, with
+   its parser unit-tested; Apple `container` answers no.
+2. **gVisor key and refusal**: `isolation` on `[sandbox.*]` and
    `[template.*]` (`"gvisor"` only for now), the run argv's runtime flag,
    the refusals (host without it, Apple `container`, `privileged`), drift;
    the config spec skill updated.
@@ -66,18 +168,30 @@ it refuses the `run`, never falls back silently.
    installs and bridges, a session attaches, a forward carries bytes and
    the ssh-agent relay answers; fix what fails or record it in
    `status.md`.
-4. **Docs**: runtimes.md and the config spec for the key, the site's
-   user page (installing runsc, the macOS route).
+4. **gVisor docs**: runtimes.md and the config spec for the key, the
+   site's user page (installing runsc, the macOS route).
+5. **Runtime on the instance** (once agreed): recorded at `run`, every
+   per-instance call through it, the poll over every runtime in use. No
+   new key.
+6. **The `runtime` key**: the pin, the refusals, drift and `rebuild` across
+   runtimes, services, placement. CI has both docker and podman jobs; this
+   needs one with the two side by side.
+7. **VM by hand**: a Lima and a VirtualBox guest as machines; write down
+   what hurts, and review what a hostile worker can ask of this host.
+8. **Managed VM**: the guest's life under devsandbox, then
+   `isolation = "vm"` placing the sandbox there.
 
-Kata (`isolation = "kata"`) follows the same steps once gVisor ships.
+Steps 1-4 and 5-6 don't depend on each other.
 
 ## Open questions
 
+- Two keys (proposed), or the single `isolation` with every value in it?
 - Apple `container`: refuse `gvisor` (proposed: the user asked for a
   specific runtime), or accept its VM as at least as strong?
+- `isolation = "vm"` on Apple `container`: satisfied by its VM per
+  container? It shares only the binds, but they are live host folders.
 - Per sandbox only, or per instance (a dispatcher's children stricter
   than the dispatcher)?
 - Does an isolated sandbox also mean default-deny egress
   ([sandbawks-ideas](../explore/sandbawks-ideas.md))?
-- Pass runsc flags through (platform, `--nvproxy`), or pick them for the
-  user?
+- Pass runsc's platform through, or pick it for the user?
