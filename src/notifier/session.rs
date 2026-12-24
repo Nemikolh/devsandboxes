@@ -182,9 +182,14 @@ impl Owner {
     }
 
     fn retain(&mut self, pending: Vec<String>) {
+        let connected = self.session.is_some();
         let keys: BTreeSet<String> = self.wanted.keys().chain(self.shown.keys()).cloned().collect();
         for key in keys.iter().filter(|k| !pending.contains(k)) {
             self.close(key);
+        }
+        let lost_while_closing = connected && self.session.is_none();
+        if lost_while_closing && !self.wanted.is_empty() {
+            self.ensure();
         }
     }
 

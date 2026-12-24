@@ -1,6 +1,9 @@
 //! A fake session bus over a socket pair, for the D-Bus client's and the
 //! notifier's tests: it answers the bus's and the notification server's
 //! calls as they do, and lets a test inject signals, junk and a hang-up.
+//! A call a test sees ([`Bus::next`], [`Bus::sent`]) has its reply on the
+//! socket already, so a hang-up after it loses no reply; under
+//! [`Bus::hold`] the reply waits, so a hang-up then does lose it.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -62,12 +65,13 @@ impl Bus {
     }
 
     pub fn sent(&self) -> Vec<Message> {
+        let _replying = self.out.lock().unwrap();
         self.calls.try_iter().collect()
     }
 
     pub fn idle(&self) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(200));
-        self.calls.try_iter().filter_map(|m| m.member).collect()
+        self.sent().into_iter().filter_map(|m| m.member).collect()
     }
 
     pub fn signal(&self, sender: &str, interface: &str, member: &str, body: Vec<Value>) {
@@ -149,13 +153,17 @@ fn serve(
             Err((name, sender)) => Message { serial, sender: Some(sender.into()), ..Message::error(&m, name, "fake") },
         };
         let (lock, released) = &*held;
-        if *lock.lock().unwrap() {
+        let hold = *lock.lock().unwrap();
+        if hold {
             let _ = calls.send(m.clone());
             drop(released.wait_while(lock.lock().unwrap(), |on| *on).unwrap());
-        } else {
-            let _ = calls.send(m.clone());
         }
-        if out.lock().unwrap().write_all(&reply.encode()).is_err() {
+        let mut out = out.lock().unwrap();
+        let replied = out.write_all(&reply.encode());
+        if !hold {
+            let _ = calls.send(m);
+        }
+        if replied.is_err() {
             return;
         }
     }

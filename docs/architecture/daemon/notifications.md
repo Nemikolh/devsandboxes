@@ -124,12 +124,12 @@ get `UnknownMethod`.
 Each call waits for its reply at most `CALL_TIMEOUT` (5 s). A write or
 read error, a timeout or the connection closing drops the connection;
 the server's popups are then dead, as their signals go to our old unique
-name. The next connection (opened at once when the bus closes ours while
-a keyed popup is wanted, else by the next `show`, which retries once on
-a fresh one) closes the old ids when the server is the same one, and
-shows every still-wanted popup again. A new owner of
-`org.freedesktop.Notifications` (the server restarted) is handled the
-same way on the open connection: its predecessor's popups went with it,
+name. The next connection (opened at once when the bus closes ours, or a
+`CloseNotification` finds it lost, while a keyed popup is wanted, else by
+the next `show`, which retries once on a fresh one) closes the old ids
+when the server is the same one, and shows every still-wanted popup
+again. A new owner of `org.freedesktop.Notifications` (the server
+restarted) is handled the same way on the open connection: its predecessor's popups went with it,
 so the wanted ones are shown again on the new one.
 
 No session bus, a refused authentication or no notification server: the

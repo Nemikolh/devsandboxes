@@ -149,6 +149,28 @@ fn a_lost_connection_reconnects_closes_the_dead_popups_and_shows_the_wanted_ones
 }
 
 #[test]
+fn a_connection_lost_while_closing_a_popup_reconnects_and_shows_the_wanted_ones_again() {
+    let (first, bus) = fake::Bus::start(":1.2", &[]);
+    let (second, again) = fake::Bus::start(":1.2", &[]);
+    let (n, _, fell) = notifier(vec![Ok(first), Ok(second)]);
+    n.show(Some("R-1"), popup("one"));
+    n.show(Some("R-2"), popup("two"));
+    bus.next("Notify");
+    bus.next("Notify");
+    bus.hold(true);
+    n.retain(|| vec!["R-1".to_string()]);
+    assert_eq!(bus.next("CloseNotification").body, [Value::U32(2)]);
+    bus.hang_up();
+    let closed = [again.next("CloseNotification").body, again.next("CloseNotification").body];
+    assert_eq!(closed, [[Value::U32(2)], [Value::U32(1)]], "R-2's close was never answered, so it's sent again");
+    let reshown = again.next("Notify");
+    assert_eq!((reshown.body[1].clone(), reshown.body[4].clone()), (Value::U32(0), Value::Str("one".into())));
+    assert!(!again.idle().contains(&"Notify".to_string()), "R-2 was closed, so it stays closed");
+    assert!(fell.try_recv().is_err());
+    bus.hold(false);
+}
+
+#[test]
 fn a_new_server_owner_gets_the_wanted_popups_and_the_old_ones_signals_are_dropped() {
     let (client, bus) = fake::Bus::start(":1.2", &[]);
     let (n, acted, _) = notifier(vec![Ok(client)]);

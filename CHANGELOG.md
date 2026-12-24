@@ -23,6 +23,7 @@
 - `gc` no longer removes the services of an instance when the runtime fails to say whether it is running, or when the instance was made before devsandbox recorded runtimes and runs on another than the default. `service rebuild` remakes those services too.
 - `service rebuild` does one runtime at a time, so a failure on one leaves the others with their service. It refuses, before removing anything, a fixed host port that containers on two runtimes would publish.
 - `rm` stops before removing anything when the instance's runtime doesn't answer, instead of forgetting the instance and leaving its container behind. `rm --force` still does that, with a warning. Uncommitted changes are reported first, as `--force` discards them too.
+- On Linux, desktop popups still waiting for an answer come back when the session bus drops while another popup is being closed. They used to stay away until the next popup.
 
 ## 0.14.0
 
