@@ -1140,6 +1140,10 @@ is frozen: no new work on it.
   running as it is until `rebuild` (`start` refuses it once stopped), and
   a `start` whose config doesn't resolve can't tell that it was asked for.
   `run::isolation::check_start`
+- gVisor: Ctrl-D on an empty line doesn't wake a program that waits with
+  `poll` before it reads a terminal in line mode (busybox `sh`'s `read`):
+  gVisor's `poll` never reports it. A shell's own prompt, `exit` and
+  programs that just read are fine.
 - gVisor: `run --place` doesn't look at whether a machine has it; the run
   is refused there. `run::isolation::isolation_decision`
 - GPU count in the capacity report: unknown (`gpu.count` `null`) on any

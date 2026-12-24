@@ -1308,15 +1308,16 @@ mod tests {
 
     #[test_utils::docker_test(helper)]
     fn a_session_client_outlives_its_callers_hang_up_with_docker() -> Result<(), &'static str> {
-        a_session_client_outlives_its_callers_hang_up("client-docker", &[])
+        a_session_client_outlives_its_callers_hang_up("client-docker", &[], "\x04")
     }
 
     #[test_utils::docker_test(gvisor, helper)]
     fn a_session_client_outlives_its_callers_hang_up_under_gvisor_with_docker() -> Result<(), &'static str> {
-        a_session_client_outlives_its_callers_hang_up("client-gvisor", &crate::runtime::gvisor::GvisorSupport::Runsc.run_args())
+        let run_args = crate::runtime::gvisor::GvisorSupport::Runsc.run_args();
+        a_session_client_outlives_its_callers_hang_up("client-gvisor", &run_args, "bye\n")
     }
 
-    fn a_session_client_outlives_its_callers_hang_up(tag: &str, run_args: &[String]) -> Result<(), &'static str> {
+    fn a_session_client_outlives_its_callers_hang_up(tag: &str, run_args: &[String], end: &str) -> Result<(), &'static str> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let name = format!("devsandbox-pty-client-test-{stamp}");
         let up = crate::test_support::runtime_cmd()
@@ -1361,7 +1362,7 @@ mod tests {
             };
             let say = |s: &UnixStream, text: &str| rpc::write_record(&mut &*s, &Record::Stdin(text.as_bytes().to_vec())).unwrap();
 
-            let program = vec!["sh".to_string(), "-c".into(), "while read l; do echo \"got $l $$.\"; done".into()];
+            let program = vec!["sh".to_string(), "-c".into(), "while read l; do [ \"$l\" = bye ] && exit 0; echo \"got $l $$.\"; done".into()];
             let (first, t) = open(Some(&program));
             say(&first, "zero\n");
             let out = until(&first, ".\r\n");
@@ -1383,7 +1384,7 @@ mod tests {
 
             say(&b, "two\n");
             until(&b, &format!("got two {pid}."));
-            say(&b, "\x04");
+            say(&b, end);
             let rest_b = rest(&b);
             tb.join().unwrap();
             assert_eq!(rest_b.last(), Some(&Record::Exit(Exit::Code(0))), "{rest_b:?}");
