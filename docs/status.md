@@ -201,7 +201,7 @@ is frozen: no new work on it.
   fail every other job). → [GPU requirements](architecture/instances/decisions.md#gpu-requirements)
 - **runtimes**: GPU device selection (some GPUs, not every one), other
   vendors, and GPUs under gVisor (never tried,
-  [isolation](plans/active/isolation.md)).
+  [gVisor](architecture/runtimes.md#gvisor)).
 - **machines**: `machine add` asking what this host lends too when it
   joins the target's fleet or starts one with it (today it only prints a
   `devsandbox machine allow` hint); `machine add`'s `--allow` flags name

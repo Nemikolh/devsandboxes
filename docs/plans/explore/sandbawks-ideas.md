@@ -9,7 +9,7 @@ devsandbox could borrow, independent of running on it
 - **Process checkpoints.** sandbawks pauses a sandbox with
   `runsc checkpoint` (memory, processes, files) and resumes it elsewhere.
   Fleet step 14 checkpoints WIP only: "Process state is lost"
-  ([fleet](../active/fleet.md)). Options: gVisor sandboxes ([isolation](../active/isolation.md)),
+  ([fleet](../active/fleet.md)). Options: gVisor sandboxes ([gVisor](../../architecture/runtimes.md#gvisor)),
   or CRIU via `podman container checkpoint --export` (fragile with open TCP
   connections; nothing on Apple `container`). Would make `devsandbox move`
   keep a running agent.

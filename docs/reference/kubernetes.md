@@ -37,7 +37,7 @@ runtime.
 | Labels | container labels: `config_hash` and `build_hash` (drift), `devsandbox.sandbox` | `commands::drift_decision`; [rebuild-and-drift.md](../architecture/instances/rebuild-and-drift.md) |
 | `restartPolicy` | `autostart = "runtime"` (the runtime's restart policy where the backend has one) or `true` (the daemon's once-per-boot pass) | `commands::autostart`, `Backend::set_restart_policy` |
 | CRI, containerd | the `Backend` trait over docker, podman and Apple `container`; differences are capabilities ([Backend capabilities](../architecture/decisions.md#backend-capabilities)) | `runtime::Backend`; [runtimes.md](../architecture/runtimes.md) |
-| RuntimeClass | none ([isolation](../plans/active/isolation.md)) | |
+| RuntimeClass | [`isolation` and `runtime`](../architecture/decisions.md#isolation-is-a-requirement) on a sandbox | |
 | Device plugins, extended resources | GPUs only: `hostRequirements.gpu`, a worker's capacity report says whether it lends one, placement filters on it | `runtime::gpu`, `place::gpu_check`; [GPU placement](../architecture/daemon/decisions.md#gpu-placement) |
 | CNI | per-instance (or per-root, `global`) networks on one host | `commands::services`, `commands::subnet`; [Networks](../architecture/instances/services.md#networks) |
 | Service, kube-proxy | none across machines ([mesh services](../plans/active/mesh-services.md)); on one host a service is reached by its network alias | [Reaching a service](../architecture/instances/services.md#reaching-a-service) |
