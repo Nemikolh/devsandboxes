@@ -6317,6 +6317,12 @@ fn an_instances_relays_past_its_cap_are_a_503_until_one_ends() {
     (&one).write_all(PLACER_ANSWER).unwrap();
     drop(one);
     assert_eq!(first.read().status, 200);
+    let instance = &rig.state.instances["web-1"].instance_id;
+    let ended = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(10));
+        rig.service.relays.take(instance, 2).is_some()
+    });
+    assert!(ended, "the first call still counts though its answer was read");
     let mut third = git_client(&rig);
     third.send("GET", FETCH_O_R, &git_headers(), b"");
     waiting_for(2);
