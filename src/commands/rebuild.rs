@@ -147,7 +147,6 @@ fn recreate(
     let instance_id = info.instance_id.clone();
     let rt = info.backend();
     run::check_rebuild(rt, dir, &sandbox.properties)?;
-    services::check_global(config, rt, sandbox.properties.services.as_deref().unwrap_or_default(), key)?;
     rt.list(false, NAME_PREFIX).with_context(|| format!("cannot reach {} to rebuild `{key}`", rt.name()))?;
     let _ = rt.remove_force(&info.container);
 

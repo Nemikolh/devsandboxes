@@ -4,7 +4,9 @@
 //! dirty-worktree preflight, discards uncommitted changes and turns a failed
 //! teardown step into a warning, so the instance always leaves state;
 //! `host_git`'s repo checks still apply, and a refused repo keeps its
-//! worktree on disk with a warning. `fail_on_ask` (`--fail-on-ask`, the
+//! worktree on disk with a warning. A runtime that doesn't answer stops `rm`
+//! before it touches anything; `force` then drops the record and leaves the
+//! container there. `fail_on_ask` (`--fail-on-ask`, the
 //! daemon's `ask: true`) fails with [`NeedsAnswer`] where the branch question
 //! would come up, before anything is torn down, so the client asks on its own
 //! TTY and resends with an answer; `main` exits [`NEEDS_ANSWER_EXIT`], which
@@ -18,8 +20,8 @@ use anyhow::{bail, Context, Result};
 
 use super::{confirm, resolve_instance};
 use crate::commands::run::{fetch_trusted_origin, host_git, unlock_worktree, Fetched, Refs};
-use crate::runtime::Backend;
-use crate::state::{FolderMount, State};
+use crate::runtime::{Backend, NAME_PREFIX};
+use crate::state::{FolderMount, Instance, Phase, PhaseView, State};
 
 pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: bool) -> Result<()> {
     let state = State::load()?;
@@ -48,12 +50,16 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         .chain(folders.iter().filter_map(|f| f.checkout.as_ref().map(|c| (f.base.clone(), c.clone()))))
         .collect();
 
-    if !force {
+    let check_worktrees = || {
         if let Some(worktree) = &worktree {
             crate::commands::run::check_repo(&base_folder)?;
             check_worktree_removable(worktree)?;
         }
-        check_folder_worktrees(&folders)?;
+        check_folder_worktrees(&folders)
+    };
+    let reach = || rt.list(false, NAME_PREFIX).map(drop);
+    if let Some(left) = preflight(&key, rt.name(), force, never_had_a_container(info), check_worktrees, reach)? {
+        crate::warning!("{left}");
     }
 
     let plan = worktree.as_deref().and_then(|wt| branch_plan(&base_folder, wt, recorded));
@@ -120,6 +126,36 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     forget_replaced(&key, &instance_id);
     println!("{}", crate::style::Style::stdout().ok(&format!("removed {key}")));
     Ok(())
+}
+
+fn never_had_a_container(info: &Instance) -> bool {
+    matches!(info.phase_view(), Some(PhaseView::Failed { at, .. }) if at == Phase::Preparing.label())
+}
+
+fn preflight(
+    key: &str,
+    runtime: &str,
+    force: bool,
+    never_had_a_container: bool,
+    check_worktrees: impl FnOnce() -> Result<()>,
+    reach: impl FnOnce() -> Result<()>,
+) -> Result<Option<String>> {
+    if !force {
+        check_worktrees()?;
+    }
+    match reach() {
+        Ok(()) => Ok(None),
+        Err(e) if never_had_a_container => Ok(Some(format!(
+            "{runtime} is not reachable ({e:#}): `{key}` never got a container, any service started for it stays there"
+        ))),
+        Err(e) if force => Ok(Some(format!(
+            "{runtime} is not reachable ({e:#}): the container, services, network and volumes of `{key}` stay there"
+        ))),
+        Err(e) => Err(e.context(format!(
+            "cannot reach {runtime} to remove `{key}`, nothing was removed (`devsandbox rm --force {key}` forgets it, \
+             leaves its container there and discards any uncommitted changes in its worktrees)"
+        ))),
+    }
 }
 
 fn clones_left<'a>(state: &State, clones: &'a [(PathBuf, PathBuf)]) -> Vec<&'a (PathBuf, PathBuf)> {
@@ -550,6 +586,51 @@ mod tests {
         assert_eq!(recorded_branch(Some("pr/1".into()), false, "id").as_deref(), Some("pr/1"));
         assert_eq!(recorded_branch(None, true, "id").as_deref(), Some("sandbox/id"));
         assert_eq!(recorded_branch(None, false, "id"), None);
+    }
+
+    #[test]
+    fn a_runtime_that_does_not_answer_stops_rm_unless_forced() {
+        let down = || anyhow::bail!("podman ps: no socket");
+        let check = |force: bool, never: bool, reach: fn() -> Result<()>| preflight("web", "podman", force, never, || Ok(()), reach);
+        assert_eq!(check(false, false, || Ok(())).unwrap(), None);
+        assert_eq!(check(true, false, || Ok(())).unwrap(), None);
+        assert_eq!(
+            format!("{:#}", check(false, false, down).unwrap_err()),
+            "cannot reach podman to remove `web`, nothing was removed (`devsandbox rm --force web` forgets it, leaves its \
+             container there and discards any uncommitted changes in its worktrees): podman ps: no socket"
+        );
+        assert_eq!(
+            check(true, false, down).unwrap().unwrap(),
+            "podman is not reachable (podman ps: no socket): the container, services, network and volumes of `web` stay there"
+        );
+        assert_eq!(
+            check(false, true, down).unwrap().unwrap(),
+            "podman is not reachable (podman ps: no socket): `web` never got a container, any service started for it stays there"
+        );
+    }
+
+    #[test]
+    fn a_dirty_worktree_is_told_before_the_runtime_is_asked_and_only_force_skips_it() {
+        let dirty = || anyhow::bail!("uncommitted changes");
+        let unasked = || -> Result<()> { panic!("asked the runtime first") };
+        assert_eq!(preflight("web", "podman", false, true, dirty, unasked).unwrap_err().to_string(), "uncommitted changes");
+        assert_eq!(preflight("web", "podman", true, false, || panic!("checked"), || Ok(())).unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_run_that_failed_while_preparing_never_had_a_container() {
+        let failed = |at: &str| -> bool {
+            let state: State = toml::from_str(&format!(
+                "[instance.a]\nsandbox = \"s\"\ncontainer = \"c\"\nfolder = \"/a\"\nbase_folder = \"/a\"\nworkspace = \"\"\ncreated_unix = 0\n\
+                 [instance.a.progress]\nphase = \"failed\"\nstep = \"{at}\"\npid = 1\n"
+            ))
+            .unwrap();
+            never_had_a_container(&state.instances["a"])
+        };
+        assert!(failed("preparing"));
+        assert!(!failed("building"), "a rebuild fails there too");
+        assert!(!failed("creating"));
+        assert!(!failed("postCreateCommand"));
     }
 
     #[test]

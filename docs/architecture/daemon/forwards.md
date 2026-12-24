@@ -59,7 +59,12 @@ call and tries them in order:
   references the service, dial `<service>:<port>` over the shared network.
   Isolated service: the named instance (required). Global service: the
   named instance if it references it, else the first running referencing
-  instance of the config root.
+  instance of the config root. The service has a container per runtime
+  ([services](../instances/services.md#on-several-runtimes)): one that a
+  named instance references is only reached on that instance's runtime, and
+  with none named, on the default when a running instance there uses it,
+  else on another's (`port::global_runtime`). The fallback below uses the
+  same one.
 - **Injection fallback**, always last for a service: install the helper in
   the service container and dial `127.0.0.1:<port>` there (needs `/bin/sh`,
   root `exec`, writable `/run`). The resolver caches the helper arch

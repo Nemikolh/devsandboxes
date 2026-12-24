@@ -643,7 +643,8 @@ one drift.
 ## Service scope
 
 A service is `isolated` by default, one per instance on a per-instance
-network; `scope = "global"` shares one per config root. Who references a
+network; `scope = "global"` shares one per config root
+([per runtime](#a-global-service-is-one-per-runtime)). Who references a
 service is derived from `state.toml` and runtime labels each time, never
 stored. Mechanism: [services](services.md).
 
@@ -654,6 +655,31 @@ stored. Mechanism: [services](services.md).
   listing per `gc`/`stop`/`rm`.
 - Code: `config::ServiceScope`, `commands::services::service_refs`,
   `commands::services::gc`
+
+## A global service is one per runtime
+
+Instances on two runtimes that list the same `global` service get a
+container each, on their own runtime's network, with separate data. `run`
+prints a note when it makes a second one. Mechanism:
+[services](services.md#on-several-runtimes).
+
+- Why: no network joins containers of two engines, and an instance must
+  reach its services by name wherever it runs. The note is there because
+  the data isn't shared though the config says one per root.
+- Why `gc` deletes nothing on a runtime it couldn't list, and takes an
+  instance it can't ask about as running: a service's data lives in its
+  container, so a wrong guess loses it, while a leftover waits for the next
+  `gc`.
+- Why `service rebuild` finishes one runtime before the next: a failure
+  then leaves the other runtimes' instances with their service.
+- Why a fixed host port taken by the other copy is an error: the config
+  promises that port, and picking another would break it silently.
+  `service rebuild` checks it before it removes a copy it couldn't remake.
+- Rejected: refusing the instance (it can't run at all over a cache);
+  reaching the other engine's copy through published host ports (needs a
+  port per service and a route to the host from every container).
+- Code: `commands::services::ensure_service`,
+  `commands::services::second_copy_note`, `commands::services::Sweep`
 
 ## Service rebuild in place
 

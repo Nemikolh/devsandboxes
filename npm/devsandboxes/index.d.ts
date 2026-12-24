@@ -144,7 +144,10 @@ export interface ServiceRow {
   scope: 'global' | 'isolated';
   source: string;
   ports: string[];
-  /** Backing containers as `[containerName, status, runtime]`. */
+  /**
+   * Backing containers as `[containerName, status, runtime]`. An isolated service has one per instance in
+   * `used_by`; a global one, one per runtime those are on (the default's when none uses it), all of one name.
+   */
   containers: Array<[string, ContainerStatus, Runtime]>;
   /** Instances whose sandbox references this service. */
   used_by: string[];
@@ -476,7 +479,8 @@ export declare function done(name: string, opts?: CommonOptions): Promise<void>;
 export declare function undone(name: string, opts?: CommonOptions): Promise<void>;
 /**
  * Remove container, worktree, and state entry. Rejects, removing nothing,
- * when the worktree has uncommitted or untracked changes, unless `force`.
+ * when the worktree has uncommitted or untracked changes or the instance's
+ * runtime doesn't answer, unless `force`.
  */
 export declare function rm(
   name: string,
@@ -490,7 +494,8 @@ export declare function rm(
     /**
      * Remove anyway: uncommitted or untracked worktree changes are
      * discarded, and a failed step (logged on stderr) is skipped so the
-     * instance still leaves state; what failed stays on disk.
+     * instance still leaves state; what failed stays on disk. With its
+     * runtime down, its container and services stay there.
      */
     force?: boolean;
   },

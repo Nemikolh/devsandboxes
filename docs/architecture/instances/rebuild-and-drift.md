@@ -89,9 +89,8 @@ identity and working tree:
    instance's `folder` was created with (`run::clone::switch`); a
    worktree instance, or a new base another instance binds directly, is
    refused here, the container left ([worktrees](worktrees.md#clones)).
-5. `recreate`: check the [isolation](lifecycle.md#isolation) and that its
-   [global services](services.md#scope-and-naming) are on its runtime, and
-   that this runtime answers; a refusal leaves the container. `remove_force` it, apply the switch to the
+5. `recreate`: check the [isolation](lifecycle.md#isolation) and
+   that its runtime answers; a refusal leaves the container. `remove_force` it, apply the switch to the
    record (`run::clone::apply`), then `run::materialize` with the recorded
    folder, base folder, checkout, worktree, branch and `branch_created`,
    under a `Tracker` in phase `building`, output into the instance's build
@@ -117,18 +116,30 @@ aborting the batch.
 `devsandbox service rebuild <name>` recreates a service's containers and
 rewires running sandboxes in place, with no sandbox restart on any runtime:
 
-1. Remove every container labelled with this `devsandbox.project` and
-   `devsandbox.service`, on the default runtime and, for an isolated
-   service, on the others this project's instances are recorded on (one that can't be
-   listed is a warning).
-2. For each running instance of this root that references the service:
-   `ensure_services` recreates the container (rebuilding a `build` service's
-   image, fresh labels), then `wire_service_dns` re-points the live
-   sandbox. On docker/podman that's a no-op: the network alias follows the
-   new container. On Apple `container` it rewrites the sandbox's
-   `/etc/hosts` in place.
-3. A `global` service nobody running references is still recreated once on
-   the shared network.
+1. List the containers of the default runtime and of the others this
+   project's instances are recorded on (`services::project_runtimes`), then
+   plan each runtime from it (`rebuild_plan`): the containers labelled with
+   this `devsandbox.project` and `devsandbox.service`, and the instances
+   there that reference the service and aren't known to be stopped (as `gc`
+   decides it, see [services](services.md#gc)). When several runtimes would
+   each get a container publishing the same fixed host port, and don't all
+   publish it already, it is an error and nothing is removed
+   (`port_wanted_twice`).
+2. One runtime at a time, remove those containers. For each of its
+   instances: `ensure_services` recreates the container (rebuilding a
+   `build` service's image, fresh labels), then `wire_service_dns` re-points
+   the live sandbox. On docker/podman that's a no-op: the network alias
+   follows the new container. On Apple `container` it rewrites the
+   sandbox's `/etc/hosts` in place. An instance whose own container isn't
+   made yet gets its service back and is wired by its own `run`.
+3. A `global` service nobody running references there is recreated on that
+   runtime too. With no container anywhere, one is made on each runtime an
+   instance using it is on, else on the default; not when a runtime
+   couldn't be listed, as it may have one.
+
+With a single runtime, the first error ends the command. With several, a
+failure is a warning, the other instances and runtimes are still done, and
+the command exits with an error (`services::Sweep`).
 
 Isolated services of stopped instances are just removed; their next `start`
 recreates and rewires them. A rewire failure is an error naming the

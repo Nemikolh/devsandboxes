@@ -132,7 +132,7 @@ Unknown keys error. Services take no `extends`. See [Services & caches](https://
 
 | key | type | meaning |
 |---|---|---|
-| `scope` | `"isolated"` (default) \| `"global"` | isolated: one container per instance, on its own network; global: one container per config dir. |
+| `scope` | `"isolated"` (default) \| `"global"` | isolated: one container per instance, on its own network; global: one container per config dir, or one per container runtime, each with its own data, when its instances are on several. |
 | `image` / `build` | as for a sandbox | exactly one required. |
 | `env` | {string = string} | env vars. |
 | `ports` | [string] | `docker run -p` specs (`"5432"`, `"5432:5432"`, `"127.0.0.1:5432:5432"`). A bare container port gets the same host port when free, else one the runtime picks. A host port already published elsewhere errors. |

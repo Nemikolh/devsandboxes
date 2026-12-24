@@ -466,7 +466,12 @@ fn build_service_rows(
                 (container, status, rt)
             };
             let containers: Vec<(String, ContainerStatus, Runtime)> = match scope {
-                ServiceScope::Global => vec![on(view.default, service_container(project, &svc.name))],
+                ServiceScope::Global => {
+                    let used: BTreeSet<Runtime> = users.iter().map(|u| u.runtime).collect();
+                    let mut used = if used.is_empty() { vec![view.default] } else { Vec::from_iter(used) };
+                    used.sort_by_key(|rt| *rt != view.default);
+                    used.into_iter().map(|rt| on(rt, service_container(project, &svc.name))).collect()
+                }
                 ServiceScope::Isolated => users
                     .iter()
                     .map(|u| on(u.runtime, isolated_service_container(project, &u.id, &svc.name)))
@@ -924,19 +929,19 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
         instances.push(instance_row(name, inst, phase, view, &resolved, now_unix));
     }
 
-    let users: Vec<ServiceUser> = state
-        .instances
-        .iter()
-        .map(|(name, inst)| ServiceUser {
-            instance: name.clone(),
-            id: inst.instance_id.clone(),
-            runtime: inst.runtime(),
-            services: resolved.get(&inst.sandbox).map(|f| f.services.clone()).unwrap_or_default(),
-        })
-        .collect();
-
     let services = match (&config, project_id(dir)) {
         (Ok(cfg), Ok(project)) => {
+            let users: Vec<ServiceUser> = state
+                .instances
+                .iter()
+                .filter(|(_, inst)| inst.in_project(&project))
+                .map(|(name, inst)| ServiceUser {
+                    instance: name.clone(),
+                    id: inst.instance_id.clone(),
+                    runtime: inst.runtime(),
+                    services: resolved.get(&inst.sandbox).map(|f| f.services.clone()).unwrap_or_default(),
+                })
+                .collect();
             let (rows, mut svc_errors) = service_rows(dir, &project, cfg, &users, view);
             errors.append(&mut svc_errors);
             rows
@@ -1180,7 +1185,7 @@ mod tests {
         engine(&mut view).stats = Some(usage("c", "1%"));
         let theirs = EngineView {
             installed: true,
-            ps: Some(vec![ps_line("c", "Exited (1)", "exited"), ps_labeled("devsandbox-svc-proj-b-db", "deadbeef", "")]),
+            ps: Some(vec![ps_line("c", "Exited (1)", "exited"), ps_labeled("devsandbox-svc-proj-b-db", "deadbeef", ""), ps_labeled("devsandbox-svc-proj-pg", "deadbeef", "")]),
             stats: Some(usage("c", "9%")),
             ..EngineView::default()
         };
@@ -1201,7 +1206,19 @@ mod tests {
             ("devsandbox-svc-proj-a-db".to_string(), ContainerStatus::Missing, here),
             ("devsandbox-svc-proj-b-db".to_string(), ContainerStatus::Running("Up 1s".into()), other),
         ]);
-        assert_eq!(rows[1].containers[0].2, here, "a global one is on the default");
+        let copies = |users: &[ServiceUser]| -> Vec<(ContainerStatus, Runtime)> {
+            let row = build_service_rows("proj", &inputs, users, &view).remove(1);
+            assert!(row.containers.iter().all(|(name, _, _)| name == "devsandbox-svc-proj-pg"), "{:?}", row.containers);
+            row.containers.into_iter().map(|(_, status, rt)| (status, rt)).collect()
+        };
+        assert_eq!(copies(&users), [(ContainerStatus::Running("Up 1s".into()), other)], "where its user is");
+        assert_eq!(copies(&[]), [(ContainerStatus::Missing, here)], "the default's when unused");
+        let on = |id: &str, runtime| ServiceUser { runtime, ..user(id, id, &["pg"]) };
+        assert_eq!(
+            copies(&[on("b", other), on("a", here), on("c", other)]),
+            [(ContainerStatus::Missing, here), (ContainerStatus::Running("Up 1s".into()), other)],
+            "one per runtime, the default's first"
+        );
     }
 
     fn resolved_isolated() -> ResolvedServiceInput {

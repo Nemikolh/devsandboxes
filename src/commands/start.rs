@@ -96,7 +96,6 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             run::warn_on_drift(rt, dir, &info.container, &sandbox)?;
             let project = services::project_id(dir)?;
             let service_names = sandbox.properties.services.clone().unwrap_or_default();
-            services::check_global(&config, rt, &service_names, key)?;
             rt.run_checked(&["start", &info.container])?;
             autostart::apply_restart_policy(rt, &info.container, key, sandbox.properties.autostart);
             let established_arch = crate::devsbd::ensure_recorded(key, info, false);

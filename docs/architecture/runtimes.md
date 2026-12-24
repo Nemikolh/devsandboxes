@@ -20,27 +20,37 @@ uses:
 
 - **What acts on an instance** asks the instance: `Instance::backend`, the
   runtime its container was created on (`Instance::runtime`,
-  [decision](decisions.md#an-instance-keeps-its-runtime)). Its isolated
-  services and their network are there too. A function that takes a
+  [decision](decisions.md#an-instance-keeps-its-runtime)). Its services,
+  global ones included, and their networks are there too. A function that takes a
   container takes its backend beside it, or both as a `ContainerRef`; one
   given only a container's name (the API's `containers.logs`) looks its
-  instance up with `commands::container_backend`.
+  instance up with `commands::container_backend`. A global service's name
+  may be on several runtimes: when its config root uses more than one,
+  each is asked, and the answer is one it runs on, else one it exists on,
+  the default first.
 - **What has no instance** uses `backend()`, the [default](#selection): a
-  new instance, image work not tied to one (`update`), capacity, `gc`,
-  `service ls`, global services.
+  new instance, capacity.
+- **What acts on a config root** (`gc`, `service rebuild`, `update`) goes
+  over the default and the runtimes its instances are recorded on
+  (`services::project_runtimes`). `gc` and `service rebuild` skip one that
+  fails with a warning, do the others and exit with an error
+  (`services::Sweep`); with a single runtime its error ends the command.
 - **What shows or watches every instance** (a snapshot, the daemon's poll,
   its event streams) asks each runtime in use: the default and those
   instances are recorded on (`snapshot::runtimes_in_use`,
   [host poll](daemon/host-poll.md#several-runtimes)). It finds a container
   by its runtime and name, never by name alone.
 
-An instance on another runtime than the default can't use a global
-service, as no network joins containers of two engines: `start` and
-`rebuild` refuse it before touching the container
-(`services::check_global`). `--all` loops ask such a runtime once whether
-it is up, skip its instances with a warning when it isn't or when one
-can't be inspected, go on with the others and exit with an error
+`--all` loops ask a runtime other than the default once whether it is up,
+skip its instances with a warning when it isn't or when one can't be
+inspected, go on with the others and exit with an error
 (`commands::Elsewhere`).
+
+`commands::listings` lists several runtimes at once and waits
+`LISTING_GRACE` (2 s) at most, for what only looks at a runtime beside its
+own work: the checks before a service container is created
+([services](instances/services.md#on-several-runtimes)), `service ls`,
+`container_backend`.
 
 The engine is reached through `Backend::command`, or `Backend::engine`
 (program and leading arguments) where an argv is built. Its binary's name

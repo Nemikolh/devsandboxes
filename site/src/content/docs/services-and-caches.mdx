@@ -52,7 +52,7 @@ devsandbox rebuild api                 # npm install, served from the cache
 A service without `scope` is isolated: one container per instance, on a network of its own. `scope = "global"` makes one container shared by every sandbox that lists it. Both answer to the service's name.
 
 - Isolated services follow their instance through `stop`, `start` and `rm`. Give them no host `ports`, since a second instance would collide. Use [`devsandbox port`](/docs/profiles#port-forwarding) instead.
-- A global service keeps running for the others. `devsandbox gc` removes it once no instance uses it.
+- A global service keeps running for the others. `devsandbox gc` removes it once no instance uses it. If your instances are on both docker and podman, each has its own copy, with its own data.
 - `devsandbox service rebuild postgres` applies config changes and rewires running sandboxes in place. The data lives in the container, so keep a way to re-seed.
 
 ## Caches

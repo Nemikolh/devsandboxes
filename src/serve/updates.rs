@@ -20,7 +20,8 @@ use anyhow::Result;
 use crate::config::Config;
 use crate::devsbd::notify::{Level, Record};
 use crate::inbox::SinkAction;
-use crate::runtime::{backend, bounded};
+use crate::commands::update::supported;
+use crate::runtime::{backend, bounded, default_runtime, of, Runtime};
 use crate::state::{Instance, State, UpdateRecord};
 use crate::updates::Interval;
 
@@ -137,11 +138,23 @@ pub fn pass(env: &mut impl Env, log: &dyn Fn(&str)) {
 pub struct Live<'a> {
     pub stopped: &'a dyn Fn() -> bool,
     sandboxes_with_an_instance: BTreeMap<PathBuf, BTreeSet<String>>,
+    state: State,
+}
+
+fn any_ready(runtimes: &[Runtime], mut list: impl FnMut(Runtime) -> Result<()>) -> Result<(), String> {
+    let mut why = None;
+    for rt in runtimes {
+        match list(*rt) {
+            Ok(()) => return Ok(()),
+            Err(e) => why = why.or(Some(format!("the runtime is not reachable ({e:#})"))),
+        }
+    }
+    Err(why.unwrap_or_else(|| format!("updates on Apple's container: {}", crate::NOT_SUPPORTED_YET)))
 }
 
 impl<'a> Live<'a> {
     pub fn new(stopped: &'a dyn Fn() -> bool) -> Live<'a> {
-        Live { stopped, sandboxes_with_an_instance: BTreeMap::new() }
+        Live { stopped, sandboxes_with_an_instance: BTreeMap::new(), state: State::default() }
     }
 }
 
@@ -158,13 +171,16 @@ impl Env for Live<'_> {
                 self.sandboxes_with_an_instance.entry(root.clone()).or_default().insert(info.sandbox.clone());
             }
         }
-        super::host::config_roots(&state)
+        let roots = super::host::config_roots(&state);
+        self.state = state;
+        roots
     }
 
     fn declared(&mut self, root: &Path) -> Result<Root> {
         let config = Config::load(root)?;
         let project = crate::commands::services::project_id(root)?;
-        let (declared, skipped) = crate::commands::update::declared(&project, &config);
+        let runtimes = supported(crate::commands::services::project_runtimes(&self.state, &project, default_runtime()));
+        let (declared, skipped) = crate::commands::update::declared(&project, &config, &runtimes);
         for (sandbox, e) in skipped {
             eprintln!("updates: {}: sandbox `{sandbox}`: {e:#}", root.display());
         }
@@ -185,11 +201,8 @@ impl Env for Live<'_> {
     }
 
     fn ready(&mut self) -> Result<(), String> {
-        let b = backend();
-        if b.name() == "container" {
-            return Err(format!("updates on Apple's container: {}", crate::NOT_SUPPORTED_YET));
-        }
-        b.list(false, crate::runtime::NAME_PREFIX).map(|_| ()).map_err(|e| format!("the runtime is not reachable ({e:#})"))
+        let in_use = supported(crate::snapshot::runtimes_in_use(default_runtime(), &self.state));
+        any_ready(&in_use, |rt| of(rt).list(false, crate::runtime::NAME_PREFIX).map(drop))
     }
 
     fn claim(&mut self, project: &str, name: &str, every: Duration, now: u64) -> Result<Option<UpdateRecord>> {
@@ -296,6 +309,16 @@ mod tests {
         assert_eq!(interval(None, DAY), Some(DAY));
         assert_eq!(interval(Some(Interval::Never), DAY), None);
         assert_eq!(interval(Some(Interval::Every(Duration::from_secs(H))), DAY), Some(Duration::from_secs(H)));
+    }
+
+    #[test]
+    fn a_pass_needs_one_runtime_that_answers() {
+        use Runtime::{Docker, Podman};
+        let only = |up: Runtime| move |rt: Runtime| if rt == up { Ok(()) } else { anyhow::bail!("no socket for {rt:?}") };
+        assert_eq!(any_ready(&[Docker, Podman], only(Podman)), Ok(()));
+        assert_eq!(any_ready(&[Docker], only(Podman)), Err("the runtime is not reachable (no socket for Docker)".into()));
+        assert_eq!(any_ready(&[Docker, Podman], only(Runtime::Apple)), Err("the runtime is not reachable (no socket for Docker)".into()));
+        assert!(any_ready(&[], |_| panic!("asked")).unwrap_err().contains("not supported yet"));
     }
 
     #[test]

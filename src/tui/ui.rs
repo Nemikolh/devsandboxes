@@ -444,7 +444,7 @@ fn source_style(source: &str) -> Style {
 }
 
 fn service_status_cell(r: &ServiceRow) -> Cell<'static> {
-    if r.containers.iter().any(|(_, s, _)| *s == ContainerStatus::Unknown) {
+    if !r.containers.is_empty() && r.containers.iter().all(|(_, s, _)| *s == ContainerStatus::Unknown) {
         return Cell::from(Span::styled("…", Style::default().add_modifier(Modifier::DIM)));
     }
     let running = r
@@ -455,7 +455,7 @@ fn service_status_cell(r: &ServiceRow) -> Cell<'static> {
     let present = r
         .containers
         .iter()
-        .filter(|(_, s, _)| !matches!(s, ContainerStatus::Missing))
+        .filter(|(_, s, _)| !matches!(s, ContainerStatus::Missing | ContainerStatus::Unknown))
         .count();
     if running > 0 {
         Cell::from(Span::styled(
@@ -495,12 +495,17 @@ fn draw_service_detail(
             Style::default().add_modifier(Modifier::DIM),
         )));
     } else {
-        for (name, status, _) in &r.containers {
-            lines.push(Line::from(vec![
+        let several = r.containers.iter().any(|(_, _, rt)| *rt != r.containers[0].2);
+        for (name, status, rt) in &r.containers {
+            let mut line = vec![
                 Span::raw(name.clone()),
                 Span::raw("  "),
                 Span::styled(status.label().to_string(), status_style(status)),
-            ]));
+            ];
+            if several {
+                line.push(Span::raw(format!("  on {}", crate::runtime::of(*rt).name())));
+            }
+            lines.push(Line::from(line));
         }
     }
     let ports = if r.ports.is_empty() {
@@ -2931,6 +2936,34 @@ mod tests {
     use crate::tui::app::App;
     use crate::tui::term::TermSession;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_copy_nobody_could_ask_about_does_not_hide_a_running_one() {
+        use crate::runtime::Runtime;
+        let cell = |statuses: &[ContainerStatus]| {
+            let containers = statuses.iter().map(|s| ("db".to_string(), s.clone(), Runtime::Docker)).collect();
+            service_status_cell(&ServiceRow {
+                name: "db".into(),
+                scope: "global".into(),
+                source: String::new(),
+                ports: Vec::new(),
+                containers,
+                used_by: Vec::new(),
+                env_len: 0,
+                command: None,
+                config_hash: String::new(),
+                drift: None,
+                root: None,
+                mesh_root: None,
+                machine: None,
+            })
+        };
+        let up = || ContainerStatus::Running("Up 1s".into());
+        assert_eq!(cell(&[ContainerStatus::Unknown, up()]), cell(&[up()]));
+        assert_eq!(cell(&[ContainerStatus::Unknown, ContainerStatus::Missing]), cell(&[ContainerStatus::Missing]));
+        assert_eq!(cell(&[ContainerStatus::Unknown, ContainerStatus::Unknown]), cell(&[ContainerStatus::Unknown]));
+        assert_ne!(cell(&[ContainerStatus::Unknown]), cell(&[]));
+    }
 
     fn app_with_terms(sessions: Vec<TermSession>) -> App {
         let mut app = App::new(PathBuf::from("/tmp"));

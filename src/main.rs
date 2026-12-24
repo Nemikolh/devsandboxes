@@ -218,7 +218,8 @@ enum Command {
         #[arg(long)]
         keep_branch: bool,
         /// Remove even with uncommitted changes in the worktree (discarded)
-        /// or when a teardown step fails (warned, then skipped)
+        /// or when a teardown step fails (warned, then skipped). With its
+        /// runtime down, forget it and leave its container there
         #[arg(short, long)]
         force: bool,
         /// Where the branch question would come up, fail (exit 3, the

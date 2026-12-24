@@ -9,7 +9,10 @@ Code: `src/commands/services.rs` (`project_id`, `network_name`,
 `instance_network`, `service_container`, `isolated_service_container`,
 `ensure_services`, `ensure_service`, `service_image`, `build_args`,
 `service_run_args`, `prefer_same_host_ports`, `check_port_conflicts`,
-`ensure_network`, `service_refs`, `gc`, `rebuild`, `ls`),
+`port_taken_elsewhere`, `second_copy_note`, `ensure_network`,
+`service_refs`, `project_runtimes`, `Sweep`, `maybe_running`,
+`unused_services`, `unused_networks`, `gc`, `rebuild_plan`,
+`port_wanted_twice`, `rebuild`, `ls`),
 `src/commands/subnet.rs` (`host_nets`, `conflict`, `free_subnets`),
 `src/commands/stop.rs`
 (`service_containers`), `src/commands/rm.rs` (`remove_container`),
@@ -25,12 +28,31 @@ is accepted. Isolated names use the instance's persistent
 | scope | container | network |
 |---|---|---|
 | `isolated` (default) | `devsandbox-svc-<project>-<instance_id>-<name>`, one per instance | `devsandbox-net-<project>-<instance_id>` |
-| `global` | `devsandbox-svc-<project>-<name>`, one per config root | `devsandbox-net-<project>` |
+| `global` | `devsandbox-svc-<project>-<name>`, one per config root and runtime | `devsandbox-net-<project>` |
 
-Isolated services run on their instance's runtime, global ones on the
-default runtime; an instance on another runtime can't use a global one
-([runtimes](../runtimes.md#backend)). `gc` and `ls` read the default
-runtime only.
+A service runs on the runtime of the instance using it
+([runtimes](../runtimes.md#backend)).
+
+### On several runtimes
+
+A `global` service has one container per runtime its instances are on,
+each on that runtime's own `devsandbox-net-<project>`, with the same name
+and separate data
+([why](decisions.md#a-global-service-is-one-per-runtime)). When
+`ensure_service` is about to create a container and other runtimes are in
+use (`snapshot::runtimes_in_use`), it lists them once per
+`ensure_services` (`OtherRuntimes`, over `commands::listings`: 2 s at most,
+one that doesn't answer is ignored). With one runtime in use nothing is
+asked. Then:
+
+- a `global` service that has a container there gets a note naming both
+  runtimes once the new one is created (`second_copy_note`; not from
+  `service rebuild`, which remakes what was there);
+- a `ports` entry with a fixed host port that isn't free on this host and
+  that a running container there publishes is an error naming that
+  container and its runtime (`port_taken_elsewhere`), so two copies of a
+  global service can't both publish a fixed port. A bare port falls back
+  to one the runtime picks, as whenever the host port is taken.
 
 Labels: `devsandbox.service`, `devsandbox.project`, `devsandbox.scope`,
 `devsandbox.instance` (isolated only), `devsandbox.config_hash`,
@@ -171,20 +193,44 @@ gVisor.
 
 ## gc
 
-`devsandbox gc [--force]`, per config root. References are derived from state
-plus the runtime (`service_refs`): instances whose sandbox exists in this
-config and whose container is running, or that are mid-`run` (in flight).
+`devsandbox gc [--force]`, per config root, on each of its runtimes
+(`project_runtimes`: the default and those its instances are recorded on).
+It lists every runtime's containers first; one that can't be listed is
+skipped with a warning, nothing on it deleted, and `gc` exits with an error
+once the rest is done (`Sweep`). With a single runtime, its error ends `gc`
+before anything is deleted.
 
-- Removes this project's service containers not referenced: a global one no
-  live instance lists, an isolated one whose instance isn't live or no longer
-  lists it.
-- Network sweep: lists network names (`Backend::network_names`), dropping
-  `devsandbox-net-<project>` when no live instance uses a global service
+References are derived from state plus the runtimes (`service_refs`):
+instances whose sandbox exists in this config and that are live: running,
+mid-`run` (in flight), or not known to be stopped (`maybe_running`, which
+gives the runtimes each may be running on). An instance is known to be
+stopped only when its runtime was listed and says its container isn't
+running, or when that listing lacks it and the runtime, asked again,
+doesn't say it runs. `is_running` alone can't tell: docker's and podman's
+answer "no such container" when they are down. The state is read after the
+listings, so an instance made while they ran counts too.
+
+An instance with no recorded runtime may be on any of those `gc` covers
+(`may_be_on`): it is where a listing has its container, and may be running
+on one that couldn't be listed. An instance another config root made keeps
+no global service here, even with a sandbox of the same name; one with no
+recorded project does (`Instance::in_project`).
+
+- Removes this project's service containers not referenced
+  (`unused_services`): a global one no live instance on that runtime lists,
+  an isolated one whose instance isn't live or no longer lists it. An
+  instance also counts as on a runtime whose listing has its container, so
+  two names for one engine (podman's `docker` command) don't lose a service
+  in use. A container removed under one name is not removed, or reported,
+  again under the other (`remove_once`).
+- Network sweep (`unused_networks`): lists network names (`Backend::network_names`), dropping
+  `devsandbox-net-<project>` when no live instance on that runtime uses a global service
   and each `devsandbox-net-<project>-<id>` whose instance isn't live, either
   only once no container, stopped ones included, is attached
   (`Backend::network_in_use`; docker would otherwise remove a network from
   under a stopped container). A failed `network rm` is a warning.
-- Also reaps orphaned shell-history dirs under
+- Once per run, whatever the runtimes answered, as only `state.toml` decides
+  it and never whether an instance runs: reaps orphaned shell-history dirs under
   `shared-volumes/history/` and per-instance cache dirs under
   `shared-volumes/caches/` (`gc_caches`; both confirmed per entry unless
   `--force`, ids matched on the persistent id across every config root, and
@@ -217,15 +263,18 @@ config and whose container is running, or that are mid-`run` (in flight).
   `rm` keeps history so it survives rebuilds; this is the explicit reaping
   path.
 
-"Live" means running: a stopped instance's isolated service containers are
+A stopped instance's isolated service containers are
 collected too; its next `start` recreates them from scratch via `ensure_services`.
 
 ## service ls
 
 `devsandbox service ls [--json]`: `NAME SCOPE SOURCE PORTS USED BY STATUS`
 for every service in the config, built from `snapshot::service_rows`, the
-same rows the dashboard's Services view uses. A runtime that's down is data:
-the error goes to stderr and statuses read `missing`.
+same rows the dashboard's Services view uses. It lists the default runtime
+and those the instances using this config are on; a global service has one
+container per runtime its users are on, or the default's when it has none.
+A runtime that's down is data: the error goes to stderr and its containers
+are `unknown`.
 
 ## service rebuild
 

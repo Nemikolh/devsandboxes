@@ -8,7 +8,9 @@
 //! command's program is its entrypoint (the image's own would start a
 //! sandbox). It has no instance of its own, so it gets the guards
 //! `run_container` applies to its final argv, and every instance's paths are
-//! someone else's. Apple's container isn't supported: no image dates or labels
+//! someone else's. The dir is on the host and shared, so one run serves the
+//! sandboxes of every runtime: the images of each in use are looked at and the
+//! newest runs, on its own. Apple's container isn't supported: no image dates or labels
 //! to pick by, nor the identity plan's flags. The sandboxes whose features
 //! declare an update now are resolved and fetched into the cache like at `run`.
 
@@ -21,19 +23,19 @@ use crate::commands::run;
 use crate::commands::services;
 use crate::config::{Config, Mount, MountContext, MountObject};
 use crate::features;
-use crate::runtime::{backend, Backend};
+use crate::runtime::{default_runtime, of, Backend, Runtime};
 use crate::state::{Instance, State};
 use crate::updates::{self, Baked, Update};
 
 pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     updates::check_name(name)?;
-    let b = backend();
-    if b.name() == "container" {
+    let project = services::project_id(dir)?;
+    let runtimes = supported(services::project_runtimes(&State::load()?, &project, default_runtime()));
+    if runtimes.is_empty() {
         bail!("`devsandbox update` on Apple's container: {}", crate::NOT_SUPPORTED_YET);
     }
     let config = Config::load(dir)?;
-    let project = services::project_id(dir)?;
-    let images = images(config.sandboxes.keys(), |sandbox| facts(b, &run::features_image(&project, sandbox)));
+    let images = images(&runtimes, config.sandboxes.keys(), |rt, sandbox| facts(of(rt), &run::features_image(&project, sandbox)));
     for image in &images {
         if let Err(e) = &image.baked {
             crate::warning!("sandbox `{}`: {e:#}", image.sandbox);
@@ -50,9 +52,11 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
         }
         bail!(refusal(name, &images, &declaring));
     };
+    let b = of(images[i].runtime);
     let sandbox = config.resolve_sandbox(&images[i].sandbox)?;
     let image = run::features_image(&project, &sandbox.name);
-    eprintln!("update `{name}`: from `{image}` (sandbox `{}`)", sandbox.name);
+    let on = if runtimes.len() > 1 { format!(", on {}", b.name()) } else { String::new() };
+    eprintln!("update `{name}`: from `{image}` (sandbox `{}`{on})", sandbox.name);
 
     let props = &sandbox.properties;
     let isolation_args = run::isolation_decision(props.isolation, || b.gvisor_support())?;
@@ -81,6 +85,11 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     })
 }
 
+pub fn supported(mut runtimes: Vec<Runtime>) -> Vec<Runtime> {
+    runtimes.retain(|rt| *rt != Runtime::Apple);
+    runtimes
+}
+
 struct Facts {
     created_unix: Option<u64>,
     labels: BTreeMap<String, String>,
@@ -92,17 +101,24 @@ fn facts(b: &dyn Backend, tag: &str) -> Option<Facts> {
 }
 
 struct Image {
+    runtime: Runtime,
     sandbox: String,
     created_unix: Option<u64>,
     baked: Result<Option<Vec<Baked>>>,
 }
 
-fn images<'a>(sandboxes: impl Iterator<Item = &'a String>, mut facts: impl FnMut(&str) -> Option<Facts>) -> Vec<Image> {
-    sandboxes
-        .filter_map(|sandbox| {
-            let Facts { created_unix, labels } = facts(sandbox)?;
+fn images<'a>(
+    runtimes: &[Runtime],
+    sandboxes: impl Iterator<Item = &'a String> + Clone,
+    mut facts: impl FnMut(Runtime, &str) -> Option<Facts>,
+) -> Vec<Image> {
+    runtimes
+        .iter()
+        .flat_map(|rt| sandboxes.clone().map(move |sandbox| (*rt, sandbox)))
+        .filter_map(|(runtime, sandbox)| {
+            let Facts { created_unix, labels } = facts(runtime, sandbox)?;
             let baked = labels.get(updates::LABEL).map(|label| updates::from_label(label)).transpose();
-            Some(Image { sandbox: sandbox.clone(), created_unix, baked })
+            Some(Image { runtime, sandbox: sandbox.clone(), created_unix, baked })
         })
         .collect()
 }
@@ -141,9 +157,12 @@ pub struct Declared {
     pub sandboxes: Vec<String>,
 }
 
-pub fn declared(project: &str, config: &Config) -> (BTreeMap<String, Declared>, Vec<(String, anyhow::Error)>) {
-    let b = backend();
-    declared_in(images(config.sandboxes.keys(), |sandbox| facts(b, &run::features_image(project, sandbox))))
+pub fn declared(
+    project: &str,
+    config: &Config,
+    runtimes: &[Runtime],
+) -> (BTreeMap<String, Declared>, Vec<(String, anyhow::Error)>) {
+    declared_in(images(runtimes, config.sandboxes.keys(), |rt, sandbox| facts(of(rt), &run::features_image(project, sandbox))))
 }
 
 fn declared_in(images: Vec<Image>) -> (BTreeMap<String, Declared>, Vec<(String, anyhow::Error)>) {
@@ -287,7 +306,7 @@ mod tests {
     fn seen(all: &[&str], built: Vec<(String, Facts)>) -> Vec<Image> {
         let mut built: BTreeMap<String, Facts> = built.into_iter().collect();
         let all: Vec<String> = all.iter().map(|s| s.to_string()).collect();
-        images(all.iter(), |s| built.remove(s))
+        images(&[Runtime::Docker], all.iter(), |_, s| built.remove(s))
     }
 
     #[test]
@@ -308,6 +327,25 @@ mod tests {
         assert_eq!((images[i].sandbox.as_str(), baked.update.every.as_secs()), ("c", 2 * 86400));
         assert_eq!(baked.source, "${sharedVolumes}/x");
         assert!(choose(&images, "nope").is_none());
+    }
+
+    #[test]
+    fn the_newest_image_is_picked_across_the_runtimes_in_use_and_a_tie_goes_to_the_default() {
+        use Runtime::{Apple, Docker, Podman};
+        assert_eq!(supported(vec![Podman, Docker, Apple]), [Podman, Docker]);
+        assert!(supported(vec![Apple]).is_empty());
+        let sandboxes = ["a".to_string(), "b".to_string()];
+        let pick = |built: &[(Runtime, &str, u64)]| {
+            let images = images(&[Podman, Docker], sandboxes.iter(), |rt, sandbox| {
+                let (_, _, created) = built.iter().find(|(on, s, _)| (*on, *s) == (rt, sandbox))?;
+                Some(image(sandbox, Some(*created), Some(serde_json::json!([entry("upd", "1d")]))).1)
+            });
+            choose(&images, "upd").map(|(i, _)| (images[i].runtime, images[i].sandbox.clone()))
+        };
+        assert_eq!(pick(&[(Podman, "a", 5), (Docker, "b", 9)]), Some((Docker, "b".into())));
+        assert_eq!(pick(&[(Podman, "b", 5), (Docker, "a", 5)]), Some((Podman, "b".into())));
+        assert_eq!(pick(&[(Docker, "a", 1)]), Some((Docker, "a".into())), "the other down or without one");
+        assert_eq!(pick(&[]), None);
     }
 
     #[test]
@@ -380,7 +418,7 @@ mod tests {
     #[test_utils::docker_test]
     fn update_writes_its_dir_with_docker() -> Result<(), String> {
         let image = "alpine:3.20";
-        let rt = backend();
+        let rt = crate::runtime::backend();
         if rt.image_id(image).ok().flatten().is_none() {
             rt.output_quiet(&["pull", "-q", image]).map_err(|_| "cannot pull alpine:3.20")?;
         }

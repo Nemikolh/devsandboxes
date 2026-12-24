@@ -403,7 +403,9 @@ those instances are recorded on: `[{"name": "docker", "installed": true,
 installed has an `error` (in the snapshot's `error` too), and its
 containers are `unknown`, or in a watched root's pushes their last known
 status, never `missing`. Each instance row says its `runtime`, and a
-service's `containers` are `[name, status, runtime]`.
+service's `containers` are `[name, status, runtime]`: an isolated one has
+one per instance using it, a global one, one per runtime those are on (the
+default's when none uses it), all of the same name.
 
 Each instance row carries `profile` (absent when it has none) and
 `profile_disallowed` (`true` when its sandbox no longer allows that
@@ -734,7 +736,9 @@ Only devsandbox's own containers (names starting `devsandbox-`, instances
 and services alike): the API is no generic runtime proxy. A runtime error
 is `internal` with the runtime's message, a missing container included:
 the runtimes' messages don't tell it apart from a runtime that's down
-reliably enough for `not-found`.
+reliably enough for `not-found`. A global service's name may be on two
+runtimes: the answer is about a running container, the default runtime's
+first.
 
 ### `containers.logs`
 
@@ -1513,6 +1517,11 @@ branch with commits not on its remote, and off a TTY (as here) keeps it.
 With `"ask": true` it answers the error `confirm` instead, `message` the
 question, having removed nothing; the client asks its user and resends with
 `deleteBranch` set. Without `ask`, the non-TTY default applies.
+
+**`rm` with its runtime down**: `failed`, having removed nothing, unless
+`force`, which drops the instance and leaves its container there. An
+instance whose `run` failed while preparing never had a container and is
+removed without `force`.
 
 **`run`'s claim approval**: a feature's claim version the credential
 hasn't approved is recorded pending and refuses the run. With `"ask":

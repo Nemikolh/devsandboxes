@@ -232,7 +232,11 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
    services are left for `gc`. A worktree with uncommitted or untracked changes
    makes `rm` refuse up front, removing nothing: commit, stash or discard them
    first, or pass `--force` (`-f`) to discard them. `--force` also warns and
-   moves on when a teardown step fails, so the instance always leaves state. Branch handling applies to the worktree's current branch (the
+   moves on when a teardown step fails, so the instance always leaves state.
+   When the instance's container runtime doesn't answer, `rm` stops before
+   removing anything: start the runtime, or pass `--force` to forget the
+   instance and leave its container there (it discards uncommitted changes
+   as well). Branch handling applies to the worktree's current branch (the
    recorded one when detached), never the remote's default branch:
    `--delete-branch` deletes it (`git branch -D`, unmerged commits too),
    `--keep-branch` keeps it. With neither, `rm` runs `git fetch --prune origin`,
@@ -244,7 +248,9 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
 10. **`gc [--force]`** — reap shared services no live instance references, orphaned
    networks, orphaned shell-history files, per-instance caches and
    per-instance bind dirs (`--force` skips the per-entry confirm) and agent
-   links. Housekeeping, not part of a normal task loop.
+   links. With instances on several container runtimes it cleans each; one
+   that doesn't answer is skipped with a warning, nothing on it deleted, and
+   `gc` exits non-zero. Housekeeping, not part of a normal task loop.
 
 11. Less common:
    - **`profile <name> [<profile>]`** — show an instance's profile and what

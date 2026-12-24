@@ -16,8 +16,8 @@ limitation means editing this file in the same commit.
   "gvisor"` on a sandbox or template (runsc on docker, refused where the
   host can't). Next: a `runtime` key pinning a
   sandbox to docker, podman or Apple `container` (an instance keeps the
-  runtime it was created on, but `gc`, `service ls`, `update` and the
-  daemon's capacity report only see the default one); then `isolation = "vm"`, a VM per sandbox.
+  runtime it was created on, but the daemon's capacity report only sees the
+  default one); then `isolation = "vm"`, a VM per sandbox.
   → [plan](plans/active/isolation.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -368,6 +368,20 @@ is frozen: no new work on it.
 - `gc` counts only running (or in-flight) instances as live, so it reaps a
   stopped instance's isolated services; the next `start` recreates them
   empty. → [services](architecture/instances/services.md); `services::gc`
+- `gc` looks at the default runtime and those the config root's instances
+  are recorded on. What is left on another once its last instance is gone (a
+  global service, its network) stays until `gc` runs with
+  `DEVSANDBOX_RUNTIME` naming it. `services::project_runtimes`
+- With a global service on two runtimes, `logs`, `inspect` and the
+  dashboard's Services tab show one container (a running one, the default
+  runtime's first), and a `forwardPorts` entry on it forwards one per config
+  root. On a machine, the dashboard's terminal opens the one its first user
+  is on. A forward with no named instance may move to the other runtime's
+  container when the instances running there change.
+  `commands::container_backend`, `port::global_runtime`
+- `rm`, `gc` and scheduled updates wait for a runtime that hangs instead of
+  failing: only a runtime that answers with an error counts as down.
+  `rm::preflight`, `services::Sweep`
 - A drifted service is only warned about on `run`/`start`, and the warning
   suggests `gc` + re-run instead of `devsandbox service rebuild`.
   → [drift](architecture/instances/rebuild-and-drift.md); `services::ensure_service`
@@ -1097,8 +1111,9 @@ is frozen: no new work on it.
   `true`), no file binds (feature file mounts skipped, no ssh-agent mount
   fallback), CPU shows `-`. → [runtimes](architecture/runtimes.md);
   `AppleContainer::supports_*`
-- Apple `container`: `devsandbox update` is refused (no image dates to
-  pick the newest features image by). `commands::update::update`
+- Apple `container`: `devsandbox update` doesn't look at its images (no
+  dates to pick the newest by), and is refused when it is the only runtime
+  in use. `commands::update::supported`
 - GPUs: NVIDIA only, and every GPU (`--gpus all`, `--device
   nvidia.com/gpu=all`): no device selection, and `hostRequirements.gpu`'s
   `cores` / `memory` aren't enforced (warned). `GpuSupport::run_args`

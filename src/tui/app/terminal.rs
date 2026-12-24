@@ -548,8 +548,8 @@ impl App {
         let own = snapshot.services.iter().filter(|r| r.machine.is_none()).flat_map(|r| &r.containers);
         let runtime = own
             .filter(|(c, _, _)| c == container)
+            .min_by_key(|(_, status, _)| !matches!(status, ContainerStatus::Running(_)))
             .map(|(_, _, runtime)| *runtime)
-            .next()
             .ok_or_else(|| terminal(format!("`{container}` not in the snapshot")))?;
         let (program, leading) = crate::runtime::of(runtime).engine();
         let exec = ["exec", "-i", "-t", container].into_iter().chain(SHELL_FALLBACK_CMD);
@@ -1217,6 +1217,13 @@ mod tests {
         }
         assert!(app.term_argv("svc", "devsandbox-svc-gone", false, ID).unwrap_err().contains("not in the snapshot"));
         assert!(app.exec_cli.is_err());
+
+        app.set_snapshot(service_snapshot(vec![
+            ("devsandbox-svc-db".into(), ContainerStatus::Exited("Exited (0)".into()), Runtime::Docker),
+            ("devsandbox-svc-db".into(), running(), Runtime::Podman),
+        ]));
+        let (argv, _) = app.term_argv("svc", "devsandbox-svc-db", false, ID).unwrap();
+        assert_eq!(argv[0], crate::runtime::of(Runtime::Podman).engine().0, "of two copies, the one running");
     }
 
     #[test]

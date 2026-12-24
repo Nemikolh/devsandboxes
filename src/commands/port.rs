@@ -32,8 +32,8 @@ use crate::config::{Config, ServiceScope};
 use crate::devsbd::format_procs;
 #[cfg(unix)]
 use crate::devsbd::forward::HostPort;
-use crate::runtime::{default_runtime, ContainerRef};
-use crate::state::State;
+use crate::runtime::{default_runtime, ContainerRef, Runtime};
+use crate::state::{Instance, State};
 
 use super::services;
 
@@ -90,14 +90,15 @@ pub fn plan(
                     });
                 }
                 ServiceScope::Global => {
+                    let runtime = global_runtime(config, state, running, project, instance_key, service, default_runtime());
                     let via = instance_key
                         .and_then(|key| via_instance(config, state, running, scope, project, key, service))
-                        .or_else(|| first_referencing(config, state, running, scope, project, service));
+                        .or_else(|| first_referencing(config, state, running, scope, project, runtime, service));
                     if let Some(via) = via {
                         plans.push(via);
                     }
                     plans.push(Planned::Inject {
-                        service_container: global_service_ref(project, service),
+                        service_container: global_service_ref(runtime, project, service),
                     });
                 }
             }
@@ -147,18 +148,36 @@ pub(crate) fn listening_procs(container: &ContainerRef, port: u16) -> Option<Str
     format_procs(&parse_lsof_f(&out))
 }
 
-fn global_service_ref(project: &str, service: &str) -> ContainerRef {
-    ContainerRef::new(default_runtime(), services::service_container(project, service))
+fn global_service_ref(runtime: Runtime, project: &str, service: &str) -> ContainerRef {
+    ContainerRef::new(runtime, services::service_container(project, service))
+}
+
+fn global_runtime(
+    config: &Config,
+    state: &State,
+    running: &BTreeSet<String>,
+    project: &str,
+    key: Option<&str>,
+    service: &str,
+    default: Runtime,
+) -> Runtime {
+    let uses = |i: &Instance| i.in_project(project) && references(config, &i.sandbox, service);
+    if let Some(named) = key.and_then(|key| state.instances.get(key)).filter(|i| uses(i)) {
+        return named.runtime();
+    }
+    let users: Vec<(&String, Runtime)> = state.instances.iter().filter(|(_, i)| uses(i)).map(|(k, i)| (k, i.runtime())).collect();
+    let pick = |up: bool| {
+        users.iter().filter(|(k, _)| !up || running.contains(*k)).map(|(_, rt)| *rt).min_by_key(|rt| *rt != default)
+    };
+    pick(true).or_else(|| pick(false)).unwrap_or(default)
 }
 
 fn service_container_ref(scope: ServiceScope, state: &State, project: &str, key: &str, service: &str) -> ContainerRef {
+    let (runtime, id) =
+        state.instances.get(key).map_or_else(|| (default_runtime(), key), |i| (i.runtime(), i.instance_id.as_str()));
     match scope {
-        ServiceScope::Isolated => {
-            let (runtime, id) =
-                state.instances.get(key).map_or_else(|| (default_runtime(), key), |i| (i.runtime(), i.instance_id.as_str()));
-            ContainerRef::new(runtime, services::isolated_service_container(project, id, service))
-        }
-        ServiceScope::Global => global_service_ref(project, service),
+        ServiceScope::Isolated => ContainerRef::new(runtime, services::isolated_service_container(project, id, service)),
+        ServiceScope::Global => global_service_ref(runtime, project, service),
     }
 }
 
@@ -189,10 +208,12 @@ fn first_referencing(
     running: &BTreeSet<String>,
     scope: ServiceScope,
     project: &str,
+    runtime: Runtime,
     service: &str,
 ) -> Option<Planned> {
     state.instances.iter().find_map(|(key, info)| {
-        (running.contains(key) && references(config, &info.sandbox, service)).then(|| {
+        let uses = info.in_project(project) && references(config, &info.sandbox, service);
+        (uses && info.runtime() == runtime && running.contains(key)).then(|| {
             Planned::ViaInstance {
                 key: key.clone(),
                 container: info.container_ref(),
@@ -226,7 +247,7 @@ pub(crate) fn service_container_for(
     Ok(service_container_ref(scope, state, project, key, service))
 }
 
-fn references(config: &Config, sandbox: &str, service: &str) -> bool {
+pub(super) fn references(config: &Config, sandbox: &str, service: &str) -> bool {
     config
         .resolve_sandbox(sandbox)
         .ok()
@@ -262,7 +283,7 @@ pub fn resolver_in(
 ) -> Box<dyn Fn() -> Result<crate::devsbd::forward::Route, String> + Send + Sync> {
     use std::sync::Mutex;
 
-    let inject_arch_cached_across_respawns: Mutex<Option<crate::devsbd::Arch>> = Mutex::new(None);
+    let inject_arch_cached_across_respawns: Mutex<std::collections::BTreeMap<ContainerRef, crate::devsbd::Arch>> = Mutex::default();
 
     Box::new(move || {
         let config = Config::load(&dir).map_err(|e| format!("{e:#}"))?;
@@ -329,10 +350,10 @@ pub fn resolver_in(
                         let name = service.as_deref().unwrap_or_default();
                         return Err(format!("no running container for service `{name}`"));
                     }
-                    let cached = *inject_arch_cached_across_respawns.lock().unwrap();
+                    let cached = inject_arch_cached_across_respawns.lock().unwrap().get(&service_container).copied();
                     match crate::devsbd::ensure(service_container.backend(), &service_container.name, cached, true) {
                         Some(arch) => {
-                            *inject_arch_cached_across_respawns.lock().unwrap() = Some(arch);
+                            inject_arch_cached_across_respawns.lock().unwrap().insert(service_container.clone(), arch);
                             let alias = service.as_deref().unwrap_or_default();
                             return Ok(crate::devsbd::forward::Route {
                                 process_container: service_container.clone(),
@@ -614,8 +635,6 @@ fn process_reprint_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::Runtime;
-    use crate::state::Instance;
     use std::time::Duration;
 
     const CONFIG: &str = r#"
@@ -661,7 +680,7 @@ image = "node"
         ContainerRef::new(other_than_default(), name)
     }
 
-    fn shared(name: &str) -> ContainerRef {
+    fn on_default(name: &str) -> ContainerRef {
         ContainerRef::new(default_runtime(), name)
     }
 
@@ -842,7 +861,7 @@ image = "node"
         let c = |key: &str, svc: &str| service_container_for(&config(), &state, PROJECT, key, svc);
         assert_eq!(c("app-1", "db").unwrap(), own(&services::isolated_service_container(PROJECT, "app-1", "db")));
         assert_eq!(c("app-renamed", "db").unwrap(), own(&services::isolated_service_container(PROJECT, "app-9", "db")), "by id");
-        assert_eq!(c("app-2", "cache").unwrap(), shared(&services::service_container(PROJECT, "cache")), "global: the shared one");
+        assert_eq!(c("app-2", "cache").unwrap(), own(&services::service_container(PROJECT, "cache")), "global: the copy on its runtime");
         assert_eq!(c("plain-1", "db").unwrap_err(), "instance `plain-1` doesn't use service `db`");
         assert_eq!(c("foreign", "db").unwrap_err(), "instance `foreign` doesn't use service `db`", "another root's sandbox");
         assert_eq!(c("nope", "db").unwrap_err(), "no sandbox instance `nope`");
@@ -860,9 +879,9 @@ image = "node"
                     key: "app-2".into(),
                     container: own("devsandbox-app-2"),
                     alias: "cache".into(),
-                    service_container: shared(&services::service_container(PROJECT, "cache")),
+                    service_container: own(&services::service_container(PROJECT, "cache")),
                 },
-                Planned::Inject { service_container: shared(&services::service_container(PROJECT, "cache")) },
+                Planned::Inject { service_container: own(&services::service_container(PROJECT, "cache")) },
             ]
         );
     }
@@ -878,7 +897,7 @@ image = "node"
                 key: "app-1".into(),
                 container: own("devsandbox-app-1"),
                 alias: "cache".into(),
-                service_container: shared(&services::service_container(PROJECT, "cache")),
+                service_container: own(&services::service_container(PROJECT, "cache")),
             }
         );
     }
@@ -894,7 +913,7 @@ image = "node"
                 key: "app-1".into(),
                 container: own("devsandbox-app-1"),
                 alias: "cache".into(),
-                service_container: shared(&services::service_container(PROJECT, "cache")),
+                service_container: own(&services::service_container(PROJECT, "cache")),
             }
         );
     }
@@ -904,8 +923,42 @@ image = "node"
         let plans = plan(&config(), &state(), &running(&["plain-1"]), PROJECT, None, Some("cache")).unwrap();
         assert_eq!(
             plans,
-            vec![Planned::Inject { service_container: shared(&services::service_container(PROJECT, "cache")) }]
+            vec![Planned::Inject { service_container: own(&services::service_container(PROJECT, "cache")) }]
         );
+    }
+
+    #[test]
+    fn a_global_service_is_reached_on_the_named_instances_runtime_else_the_defaults_first() {
+        let mut state = state();
+        state.instances.get_mut("app-2").unwrap().runtime = Some(default_runtime());
+        let cache = |runtime| ContainerRef::new(runtime, services::service_container(PROJECT, "cache"));
+        let routes = |up: &[&str], named: Option<&str>| {
+            let plans = plan(&config(), &state, &running(up), PROJECT, named, Some("cache")).unwrap();
+            let via = plans.iter().find_map(|p| match p {
+                Planned::ViaInstance { key, service_container, .. } => Some((key.clone(), service_container.clone())),
+                _ => None,
+            });
+            let Some(Planned::Inject { service_container }) = plans.last() else { panic!("{plans:?}") };
+            if let Some((_, through)) = &via {
+                assert_eq!(through, service_container, "both routes reach one copy");
+            }
+            (via.map(|(key, _)| key), service_container.clone())
+        };
+        let (here, other) = (default_runtime(), other_than_default());
+        let both = ["app-1", "app-2"];
+        assert_eq!(routes(&both, Some("app-1")), (Some("app-1".into()), cache(other)));
+        assert_eq!(routes(&both, Some("app-2")), (Some("app-2".into()), cache(here)));
+        assert_eq!(routes(&["app-2"], Some("app-1")), (None, cache(other)), "never another runtime's data");
+        assert_eq!(routes(&both, None), (Some("app-2".into()), cache(here)));
+        assert_eq!(routes(&["app-1"], None), (Some("app-1".into()), cache(other)));
+        assert_eq!(routes(&[], None), (None, cache(here)));
+        let nobody = plan(&config(), &State::default(), &running(&[]), PROJECT, None, Some("cache")).unwrap();
+        assert_eq!(nobody, [Planned::Inject { service_container: cache(here) }]);
+
+        state.instances.remove("app-2");
+        state.instances.get_mut("app-1").unwrap().project = "another".into();
+        let foreign = plan(&config(), &state, &running(&["app-1"]), PROJECT, None, Some("cache")).unwrap();
+        assert_eq!(foreign, [Planned::Inject { service_container: cache(here) }], "another root's sandbox of that name");
     }
 
     #[test]
@@ -925,7 +978,7 @@ image = "node"
                 key: "app-1".into(),
                 container: own("devsandbox-app-1"),
                 alias: "cache".into(),
-                service_container: shared(&services::service_container(PROJECT, "cache")),
+                service_container: own(&services::service_container(PROJECT, "cache")),
             }
         );
     }
@@ -1104,7 +1157,7 @@ image = "node"
             }
             let mut found = None;
             for _ in 0..50 {
-                if let Some(p) = listening_procs(&shared(&with), 8080) {
+                if let Some(p) = listening_procs(&on_default(&with), 8080) {
                     found = Some(p);
                     break;
                 }
@@ -1115,7 +1168,7 @@ image = "node"
             assert!(found.contains("pid "), "expected a pid, got `{found}`");
 
             assert!(run_ok(&["run", "-d", "--name", &without, "alpine:3.20", "sleep", "300"]));
-            assert_eq!(listening_procs(&shared(&without), 8080), None, "no lsof → None");
+            assert_eq!(listening_procs(&on_default(&without), 8080), None, "no lsof → None");
             Ok(())
         })
     }

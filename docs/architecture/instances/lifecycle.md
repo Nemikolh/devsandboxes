@@ -368,9 +368,17 @@ runs afresh for every exec, so upgrading it fixes existing containers.
 
 `rm <name> [--delete-branch|--keep-branch] [--force]`:
 
-1. Refuse an in-flight instance (even forced). Without `--force`, refuse
-   up front if the base repo fails `check_repo` or a worktree is dirty, so
-   nothing is half torn down.
+1. Refuse an in-flight instance (even forced). Then, before anything is
+   torn down (`preflight`): without `--force`, refuse if the base repo
+   fails `check_repo` or a worktree is dirty; next, list the containers of
+   its [runtime](../runtimes.md#backend). One that doesn't answer or isn't
+   installed stops `rm`, as the record is what says where the container is.
+   With `--force`, which also discards uncommitted changes, it is a
+   warning, the rest goes on and the container, services, network and
+   volumes stay there. It is a warning without `--force` too for an
+   instance that failed at `preparing` (`never_had_a_container`): only a
+   first `run` records that phase, and it ends before the container. Not at
+   `building`, where a failed `rebuild` of an instance ends up as well.
 2. Decide the branch before teardown, as the worktree's HEAD is the only
    record of the branch it ended on and goes with the worktree
    (`branch_plan`: the worktree's current branch, never

@@ -47,7 +47,8 @@ state and `Snapshot.error` says why.
   acked ids (`State::identity_acks` under its project id) from its
   caller: the join's loaded state, `ls --json`'s own `State::load`.
 - `ServiceRow`: scope, source, ports, backing `containers` (name, status,
-  runtime: an isolated one's is its instance's, a global one's the default),
+  runtime: an isolated one per instance, on its runtime; a global one per
+  runtime its users are on, the default first, or the default's unused),
   `used_by`, `drift` (its containers' `Drift`s merged), `root`,
   `machine`.
 - Header data: `sandbox_count`, and `runtimes`, a `RuntimeRow` (`name`,

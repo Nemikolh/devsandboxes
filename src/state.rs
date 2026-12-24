@@ -275,6 +275,10 @@ impl Instance {
         ContainerRef::new(self.runtime(), &self.container)
     }
 
+    pub fn in_project(&self, project: &str) -> bool {
+        self.project.is_empty() || self.project == project
+    }
+
     pub fn now() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -60,12 +60,14 @@ pub mod web;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 
 use crate::ask::{self, Answer, Choice};
 use crate::config::{decode_build_parts, BuildInputs, BUILD_HASH_LABEL, BUILD_PARTS_LABEL};
-use crate::runtime::{backend, Backend, ContainerRef, Runtime, NAME_PREFIX};
+use crate::runtime::{default_runtime, Backend, ContainerRef, ContainerRow, Runtime, NAME_PREFIX};
 use crate::snapshot::{Drift, DriftKind};
 use crate::state::{Instance, PhaseView, Progress, State};
 
@@ -229,6 +231,31 @@ pub(crate) fn resolve_container(state: &State, name: &str) -> Result<ContainerRe
         .ok_or(instance_err)
 }
 
+pub(crate) const LISTING_GRACE: Duration = Duration::from_secs(2);
+
+pub(crate) type Listing = Result<Vec<ContainerRow>>;
+
+pub(crate) fn listings(
+    runtimes: &[Runtime],
+    within: Duration,
+    list: impl Fn(Runtime) -> Listing + Send + Sync + 'static,
+) -> Vec<(Runtime, Listing)> {
+    let (tx, answered) = mpsc::channel();
+    let list = Arc::new(list);
+    for &rt in runtimes {
+        let (tx, list) = (tx.clone(), Arc::clone(&list));
+        std::thread::spawn(move || tx.send((rt, list(rt))));
+    }
+    drop(tx);
+    let deadline = Instant::now() + within;
+    let mut answers = BTreeMap::new();
+    while let Ok((rt, rows)) = answered.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        answers.insert(rt, rows);
+    }
+    let answer = |rt: &Runtime| answers.remove(rt).unwrap_or_else(|| Err(anyhow::anyhow!(crate::snapshot::NO_ANSWER)));
+    runtimes.iter().copied().zip(runtimes.iter().map(answer)).collect()
+}
+
 pub(crate) struct Elsewhere {
     default: Runtime,
     down: BTreeMap<Runtime, Option<String>>,
@@ -283,6 +310,16 @@ impl Elsewhere {
 }
 
 pub(crate) fn container_backend(state: &State, container: &str) -> &'static dyn Backend {
+    let ask = |runtimes: &[Runtime]| listings(runtimes, LISTING_GRACE, |rt| crate::runtime::of(rt).list(true, NAME_PREFIX));
+    crate::runtime::of(container_runtime(state, container, default_runtime(), ask))
+}
+
+fn container_runtime(
+    state: &State,
+    container: &str,
+    default: Runtime,
+    list: impl FnOnce(&[Runtime]) -> Vec<(Runtime, Listing)>,
+) -> Runtime {
     let own_service = |i: &Instance| {
         !i.project.is_empty()
             && container.starts_with(&services::isolated_service_container(&i.project, &i.instance_id, ""))
@@ -291,7 +328,21 @@ pub(crate) fn container_backend(state: &State, container: &str) -> &'static dyn 
     let owner = own.or_else(|| {
         state.instances.values().filter(|i| own_service(i)).max_by_key(|i| i.instance_id.len())
     });
-    owner.map_or_else(backend, Instance::backend)
+    if let Some(owner) = owner {
+        return owner.runtime();
+    }
+    let project = |i: &&Instance| !i.project.is_empty() && container.starts_with(&services::service_container(&i.project, ""));
+    let Some(shared_by) = state.instances.values().find(project) else { return default };
+    let runtimes = services::project_runtimes(state, &shared_by.project, default);
+    if let [only] = runtimes[..] {
+        return only;
+    }
+    let listed = list(&runtimes);
+    let copy = |running: bool| {
+        let is_it = |r: &ContainerRow| r.name == container && (r.is_running() || !running);
+        listed.iter().find(|(_, rows)| rows.as_ref().is_ok_and(|rows| rows.iter().any(is_it))).map(|(rt, _)| *rt)
+    };
+    copy(true).or_else(|| copy(false)).unwrap_or(default)
 }
 
 pub(crate) fn container_drift(
@@ -381,7 +432,8 @@ mod tests {
 
     use crate::state::{Instance, State};
 
-    use super::{container_backend, resolve_container, services, ContainerRef, Elsewhere, NAME_PREFIX};
+    use super::{container_runtime, listings, resolve_container, services, ContainerRef, Elsewhere, Listing, NAME_PREFIX};
+    use crate::runtime::{ContainerRow, Runtime};
     use super::{drift_decision, BuildInputs, in_flight, no_container_yet, not_ready, instance_matches, resolve_instance, resolve_instance_with};
     use crate::state::{Phase, PhaseView, Progress};
 
@@ -517,21 +569,72 @@ mod tests {
 
     #[test]
     fn a_containers_backend_is_its_instances_else_the_default() {
-        use crate::runtime::{default_runtime, Runtime};
+        use crate::runtime::default_runtime;
         let other = if default_runtime() == Runtime::Podman { Runtime::Docker } else { Runtime::Podman };
         let mut s = state();
         for (key, id, runtime) in [("web-aaaa", "web", default_runtime()), ("web-bbbb", "web-b", other)] {
             let i = s.instances.get_mut(key).unwrap();
             (i.instance_id, i.container, i.runtime) = (id.into(), format!("{NAME_PREFIX}{id}"), Some(runtime));
         }
-        let on = |container: &str| container_backend(&s, container).runtime();
+        let on = |container: &str| container_runtime(&s, container, default_runtime(), |_| Vec::new());
         assert_eq!(on("devsandbox-web"), default_runtime());
         assert_eq!(on("devsandbox-web-b"), other);
         assert_eq!(on(&services::isolated_service_container("proj", "web", "db")), default_runtime());
         assert_eq!(on(&services::isolated_service_container("proj", "web-b", "db")), other, "the longest id wins");
-        assert_eq!(on(&services::service_container("proj", "db")), default_runtime());
+        assert_eq!(on(&services::service_container("proj", "db")), default_runtime(), "a global one no runtime lists");
         assert_eq!(on("devsandbox-gone"), default_runtime());
         assert_eq!(resolve_container(&s, "web-bbbb").unwrap(), ContainerRef::new(other, "devsandbox-web-b"));
+    }
+
+    #[test]
+    fn a_global_services_runtime_is_the_one_it_runs_on_asked_only_when_there_are_several() {
+        use Runtime::{Docker, Podman};
+        let mut s = state();
+        for i in s.instances.values_mut() {
+            i.runtime = Some(Docker);
+        }
+        let db = services::service_container("proj", "db");
+        let on = |s: &crate::state::State, docker: Listing, podman: Listing| {
+            container_runtime(s, &db, Docker, |asked| {
+                assert_eq!(asked, [Docker, Podman]);
+                vec![(Docker, docker), (Podman, podman)]
+            })
+        };
+        assert_eq!(container_runtime(&s, &db, Docker, |_| panic!("asked")), Docker);
+        s.instances.get_mut("web-bbbb").unwrap().runtime = Some(Podman);
+        let row = |state: &str| Ok(vec![ContainerRow { name: db.clone(), state: state.into(), ..Default::default() }]);
+        let down = || Err(anyhow::anyhow!("no socket"));
+        assert_eq!(on(&s, row("running"), row("running")), Docker, "both: the default's");
+        assert_eq!(on(&s, row("exited"), row("running")), Podman);
+        assert_eq!(on(&s, row("exited"), row("exited")), Docker);
+        assert_eq!(on(&s, Ok(Vec::new()), row("exited")), Podman);
+        assert_eq!(on(&s, down(), row("running")), Podman);
+        assert_eq!(on(&s, down(), down()), Docker);
+        let elsewhere = services::service_container("another", "db");
+        assert_eq!(container_runtime(&s, &elsewhere, Docker, |_| panic!("asked")), Docker, "no instance of that root");
+    }
+
+    #[test]
+    fn a_listing_waits_for_no_runtime_that_hangs_and_asks_none_for_none() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        use Runtime::{Apple, Docker, Podman};
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let answers = listings(&[Podman, Docker, Apple], Duration::from_secs(1), move |rt| match rt {
+            Podman => {
+                let _ = held.lock().unwrap().recv();
+                Ok(Vec::new())
+            }
+            Docker => Ok(vec![ContainerRow { name: "c".into(), ..Default::default() }]),
+            Apple => anyhow::bail!("not installed"),
+        });
+        assert_eq!(answers.iter().map(|(rt, _)| *rt).collect::<Vec<_>>(), [Podman, Docker, Apple]);
+        assert_eq!(answers[0].1.as_ref().unwrap_err().to_string(), crate::snapshot::NO_ANSWER);
+        assert_eq!(answers[1].1.as_ref().unwrap()[0].name, "c");
+        assert_eq!(answers[2].1.as_ref().unwrap_err().to_string(), "not installed");
+        drop(release);
+        assert!(listings(&[], Duration::from_secs(1), |_| panic!("asked")).is_empty());
     }
 
     #[test]

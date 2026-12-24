@@ -42,13 +42,17 @@ An image runs the updates it was built with: each features image carries
 them in its `devsandbox.updates` label
 ([images-and-features](../architecture/instances/images-and-features.md#feature-image)).
 For the config at `-C` (`update` → `images`), each sandbox's local
-features image (`run::features_image`) is inspected
+features image (`run::features_image`) is inspected on the default runtime
+and on those the config's instances are recorded on
+(`services::project_runtimes`; one that is down has no image to offer),
 (`Backend::image_labels`) and its label checked like a feature's
 declaration (`updates::from_label`); a label that doesn't pass is a
 ``warning: sandbox `<name>`: …`` line and lists nothing. Among the images
 whose label lists `<name>`, the newest by `Backend::image_created` runs
 it (`choose` → `newest`; an unknown date ranks below any known one, a tie
-goes to the first sandbox in name order), with the `mount`, `source` and
+goes to the default runtime, then to the first sandbox in name order), on
+the runtime it is on. It runs once: what it refreshes is a host dir that
+the sandboxes of every runtime mount. It runs with the `mount`, `source` and
 `command` of that label, whatever the feature declares now.
 
 No image lists it (`refusal`): the sandboxes' enabled `features` are
@@ -88,4 +92,5 @@ nothing. The config's `updates` table isn't read here: an interval is
 the schedule's, not the verb's.
 
 `update` runs against this host's config only: `--machine` refuses it
-(`machines::cli::machine_use`), and so does Apple `container`.
+(`machines::cli::machine_use`). Apple `container`'s images are never looked
+at, and with no other runtime the verb is refused.

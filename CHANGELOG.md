@@ -16,6 +16,10 @@
 ### Fixed
 
 - An instance created or rebuilt from this version on stays on the runtime it was created on: changing `DEVSANDBOX_RUNTIME`, or installing docker on a Mac that used Apple's `container`, no longer makes `exec`, `start`, `stop`, `logs`, `rebuild` or `rm` treat it as gone. `ps`, the dashboard and the daemon follow the containers of every runtime your instances are on: `ps` adds a RUNTIME column when there is more than one, and `ps --json` has a `runtimes` list in place of `runtime_name`, `runtime_version` and `no_runtime`, with each instance's `runtime`. A runtime that is down or hangs is named, and its instances keep their last known status, or read `unknown`, instead of `missing`. `rebuild` stops before touching the instance when its runtime doesn't answer.
+- With instances on several container runtimes, `gc`, `service ls`, `service rebuild` and `update` cover each of them, not only the default. `gc` skips a runtime that doesn't answer, deleting nothing there, and exits with an error once the others are done. A `scope = "global"` service gets one container per runtime its instances are on, each with its own data, and a note says so when a second one is made. A fixed host port already published by a container of another runtime is refused, naming that container.
+- `gc` no longer removes the services of an instance when the runtime fails to say whether it is running, or when the instance was made before devsandbox recorded runtimes and runs on another than the default. `service rebuild` remakes those services too.
+- `service rebuild` does one runtime at a time, so a failure on one leaves the others with their service. It refuses, before removing anything, a fixed host port that containers on two runtimes would publish.
+- `rm` stops before removing anything when the instance's runtime doesn't answer, instead of forgetting the instance and leaving its container behind. `rm --force` still does that, with a warning. Uncommitted changes are reported first, as `--force` discards them too.
 
 ## 0.14.0
 

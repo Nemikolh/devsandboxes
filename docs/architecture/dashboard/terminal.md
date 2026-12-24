@@ -59,7 +59,8 @@ arrives on reader threads and only shows on the next draw.
   print in the tab.
 - A service (Services tab, first running container): `<engine> exec -i
   -t <container>` + `SHELL_FALLBACK_CMD`, the `Backend::engine` of the
-  runtime the service row gives for that container (`term_argv`). The one place the dashboard runs the runtime
+  runtime the service row gives for that container, a running one's when a
+  global service has one on two runtimes (`term_argv`). The one place the dashboard runs the runtime
   itself.
 - A machine's instance row (`box/…` key), whatever kind of machine:
   this host's `devsandbox exec -i -t --reserve-255 --session=<id> --
