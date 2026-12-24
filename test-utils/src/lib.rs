@@ -15,6 +15,9 @@ use syn::{Ident, ItemFn, ReturnType, parse_macro_input, punctuated::Punctuated, 
 /// `#[docker_test(docker_only)]` is out of scope (passes with a note) under
 /// any other runtime. `#[docker_test(gvisor)]` is docker only the same way,
 /// and needs docker to have gVisor registered as a sandbox needs it.
+/// `#[docker_test(two_runtimes)]` needs docker and podman at once, whichever
+/// is the default, and is for `tests/two_runtimes.rs` (its `test_support`
+/// holds that need, and which CI job it applies to).
 ///
 /// The function takes no arguments and returns `Result<(), E: Display>`.
 /// `Err(why)` means "environment can't run this" (no network, missing host
@@ -29,8 +32,9 @@ pub fn docker_test(attr: TokenStream, item: TokenStream) -> TokenStream {
             "helper" => needs.push(quote!(Helper)),
             "docker_only" => needs.push(quote!(DockerOnly)),
             "gvisor" => needs.push(quote!(Gvisor)),
+            "two_runtimes" => needs[0] = quote!(TwoRuntimes),
             other => {
-                let msg = format!("unknown docker_test flag `{other}` (expected `helper`, `docker_only` or `gvisor`)");
+                let msg = format!("unknown docker_test flag `{other}` (expected `helper`, `docker_only`, `gvisor` or `two_runtimes`)");
                 return syn::Error::new(flag.span(), msg).to_compile_error().into();
             }
         }

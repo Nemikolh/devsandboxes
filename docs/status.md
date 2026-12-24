@@ -16,8 +16,8 @@ limitation means editing this file in the same commit.
   "gvisor"` on a sandbox or template (runsc on docker, refused where the
   host can't); `runtime` pins one to docker, podman or Apple `container`,
   `rebuild` moves its instances there, and placement picks a host that has
-  it. Next: CI with two runtimes at once (a move between two real engines
-  was never run); then `isolation = "vm"`, a VM per sandbox.
+  it. `tests/two_runtimes.rs` runs docker and podman side by side. Next:
+  `isolation = "vm"`, a VM per sandbox.
   → [plan](plans/active/isolation.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1187,6 +1187,13 @@ is frozen: no new work on it.
   the runtime's umask, 0 under rootless docker, so files they create are
   world-writable. → [decisions](architecture/decisions.md#exec-umask);
   `runtime::EXEC_UMASK`
+- Podman: a sandbox can stop resolving names (its services', and any other
+  while it is on their network) after a container starts or stops on that
+  network, until the next one does. aardvark-dns 1.4.0 (podman 4.9, Ubuntu
+  24.04) sometimes stops answering when it reloads; seen with podman alone,
+  where a pause between the two didn't help. No other version was tried.
+  Writing the addresses into `/etc/hosts`, as under gVisor, would keep
+  services reachable: `Dockerlike::wire_service_dns`
 - Podman: `autostart = "runtime"` restarts at boot only with
   `podman-restart.service`, which devsandbox never installs.
   → [runtimes](architecture/runtimes.md); `autostart::restart_decision`

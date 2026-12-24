@@ -118,7 +118,9 @@ Per-module detail lives in `docs/architecture/<area>/` and in each module's
   `test-podman` job runs them under rootless podman): drive it with
   `test_support::runtime_cmd()` / `runtime::backend()`, never a literal
   `docker`, and mark a docker-only mechanism `docker_test(docker_only)`
-  (not applicable elsewhere, so it passes there). A test child with its
+  (not applicable elsewhere, so it passes there). What needs docker and
+  podman at once is `docker_test(two_runtimes)` in `tests/two_runtimes.rs`,
+  which on CI applies to `test-podman` only. A test child with its
   own `XDG_*` dirs calls `test_support::share_runtime_dirs`.
 - Checks: `cargo test --workspace` (covers the `devsbd/` helper crate too;
   plain `cargo test` only runs the root package). `cargo clippy --workspace

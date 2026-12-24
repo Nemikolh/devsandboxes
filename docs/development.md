@@ -176,7 +176,11 @@ the runtime `DEVSANDBOX_RUNTIME` selects (`docker`, `podman`, or
 `container` for Apple container). Those marked `docker_test(gvisor)` also
 need gVisor registered with docker, and pass as not applicable under
 another runtime: `scripts/install-runsc.sh` installs the release CI tests
-against (x86_64 Linux; it uses `sudo` and restarts docker). `cargo test --test docs_links` checks every `docs/…` path
+against (x86_64 Linux; it uses `sudo` and restarts docker). Those marked
+`docker_test(two_runtimes)` (`tests/two_runtimes.rs`) drive the built binary
+with docker and podman side by side, whatever `DEVSANDBOX_RUNTIME` says:
+they need both to answer. On CI they apply to the `test-podman` job only,
+where a missing one fails. `cargo test --test docs_links` checks every `docs/…` path
 cited in code and every relative link in the docs.
 
 ## CI
@@ -204,7 +208,8 @@ requests:
 - `test-podman` runs the same Rust suite, without the page or the
   sidecar, under rootless podman as the runner user
   (`DEVSANDBOX_RUNTIME=podman`), the runtime mode `test` can't reach;
-  docker-only tests pass as not applicable. Rootless podman's systemd cgroup manager needs a user
+  docker-only tests pass as not applicable. The runner's own docker is up
+  too, so this is the job that runs `tests/two_runtimes.rs`. Rootless podman's systemd cgroup manager needs a user
   session, as on a desktop (without one it half falls back to
   cgroupfs), so linger starts one here too. The job is pinned to
   `ubuntu-24.04`: `ubuntu-latest` moves to 26.04 and a newer podman.
