@@ -1,22 +1,17 @@
 ---
 // The landing page. Its title says what devsandboxes is: nobody searches for
 // the name yet. Search indexes it at a lower weight, an overview, so a topic's
-// docs page ranks above it. The benefits run high level to low level (one
-// sandbox, many, what stays on your side, what it builds on), the second row
-// where it reaches beyond one host; few words, the docs say the rest.
+// docs page ranks above it. It leads with the logins kept on the host and keeps
+// three benefits; few words, the docs say the rest.
 import {
   ArrowRight,
   ArrowUpRight,
   Boxes,
   Check,
-  Copy,
-  Cpu,
-  Globe,
   KeyRound,
   Layers,
   Puzzle,
-  Server,
-  SquareTerminal,
+  ShieldCheck,
 } from '@lucide/astro';
 import HowItWorks from '../components/HowItWorks.astro';
 import Base from '../layouts/Base.astro';
@@ -27,65 +22,29 @@ import '../styles/how-it-works.css';
 
 const benefits = [
   {
-    icon: Layers,
-    title: 'A sandbox per agent',
-    text: 'Every container your app needs, database included, on a network of its own.',
-    href: '/docs/quick-start',
-    link: 'Quick start',
-  },
-  {
-    icon: Copy,
-    title: 'Same stack, many times',
-    text: 'Run it again for the next agent. Each copy is provisioned for you.',
-    href: '/docs/quick-start#run-it',
-    link: 'Run agents in parallel',
-  },
-  {
     icon: KeyRound,
-    title: 'Secrets stay home',
-    text: 'Tokens stay on the host, links open in your own browser, ports forward when you ask.',
+    title: 'Useless if stolen',
+    text: 'The sandbox holds placeholders for your model, GitHub and MCP logins. They work only through devsandbox.',
+    href: '/docs/security/agent-secrets',
+    link: 'Agent secrets',
+  },
+  {
+    icon: ShieldCheck,
+    title: 'GitHub, limited to the repo',
+    text: 'With the gh Feature, an agent writes only to the GitHub repos of its folder. Tags, releases and branch deletions wait for you.',
     href: '/docs/security/github',
-    link: 'GitHub without a token',
+    link: 'GitHub & Git',
   },
   {
     icon: Puzzle,
-    title: 'Built on standards',
-    text: 'devcontainer images and Features: reuse what the community already wrote.',
+    title: 'Built on devcontainers',
+    text: 'Reuse the images and Features you already have, on docker or podman.',
     href: '/docs/port-a-devcontainer',
     link: 'Port a devcontainer.json',
   },
-  {
-    icon: Server,
-    title: 'Runs on your server',
-    text: 'A signed config every machine runs, so a server keeps working while your laptop sleeps.',
-    href: '/docs/multiple-devices',
-    link: 'Multiple devices',
-  },
-  {
-    icon: Globe,
-    title: 'Links open on your desktop',
-    text: 'Logins and dev servers open in your own browser, in the profile you picked.',
-    href: '/docs/profiles',
-    link: 'Links and profiles',
-  },
-  {
-    icon: Cpu,
-    title: 'GPUs when you need them',
-    text: 'One line gives a sandbox the GPU, placed on a machine that lends one.',
-    href: '/docs/going-further#gpus',
-    link: 'GPUs',
-  },
-  {
-    icon: SquareTerminal,
-    title: 'Shells that survive',
-    text: 'Close the terminal or lose the connection, then attach again from the CLI or the dashboard.',
-    href: '/docs/going-further#sessions',
-    link: 'Sessions',
-  },
 ];
-
 const description =
-  'Run many coding agents at once, on your own machines, each fully isolated in its own sandbox. You stay in control. On docker, podman and Apple container.';
+  'Run coding agents in containers on your own machine. Their Claude, Codex, GitHub and MCP logins stay on your host: the sandbox only holds placeholders.';
 const structuredData = {
   '@context': 'https://schema.org',
   '@type': 'SoftwareApplication',
@@ -115,10 +74,10 @@ const structuredData = {
             <span class="kicker-symbol" aria-hidden="true">//</span> SANDBOXES FOR CODING AGENTS
             <span class="kicker-line" aria-hidden="true"></span>
           </div>
-          <h1 class="reveal" style="--d: 0.08s" data-pagefind-meta="title:devsandboxes">Let agents loose.<br /><em>Safely<span class="title-period">.</span></em></h1>
-          <p class="hero-hook reveal" style="--d: 0.16s">Scared of getting pwned because your agent has the same privileges as you?</p>
+          <h1 class="reveal" style="--d: 0.08s" data-pagefind-meta="title:devsandboxes">Give your agent access.<br /><em>Not your secrets<span class="title-period">.</span></em></h1>
+          <p class="hero-hook reveal" style="--d: 0.16s">Claude, Codex, GitHub, Linear, Notion: your agent uses them all and never holds your logins.</p>
           <p class="reveal" style="--d: 0.2s">
-            Run many coding agents at once, on your own machines, each fully isolated. You stay in control.
+            Agents run in containers on your own machine. The logins stay on your host, which adds the real credential to each call it allows.
           </p>
           <div class="hero-cta reveal" style="--d: 0.24s">
             <a class="button-primary" href="/docs/quick-start">Get started <ArrowRight size={18} aria-hidden="true" /></a>
@@ -126,7 +85,7 @@ const structuredData = {
           </div>
           <ul class="hero-trust reveal" style="--d: 0.32s" aria-label="At a glance">
             <li><Check size={14} class="trust-icon" aria-hidden="true" /> MIT</li>
-            <li><Check size={14} class="trust-icon" aria-hidden="true" /> docker · podman · Apple container</li>
+            <li><Check size={14} class="trust-icon" aria-hidden="true" /> docker · podman</li>
             <li><Check size={14} class="trust-icon" aria-hidden="true" /> Linux · macOS</li>
           </ul>
         </div>
@@ -140,7 +99,7 @@ const structuredData = {
       <div class="section-intro">
         <div>
           <div class="small-label"><span>WHAT YOU GET</span></div>
-          <h2 id="features-title">Everything an agent needs.<br />Nothing it shouldn't have<span class="title-period">.</span></h2>
+          <h2 id="features-title">Your logins work.<br />Your secrets stay home<span class="title-period">.</span></h2>
         </div>
       </div>
       <div class="feature-grid benefit-grid">

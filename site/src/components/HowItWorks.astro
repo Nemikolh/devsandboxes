@@ -140,7 +140,7 @@ const title = (i: Instance) => `${i.name} · ${i.branch ?? i.folder} — Dev Con
           <div class="hiw-host-label"><span>HOST</span> your machine</div>
           <div class="hiw-host-runtime">
             <span class="hiw-runtime-label">RUNTIME</span>
-            <span>docker</span><span>podman</span><span>Apple container</span>
+            <span>docker</span><span>podman</span>
           </div>
         </div>
 
@@ -248,7 +248,7 @@ const title = (i: Instance) => `${i.name} · ${i.branch ?? i.folder} — Dev Con
   <div class="hiw-flow" aria-hidden="true">
     <div class="flow-you"><UserRound /> you</div>
     <div class="flow-host">
-      <div class="flow-host-label"><span>HOST</span> docker · podman · Apple container</div>
+      <div class="flow-host-label"><span>HOST</span> docker · podman</div>
       <div class="flow-node flow-dashboard">
         <span class="hiw-node-icon"><LayoutDashboard /></span>
         <span class="hiw-node-copy"><strong>dashboard</strong><span>devsandbox · TUI</span></span>
@@ -300,13 +300,13 @@ const title = (i: Instance) => `${i.name} · ${i.branch ?? i.folder} — Dev Con
   </li>
   <li>
     <span class="hiw-step-no">02</span>
-    <h3>One sandbox per agent</h3>
-    <p>Each <code>devsandbox run</code> starts a container on its own worktree and branch. Start your agent inside it.</p>
+    <h3>Log in, keep the secrets</h3>
+    <p>Run your agent inside. When it logs in, you confirm on the host, which keeps the login and hands the sandbox a placeholder.</p>
   </li>
   <li>
     <span class="hiw-step-no">03</span>
-    <h3>Watch and jump in</h3>
-    <p>The dashboard shows every sandbox and the notifications sent from inside. Press <code>o</code> to open one in VS Code.</p>
+    <h3>Add another agent</h3>
+    <p>Run it again for the next one: same setup, its own container. The dashboard shows them all.</p>
   </li>
 </ol>
 

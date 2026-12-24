@@ -7,91 +7,119 @@
   </a>
 </p>
 
-<h3 align="center">Let agents loose. Safely.</h3>
+<h3 align="center">Give your agent access, not your secrets.</h3>
 
 <p align="center">
-  Every coding agent gets its own container and git worktree of your repo.<br>
-  Watch them all from one dashboard, on docker, podman or Apple container.
+  devsandboxes runs coding agents in containers on your own machine.<br>
+  Their Claude, Codex, GitHub and MCP logins stay on your host.
 </p>
 
 <p align="center">
   <a href="https://devsandboxes.com/docs/quick-start"><img src="https://img.shields.io/badge/Get_started-devsandboxes.com-a9f36d?style=for-the-badge&labelColor=112014" alt="Get started at devsandboxes.com"></a>
-  <a href="https://devsandboxes.com/docs/security/github"><img src="https://img.shields.io/badge/Guides-browse-91e6e8?style=for-the-badge&labelColor=112014" alt="Guides"></a>
   <a href="https://www.npmjs.com/package/devsandboxes"><img src="https://img.shields.io/npm/v/devsandboxes?style=for-the-badge&labelColor=112014&color=a9f36d" alt="npm version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-91e6e8?style=for-the-badge&labelColor=112014" alt="MIT license"></a>
 </p>
 
-```bash
-npm i -g devsandboxes   # or a binary: https://devsandboxes.com/docs/quick-start#install
-devsandbox run web      # a sandbox from your devsandboxes.toml
-devsandbox              # the dashboard
+## Why
+
+Run a coding agent on your machine and it can reach everything you can: your GitHub login, your ssh keys, every repo on your disk. So can whatever it runs: an install script, a bad dependency, a command a web page talked it into.
+
+devsandboxes moves the agent into a container and leaves your secrets outside. The agent still uses the logins below, but the sandbox only holds placeholders, useless anywhere else. Your host adds the real credential to each call it allows:
+
+| Login | Where you log in | What a sandbox can do with it |
+| --- | --- | --- |
+| **Claude Code** | `/login` in the sandbox, or on the host | Use the model and read the account |
+| **Codex** | `codex login --device-auth` in the sandbox, or on the host | Use the models and read the account |
+| **GitHub** (`gh`, `git push`) | On the host | Write only to the folder's own GitHub repos |
+| **Sentry CLI** | On the host | Reach only the orgs you allow |
+| **Hosted MCP servers** (Linear, Notion and [others](https://devsandboxes.com/docs/security/agent-secrets#mcp-servers)) | From your agent, or on the host | Use the server |
+
+A login made in a sandbox is stored only after you confirm it on the host. The first four each need their [Feature](https://devsandboxes.com/docs/features) in the config; MCP servers need nothing.
+
+A GitHub token scoped to one repo helps too, but the agent can still read it and leak it, and you need one per project. Here one GitHub login serves every sandbox, and each sandbox writes only to its own repos.
+
+## Quick start
+
+You need `git`, `curl` and docker or podman, on Linux or an Apple silicon Mac ([platform support](docs/reference/platform-support.md)).
+
+### With your agent
+
+Paste this into Claude Code, Codex or any agent with a shell, from your repo:
+
+```text
+Set up devsandboxes for the repo you are in, so that I can run my coding agent in a sandbox that never holds my secrets.
+
+1. Check that docker or podman is running, then install the CLI with `npm i -g devsandboxes`.
+2. Read the two skills in https://github.com/Nemikolh/devsandboxes/tree/main/skills and follow them over your own assumptions.
+3. If I have no devsandboxes.toml yet, create one in a `sandboxes` folder next to the repo. Add a sandbox for this repo, with the image, Features and setup command it needs. If the repo has a devcontainer.json, port that instead.
+4. Add the Feature `ghcr.io/devsandboxes/features/gh:1`, and `ghcr.io/devsandboxes/features/claude-code:1` or `ghcr.io/devsandboxes/features/codex:1` for the agent I use. Put no token, and no env var or mount for a login, in the config.
+5. Run `devsandbox ls` in that folder and fix every error it reports.
+6. Ask me to run `devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1` myself in another terminal, and wait until I have. Never ask me to give you a token.
+7. Start the sandbox with `devsandbox run`, run the repo's tests in it with `devsandbox exec`, and report what happened.
+8. Tell me how to start my agent in the sandbox, log it in, and confirm that login from the dashboard.
+
+Ask me before anything destructive.
 ```
 
-## CLI
-
-| Command                                    | Behavior                                                                  |
-| ------------------------------------------ | ------------------------------------------------------------------------- |
-| `devsandbox`                               | TUI dashboard on a TTY; help otherwise                                    |
-| `ls` / `ps [-a]`                           | Sandbox configs / instances with CPU and memory (every machine's too)     |
-| `run [sandbox] [--name] [--branch] [--profile] [--reprobe] [-d]` | Create a fresh instance (picker without args); `--profile` picks one of the sandbox's `profiles`; `--reprobe` re-detects the runtime's user-namespace mode |
-| `start` / `stop <name>\|--all` (`start -d`) | Start / Stop an instance                                                  |
-| `rebuild <name>\|--all [--force] [--reprobe] [-d]` | Recreate from current config when drifted; worktree and state kept (`--reprobe` alone isn't drift: add `--force`) |
-| `rm <name>`                                | Remove sandbox: container, worktree, and state entry are removed          |
-| `exec [-i] [-t] <name> [cmd…]`             | Exec as the instance's user with `remoteEnv`; no `cmd`: login shell       |
-| `vscode <name> [--goto PATH[:LINE[:COL]]]` | Open VS Code attached to the instance, optionally at a file and line (an instance with a credential claim needs `--allow-credential-leak`) |
-| `profile <name> [profile]`                 | Show or switch an instance's profile (no restart; the next URL it opens uses it) |
-| `done` / `undone <name>`                   | Mark an instance done (kept as is, shown dimmed) / clear the mark         |
-| `port <name> [--service s] <port…>`        | Forward a container/service port to the host until exited                 |
-| `inbox ls\|show\|reply\|act\|submit\|done\|reopen` | Read and answer Inbox threads (docs/reference/inbox-cli.md)         |
-| `login <credential>[@<profile>] [--feature <ref>] [--shared]` | Store a credential (one profile's secret with `@<profile>`, the shared one with `--shared`) on this host and approve the feature claim it serves |
-| `access ls\|approve\|revoke\|forget`       | List, approve claim versions of, or revoke this host's credentials; drop a repo from a folder's fence |
-| `update <name> [version]`                  | Run a feature's update now (its tool into the dir sandboxes mount read-only) |
-| `serve install` / `serve uninstall`        | Run the host daemon from login (it otherwise starts on demand; docs/architecture/daemon/role.md) |
-| `service ls` / `service rebuild`           | List services / recreate one and rewire running sandboxes in place        |
-| `gc [--force]`                             | Reap unreferenced services, orphaned history files and agent links        |
-| `ps --json`                                | Full snapshot for scripts; `ls`/`inspect`/`run`/`inbox` take `--json` too |
-
-`run`, `rebuild`, `start`, `stop` and `rm` run in the host daemon (`devsandbox serve`, started on demand; Linux and macOS) with your shell's environment, and stream their output back: closing the terminal doesn't stop them, Ctrl-C still cancels. `-d` / `--detach` returns once the instance is registered and prints its name; `devsandbox logs --build <name> --follow` follows the rest.
-
-`devsandbox port` makes a port inside a running instance or service reachable on the host:
+### By hand
 
 ```bash
-devsandbox port api 3000                # localhost:3000 -> api's :3000
-devsandbox port api --service postgres 5432   # api's postgres, via the api container
+npm i -g devsandboxes
 ```
 
-## Credentials
+Create a folder next to your repo, with one `devsandboxes.toml`:
 
-Features like `ghcr.io/devsandboxes/features/gh` and `/sentry` declare the credential their tool needs. The sandbox gets a phantom token; the host daemon keeps the real one and swaps it in on each call the claim allows, with gh's writes fenced to the sandbox's own repos:
+```toml
+[sandbox.web]
+folder = "../web"   # your repo
+image = "mcr.microsoft.com/devcontainers/base:ubuntu"
+
+[sandbox.web.features]
+"ghcr.io/devsandboxes/features/gh:1" = {}
+"ghcr.io/devsandboxes/features/claude-code:1" = {}
+```
+
+Then, from that folder (`../web` must already have its GitHub remote):
 
 ```bash
 devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1
-devsandbox exec web gh pr list     # works, with no token in the container
+devsandbox run web
+devsandbox exec web claude
 ```
 
-Walkthrough: [GitHub & Git](https://devsandboxes.com/docs/security/github). Commands and files: [`docs/reference/credentials-cli.md`](docs/reference/credentials-cli.md).
+1. `login` shows what the `gh` Feature may do and asks you to approve it, then opens GitHub to create a fine-grained token. Select your repo there and paste the token back.
+2. In a second terminal, run `devsandbox`, from the same folder. This is the dashboard.
+3. In Claude Code, run `/login`, pick your Claude subscription, then confirm the login in the dashboard.
 
-## Automations
+The [quick start guide](https://devsandboxes.com/docs/quick-start) has the other ways to install.
 
-Sandboxes can come up on their own after a boot, notify you, and spawn child instances to do work, driven by a script you write:
+## How GitHub access is limited
 
-```toml
-[sandbox.pr-babysitter]
-folder = "../pr-babysitter"
-autostart = "runtime"       # true: devsandbox starts it once per boot; "runtime": docker/podman restart it
-dispatcher = { spawn = ["web-app"], max-instances = 2 }
-postStartCommand = "nohup ./babysit-loop.sh >babysit.log 2>&1 &"
-```
+- **The allowed repos are the folder's GitHub remotes**, `origin` and an `upstream` alike, read once before its first run. A remote added later doesn't count until you list it in the config.
+- **Tags, releases and branch deletions wait for your approval.** Other pushes don't, force-pushes included: protect `main` on GitHub, or [ask for every push](https://devsandboxes.com/docs/security/github#the-repo-fence).
 
-Inside a sandbox, `devsbd notify "PR 123 needs you"` reaches the dashboard's Inbox tab and your desktop; a dispatcher manages its children with `devsbd`, an embedded in-container helper present in all sandboxes to interact with the host. Notifications, control and port forwards are served by a per-user host daemon (`devsandbox serve`) that devsandbox starts on demand, so they keep working with the dashboard closed; `devsandbox serve install` starts it at login for sandboxes the runtime restarts on boot. Guide, sample dispatcher, and limitations: [`docs/automations-guide.md`](docs/automations-guide.md).
+## What you also get
 
-## Platform support
+- **Devcontainer images and Features.** [Port a `devcontainer.json`](https://devsandboxes.com/docs/port-a-devcontainer) and keep what you already use.
+- **Databases and caches.** Declare [services](https://devsandboxes.com/docs/services-and-caches) once, shared or one per sandbox.
 
-| Feature                     | Linux (docker/podman) | macOS (docker: OrbStack / Docker Desktop) | macOS (Apple `container`) | Windows (docker) |
-| --------------------------- | :-------------------: | :---------------------------------------: | :-----------------------: | :--------------: |
-| Instances, worktrees, services, caches | ✅         | ✅                                        | ✅                        | ⚠️ untested      |
-| File bind mounts (`shell-rc`, feature mounts) | ✅  | ✅                                        | ❌ dirs only              | ⚠️ untested      |
-| VS Code attach              | ✅                    | ✅                                        | ⚠️ experimental flag      | ⚠️ untested      |
-| ssh-agent forwarding        | ✅                    | ✅ (relay only)                           | ⚠️ relay only, untested on Mac | ❌ use WSL2 |
-| TUI dashboard + terminal    | ✅                    | ✅                                        | ✅                        | ⚠️ untested      |
+## What it doesn't protect
 
-Windows builds ship from the release workflow, but only the Linux build (e.g. inside WSL2) is exercised. Details: [`docs/architecture/runtimes.md`](docs/architecture/runtimes.md), [`docs/architecture/helper/ssh-agent.md`](docs/architecture/helper/ssh-agent.md).
+- **The network is open.** An agent can send out anything it can read: your code, and any `.env` in the repo.
+- **Your checkout is writable.** A sandbox edits your real files by default, so review its changes before you build or run them on the host. [`checkout = "clone"`](https://devsandboxes.com/docs/config#project-and-worktrees) gives it a clone instead.
+- **Access can still be misused.** An agent can't take your Linear login, but it can use Linear.
+- **Without the `gh` Feature, your ssh-agent isn't limited.** The sandbox can use every key in it.
+- **Other secrets aren't covered:** API keys, other agents' logins, MCP servers off the list, and anything you mount or put in an env var.
+- **Containers share the host's kernel**, unless your runtime puts them in a VM.
+
+The details are in [GitHub & Git](https://devsandboxes.com/docs/security/github) and [Agent secrets](https://devsandboxes.com/docs/security/agent-secrets).
+
+## Documentation
+
+[Guides](https://devsandboxes.com/docs/quick-start) · [Configuration](https://devsandboxes.com/docs/config) · [Node API](https://devsandboxes.com/docs/node-api) · [Platform support](docs/reference/platform-support.md) · [Changelog](CHANGELOG.md) · [How it works](docs/README.md) · [Known limitations](docs/status.md#known-limitations)
+
+Found a bug, or stuck on setup? [Open an issue](https://github.com/Nemikolh/devsandboxes/issues).
+
+## License
+
+[MIT](LICENSE)

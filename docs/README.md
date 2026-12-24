@@ -71,7 +71,8 @@ User-facing docs live in `site/` (and the config reference in
   [forms](architecture/inbox/forms.md),
   [views and wire](architecture/inbox/views-and-wire.md)
 - **Automations**: [autostart](architecture/automations/autostart.md),
-  [dispatchers](architecture/automations/dispatchers.md)
+  [dispatchers](architecture/automations/dispatchers.md),
+  [user guide](automations-guide.md)
 - **Dashboard**: [overview](architecture/dashboard/overview.md),
   [tabs and actions](architecture/dashboard/tabs-and-actions.md),
   [command line](architecture/dashboard/command-line.md),
@@ -89,4 +90,5 @@ User-facing docs live in `site/` (and the config reference in
   [`devsandbox login` / `access` CLI](reference/credentials-cli.md),
   [`devsandbox update` CLI](reference/update-cli.md),
   [`devsandbox web` CLI](reference/web-cli.md),
+  [platform support](reference/platform-support.md),
   [Kubernetes concepts](reference/kubernetes.md)

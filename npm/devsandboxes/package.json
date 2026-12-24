@@ -1,7 +1,7 @@
 {
   "name": "devsandboxes",
   "version": "0.14.0",
-  "description": "Manage devcontainer-style sandboxes on docker, podman, or Apple container, from the CLI or a typed Node API.",
+  "description": "Run coding agents in containers, with their Claude, Codex, GitHub and MCP logins kept on your host. CLI and typed Node API.",
   "license": "MIT",
   "repository": {
     "type": "git",

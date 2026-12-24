@@ -37,7 +37,7 @@ const { title, description, fullTitle = false, ogType = 'article', noindex = fal
 const pageTitle = fullTitle ? title : `${title} — devsandboxes`;
 const canonical = new URL(Astro.url.pathname, Astro.site);
 const ogImage = new URL('/og.png', Astro.site);
-const OG_IMAGE_ALT = 'devsandboxes, devcontainers for AI agents: Let agents loose. Safely.';
+const OG_IMAGE_ALT = 'devsandboxes, sandboxes for coding agents: Give your agent access. Not your secrets.';
 ---
 
 <!doctype html>

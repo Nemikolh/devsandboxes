@@ -2,7 +2,7 @@
 name = "devsandbox"
 version = "0.14.0"
 edition = "2024"
-description = "Manage devcontainer-style sandboxes on docker, podman, or Apple container — many throwaway instances per repo from one TOML config."
+description = "Run coding agents in containers on docker or podman, with their Claude, Codex, GitHub and MCP logins kept on your host."
 license = "MIT"
 exclude = ["docs/", "release.sh", ".agents/", ".github/", "/devsbd/", "/devsbts/", "/test-utils/", "/scripts/", "/npm/"]
 
