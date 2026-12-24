@@ -690,14 +690,34 @@ fn unused_networks(rt: Runtime, rows: &[ContainerRow], names: Vec<String>, proje
     names.into_iter().filter(unused).collect()
 }
 
+fn gc_config(dir: &Path) -> Result<Config> {
+    match crate::config::find(dir)? {
+        Some(_) => Config::load(dir).context("cannot tell which services are in use, nothing was removed"),
+        None => Ok(Config::default()),
+    }
+}
+
+fn check_services_known(config: &Config, state: &State, project: &str, running: &Running) -> Result<()> {
+    let ours = |i: &Instance| i.project == project || (i.in_project(project) && config.sandboxes.contains_key(&i.sandbox));
+    for (key, i) in state.instances.iter().filter(|(key, i)| running.contains_key(*key) && ours(i)) {
+        let known = config.resolve_sandbox(&i.sandbox).and_then(|sandbox| {
+            let services = sandbox.properties.services.unwrap_or_default();
+            services.iter().try_for_each(|service| config.resolve_service(service).map(drop))
+        });
+        known.with_context(|| format!("cannot tell which services `{key}` uses, nothing was removed"))?;
+    }
+    Ok(())
+}
+
 pub fn gc(dir: &Path, force: bool) -> Result<()> {
     let project = project_id(dir)?;
-    let config = Config::load(dir).unwrap_or_default();
+    let config = gc_config(dir)?;
 
     let mut sweep = Sweep::over(project_runtimes(&State::load()?, &project, default_runtime()));
     let listed: BTreeMap<_, _> = sweep.each(|rt| of(rt).list(true, NAME_PREFIX))?.into_iter().collect();
     let state = State::load()?;
     let running = maybe_running(&state, &sweep.runtimes, &listed, ask_running);
+    check_services_known(&config, &state, &project, &running)?;
     let refs = service_refs(&config, &state, &project, &running);
 
     let mut removed = 0;
@@ -824,8 +844,8 @@ fn port_wanted_twice(service: &ResolvedService, plan: &[RebuildOn], listed: &BTr
     let runtimes: Vec<&str> = made.iter().map(|step| of(step.runtime).name()).collect();
     Some(format!(
         "service `{}` would run on {}, and only one container can publish its host port {port}; nothing was rebuilt: \
-         leave the host port out of the service `ports` to get a free one on each, or remove the instances and \
-         containers that use it on all but one",
+         leave the host port out of the service `ports` to get a free one on each, or stop the instances on all but \
+         one, run `devsandbox gc`, then retry",
         service.name,
         runtimes.join(" and ")
     ))
@@ -842,6 +862,7 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
     let listed: BTreeMap<_, _> = sweep.each(|rt| of(rt).list(true, NAME_PREFIX))?.into_iter().collect();
     let state = State::load()?;
     let running = maybe_running(&state, &sweep.runtimes, &listed, ask_running);
+    check_services_known(&config, &state, &project, &running)?;
     let plan = rebuild_plan(&config, &project, &service, &state, &sweep, &listed, &running);
     if let Some(why) = port_wanted_twice(&service, &plan, &listed) {
         bail!(why);
@@ -1855,6 +1876,45 @@ image = "node"
         for spec in ["5432", "127.0.0.1::5432", "[::1]::5432", "8000-8010:8000-8010", "0:80"] {
             assert_eq!(BarePort::host_side(spec), None, "{spec}");
         }
+    }
+
+    #[test]
+    fn gc_stops_on_a_config_that_does_not_load_and_does_without_one() {
+        let dir = std::env::temp_dir().join(format!("dsv-gc-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(gc_config(&dir).unwrap().sandboxes.is_empty(), "no config file");
+        let file = dir.join(crate::config::CONFIG_FILE);
+        std::fs::write(&file, REFS_CONFIG).unwrap();
+        assert!(gc_config(&dir).unwrap().sandboxes.contains_key("app"));
+        std::fs::write(&file, "[sandbox.app\n").unwrap();
+        let why = format!("{:#}", gc_config(&dir).unwrap_err());
+        assert!(why.starts_with("cannot tell which services are in use, nothing was removed: in "), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gc_stops_when_a_live_instances_services_do_not_resolve() {
+        let state = refs_state();
+        let check = |text: &str, keys: &[&str]| {
+            check_services_known(&Config::parse(text).unwrap(), &state, "proj", &running_on(Runtime::Docker, keys))
+        };
+        assert!(check(REFS_CONFIG, &["app-1", "plain-1", "foreign"]).is_ok());
+        let no_service = "[sandbox.app]\nimage = \"node\"\nservices = [\"gone\"]\n";
+        let no_template = "[sandbox.app]\nextends = \"gone\"\n";
+        for broken in [no_service, no_template] {
+            let why = format!("{:#}", check(broken, &["app-1"]).unwrap_err());
+            assert!(why.starts_with("cannot tell which services `app-1` uses, nothing was removed: "), "{why}");
+            assert!(check(broken, &["plain-1"]).is_ok(), "`app-1` is stopped");
+        }
+
+        let mut state = refs_state();
+        state.instances.get_mut("app-1").unwrap().project = "proj".into();
+        state.instances.get_mut("app-2").unwrap().project = "another".into();
+        let without = |keys: &[&str]| check_services_known(&Config::default(), &state, "proj", &running_on(Runtime::Docker, keys));
+        let why = format!("{:#}", without(&["app-1"]).unwrap_err());
+        assert_eq!(why, "cannot tell which services `app-1` uses, nothing was removed: unknown sandbox `app`");
+        assert!(without(&["app-2", "foreign"]).is_ok(), "another root's");
+        assert!(without(&[]).is_ok(), "all stopped: their services go");
     }
 
     #[test]

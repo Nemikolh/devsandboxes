@@ -200,6 +200,14 @@ skipped with a warning, nothing on it deleted, and `gc` exits with an error
 once the rest is done (`Sweep`). With a single runtime, its error ends `gc`
 before anything is deleted.
 
+A config that doesn't load, or a live instance of this project whose
+sandbox or services don't resolve, ends `gc` before it removes anything
+(`gc_config`, `check_services_known`): services in use would look unused.
+A config file that is gone, or a sandbox renamed or taken out of it, is the
+same while an instance of it is live; once all are stopped their services
+go. `service rebuild` makes the same check, as it would remove a copy it
+can't tell to remake.
+
 References are derived from state plus the runtimes (`service_refs`):
 instances whose sandbox exists in this config and that are live: running,
 mid-`run` (in flight), or not known to be stopped (`maybe_running`, which
