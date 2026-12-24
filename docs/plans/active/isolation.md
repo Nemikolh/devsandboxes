@@ -89,9 +89,11 @@ tests, about 15 of them splicing `backend().bin()` into a command line.
 
 - **gVisor is an OCI runtime** (`runsc`): docker runs it with
   `--runtime=runsc` once registered under `runtimes` in
-  `/etc/docker/daemon.json`. Podman knows the name `runsc` at its usual
-  paths, but takes the flag before the verb (`podman --runtime runsc run`):
-  `podman run --runtime` is too new for the podman CI has (4.9).
+  `/etc/docker/daemon.json`.
+- **Docker only for now.** Podman is refused, saying why: `runsc exec` has
+  no `--tty`, which podman passes, so no terminal opens. Rootless podman
+  also needs runsc's cgroup setup off, repeated at each `start`, and its
+  published ports reset.
 - **Linux only** (x86_64, arm64, kernel 5.9+). Platforms: systrap (the
   default, best inside VMs), KVM (best on bare metal), ptrace. On macOS
   only by installing `runsc` inside the engine's VM: reported to work on
@@ -100,9 +102,9 @@ tests, about 15 of them splicing `backend().bin()` into a command line.
   refused, not treated as satisfied (open question below).
 - **A probe, a `Backend` capability**
   ([Backend capabilities](../../architecture/decisions.md#backend-capabilities)):
-  whether the runtime has `runsc` registered (docker: `docker info`'s
-  runtimes; podman: a `runsc` it can find). Callers branch on the
-  capability, never on the runtime name.
+  whether docker has `runsc` registered the way a sandbox needs it, from
+  `docker info`'s runtimes. Callers branch on the capability, never on the
+  runtime name.
 - **Fleet**: the worker policy refuses flags it doesn't know, so it has to
   let this runtime flag through, for `runsc` only (it only adds isolation);
   a worker could later require it for placed work.
@@ -115,12 +117,23 @@ tests, about 15 of them splicing `backend().bin()` into a command line.
 - **Cost**: CPU-bound work is near native; syscall-heavy work (`git
   status` on big trees, `npm install`, many forks) is noticeably slower;
   each sandbox carries a fixed memory overhead.
-- **Friction to verify under runsc**: the helper's `exec` path (install
-  and `devsbd bridge`), the ssh-agent relay, sessions, bind-mount
-  performance (the workspace is a bind), some `/proc`/`/sys` and `ioctl`
-  gaps, docker-in-docker features, devsandbox's own seccomp profile, and
-  rootless podman's `--userns keep-id`, which the identity plan relies on
-  and runsc long didn't support (gVisor issue 9918, closed in 2025).
+- **Kept files need `--overlay2=none`.** By default runsc puts the root
+  filesystem under an overlay it drops when the container stops, so
+  everything written outside a mount would be gone after `stop` and
+  `start`. The registration has to turn that off; docker reports the
+  arguments, so a runsc registered without it is refused with the command
+  that fixes it.
+- **DNS on docker's own networks doesn't work**: docker answers it at
+  `127.0.0.11` through iptables rules gVisor's network stack never sees. A
+  sandbox with no service is on the default network and unaffected; one
+  with services gets their addresses in `/etc/hosts` and real nameservers
+  in `/etc/resolv.conf`, as Apple `container` gets its services.
+- **Networks only at create**: one connected later is never seen inside.
+- **Tried by hand on CI** (docker 28, runsc 20261221): execs with pipes and
+  terminals, unix sockets across execs, passed file descriptors, user
+  namespaces, binds written with the right owners, published ports, several
+  networks, restarts. Starting a process took about 7 times as long, file
+  work a little longer, CPU work the same.
 
 ## A VM per sandbox
 
@@ -169,19 +182,16 @@ the last step takes it out again.
 
 ### Step 1: does runsc carry a sandbox at all
 
-A CI job with no Rust build: install a pinned, checksummed `runsc`, then by
-hand on docker and rootless podman: `run -d`, `exec -i` with piped stdio,
-`exec -u root`, a bind written as uid 1000, `--userns keep-id`, devsandbox's
-seccomp profile, a user-defined network with an alias, stop and start. Its
-result decides whether rootless podman is supported or refused with a
-reason. The job goes away with step 3.
+Done by hand on CI, docker and podman, rootful and rootless; the findings
+are in [gVisor](#gvisor). `scripts/install-runsc.sh` installs the pinned
+release step 3's tests run against.
 
 ### Step 2: the probe
 
 `src/runtime/gvisor.rs`, modeled on `runtime/gpu.rs`: pure over `docker
-info`'s `Runtimes`, and for podman over a local engine and the paths it
-looks `runsc` up at. `Backend::gvisor_support` answers usable or why not;
-Apple `container` says why not, a remote podman too. Docs: runtimes.md.
+info`'s `Runtimes`. `Backend::gvisor_support` answers usable, or why not and
+what to run about it: no `runsc` registered, registered without
+`--overlay2=none`, podman, Apple `container`. Docs: runtimes.md.
 
 ### Step 3: the `isolation` key
 
@@ -190,21 +200,22 @@ Apple `container` says why not, a remote podman too. Docs: runtimes.md.
   true` with it is refused in `resolve_sandbox`. A feature asking for
   `privileged` is only known at `run`, and refused there.
 - `commands/run/mod.rs` `materialize`: decided next to `gpu_decision`,
-  before `initializeCommand` and any build. `run_container` adds docker's
-  flag to the argv the guards check; podman's goes before the verb, from
-  the backend only, so `key_guard`, `binds` and `worker_policy` still see
-  an argv starting with `run`.
+  before `initializeCommand` and any build. `run_container` adds the flag to
+  the argv the guards check, and every network at create.
 - `worker_policy.rs` `check_run`: `--runtime runsc` passes, any other is
   refused.
+- Services: `/etc/hosts` and `/etc/resolv.conf` written after `run`, on
+  `start` and on `service rebuild`, where `wire_service_dns` is called.
 - The throwaway containers that run the image's own shell
   (`identity_canary`, `image_passwd`) run under runsc too, and the probe
   cache key says so (`identity::context_key`).
-- Tests: a `gvisor` flag for `docker_test` (skips locally without runsc,
-  fails on CI), and a sandbox whose helper installs and bridges, whose
-  session attaches, whose forward carries bytes and whose ssh-agent relay
-  answers; `/proc/version` or `dmesg` shows it is gVisor. `runsc` installed
-  in the `test` and `test-podman` jobs.
-- Docs: runtimes.md, lifecycle.md, fleet.md's worker policy, a
+- Tests: a `gvisor` flag for `docker_test` (docker only; skips locally
+  without runsc, fails on CI), and a sandbox whose helper installs and
+  bridges, whose session attaches, whose forward carries bytes, whose
+  ssh-agent relay answers, which reaches a service by name, and which keeps
+  a file across `stop` and `start`; `/proc/version` shows it is gVisor.
+  `runsc` installed in the `test` job.
+- Docs: runtimes.md, lifecycle.md, services.md, fleet.md's worker policy, a
   `decisions.md` entry for the two keys, the config-toml-spec skill.
 
 Outside the boundary, and documented so: image builds and feature installs

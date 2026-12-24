@@ -12,6 +12,11 @@ limitation means editing this file in the same commit.
 
 ## In progress
 
+- **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
+  docker, refused where the host can't), then a `runtime` key pinning a
+  sandbox to docker, podman or Apple `container` (one process talks to one
+  runtime today); then `isolation = "vm"`, a VM per sandbox.
+  → [plan](plans/active/isolation.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
@@ -99,12 +104,6 @@ is frozen: no new work on it.
   (macOS beside the App Store app; WSL2 with NAT, then mirrored
   networking; each paired from a phone, IPv6 included).
   → [plan](plans/active/web-tsnet.md)
-- **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
-  docker/podman, refused where the host can't), then a `runtime` key
-  pinning a sandbox to docker, podman or Apple `container` (one process
-  talks to one runtime today); then `isolation = "vm"`, a VM
-  per sandbox.
-  → [plan](plans/active/isolation.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
   sandbox sets a proxy, CA, npm config or token that the wiring would
