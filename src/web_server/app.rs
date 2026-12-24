@@ -312,7 +312,7 @@ impl App {
         let Some((id, secret)) = parse_pair_cookie(cookie(request.header("cookie"), PAIR_COOKIE)) else {
             return Response::json(200, &json!({ "state": "unknown" })).cookie(&clear_pair_cookie(secure)).send(conn);
         };
-        let Some(_slot) = self.wait_slot(&self.client(request)) else {
+        let Some(slot) = self.wait_slot(&self.client(request)) else {
             return busy("too many pairing waits from this address", Some(1)).send(conn);
         };
         if let Err(refused) = conn.read_body(BODY_LIMIT) {
@@ -339,7 +339,7 @@ impl App {
                 return Ok(());
             }
         };
-        drop(waiter);
+        drop((waiter, slot));
         if waited.state == "approved"
             && let Some(token) = &waited.token
         {

@@ -405,7 +405,7 @@ fn one_address_waits_on_at_most_two_requests_at_once() {
     for w in waiting {
         assert_eq!(w.join().unwrap().status, 200);
     }
-    eventually("a slot freed once its wait answered", || rig.door("/api/pair/wait", &[PAIRING]).status == 200);
+    assert_eq!(rig.door("/api/pair/wait", &[PAIRING]).status, 200, "an answered wait has freed its slot already");
 }
 
 #[test]
