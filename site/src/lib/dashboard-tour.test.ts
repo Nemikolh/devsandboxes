@@ -64,7 +64,6 @@ describe('sceneState', () => {
   it('reads the notification in the Inbox', () => {
     const s = sceneState('inbox');
     expect(s.tab).toBe('inbox');
-    expect(s.notified).toBe(true);
     expect(s.unread).toBe(0);
   });
 

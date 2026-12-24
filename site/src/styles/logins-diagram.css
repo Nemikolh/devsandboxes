@@ -1,0 +1,53 @@
+/*
+ * `LoginsDiagram.astro`: two columns, stacked when its docs column is narrow.
+ * The cards come from `how-it-works.css`.
+ */
+.ld {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+  margin: 32px 0;
+}
+
+.ld-side {
+  flex: 1 1 290px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ld-title {
+  font: 10px / 1 var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-subtle);
+}
+
+.ld-slots {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.ld-slot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid #2a3c3f;
+  border-radius: 7px;
+  background: #0d1517;
+  font: 12px / 1.2 var(--font-mono);
+  color: var(--text-bright);
+}
+
+.ld-real {
+  padding: 3px 7px;
+  border: 1px solid #5e3a3c;
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: #f08080;
+}

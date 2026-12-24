@@ -5,14 +5,14 @@
  * `lib/mini-tui.ts`), rendered with the same span helpers the driver uses; a
  * host script brings it to life with `mountMiniTui` (`scripts/mini-tui.ts`),
  * which drives the `data-tui-*` hooks and reports state changes to the host
- * (the landing diagram, a docs tutorial). Every part a host may point at
+ * (the docs dashboard tour). Every part a host may point at
  * carries `data-tui-region` (tabs, instances, detail, services, ports, inbox,
  * terminal, prompt, hints, help, logs, config, confirm, suspended, status).
  * `id` prefixes element ids, unique per widget on a page.
  *
  * A Line's spans are joined with no whitespace between them: the rows are
  * `white-space: pre`. Hints marked `wide` only fit a widget wider than the
- * landing page's (the `?` overlay lists every key). The Ports tab keeps an
+ * tour's (the `?` overlay lists every key). The Ports tab keeps an
  * empty Detail box, like the real one, so the terminal split stays aligned.
  * Each region ports a `draw_*` function of `src/tui/ui.rs` (`site/README.md`,
  * *Mini dashboard*).
@@ -37,12 +37,11 @@ import '../styles/mini-tui.css';
 
 interface Props {
   id?: string;
-  autoplay?: boolean;
   interactive?: boolean;
   label?: string;
 }
 
-const { id = 'tui', autoplay = false, interactive = true, label = 'Dashboard preview' } = Astro.props;
+const { id = 'tui', interactive = true, label = 'Dashboard preview' } = Astro.props;
 
 const unread = STATIC.unread;
 const keysId = `${id}-keys`;
@@ -81,7 +80,6 @@ const dashHints: {
 <div
   class="tui-window"
   data-tui
-  data-tui-autoplay={String(autoplay)}
   data-tui-interactive={String(interactive)}
   role="group"
   aria-label={label}
@@ -196,10 +194,7 @@ const dashHints: {
           <div class="tui-tr tui-th tui-tr--inbox">
             <span>TIME</span><span>LEVEL</span><span>INSTANCE</span><span>MESSAGE</span>
           </div>
-          <span class="tui-dim tui-inbox-empty" data-tui-inbox-empty hidden={STATIC.notified}>
-            no notifications — containers send them with <code>devsbd notify "…"</code>
-          </span>
-          <div class="tui-tr tui-row tui-tr--inbox" data-tui-row="notify-1" data-tui-notified data-selected data-unread>
+          <div class="tui-tr tui-row tui-tr--inbox" data-tui-row="notify-1" data-selected data-unread>
             <span class="tui-dim">just now</span>
             <span class="tui-dim">info</span>
             <span>web-3</span>
@@ -208,7 +203,7 @@ const dashHints: {
         </div>
         <div class="tui-box tui-detail">
           <span class="tui-box-title">Detail</span>
-          <div class="tui-kv" data-tui-notified>
+          <div class="tui-kv">
             <div><span class="tui-dim">Oct 2 14:32</span>{'  '}<span class="tui-dim">info</span>{'  '}web-3</div>
             <div>tests pass, ready for review</div>
           </div>

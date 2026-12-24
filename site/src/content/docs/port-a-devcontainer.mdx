@@ -40,8 +40,10 @@ postCreateCommand = "npm ci"
 customizations.vscode.extensions = ["dbaeumer.vscode-eslint"]
 
 [sandbox.web.features]
-"ghcr.io/devcontainers/features/github-cli:1" = {}
+"ghcr.io/devsandboxes/features/gh:1" = {}   # replaces github-cli
 ```
+
+The `gh` Feature takes over from `github-cli`: it installs the same CLI and keeps its login on your host ([GitHub & Git](/docs/security/github)). Leave out mounts and env vars that carry a login: with its [Feature](/docs/features#ours), your agent's login stays on the host too.
 
 ## Try it
 

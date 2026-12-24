@@ -19,7 +19,7 @@ const pad = (n: number) => String(n).padStart(2, '0');
 <nav class={mobile ? 'drawer-nav' : 'sidebar-nav'} aria-label={mobile ? 'Documentation (menu)' : 'Documentation'}>
   <div class="sidebar-heading" aria-hidden="true">
     <span>DOCUMENTATION</span>
-    <span class="sidebar-number">01 — {pad(total)}</span>
+    <span class="sidebar-number">01 / {pad(total)}</span>
   </div>
   {
     groups.map((group) => (

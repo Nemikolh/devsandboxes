@@ -28,14 +28,20 @@ export function buildAgentPrompt({ goal, steps, verify }: AgentPromptSpec): stri
 
 export const AGENT_PROMPTS = {
   'quick-start': {
-    summary: 'A sandbox for your repo, plus the services it needs.',
-    goal: 'Set up devsandbox for the repo you are in: a sandbox for it in my devsandboxes.toml, plus the services it needs, such as its database.',
+    summary: 'A sandbox for your repo and your agent, your logins kept on the host.',
+    goal: 'Set up devsandbox for the repo you are in, so that I can run my coding agent in a sandbox that never holds my secrets.',
     steps: [
+      'Check that docker or podman is running, then install the CLI with `npm i -g devsandboxes` if `devsandbox` is not installed yet.',
       'If I have no config dir yet, create one outside the repo (a sibling folder named `sandboxes` is fine) holding a `devsandboxes.toml`; a sandbox\'s `folder` is its repo\'s path relative to that dir.',
       'Look at the repo to pick the base image, devcontainer Features and `postCreateCommand` it needs. If it has a `.devcontainer/devcontainer.json`, port that instead.',
-      'Put the shared parts in a `[template.base]` the sandbox `extends`. If the repo uses a database, add it as a `[services.*]` entry with `scope = "global"`, listed in the sandbox\'s `services`.',
+      'If the repo needs a database, add it as a `[services.*]` entry, listed in the sandbox\'s `services`.',
+      'Add the Feature `ghcr.io/devsandboxes/features/gh:1`, and `ghcr.io/devsandboxes/features/claude-code:1` or `ghcr.io/devsandboxes/features/codex:1` for the agent I use. Put no token, and no env var or mount for a login, in the config.',
     ],
-    verify: ["Start an instance with `devsandbox run`, run the repo's tests in it with `devsandbox exec`, and report what happened."],
+    verify: [
+      'Ask me to run `devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1` myself in another terminal, and wait until I have. Never ask me to give you a token.',
+      "Start an instance with `devsandbox run`, run the repo's tests in it with `devsandbox exec`, and report what happened.",
+      'Tell me how to start my agent in the sandbox, log it in (`/login` in Claude Code, `codex login --device-auth` for Codex), and confirm that login from the dashboard, which `devsandbox` opens.',
+    ],
   },
   'services-and-caches': {
     summary: 'A shared Postgres, a private Redis per instance, and package caches.',
@@ -54,6 +60,7 @@ export const AGENT_PROMPTS = {
     steps: [
       "Read the repo's `.devcontainer/devcontainer.json` and any Dockerfile or docker-compose.yml it references; do not modify them.",
       'Add a sandbox whose `folder` points at the repo and copy the implemented properties over; rebase `build` paths onto the config dir.',
+      'Replace the Feature `ghcr.io/devcontainers/features/github-cli` with `ghcr.io/devsandboxes/features/gh:1` if it is there, and carry over no token, login mount or login env var: list them for me instead.',
       'Drop the properties the config-toml-spec lists as ignored and tell me what each did; turn compose services into `[services.*]` listed in `services`.',
     ],
     verify: ['Start an instance with `devsandbox run` and report any `warning:` lines.'],

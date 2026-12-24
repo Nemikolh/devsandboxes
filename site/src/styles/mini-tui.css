@@ -1,9 +1,8 @@
 /*
  * The playable mini dashboard (`components/MiniTui.astro`): a ratatui screen
- * in a window. Colours are the real TUI's; the landing diagram repeats the
- * ones it shares (`.hiw` in `how-it-works.css`). Window chrome (`.window-bar`,
- * `.terminal-status`) comes from `components.css`; hosts tune the screen's
- * padding to their layout (`how-it-works.css`, `dashboard-tour.css`).
+ * in a window. Colours are the real TUI's. Window chrome (`.window-bar`,
+ * `.terminal-status`) comes from `components.css`; its host,
+ * `dashboard-tour.css`, fits it to the page.
  */
 .tui-window {
   --tui-accent: #af87ff;
@@ -163,17 +162,6 @@
   padding: 10px 3ch 8px;
   text-align: center;
   white-space: pre-wrap;
-}
-
-.tui-inbox-empty {
-  display: block;
-  padding: 0 0.5ch;
-  white-space: normal;
-}
-
-.tui-inbox-empty code {
-  font: inherit;
-  color: #c5d8d6;
 }
 
 .tui-panel {

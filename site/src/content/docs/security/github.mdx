@@ -8,7 +8,7 @@ order: 4
 import AgentPrompt from '../../../components/AgentPrompt.astro';
 import AgentPromptLink from '../../../components/AgentPromptLink.astro';
 
-An agent needs `gh` to open its PR, but a token in the container works for everything that runs there, on every repo it reaches. With the `gh` feature the sandbox holds a phantom token, and devsandbox, on your host, swaps in the real one on each call it allows.
+An agent needs `gh` to open its PR, but a GitHub token next to the agent works for everything that runs there, on every repo it reaches. With the `gh` feature the sandbox holds a phantom token, a placeholder useless anywhere else, and devsandbox, on your host, swaps in the real one on each call it allows.
 
 <AgentPromptLink />
 

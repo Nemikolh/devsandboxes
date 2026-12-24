@@ -1,6 +1,6 @@
 ---
 title: Services & caches
-description: Give each instance its own Redis and every sandbox one shared Postgres, and stop rebuilds from downloading the same packages again.
+description: Give your sandboxes the databases they need, shared or one each, and stop rebuilds from downloading the same packages again.
 eyebrow: ADVANCED
 order: 8
 ---
@@ -8,7 +8,7 @@ order: 8
 import AgentPrompt from '../../components/AgentPrompt.astro';
 import AgentPromptLink from '../../components/AgentPromptLink.astro';
 
-Parallel agents on one database step on each other. Some services should belong to one instance and be free to wreck, others are one shared dev database. And each new container starts with an empty package cache.
+An agent needs your repo's database to run its tests. Some services should belong to one instance and be free to wreck, others are one shared dev database. And each new container starts with an empty package cache.
 
 <AgentPromptLink />
 

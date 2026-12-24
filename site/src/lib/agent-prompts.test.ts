@@ -21,6 +21,16 @@ describe('buildAgentPrompt', () => {
 });
 
 describe('AGENT_PROMPTS', () => {
+  it('quick-start keeps the logins out of the config and leaves them to the user', () => {
+    const prompt = buildAgentPrompt(AGENT_PROMPTS['quick-start']);
+    for (const id of ['gh', 'claude-code', 'codex']) expect(prompt).toContain(`ghcr.io/devsandboxes/features/${id}:1`);
+    expect(prompt).toContain('Put no token, and no env var or mount for a login, in the config.');
+    const order = ['npm i -g devsandboxes', 'Validate with `devsandbox ls`', 'devsandbox login github', 'Start an instance with', 'codex login --device-auth'];
+    const at = order.map((step) => prompt.indexOf(step));
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(at).not.toContain(-1);
+  });
+
   it.each(Object.entries(AGENT_PROMPTS))('%s has no placeholder once copied, it is pasted as is', (_, spec) => {
     for (const agent of AGENTS) {
       expect(fillAgent(buildAgentPrompt(spec), agent)).not.toMatch(/<[^>\n]*>/);

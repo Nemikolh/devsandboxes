@@ -1,18 +1,13 @@
 /**
  * DOM driver for one mini dashboard (`components/MiniTui.astro`) over the
- * `mini-tui` state machine: keyboard and pointer input, the optional autoplay
- * while it's on screen, and `render(state)`. Everything is scoped to the
- * widget's root and to the returned controller, so a page can mount several;
- * hosts (the landing diagram, a docs tutorial) watch it with `subscribe` and
- * drive it with `setState` / `dispatch`.
+ * `mini-tui` state machine: keyboard and pointer input, and `render(state)`.
+ * Everything is scoped to the widget's root and to the returned controller,
+ * so a page can mount several; the host (the docs dashboard tour) watches it
+ * with `subscribe` and drives it with `setState` / `dispatch`.
  *
- * `autoplay` and `interactive` default to the root's `data-tui-autoplay` /
- * `data-tui-interactive`. The autoplay plays `TIMELINE` only while `observe`
- * (default: the root) is at least 45% visible; reduced motion or no
- * IntersectionObserver skip it, and the first user input (a `dispatch` with
- * `user`) ends it for good. `setState` lets a running autoplay carry on from
- * the state's `step`; `subscribe` calls back at once with the current state
- * as both arguments.
+ * `interactive` defaults to the root's `data-tui-interactive`. A `dispatch`
+ * with `user` is announced to screen readers; `subscribe` calls back at once
+ * with the current state as both arguments.
  *
  * The widget is one tab stop: Tab, `/`, ⌘K and other modified keys fall
  * through to the page, even from the terminal; only ctrl-] is the widget's.
@@ -22,7 +17,6 @@ import {
   buildLogFor,
   buildLogTitle,
   CTRL_BRACKET,
-  INITIAL,
   TABS,
   configLines,
   configTitle,
@@ -38,14 +32,12 @@ import {
   keycapFor,
   logsFor,
   logsTitle,
-  playing,
   portCells,
   reduce,
   removeHint,
   runRenameHint,
   sandboxCells,
   selectedName,
-  settled,
   stopStartHint,
   suspendedLines,
   termRows,
@@ -57,7 +49,7 @@ import {
   type Line,
   type State,
   type Tab,
-  TIMELINE,
+  STATIC,
   SANDBOX,
   SANDBOX_ROW,
 } from '../lib/mini-tui';
@@ -67,10 +59,7 @@ const MESSAGE_MS = 2600;
 const BUILD_MS = 2400;
 
 export interface MiniTuiOptions {
-  autoplay?: boolean;
-  observe?: Element;
   interactive?: boolean;
-  media?: string;
   initial?: State;
 }
 
@@ -82,7 +71,6 @@ export interface MiniTui {
   dispatch(event: Event, opts?: { user?: boolean }): void;
   setState(state: State): void;
   subscribe(listener: Listener): () => void;
-  stopAutoplay(): void;
 }
 
 const flag = (el: Element, name: string, on: boolean) => el.toggleAttribute(name, on);
@@ -99,16 +87,10 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
   const termScreen = one('[data-tui-term-screen]');
 
   const interactive = opts.interactive ?? root.dataset.tuiInteractive !== 'false';
-  const media = opts.media ? window.matchMedia(opts.media) : null;
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const autoplay =
-    (opts.autoplay ?? root.dataset.tuiAutoplay === 'true') && !reducedMotion && 'IntersectionObserver' in window;
 
-  let state: State = opts.initial ?? (autoplay ? INITIAL : settled());
+  let state: State = opts.initial ?? STATIC;
   const listeners = new Set<Listener>();
-  let timer = 0;
   let messageTimer = 0;
-  let visible = false;
 
   const rowsEl = one('[data-tui-rows]');
   const groupRow = one('[data-tui-group]');
@@ -151,8 +133,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
       el.hidden = s.unread === 0;
       el.textContent = ` (${s.unread})`;
     }
-    for (const el of all('[data-tui-notified]')) el.hidden = !s.notified;
-    for (const el of all('[data-tui-inbox-empty]')) el.hidden = s.notified;
     for (const el of all('[data-tui-row="notify-1"]')) flag(el, 'data-unread', s.unread > 0);
     renderPorts(s);
     if (helpOverlay) helpOverlay.hidden = !s.help;
@@ -331,40 +311,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
       const text = describe(prev, state);
       if (text) live.textContent = text;
     }
-    if (user) stopAutoplay();
-  }
-
-  function schedule() {
-    window.clearTimeout(timer);
-    if (!observer || !visible || !playing(state)) return;
-    const { after, event } = TIMELINE[state.step];
-    const lead = event.type === 'key' ? FLASH_MS : 0;
-    timer = window.setTimeout(() => {
-      if (event.type === 'key') flash(event.key);
-      timer = window.setTimeout(() => {
-        dispatch({ type: 'tick' }, false);
-        schedule();
-      }, lead);
-    }, after - lead);
-  }
-
-  let observer: IntersectionObserver | undefined;
-  function stopAutoplay() {
-    window.clearTimeout(timer);
-    observer?.disconnect();
-    observer = undefined;
-  }
-
-  if (autoplay && playing(state)) {
-    observer = new IntersectionObserver(
-      ([entry]) => {
-        visible = entry.isIntersecting;
-        if (visible) schedule();
-        else window.clearTimeout(timer);
-      },
-      { threshold: 0.45 },
-    );
-    observer.observe(opts.observe ?? root);
   }
 
   if (interactive) listen();
@@ -378,7 +324,7 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
       const ctrlBracket = isCtrlBracketOnAnyLayout(event);
       const key = ctrlBracket ? CTRL_BRACKET : event.key;
       const modified = !ctrlBracket && (event.metaKey || event.ctrlKey || event.altKey);
-      if ((media && !media.matches) || modified || event.isComposing || !isHandledKey(state, key)) return;
+      if (modified || event.isComposing || !isHandledKey(state, key)) return;
       event.preventDefault();
       const typing = state.prompt !== null || state.suspended !== null;
       if (!typing && (state.focus === 'dashboard' || keycapFor(key) === 'Escape' || key === 'x')) flash(key);
@@ -405,7 +351,6 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
       else if (group) dispatch({ type: 'selectSandbox' }, true);
       else if (port !== undefined) dispatch({ type: 'selectPort', index: Number(port) }, true);
       else if (state.focus === 'terminal') dispatch({ type: 'focus', focus: 'dashboard' }, true);
-      else stopAutoplay();
     });
 
     root.addEventListener('focusin', () => renderHint(state));
@@ -423,14 +368,12 @@ export function mountMiniTui(root: HTMLElement, opts: MiniTuiOptions = {}): Mini
     setState(next) {
       if (next === state) return;
       commit(next);
-      schedule();
     },
     subscribe(listener) {
       listeners.add(listener);
       listener(state, state);
       return () => listeners.delete(listener);
     },
-    stopAutoplay,
   };
 }
 

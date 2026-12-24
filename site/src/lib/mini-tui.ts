@@ -1,9 +1,8 @@
 /**
  * The mini dashboard as a pure state machine: what the widget driver renders
- * (`scripts/mini-tui.ts`, markup `components/MiniTui.astro`) and what the
- * autoplay drives. Keys and messages follow the real TUI (`on_key` in
- * `src/tui/app/mod.rs`, `HELP_BODY` in `src/tui/app/view.rs`), except for
- * deliberate differences, all spelled out in the `?` overlay. Nothing checks
+ * (`scripts/mini-tui.ts`, markup `components/MiniTui.astro`). Keys and
+ * messages follow the real TUI (`on_key` in `src/tui/app/mod.rs`,
+ * `HELP_BODY` in `src/tui/app/view.rs`), except for deliberate differences, all spelled out in the `?` overlay. Nothing checks
  * the ported messages against the real ones: `site/README.md` (*Mini
  * dashboard*) lists the differences and what each helper ports.
  *
@@ -41,18 +40,7 @@ export type { Prompt } from './mini-tui-spec';
 export const TABS = ['instances', 'services', 'ports', 'inbox'] as const;
 export type Tab = (typeof TABS)[number];
 
-export const INSTANCES = ['web', 'web-2', 'web-3'] as const;
 export type Instance = string;
-
-export type AgentStatus = 'editing' | 'testing' | 'idle' | 'waiting' | 'stopped';
-
-export const STATUS_LABEL: Record<AgentStatus, string> = {
-  editing: 'editing',
-  testing: 'running tests',
-  idle: 'idle',
-  waiting: 'waiting for you',
-  stopped: 'stopped',
-};
 
 export const TAB_LABEL: Record<Tab, string> = {
   instances: 'Instances',
@@ -137,12 +125,9 @@ export interface State {
   selected: number;
   tab: Tab;
   vscode: Instance | null;
-  notified: boolean;
   unread: number;
-  agents: Record<Instance, AgentStatus>;
   help: boolean;
   message: string | null;
-  step: number;
   terms: readonly Term[];
   active: number;
   focus: Focus;
@@ -162,23 +147,17 @@ export type Event =
   | { type: 'selectSandbox' }
   | { type: 'selectPort'; index: number }
   | { type: 'tab'; tab: Tab }
-  | { type: 'agent'; name: Instance; status: AgentStatus }
-  | { type: 'notify' }
   | { type: 'built'; name: Instance }
-  | { type: 'focus'; focus: Focus; term?: number }
-  | { type: 'tick' };
+  | { type: 'focus'; focus: Focus; term?: number };
 
 export const STATIC: State = {
   instances: BASE_INSTANCES,
   selected: 0,
   tab: 'instances',
   vscode: null,
-  notified: true,
   unread: 1,
-  agents: { web: 'editing', 'web-2': 'testing', 'web-3': 'idle' },
   help: false,
   message: null,
-  step: -1,
   terms: [],
   active: 0,
   focus: 'dashboard',
@@ -189,24 +168,6 @@ export const STATIC: State = {
   portSel: 0,
   nextPort: 1,
 };
-
-export const INITIAL: State = {
-  ...STATIC,
-  notified: false,
-  unread: 0,
-  agents: { web: 'editing', 'web-2': 'testing', 'web-3': 'testing' },
-  step: 0,
-};
-
-export const TIMELINE: readonly { after: number; event: Event }[] = [
-  { after: 700, event: { type: 'agent', name: 'web-3', status: 'idle' } },
-  { after: 500, event: { type: 'notify' } },
-  { after: 700, event: { type: 'agent', name: 'web-2', status: 'waiting' } },
-  { after: 700, event: { type: 'key', key: 'j' } },
-  { after: 900, event: { type: 'key', key: 'o' } },
-  { after: 1200, event: { type: 'agent', name: 'web-2', status: 'editing' } },
-  { after: 800, event: { type: 'agent', name: 'web', status: 'testing' } },
-];
 
 const DASHBOARD_KEYS = /^(Arrow(Up|Down|Left|Right)|[jkotqx?1-4[\]:prlsdeb]|Enter|Escape|F12)$/;
 const VIEW_KEYS = /^(Arrow(Up|Down)|Page(Up|Down)|[jkgGtq?]|Escape)$/;
@@ -347,7 +308,6 @@ function setRunState(s: State, name: Instance, status: RunState): State {
   const running = status === 'running';
   return {
     ...next,
-    agents: { ...s.agents, [name]: running ? 'idle' : 'stopped' },
     terms: running ? s.terms : s.terms.map((t) => (t.name === name ? { ...t, exited: true } : t)),
     ports: s.ports.map((p) => (p.instance === name ? { ...p, state: forwardState(name, status) } : p)),
   };
@@ -419,7 +379,7 @@ function built(s: State, name: Instance): State {
     s,
     s.instances.map((i) => (i.name === name ? { ...done, status: 'running' as const } : i)),
   );
-  return { ...next, agents: { ...s.agents, [name]: 'idle' }, message: `${run ?? `run ${SANDBOX}`}: done` };
+  return { ...next, message: `${run ?? `run ${SANDBOX}`}: done` };
 }
 
 export const rmBranchQuestion = (branch: string): string =>
@@ -741,7 +701,7 @@ export function pressKey(s: State, key: string): State {
 
 const covered = (s: State): boolean => s.help || s.modal !== null || s.prompt !== null || s.suspended !== null;
 
-function apply(s: State, e: Event): State {
+export function reduce(s: State, e: Event): State {
   switch (e.type) {
     case 'key':
       return pressKey(s, e.key);
@@ -760,33 +720,9 @@ function apply(s: State, e: Event): State {
       const active = e.term !== undefined && e.term >= 0 && e.term < s.terms.length ? e.term : s.active;
       return e.focus === s.focus && active === s.active ? s : { ...s, focus: e.focus, active };
     }
-    case 'agent':
-      return { ...s, agents: { ...s.agents, [e.name]: e.status } };
-    case 'notify':
-      return s.notified ? s : { ...s, notified: true, unread: s.tab === 'inbox' ? 0 : s.unread + 1 };
     case 'built':
       return built(s, e.name);
-    case 'tick':
-      return s;
   }
-}
-
-export function reduce(s: State, e: Event): State {
-  if (e.type === 'tick') {
-    const step = TIMELINE[s.step];
-    return step ? { ...apply(s, step.event), step: s.step + 1 } : s;
-  }
-  const user = e.type !== 'agent' && e.type !== 'notify' && e.type !== 'built';
-  const next = apply(s, e);
-  return user && s.step !== -1 ? { ...next, step: -1 } : next;
-}
-
-export const playing = (s: State): boolean => s.step >= 0 && s.step < TIMELINE.length;
-
-export function settled(): State {
-  let s = INITIAL;
-  while (playing(s)) s = reduce(s, { type: 'tick' });
-  return { ...s, message: null, step: -1 };
 }
 
 export type HelpMode =

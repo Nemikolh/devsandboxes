@@ -14,7 +14,7 @@
  * - Wide screens (`WIDE`) get a playable widget; narrow ones a picture,
  *   zoomed to fit the column and capped to a share of the viewport height,
  *   hidden from assistive tech since the text says everything it shows.
- *   Both are decided at load, like the landing stage.
+ *   Both are decided at load.
  */
 import { activeSection, isSceneId, SCENES, type SceneId, sceneState } from '../lib/dashboard-tour';
 import { mountMiniTui } from './mini-tui';
@@ -39,7 +39,7 @@ function init(tour: HTMLElement) {
     stage.setAttribute('aria-hidden', 'true');
   }
 
-  const widget = mountMiniTui(root, { autoplay: false, interactive: wide, initial: sceneState(scenes[0]) });
+  const widget = mountMiniTui(root, { interactive: wide, initial: sceneState(scenes[0]) });
   const regions = [...root.querySelectorAll<HTMLElement>('[data-tui-region]')];
 
   let active = 0;

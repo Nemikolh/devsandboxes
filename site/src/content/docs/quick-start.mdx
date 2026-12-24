@@ -1,6 +1,6 @@
 ---
 title: Quick start
-description: Install one binary, hand your coding agent the skills, and let it build sandboxes where it can go wild without touching your machine.
+description: Set up a sandbox where your coding agent uses your Claude, Codex, GitHub and MCP logins without ever holding them.
 eyebrow: GETTING STARTED
 order: 1
 ---
@@ -8,13 +8,80 @@ order: 1
 import AgentPrompt from '../../components/AgentPrompt.astro';
 import InstallTabs from '../../components/InstallTabs.astro';
 
-You need `git`, `curl` and a running docker or podman. `DEVSANDBOX_RUNTIME=docker|podman` picks one.
+You need `git`, `curl` and a running docker or podman, on Linux or an Apple silicon Mac. `DEVSANDBOX_RUNTIME=docker|podman` picks one.
 
-## Install
+## With your agent
+
+Paste this prompt into your agent, from your repo. It installs devsandbox, writes the config and starts the sandbox. You make the logins yourself.
+
+<AgentPrompt prompt="quick-start" />
+
+## By hand
+
+### Install
 
 The package is `devsandboxes`. The binary it installs is `devsandbox`.
 
 <InstallTabs />
+
+### Write a config
+
+Create a folder next to your repo, with one `devsandboxes.toml`. Each sandbox points at a repo with `folder`, relative to the config:
+
+```toml title="devsandboxes.toml"
+[sandbox.web]
+folder = "../web"   # your repo
+image = "mcr.microsoft.com/devcontainers/base:ubuntu"
+
+[sandbox.web.features]
+"ghcr.io/devsandboxes/features/gh:1" = {}
+"ghcr.io/devsandboxes/features/claude-code:1" = {}   # or codex:1
+```
+
+The two [Features](/docs/features) install `gh` and your agent, and keep their logins on your host. Leave tokens out of the config. `devsandbox ls`, run from that folder, lists the sandboxes and fails on unknown keys. Every field is in the [configuration reference](/docs/config).
+
+### Log in to GitHub
+
+On your host, from the config's folder:
+
+```bash
+devsandbox login github --feature ghcr.io/devsandboxes/features/gh:1
+```
+
+It shows what the `gh` Feature may do and asks you to approve it, then opens GitHub to create a fine-grained token. Select your repo there and paste the token back.
+
+### Start the sandbox
+
+Your repo must already have its GitHub remote: the sandbox can only write to the GitHub repos its folder points at when it first runs.
+
+```bash
+devsandbox run web
+devsandbox exec web claude   # or codex login --device-auth
+```
+
+### Log in to your agent
+
+1. In a second terminal, run `devsandbox` from the same folder. This is the [dashboard](/docs/dashboard).
+2. In Claude Code, run `/login` and pick your Claude subscription. For Codex, run `codex login --device-auth` in the sandbox: plain `codex login` is refused.
+3. Confirm the login in the dashboard. Your host keeps it, and the sandbox gets a placeholder.
+
+Hosted MCP servers like Linear and Notion need no Feature: log in from your agent and confirm it the same way. [Agent secrets](/docs/security/agent-secrets) lists what is covered, and [GitHub & Git](/docs/security/github) what a sandbox may do on GitHub.
+
+## Day to day
+
+```bash
+devsandbox exec web                    # a shell in the workspace
+devsandbox ps
+devsandbox stop web                    # `start web` resumes it
+devsandbox rm web                      # the container and its state, not your repo
+devsandbox -C ~/code/sandboxes ps      # from any directory
+```
+
+A name can be an instance, a sandbox or the repo folder's basename.
+
+The sandbox mounts your repo itself, so review its changes before you build or run them on the host. With [`checkout = "clone"`](/docs/config#project-and-worktrees), it works on a clone that devsandbox keeps instead, so nothing in a sandbox can touch your `.git`. Each `run` brings your newer commits into the clone as `checkout/<branch>`, and `devsandbox fetch web` brings the sandbox's branch and uncommitted work back into your repo as refs. Switching takes a `devsandbox rebuild`. The clone stays until you delete it.
+
+Running `devsandbox run web` again starts a second instance, `web-2`, on its own git worktree in `.worktrees/web-2` next to `devsandboxes.toml`. `--name` and `--branch` pick its name and branch, and [`worktree-link`](/docs/config#project-and-worktrees) links one shared copy of a gitignored file, like `.env`, into each worktree.
 
 ## Give your agent the skills
 
@@ -25,51 +92,3 @@ npx skills add nemikolh/devsandboxes
 ```
 
 Or copy the repo's `skills/` folder to wherever your agent reads skills from.
-
-## Write a config
-
-A config root is a folder outside your repos with one `devsandboxes.toml`. Each sandbox points at a repo with `folder`, relative to it.
-
-<AgentPrompt prompt="quick-start" />
-
-Or write it yourself, in `~/code/sandboxes/devsandboxes.toml`:
-
-```toml title="devsandboxes.toml"
-[services.database]
-image = "postgres:16"
-scope = "global"            # one container shared by all instances
-
-[template.base]
-caches = ["pnpm"]
-persist-shell-history = true
-[template.base.features]
-"ghcr.io/devcontainers/features/node:1" = { version = "lts" }
-
-[sandbox.web]
-extends = "base"
-folder = "../web"           # the repo, relative to this folder
-services = ["database"]
-image = "mcr.microsoft.com/devcontainers/base:ubuntu"
-postCreateCommand = "pnpm install"
-```
-
-`devsandbox ls`, run from that folder, lists the sandboxes and fails on unknown keys. Every field is in the [configuration reference](/docs/config).
-
-## Run it
-
-```bash
-devsandbox run web                     # prints the instance name: web
-devsandbox exec web                    # a shell in the workspace
-devsandbox run web                     # web-2, on its own worktree and branch
-devsandbox run web --name fix-login --branch fix/login
-devsandbox ps
-devsandbox stop web-2                  # `start web-2` resumes it
-devsandbox rm web-2                    # container, worktree, state entry
-devsandbox -C ~/code/sandboxes ps      # from any directory
-```
-
-The first instance of a sandbox mounts the repo itself. Every further one gets its own git worktree in `.worktrees/<name>` next to `devsandboxes.toml`, on its own branch and in its own container, so parallel agents never share a checkout. [`worktree-link`](/docs/config#project-and-worktrees) links one shared copy of a gitignored file, like `.env`, into each worktree.
-
-With [`checkout = "clone"`](/docs/config#project-and-worktrees) on the sandbox, instances work on a clone of your repo that devsandbox keeps instead of the repo itself, so nothing in a sandbox can touch your `.git`. Each `run` brings your newer commits into the clone as `checkout/<branch>`, and `devsandbox fetch web` brings the sandbox's branch and uncommitted work back into your repo as refs. Switching takes a `devsandbox rebuild`; the clone stays until you delete it.
-
-A name can be an instance, a sandbox or the repo folder's basename. Run `devsandbox` with no arguments for the [dashboard](/docs/dashboard).

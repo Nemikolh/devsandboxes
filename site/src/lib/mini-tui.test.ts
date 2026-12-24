@@ -8,20 +8,16 @@ import {
   type Event,
   helpMode,
   hintFor,
-  INITIAL,
   isHandledKey,
   keycapFor,
-  playing,
   promptFor,
   reduce,
   selectedName,
-  settled,
   type State,
   STATIC,
   TERM_ROWS,
   termRows,
   termTabLabel,
-  TIMELINE,
   configLines,
   configTitle,
   detailLines,
@@ -76,12 +72,6 @@ describe('tabs', () => {
     expect(STATIC.unread).toBe(1);
     expect(keys(STATIC, '4').unread).toBe(0);
     expect(keys(STATIC, 'ArrowRight').unread).toBe(1);
-  });
-
-  it('a notification arriving while on the Inbox is read at once', () => {
-    const s = run(keys(INITIAL, '4'), { type: 'notify' });
-    expect(s.notified).toBe(true);
-    expect(s.unread).toBe(0);
   });
 });
 
@@ -240,49 +230,6 @@ describe('?', () => {
   });
 });
 
-describe('autoplay', () => {
-  it('reaches VS Code open on web-2 within ~6 s', () => {
-    let s = INITIAL;
-    let t = 0;
-    for (const step of TIMELINE) {
-      t += step.after;
-      s = reduce(s, { type: 'tick' });
-      if (s.vscode) break;
-    }
-    expect(s.vscode).toBe('web-2');
-    expect(t).toBeLessThanOrEqual(5000);
-  });
-
-  it('delivers the notification on the way', () => {
-    expect(INITIAL.unread).toBe(0);
-    const s = settled();
-    expect(s.notified).toBe(true);
-    expect(s.unread).toBe(1);
-  });
-
-  it('settles on web-2 with VS Code open and nothing left to play', () => {
-    const s = settled();
-    expect(selectedName(s)).toBe('web-2');
-    expect(s.vscode).toBe('web-2');
-    expect(s.tab).toBe('instances');
-    expect(playing(s)).toBe(false);
-    expect(reduce(s, { type: 'tick' })).toBe(s);
-  });
-
-  it('any user action ends it; ticks then do nothing', () => {
-    const s = run(INITIAL, { type: 'tick' }, { type: 'key', key: 'k' });
-    expect(playing(s)).toBe(false);
-    expect(reduce(s, { type: 'tick' })).toBe(s);
-    expect(playing(run(INITIAL, { type: 'tick' }, { type: 'select', name: 'web' }))).toBe(false);
-  });
-
-  it('agent and notify events are not user actions', () => {
-    const s = run(INITIAL, { type: 'agent', name: 'web', status: 'idle' }, { type: 'notify' });
-    expect(playing(s)).toBe(true);
-    expect(s.agents.web).toBe('idle');
-  });
-});
-
 describe('key plumbing', () => {
   it('handles only the documented keys, never Tab or /', () => {
     const dashboard = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'j', 'k', 'o', 't', 'x', '[', ']', '?', '1', '4', 'q'];
@@ -415,15 +362,9 @@ describe(': prompt', () => {
     expect(instanceCells(s, inst(s, 'web-4')!)[1][0].cls).toBe('tui-yellow');
     const done = run(s, { type: 'built', name: 'web-4' });
     expect(inst(done, 'web-4')).toEqual({ name: 'web-4', status: 'running', worktree: true, uptime: '0s' });
-    expect(done.agents['web-4']).toBe('idle');
     expect(done.message).toBe('run web: done');
     expect(run(done, { type: 'built', name: 'web-4' }), 'a second built').toBe(done);
     expect(names(command(done, 'run web'))).toContain('web-5');
-  });
-
-  it('built is not user input: it keeps the autoplay going', () => {
-    const s = { ...command(STATIC, 'run web'), step: 2 };
-    expect(run(s, { type: 'built', name: 'web-4' }).step).toBe(2);
   });
 
   it('a building row offers nothing that would race the build', () => {
@@ -495,7 +436,6 @@ describe(': prompt', () => {
     expect(stopped.suspended).toBeNull();
     expect(stopped.message).toBe('stopped web-2');
     expect(inst(stopped, 'web-2')?.status).toBe('exited');
-    expect(stopped.agents['web-2']).toBe('stopped');
     const started = command(stopped, 'start web-2');
     expect(started.suspended).toBeNull();
     expect(started.message).toBe('start web-2: done');
@@ -631,12 +571,10 @@ describe('stop / start (s)', () => {
     const stopped = keys(STATIC, 'j', 's');
     expect(inst(stopped, 'web-2')?.status).toBe('exited');
     expect(stopped.message).toBe('stopped web-2');
-    expect(stopped.agents['web-2']).toBe('stopped');
     expect(stopStartHint(stopped)).toBe('start');
     const started = keys(stopped, 's');
     expect(inst(started, 'web-2')?.status).toBe('running');
     expect(started.message).toBe('start web-2: done');
-    expect(started.agents['web-2']).toBe('idle');
     expect(stopStartHint(started)).toBe('stop');
   });
 

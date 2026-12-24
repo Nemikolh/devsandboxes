@@ -1,0 +1,53 @@
+---
+/**
+ * `/docs/vs-docker`'s picture: the same three login slots in a plain
+ * container, holding the real logins, and in a sandbox, holding placeholders
+ * while devsandbox keeps the logins on the host. Static, in the landing
+ * diagram's cards (`how-it-works.css`).
+ */
+import { Container, KeyRound } from '@lucide/astro';
+import '../styles/how-it-works.css';
+import '../styles/logins-diagram.css';
+
+const slots = ['GH_TOKEN', 'Claude Code login', 'Codex login'];
+---
+
+<figure class="ld" data-pagefind-ignore>
+  <p class="visually-hidden">
+    Diagram: in a plain container, GH_TOKEN and the Claude Code and Codex logins are the real ones, readable by anything
+    that runs there. With devsandbox, the sandbox holds a placeholder for each, and devsandbox keeps the real logins on
+    your host.
+  </p>
+
+  <div class="ld-side" aria-hidden="true">
+    <div class="ld-title">Plain container</div>
+    <div class="hiw-card">
+      <div class="hiw-head">
+        <span class="hiw-icon"><Container /></span>
+        <span class="hiw-copy"><strong>container</strong><span>anything in it can read them</span></span>
+      </div>
+      <div class="ld-slots">
+        {slots.map((s) => <div class="ld-slot"><span>{s}</span><span class="ld-real">real login</span></div>)}
+      </div>
+    </div>
+  </div>
+
+  <div class="ld-side" aria-hidden="true">
+    <div class="ld-title">devsandbox</div>
+    <div class="hiw-card">
+      <div class="hiw-head">
+        <span class="hiw-icon"><Container /></span>
+        <span class="hiw-copy"><strong>sandbox</strong><span>placeholders, useless anywhere else</span></span>
+      </div>
+      <div class="ld-slots">
+        {slots.map((s) => <div class="ld-slot"><span>{s}</span><span class="hiw-placeholder">placeholder</span></div>)}
+      </div>
+    </div>
+    <div class="hiw-card hiw-gate">
+      <div class="hiw-head">
+        <span class="hiw-icon"><KeyRound /></span>
+        <span class="hiw-copy"><strong>your host</strong><span>keeps the real logins, adds them to allowed calls</span></span>
+      </div>
+    </div>
+  </div>
+</figure>
