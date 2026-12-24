@@ -7,7 +7,8 @@ Code: `src/runtime/mod.rs` (`Backend`, `backend()`, `default_backend_name`,
 `backend_named`, `NAME_PREFIX`, `fixed_path`), `src/runtime/dockerlike.rs`
 (`Dockerlike::DOCKER`/`PODMAN`), `src/runtime/apple.rs` (`AppleContainer`),
 `src/runtime/bounded.rs`, `src/runtime/procs.rs`, `src/runtime/events.rs`,
-`src/runtime/identity.rs`, `src/runtime/gpu.rs`, `src/commands/run/identity.rs`.
+`src/runtime/identity.rs`, `src/runtime/gpu.rs`, `src/runtime/gvisor.rs`,
+`src/commands/run/identity.rs`.
 
 ## Backend
 
@@ -32,8 +33,8 @@ process-wide backend, resolved once by `backend()`.
   `set_restart_policy`, `remove_volume`, `signal_proc` (`exec kill -<n>`, same
   everywhere).
 - **Capabilities**: `supports_cache_from`, `supports_file_binds`,
-  `supports_privileged`, `supports_restart_policy`. Callers branch on these,
-  never on the runtime name.
+  `supports_privileged`, `supports_restart_policy`, `gvisor_support` (see
+  [gVisor](#gvisor)). Callers branch on these, never on the runtime name.
 
 Builds, `run`, `exec`, `start`/`stop` use the shared docker-shaped
 subcommands through the runners (e.g. `services::build_args` builds the
@@ -282,6 +283,34 @@ here, as a `runtime::gpu::GpuSupport`, whose `run_args` are the flags:
 the capacity report's `gpu.count` reads on a native engine
 ([fleet.md](daemon/fleet.md#capacity)). Specs aren't counted: one may
 name a GPU by both index and UUID.
+
+## gVisor
+
+`Backend::gvisor_support` answers whether a container can run under gVisor
+here, as a `runtime::gvisor::GvisorSupport`, whose `run_args` are the flags:
+
+- `Runsc`: `--runtime runsc`. docker only, when its `info` lists a runtime
+  named `runsc` under `Runtimes` whose `runtimeArgs` turn the root overlay
+  off (`gvisor::docker`).
+- `None(reason)`: anything else. On docker the reason names the command that
+  registers `runsc` correctly.
+
+The overlay flag is `--overlay2=none`. By default runsc puts the container's
+root filesystem under an overlay and drops it when the container stops. A
+sandbox would then lose every file outside its mounts between `stop` and
+`start`. `gvisor::root_overlay_off` accepts the flag with one dash or two, its
+value after `=` or as the next word, and the last one wins. It splits every
+argument on spaces, as docker's wrapper script does. When in doubt it
+refuses: the older `--overlay` flag, which overlays the mounts too, a word
+that ends the flags, or an `--overlay2=none` right after a flag that might
+take it as its value (`--debug-log --overlay2=none`).
+
+docker's `info` can exit 0 with the daemon down, listing `ServerErrors`:
+that is an error, not a missing `runsc`.
+
+podman answers `None` without running a command: `runsc exec` has no `--tty`
+flag, which podman passes, so no terminal opens. Apple `container` answers
+`None` too: it runs each container in a VM of its own, not under gVisor.
 
 ## Adding a runtime
 

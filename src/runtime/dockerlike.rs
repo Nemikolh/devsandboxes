@@ -24,6 +24,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use super::gpu;
+use super::gvisor;
 use super::identity::{self, Canary, FastPath, Ids};
 use super::{
     split_kv, without_self_ps, Backend, ContainerRow, ProcList, ServiceEndpoint, StatsRow,
@@ -294,6 +295,13 @@ impl Backend for Dockerlike {
             let native = identity::docker_engine_info(&out, var("DOCKER_HOST").as_deref(), linux)?.native;
             gpu::docker(&out, native, gpu::read_cdi_dir)
         }
+    }
+
+    fn gvisor_support(&self) -> Result<gvisor::GvisorSupport> {
+        if self.name == "podman" {
+            return Ok(gvisor::GvisorSupport::None(format!("gVisor on podman: {}", crate::NOT_SUPPORTED_YET)));
+        }
+        gvisor::docker(&self.output_quiet(&["info", "--format", "{{json .}}"])?)
     }
 
     fn identity_canary(&self, image: &str, dir: &std::path::Path, relabel: bool) -> Result<Canary> {

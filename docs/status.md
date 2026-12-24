@@ -1111,6 +1111,9 @@ is frozen: no new work on it.
   required GPU given, refused and an optional one warned without the
   spec); docker's `--gpus` path, podman and placement on a GPU worker
   have never run on a GPU host (no GPU CI). `run::gpu::gpu_decision`
+- gVisor on podman: refused. `runsc exec` has no `--tty` flag, which podman
+  passes, so no terminal opens. → [runtimes](architecture/runtimes.md#gvisor);
+  `Dockerlike::gvisor_support`
 - GPU count in the capacity report: unknown (`gpu.count` `null`) on any
   engine that isn't native Linux (a VM's or a remote engine's devices
   aren't seen here). `capacity::HostFacts::read`

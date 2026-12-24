@@ -15,6 +15,8 @@ mod apple;
 pub mod bounded;
 mod dockerlike;
 pub mod gpu;
+#[cfg_attr(not(test), allow(dead_code, reason = "no `run` asks for gVisor yet"))]
+pub mod gvisor;
 #[cfg(unix)]
 pub mod events;
 pub mod identity;
@@ -283,6 +285,9 @@ pub trait Backend: Send + Sync {
     fn engine_info(&self) -> Result<identity::EngineInfo>;
 
     fn gpu_support(&self) -> Result<gpu::GpuSupport>;
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "no `run` asks for gVisor yet"))]
+    fn gvisor_support(&self) -> Result<gvisor::GvisorSupport>;
 
     fn identity_canary(&self, image: &str, dir: &std::path::Path, relabel: bool) -> Result<identity::Canary>;
 }

@@ -356,6 +356,12 @@ impl Backend for AppleContainer {
         Ok(super::gpu::GpuSupport::None("Apple `container` has no GPU passthrough".into()))
     }
 
+    fn gvisor_support(&self) -> Result<super::gvisor::GvisorSupport> {
+        Ok(super::gvisor::GvisorSupport::None(
+            "Apple `container` runs each container in a VM of its own, not under gVisor".into(),
+        ))
+    }
+
     fn identity_canary(&self, _image: &str, _dir: &std::path::Path, _relabel: bool) -> Result<identity::Canary> {
         bail!("no identity canary on Apple `container`: it is always VM-backed")
     }
