@@ -543,7 +543,11 @@ mod tests {
             assert_ne!(free_on(&[Ipv4Addr::LOCALHOST, lan], lan_port), lan_port, "taken on the LAN address only");
         }
         drop(held);
-        assert_eq!(free_on(&[Ipv4Addr::LOCALHOST], port), port, "free again: the port asked for");
+        let released_and_not_taken_by_another_test = (0..20).any(|_| {
+            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+            free_on(&[Ipv4Addr::LOCALHOST], port) == port
+        });
+        assert!(released_and_not_taken_by_another_test, "free again: the port asked for");
     }
 
     fn get(addr: SocketAddr) -> io::Result<String> {

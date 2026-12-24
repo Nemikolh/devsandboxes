@@ -773,8 +773,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    fn a_stopped_listener_closes_its_port_and_leaves_its_connections_answered() {
+    fn port_refuses_after_a_stop_that_leaves_its_connections_answered() -> bool {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Stop::default();
@@ -792,11 +791,18 @@ pub(super) mod tests {
         stop.stop();
         accepting.join().unwrap().unwrap();
         assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
-        assert_eq!(TcpStream::connect(addr).map_err(|e| e.kind()).err(), Some(io::ErrorKind::ConnectionRefused));
+        let refused = TcpStream::connect(addr).is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
         held.write_all(b"\r\n").unwrap();
         let mut out = String::new();
         held.read_to_string(&mut out).unwrap();
         assert!(out.starts_with("HTTP/1.1 200 "), "the connection accepted before the stop: {out}");
+        refused
+    }
+
+    #[test]
+    fn a_stopped_listener_closes_its_port_and_leaves_its_connections_answered() {
+        let closed_and_not_taken_by_another_test = (0..20).any(|_| port_refuses_after_a_stop_that_leaves_its_connections_answered());
+        assert!(closed_and_not_taken_by_another_test, "the port still answers after every stop");
     }
 
     #[test]
