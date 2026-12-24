@@ -27,6 +27,7 @@ use super::lent::{self, Files, Peer, Reach};
 use crate::commands::exec::{SHELL_FALLBACK_CMD, exec_argv_with, exec_context, session_attach_command, session_new_command};
 use crate::devsbd::control::valid_run_id;
 use crate::devsbd::rpc::{self, Exit, Json, Obj, Record};
+use crate::runtime::ContainerRef;
 use crate::serve::attaches::{Attaches, Origin};
 use crate::serve::endpoint::Stream;
 use crate::serve::helper::{Call, CallError, Cancel, HelperClient, Input};
@@ -198,7 +199,7 @@ fn refusal(e: CallError, name: &str) -> Record {
     }
 }
 
-pub fn service_container(instance: &Instance, name: &str, state: &State, service: &str) -> Result<String, Record> {
+pub fn service_container(instance: &Instance, name: &str, state: &State, service: &str) -> Result<ContainerRef, Record> {
     let failed = |e: anyhow::Error| Record::error(code::FAILED, format!("{e:#}"));
     let dir = instance
         .config_dir
@@ -225,19 +226,25 @@ pub fn attach_params(id: &str, create: Option<&[String]>, instance: &Instance, h
 
 pub enum Target<'a> {
     Instance { instance: &'a Instance, interactive: bool, tty: bool, argv: &'a [String], host_agent: bool },
-    Service { container: &'a str, argv: &'a [String] },
+    Service { container: &'a ContainerRef, argv: &'a [String] },
 }
 
 pub type ExecCommand = fn(&Target) -> Vec<String>;
 
 pub fn runtime_exec(t: &Target) -> Vec<String> {
-    let mut argv = vec![crate::runtime::backend().bin().to_string()];
+    let rt = match t {
+        Target::Instance { instance, .. } => instance.backend(),
+        Target::Service { container, .. } => container.backend(),
+    };
+    let (program, leading) = rt.engine();
+    let mut argv = vec![program];
+    argv.extend(leading);
     match t {
         Target::Instance { instance, interactive, tty, argv: command, host_agent } => {
             argv.extend(exec_argv_with(instance, *interactive, *tty, command, *host_agent));
         }
         Target::Service { container, argv: command } => {
-            argv.extend(["exec", "-i", "-t", container].map(String::from));
+            argv.extend(["exec", "-i", "-t", &container.name].map(String::from));
             argv.extend(command.iter().cloned());
         }
     }
@@ -884,14 +891,14 @@ mod tests {
         let root = b.join("fleet/control_plane");
         std::fs::create_dir_all(root.join("cfg")).unwrap();
         let state = state_with(&b, &root);
-        let bin = crate::runtime::backend().bin().to_string();
+        let on_podman = ContainerRef::new(crate::runtime::Runtime::Podman, "devsandbox-svc-p-db");
         let argv = vec!["ls".to_string()];
         let inst = &state.instances["web-1"];
         let tty = runtime_exec(&Target::Instance { instance: inst, interactive: true, tty: true, argv: &argv, host_agent: false });
-        assert_eq!(tty[0], bin);
+        assert_eq!(tty[0], inst.backend().engine().0);
         assert_eq!(tty[1..], exec_argv_with(inst, true, true, &argv, false));
-        let svc = runtime_exec(&Target::Service { container: "devsandbox-svc-p-db", argv: &argv });
-        assert_eq!(svc, [bin.as_str(), "exec", "-i", "-t", "devsandbox-svc-p-db", "ls"]);
+        let svc = runtime_exec(&Target::Service { container: &on_podman, argv: &argv });
+        assert_eq!(svc, ["podman", "exec", "-i", "-t", "devsandbox-svc-p-db", "ls"], "on the service's own runtime");
         assert_eq!(or_shell(&[]), SHELL_FALLBACK_CMD);
 
         let client = |create: Option<&[String]>| {
@@ -1331,7 +1338,7 @@ mod tests {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
         };
         crate::test_support::with_cleanup(cleanup, || {
-            crate::devsbd::install(&name, None).unwrap();
+            crate::devsbd::install(crate::runtime::backend(), &name, None).unwrap();
             let base = scratch(tag);
             let text = format!(
                 "[instance.c]\ninstance_id = \"id-c\"\nsandbox = \"c\"\ncontainer = {name:?}\nfolder = \"/w\"\n\

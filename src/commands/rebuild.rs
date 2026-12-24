@@ -23,7 +23,7 @@ use super::{container_drift, resolve_instance, run, services};
 use run::clone::Switch;
 
 use crate::config::{sandbox_build_inputs, Checkout, Config, ResolvedSandbox};
-use crate::runtime::backend;
+use crate::runtime::{default_runtime, Backend, NAME_PREFIX};
 use crate::state::{Instance, Phase, PhaseView, State};
 
 pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe: bool) -> Result<()> {
@@ -36,6 +36,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
 
     if all {
         let mut rebuilt = 0;
+        let mut elsewhere = super::Elsewhere::new(default_runtime());
         let keys: Vec<String> = state.instances.keys().cloned().collect();
         for key in keys {
             run::cancel::check()?;
@@ -51,8 +52,15 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
                     continue;
                 }
             };
-            if !force && !needs_rebuild(dir, &info.container, &sandbox)? {
+            let runtime = info.runtime();
+            if elsewhere.skips(&key, runtime) {
                 continue;
+            }
+            if !force {
+                let needed = needs_rebuild(info.backend(), dir, &info.container, &sandbox);
+                if elsewhere.or_skip(&key, runtime, needed)? != Some(true) {
+                    continue;
+                }
             }
             let switch = match checkout_switch(dir, &state, &key, &sandbox) {
                 Ok(switch) => switch,
@@ -64,6 +72,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
             rebuild_instance(dir, &config, &sandbox, &key, &switch, reprobe, &mut state)?;
             rebuilt += 1;
         }
+        elsewhere.finish()?;
         if rebuilt == 0 {
             println!("{}", crate::style::Style::stdout().dim("nothing to rebuild"));
         }
@@ -83,7 +92,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
     }
     let sandbox = resolve(&config, info, &project, &key)?;
 
-    if !force && !retrying_failed && !needs_rebuild(dir, &info.container, &sandbox)? {
+    if !force && !retrying_failed && !needs_rebuild(info.backend(), dir, &info.container, &sandbox)? {
         println!("{}", crate::style::Style::stdout().dim(&format!("no drift for `{key}`; nothing to do (--force overrides)")));
         return Ok(());
     }
@@ -97,13 +106,13 @@ fn checkout_switch(dir: &Path, state: &State, key: &str, sandbox: &ResolvedSandb
     run::clone::switch(state, key, &config_dir, wants_clone)
 }
 
-fn needs_rebuild(dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Result<bool> {
-    if backend().label(container, "devsandbox.config_hash")?.is_none() {
+fn needs_rebuild(rt: &dyn Backend, dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Result<bool> {
+    if rt.label(container, "devsandbox.config_hash")?.is_none() {
         return Ok(true);
     }
     crate::features::refresh_oci(sandbox.properties.features.as_ref());
     let build = sandbox_build_inputs(dir, &sandbox.properties);
-    let drift = container_drift(container, &sandbox.config_hash, &build)?;
+    let drift = container_drift(rt, container, &sandbox.config_hash, &build)?;
     if let Some(drift) = &drift {
         println!("{}", crate::style::Style::stdout().dim(&format!("`{container}` drifted: {drift}")));
     }
@@ -136,8 +145,11 @@ fn recreate(
 ) -> Result<()> {
     let info = state.instances.get(key).expect("key came from state");
     let instance_id = info.instance_id.clone();
-    run::check_rebuild(dir, &sandbox.properties)?;
-    let _ = backend().remove_force(&info.container);
+    let rt = info.backend();
+    run::check_rebuild(rt, dir, &sandbox.properties)?;
+    services::check_global(config, rt, sandbox.properties.services.as_deref().unwrap_or_default(), key)?;
+    rt.list(false, NAME_PREFIX).with_context(|| format!("cannot reach {} to rebuild `{key}`", rt.name()))?;
+    let _ = rt.remove_force(&info.container);
 
     let mut tracker = run::Tracker::new(&instance_id, Phase::Building);
     tracker.start()?;
@@ -226,6 +238,7 @@ mod tests {
             instance_id: "web".into(),
             project: project.into(),
             container: "devsandbox-web".into(),
+            runtime: None,
             folder: "/home/u/site".into(),
             base_folder: "/home/u/site".into(),
             checkout: None,
@@ -276,6 +289,17 @@ mod tests {
             "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_recorded_runtime_and_a_new_instance_gets_the_default() {
+        use crate::runtime::Runtime;
+        let recorded = Instance { runtime: Some(Runtime::Podman), ..instance("proj1234") };
+        for default in [Runtime::Docker, Runtime::Podman, Runtime::Apple] {
+            assert_eq!(run::recreated_on(Some(&recorded), default), Runtime::Podman);
+            assert_eq!(run::recreated_on(None, default), default);
+            assert_eq!(run::recreated_on(Some(&instance("proj1234")), default), default, "none recorded");
+        }
     }
 
     #[test]

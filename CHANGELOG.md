@@ -13,6 +13,10 @@
   isolation = "gvisor"
   ```
 
+### Fixed
+
+- An instance created or rebuilt from this version on stays on the runtime it was created on: changing `DEVSANDBOX_RUNTIME`, or installing docker on a Mac that used Apple's `container`, no longer makes `exec`, `start`, `stop`, `logs`, `rebuild` or `rm` treat it as gone. `ps` and the dashboard still list the containers of the default runtime only. `rebuild` stops before touching the instance when its runtime doesn't answer.
+
 ## 0.14.0
 
 A web dashboard, run by the daemon, drives every sandbox from a browser or a phone, reached on this machine, your network or your tailnet as its own Tailscale device, with devices paired by a typed code. Linear's, Notion's, Sentry's, Cloudflare's, Intercom's, PayPal's, Stripe's and Atlassian's MCP servers work in every sandbox with the host's login, an agent's own MCP login included, and one credential can hold an account per profile. Permission requests, pairing requests and new claim versions are answered in the Inbox instead of modals, and a new Credentials tab shows what access exists.

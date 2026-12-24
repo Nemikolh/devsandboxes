@@ -44,7 +44,9 @@ changing it is never drift.
 6. `actions`, per autostart sandbox, over this project's instances only:
    - stopped → `Start` (`start::start_instance`: the full `start` path, into
      the instance's build log);
-   - running, or `Unknown` (inspect failed) → nothing;
+   - running, or `Unknown` (inspect failed, or the instance is on another
+     runtime that isn't reachable: a warning, not retried this boot) →
+     nothing;
    - container gone → `SkipMissing` note (`devsandbox run` recreates);
    - `progress` set (in flight or failed, see
      [lifecycle](../instances/lifecycle.md)) → `SkipNotReady` note, not

@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use crate::runtime::bounded::kill_group;
 use crate::runtime::events::{parse, relevant};
+use crate::runtime::Backend;
 
 pub const EVENTS_RETRY: Duration = Duration::from_secs(10);
 
@@ -34,6 +35,12 @@ pub struct EventWatcher {
     stop: Stop,
     child: Arc<Mutex<Option<Child>>>,
     thread: Option<JoinHandle<()>>,
+}
+
+pub fn stream(rt: &dyn Backend) -> (String, Option<Vec<String>>) {
+    let (program, leading) = rt.engine();
+    let argv = rt.events_argv().map(|events| leading.into_iter().chain(events.into_iter().map(String::from)).collect());
+    (program, argv)
 }
 
 impl EventWatcher {
@@ -294,13 +301,13 @@ mod tests {
     #[test_utils::docker_test]
     fn runtime_events_wake_on_a_container_start() -> Result<(), &'static str> {
         let rt = crate::runtime::backend();
-        let argv = rt.events_argv().map(|a| a.into_iter().map(String::from).collect());
+        let (program, argv) = stream(rt);
         let (tx, rx) = mpsc::channel::<()>();
         let tx = Mutex::new(tx);
         let wake = Box::new(move || {
             let _ = tx.lock().unwrap().send(());
         });
-        let w = EventWatcher::start(rt.bin(), argv, wake, quiet, EVENTS_RETRY);
+        let w = EventWatcher::start(&program, argv, wake, quiet, EVENTS_RETRY);
         if !until(|| w.is_live()) {
             return Err("docker events did not start");
         }

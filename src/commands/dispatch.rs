@@ -63,7 +63,7 @@ pub struct ExecOutput {
 }
 
 pub trait Executor {
-    fn is_running(&self, container: &str) -> Result<Option<bool>, String>;
+    fn is_running(&self, child: &Instance) -> Result<Option<bool>, String>;
     fn devsandbox(&mut self, config_dir: &Path, args: &[String]) -> Result<(), String>;
     fn exec_in(&mut self, child: &Instance, command: &[String]) -> Result<ExecOutput, String>;
     fn offers(&mut self, child: &Instance, method: &str) -> bool;
@@ -657,7 +657,7 @@ fn helper_argv(req: &Request) -> Vec<String> {
 }
 
 fn run_op(name: &str, child: &Instance, req: &Request, exec: &mut dyn Executor) -> Response {
-    match exec.is_running(&child.container) {
+    match exec.is_running(child) {
         Ok(Some(true)) => {}
         Ok(Some(false)) => return failed(format!("child {name} is stopped; ensure it first")),
         Ok(None) => return failed(format!("child {name} has no container; ensure it first")),
@@ -826,7 +826,7 @@ fn ensure_action(
     sandbox: &str,
     owned: usize,
     max: u32,
-    liveness: impl FnOnce(&str) -> Result<Option<bool>, String>,
+    liveness: impl FnOnce(&Instance) -> Result<Option<bool>, String>,
 ) -> Result<Ensure, Response> {
     let Some(child) = child else {
         if owned >= max as usize {
@@ -857,7 +857,7 @@ fn ensure_action(
         }
         None => {}
     }
-    match liveness(&child.container) {
+    match liveness(child) {
         Ok(Some(true)) => Ok(Ensure::Nothing),
         Ok(Some(false)) => Ok(Ensure::Start),
         Ok(None) => Ok(Ensure::Rebuild),
@@ -994,7 +994,7 @@ struct ChildRow<'a> {
 fn ls(state: &State, owner_id: &str, exec: &mut dyn Executor) -> Response {
     let mut rows = Vec::new();
     for (name, info) in children(state, owner_id) {
-        let live = match exec.is_running(&info.container) {
+        let live = match exec.is_running(info) {
             Ok(Some(true)) => ChildState::Running,
             Ok(Some(false)) => ChildState::Stopped,
             Ok(None) => ChildState::Missing,
@@ -1122,8 +1122,8 @@ impl Subprocess {
 const TAIL_LINES: usize = 5;
 
 impl Executor for Subprocess {
-    fn is_running(&self, container: &str) -> Result<Option<bool>, String> {
-        backend().is_running(container).map_err(|e| format!("{e:#}"))
+    fn is_running(&self, child: &Instance) -> Result<Option<bool>, String> {
+        child.backend().is_running(&child.container).map_err(|e| format!("{e:#}"))
     }
 
     fn devsandbox(&mut self, config_dir: &Path, args: &[String]) -> Result<(), String> {
@@ -1180,11 +1180,11 @@ impl Executor for Subprocess {
 
     fn exec_in(&mut self, child: &Instance, command: &[String]) -> Result<ExecOutput, String> {
         let args = crate::commands::exec::exec_argv(child, false, false, command);
-        let bin = backend().bin();
+        let rt = child.backend();
         let cap = control::MAX_RESPONSE;
-        let out = bounded::run(Command::new(bin).args(&args).stdin(Stdio::null()), cap, exec_timeout(command))
+        let out = bounded::run(rt.command().args(&args).stdin(Stdio::null()), cap, exec_timeout(command))
             .map_err(|e| match e {
-                bounded::Error::Io(e) => format!("cannot run {bin}: {e}"),
+                bounded::Error::Io(e) => format!("cannot run {}: {e}", rt.name()),
                 e => format!("`devsbd {}` in the child {e}", command.get(1..3).unwrap_or_default().join(" ")),
             })?;
         if out.truncated {
@@ -1378,6 +1378,7 @@ folder = "."
             instance_id: id.into(),
             project: "proj".into(),
             container: format!("devsandbox-{id}"),
+            runtime: None,
             folder: format!("/w/{id}").into(),
             base_folder: "/w".into(),
             checkout: None,
@@ -1465,8 +1466,8 @@ folder = "."
     }
 
     impl Executor for Fake {
-        fn is_running(&self, container: &str) -> Result<Option<bool>, String> {
-            Ok(self.running.get(container).copied())
+        fn is_running(&self, child: &Instance) -> Result<Option<bool>, String> {
+            Ok(self.running.get(&child.container).copied())
         }
         fn devsandbox(&mut self, config_dir: &Path, args: &[String]) -> Result<(), String> {
             assert_eq!(config_dir, Path::new("/cfg"));
@@ -2084,7 +2085,7 @@ folder = "."
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
         };
         crate::test_support::with_cleanup(cleanup, || {
-            let arch = crate::devsbd::install(&name, None).unwrap();
+            let arch = crate::devsbd::install(backend(), &name, None).unwrap();
             let mut s = state();
             let child = s.instances.get_mut("web-one").unwrap();
             child.container = name.clone();

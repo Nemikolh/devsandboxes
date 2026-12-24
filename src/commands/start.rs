@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use super::{autostart, resolve_instance, run, services, stop};
 use crate::config::{Config, ResolvedSandbox, SandboxProperties};
 use crate::features::{FeatureSource, ResolvedFeature};
-use crate::runtime::backend;
+use crate::runtime::{default_runtime, Backend};
 use crate::state::{Instance, State};
 
 pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
@@ -27,16 +27,22 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
     let state = State::load()?;
     if all {
         let mut started = 0;
+        let mut elsewhere = super::Elsewhere::new(default_runtime());
         for (key, info) in &state.instances {
             if let Some(why) = super::not_ready(key, info.phase_view().as_ref()) {
                 eprintln!("skipping: {why}");
                 continue;
             }
-            if backend().is_running(&info.container)? == Some(false) {
+            if elsewhere.skips(key, info.runtime()) {
+                continue;
+            }
+            let running = info.backend().is_running(&info.container);
+            if elsewhere.or_skip(key, info.runtime(), running)?.flatten() == Some(false) {
                 start_one(dir, key, info)?;
                 started += 1;
             }
         }
+        elsewhere.finish()?;
         if started == 0 {
             println!("{}", crate::style::Style::stdout().dim("nothing to start"));
         }
@@ -49,7 +55,7 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
     if let Some(why) = super::not_ready(&key, info.phase_view().as_ref()) {
         bail!("{why}");
     }
-    if backend().is_running(&info.container)?.is_none() {
+    if info.backend().is_running(&info.container)?.is_none() {
         bail!("`{key}` has no container (see `devsandbox ps -a`); `devsandbox run` recreates it");
     }
     start_one(dir, &key, info)
@@ -79,29 +85,31 @@ fn start_one(dir: &Path, key: &str, info: &Instance) -> Result<()> {
 }
 
 fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
+    let rt = info.backend();
     run::ssh_agent_refresh(info);
     run::lock_instance_worktrees(info);
     run::remotes::refresh(key);
     crate::git_guard::guard_instance(key, info);
     match resolved_sandbox(dir, info) {
         Some((config, sandbox)) => {
-            run::check_start(sandbox.properties.isolation, || backend().under_gvisor(&info.container), key)?;
-            run::warn_on_drift(dir, &info.container, &sandbox)?;
-            backend().run_checked(&["start", &info.container])?;
-            autostart::apply_restart_policy(&info.container, key, sandbox.properties.autostart);
+            run::check_start(sandbox.properties.isolation, || rt.under_gvisor(&info.container), key)?;
+            run::warn_on_drift(rt, dir, &info.container, &sandbox)?;
+            let project = services::project_id(dir)?;
+            let service_names = sandbox.properties.services.clone().unwrap_or_default();
+            services::check_global(&config, rt, &service_names, key)?;
+            rt.run_checked(&["start", &info.container])?;
+            autostart::apply_restart_policy(rt, &info.container, key, sandbox.properties.autostart);
             let established_arch = crate::devsbd::ensure_recorded(key, info, false);
             if established_arch.is_some() {
-                run::cgroup::warn_if_outside(&info.container);
+                run::cgroup::warn_if_outside(rt, &info.container);
             }
             #[cfg(unix)]
             run::refresh_trust(key, info);
             #[cfg(unix)]
             run::claims::warn_replaced_on_start(key, info, &sandbox.properties);
-            let project = services::project_id(dir)?;
-            let service_names = sandbox.properties.services.clone().unwrap_or_default();
             let (_, endpoints) =
-                services::ensure_services(&config, dir, &project, &info.instance_id, &service_names)?;
-            backend().wire_service_dns(&info.container, &endpoints)?;
+                services::ensure_services(rt, &config, dir, &project, &info.instance_id, &service_names)?;
+            rt.wire_service_dns(&info.container, &endpoints)?;
             let mut with_arch = info.clone();
             with_arch.devsbd_arch = established_arch;
             warn_git(&with_arch, !run::signs_git(&sandbox.properties));
@@ -117,6 +125,7 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             let steps = run::hook_steps(run::Hook::PostStart, &features, props);
             let cmds: Vec<_> = steps.iter().map(|s| s.cmd).collect();
             let boot = run::boot_spec_for(
+                rt,
                 props.autostart,
                 established_arch.is_some(),
                 &cmds,
@@ -125,11 +134,11 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
                 info.remote_user.as_deref(),
                 ssh_auth_sock,
             );
-            crate::devsbd::sync_boot(&info.container, boot.as_ref(), false);
-            let runtime = autostart::runtime_restarts(props.autostart, backend().supports_restart_policy());
+            crate::devsbd::sync_boot(rt, &info.container, boot.as_ref(), false);
+            let runtime = autostart::runtime_restarts(props.autostart, rt.supports_restart_policy());
             let on_host = !steps.is_empty() && {
                 let hooked = runtime
-                    && backend().label(&info.container, run::BOOT_HOOK_LABEL)?.is_some();
+                    && rt.label(&info.container, run::BOOT_HOOK_LABEL)?.is_some();
                 match post_start_runner(runtime, hooked) {
                     PostStart::Hook => false,
                     PostStart::HostPredatesHook => {
@@ -148,6 +157,7 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
                     .then(|| crate::commands::exec::AgentRelay::ready(key, &info.container));
                 for step in &steps {
                     run::exec_lifecycle(
+                        rt,
                         &info.container,
                         &info.workspace,
                         Some(&exec_env),
@@ -160,11 +170,11 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             }
         }
         None => {
-            let services = stop::service_containers(&info.project, &info.instance_id);
-            start_containers(&info.container, &services);
+            let services = stop::service_containers(rt, &info.project, &info.instance_id);
+            start_containers(rt, &info.container, &services);
             let established_arch = crate::devsbd::ensure_recorded(key, info, false);
             if established_arch.is_some() {
-                run::cgroup::warn_if_outside(&info.container);
+                run::cgroup::warn_if_outside(rt, &info.container);
             }
             #[cfg(unix)]
             run::refresh_trust(key, info);
@@ -228,17 +238,18 @@ fn resolved_sandbox(dir: &Path, info: &Instance) -> Option<(Config, ResolvedSand
     Some((config, sandbox))
 }
 
-pub(crate) fn start_containers(container: &str, services: &[String]) {
+pub(crate) fn start_containers(rt: &dyn Backend, container: &str, services: &[String]) {
     let mut targets: Vec<&str> = services.iter().map(String::as_str).collect();
     targets.push(container);
     for target in targets {
-        let _ = backend().run_inherit(&["start", target]);
+        let _ = rt.run_inherit(&["start", target]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::backend;
 
     #[test]
     fn post_start_runner_a_boot_hook_label_means_nothing_when_the_runtime_does_not_restart() {
@@ -275,15 +286,15 @@ mod tests {
         assert_eq!(labels, ["postStartCommand (b)", "postStartCommand (a)"]);
 
         let cmds: Vec<_> = steps.iter().map(|s| s.cmd).collect();
-        let boot = run::boot_spec_for(Some(crate::config::Autostart::Runtime), true, &cmds, "/w", None, None, None);
+        let boot = run::boot_spec_for(backend(), Some(crate::config::Autostart::Runtime), true, &cmds, "/w", None, None, None);
         if backend().supports_restart_policy() {
             let argvs = boot.expect("features' commands alone write a boot file").cmds;
             assert_eq!(argvs, [vec!["b-up".to_string()], vec!["sh".into(), "-c".into(), "a-up".into()]]);
         } else {
             assert!(boot.is_none());
         }
-        assert!(run::boot_spec_for(Some(crate::config::Autostart::Runtime), true, &[], "/w", None, None, None).is_none());
-        assert!(run::boot_spec_for(Some(crate::config::Autostart::Runtime), false, &cmds, "/w", None, None, None).is_none());
+        assert!(run::boot_spec_for(backend(), Some(crate::config::Autostart::Runtime), true, &[], "/w", None, None, None).is_none());
+        assert!(run::boot_spec_for(backend(), Some(crate::config::Autostart::Runtime), false, &cmds, "/w", None, None, None).is_none());
     }
 
     #[test]

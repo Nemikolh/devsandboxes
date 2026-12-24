@@ -10,18 +10,17 @@
 //! either way.
 
 use crate::config::SandboxProperties;
-use crate::runtime::backend;
+use crate::runtime::Backend;
 use crate::runtime::identity::{self, Accounts, Identity, Ids};
 use crate::state::{ImageFacts, Instance, State};
 
-pub(crate) fn image_facts(image: &str, isolation_args: &[String]) -> ImageFacts {
-    let b = backend();
-    let id = b.image_id(image).ok().flatten();
+pub(crate) fn image_facts(rt: &dyn Backend, image: &str, isolation_args: &[String]) -> ImageFacts {
+    let id = rt.image_id(image).ok().flatten();
     let cached = |id: &str| State::load().ok().and_then(|s| s.image_facts.get(id).cloned());
     let read = || {
-        let env = b.image_env(image);
-        let user = b.image_user(image);
-        let passwd = b.image_passwd(image, isolation_args);
+        let env = rt.image_env(image);
+        let user = rt.image_user(image);
+        let passwd = rt.image_passwd(image, isolation_args);
         let complete = env.is_ok() && user.is_ok() && passwd.is_ok();
         let facts = ImageFacts {
             env: env.unwrap_or_default(),

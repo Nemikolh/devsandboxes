@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::capacity::{HostCapacity, InstalledFn};
-use super::events::{EVENTS_RETRY, EventWatcher};
+use super::events::{self, EVENTS_RETRY, EventWatcher};
 use super::capacity::Own;
 use super::guard::{Feed, GuardWorker};
 use super::snapshots::{self, Join, Snapshots};
@@ -279,9 +279,9 @@ fn poll(
         if !installed {
             events = None;
         } else if events.is_none() {
-            let argv = rt.events_argv().map(|a| a.into_iter().map(String::from).collect());
+            let (program, argv) = events::stream(rt);
             let shared = Arc::clone(stop);
-            events = Some(EventWatcher::start(rt.bin(), argv, Box::new(move || refresh(&shared)), log, EVENTS_RETRY));
+            events = Some(EventWatcher::start(&program, argv, Box::new(move || refresh(&shared)), log, EVENTS_RETRY));
         }
         let listing = installed.then(|| rt.list(true, NAME_PREFIX));
         match listing.as_ref().map(|l| l.as_ref().map(|rows| running(rows))) {

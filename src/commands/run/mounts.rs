@@ -10,7 +10,7 @@ use crate::config::{
     parse_shorthand, substitute, CacheScope, Checkout, ContainerEnv, FolderWorktree, LifecycleCommand, MountContext, ResolvedMount,
     ResolvedSandbox, SandboxProperties, SimpleCommand,
 };
-use crate::runtime::backend;
+use crate::runtime::Backend;
 use crate::worker_policy::Policy;
 
 use super::binds::Fence;
@@ -181,6 +181,7 @@ fn primary_folder_name<'a>(
 }
 
 pub(super) fn write_workspace_file(
+    rt: &dyn Backend,
     container: &str,
     instance: &str,
     workspace: &str,
@@ -188,7 +189,7 @@ pub(super) fn write_workspace_file(
     extensions: &[String],
 ) -> Option<String> {
     let path = format!("/workspaces/{instance}.code-workspace");
-    let recommendations: &[String] = if backend().name() == "container" {
+    let recommendations: &[String] = if rt.name() == "container" {
         extensions
     } else {
         &[]
@@ -196,7 +197,7 @@ pub(super) fn write_workspace_file(
     let json = workspace_file_json(instance, workspace, extra_folders, recommendations);
     let script = crate::runtime::fixed_path(r#"mkdir -p "${2%/*}" && printf '%s\n' "$1" > "$2""#);
     let sh = crate::runtime::SH;
-    match backend().run_checked(&["exec", container, sh, "-c", &script, "sh", &json, &path]) {
+    match rt.run_checked(&["exec", container, sh, "-c", &script, "sh", &json, &path]) {
         Ok(()) => Some(path),
         Err(e) => {
             super::notes::noted!("warning: cannot write {path} in `{container}`: {e:#}");

@@ -906,7 +906,10 @@ fn instance_row(
     resolved: &BTreeMap<String, SandboxFacts>,
     now_unix: u64,
 ) -> InstanceRow {
-    let status = classify(&inst.container, ps);
+    let status = match inst.runtime() == crate::runtime::default_runtime() {
+        true => classify(&inst.container, ps),
+        false => ContainerStatus::Unknown,
+    };
     let (cpu, mem) = match stats.get(&inst.container) {
         Some((c, m)) => (Some(c.clone()), Some(m.clone())),
         None => (None, None),
@@ -1578,6 +1581,13 @@ extends = "does-not-exist"
         let full = join(&dir, Ok(load()), &view(Depth::Full));
         assert_eq!((full.instances[0].cpu.as_deref(), full.instances[0].mem.as_deref()), (Some("1%"), Some("2MiB")));
         assert_eq!(full.depth, Depth::Full);
+
+        let mut elsewhere = load();
+        let default = crate::runtime::default_runtime();
+        let other = [crate::runtime::Runtime::Docker, crate::runtime::Runtime::Podman].into_iter().find(|r| *r != default);
+        elsewhere.instances.get_mut("web").unwrap().runtime = other;
+        let elsewhere = join(&dir, Ok(elsewhere), &view(Depth::Full));
+        assert_eq!(elsewhere.instances[0].status, ContainerStatus::Unknown, "the default runtime can't say it's gone");
 
         let mut down = view(Depth::Listing);
         down.ps.clear();

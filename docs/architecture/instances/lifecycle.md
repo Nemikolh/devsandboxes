@@ -60,7 +60,8 @@ the caller's change, so a long `run` never drops what another command
 recorded meanwhile.
 
 `Instance` holds: `sandbox`, `instance_id`, `project` (config-root id),
-`config_dir`, `container`, `folder` (mounted tree) / `base_folder` /
+`config_dir`, `container`, `runtime` (the one it was created on:
+[runtimes](../runtimes.md#backend)), `folder` (mounted tree) / `base_folder` /
 `worktree` / `branch` / `branch_created`, `folders` (extra roots as
 mounted), `workspace`, `workspace_file`, `remote_env`, `remote_user` and
 `home` (the exec user and its `HOME`, from the identity plan:

@@ -3,8 +3,8 @@
 How devsandbox talks to docker, podman and Apple `container`. Read before
 touching any runtime call or adding a runtime capability.
 
-Code: `src/runtime/mod.rs` (`Backend`, `backend()`, `default_backend_name`,
-`backend_named`, `NAME_PREFIX`, `fixed_path`), `src/runtime/dockerlike.rs`
+Code: `src/runtime/mod.rs` (`Runtime`, `Backend`, `of`, `backend()`,
+`default_runtime`, `ContainerRef`, `NAME_PREFIX`, `fixed_path`), `src/runtime/dockerlike.rs`
 (`Dockerlike::DOCKER`/`PODMAN`), `src/runtime/apple.rs` (`AppleContainer`),
 `src/runtime/bounded.rs`, `src/runtime/procs.rs`, `src/runtime/events.rs`,
 `src/runtime/identity.rs`, `src/runtime/gpu.rs`, `src/runtime/gvisor.rs`,
@@ -14,8 +14,36 @@ Code: `src/runtime/mod.rs` (`Backend`, `backend()`, `default_backend_name`,
 ## Backend
 
 Every runtime invocation goes through the `Backend` trait; the rest of the
-code never spells a binary name (outside docker-gated tests). One
-process-wide backend, resolved once by `backend()`.
+code never spells a binary name (outside docker-gated tests).
+`runtime::of` gives each `Runtime`'s backend, a static. Which one a call
+uses:
+
+- **What acts on an instance** asks the instance: `Instance::backend`, the
+  runtime its container was created on (`Instance::runtime`,
+  [decision](decisions.md#an-instance-keeps-its-runtime)). Its isolated
+  services and their network are there too. A function that takes a
+  container takes its backend beside it, or both as a `ContainerRef`; one
+  given only a container's name (the API's `containers.logs`) looks its
+  instance up with `commands::container_backend`.
+- **What has no instance** uses `backend()`, the [default](#selection): a
+  new instance, image work not tied to one (`update`), the host-wide
+  listing, events and capacity, `gc`, `service ls`, global services.
+
+An instance on another runtime than the default can't use a global
+service, as no network joins containers of two engines: `start` and
+`rebuild` refuse it before touching the container
+(`services::check_global`). `--all` loops ask such a runtime once whether
+it is up, skip its instances with a warning when it isn't or when one
+can't be inspected, go on with the others and exit with an error
+(`commands::Elsewhere`). A snapshot lists the default runtime only, so an
+instance on another reads `unknown`, never `missing`: the dashboard offers
+a missing one a rebuild.
+
+The engine is reached through `Backend::command`, or `Backend::engine`
+(program and leading arguments) where an argv is built. Its binary's name
+(`Backend::bin`) may not be enough to reach it, so nothing outside
+`src/runtime/` reads it (`tests/runtime_calls.rs`); messages use
+`Backend::name`.
 
 - **Shared process runners** (default methods): `run_inherit`, `output`
   (stderr inherited), `output_quiet` (stderr captured, first line folded into
@@ -43,7 +71,7 @@ subcommands through the runners (e.g. `services::build_args` builds the
 
 ## Selection
 
-`default_backend_name`:
+`default_runtime`, resolved once per process:
 
 1. `DEVSANDBOX_RUNTIME=docker|podman|container` (`apple` is an alias for
    `container`). An unknown value warns and falls through.
@@ -340,8 +368,8 @@ feature installs (they are builds), and the sandbox's services.
 
 ## Adding a runtime
 
-A docker-CLI-compatible one is another `Dockerlike` constant plus its name in
-`backend_named` and `default_backend_name`. Anything else implements
-`Backend`; the query methods parse runtime output.
+A docker-CLI-compatible one is a `Runtime` variant (its name in
+`Runtime::parse`, its static in `runtime::of`) with another `Dockerlike`
+constant. Anything else implements `Backend`; the query methods parse runtime output.
 
 Limitations: [status.md](../status.md#runtimes)

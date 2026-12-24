@@ -108,6 +108,32 @@ the fix. Mechanism: [lifecycle](instances/lifecycle.md#isolation).
 - Code: `config::Isolation`, `commands::run::isolation::isolation_decision`,
   `runtime::Backend::gvisor_support`
 
+## An instance keeps its runtime
+
+An instance records the runtime its container was created on, and every
+call that acts on it uses that one. The default (`DEVSANDBOX_RUNTIME`, else
+the host's) only picks a new instance's, and `rebuild` recreates on the
+recorded one. Mechanism: [runtimes](runtimes.md#backend).
+
+- Why: the container, its volumes and its services exist in one engine.
+  With the default deciding on every call, changing `DEVSANDBOX_RUNTIME` or
+  installing docker on a Mac made existing instances look gone, and `rm`
+  dropped their records while their containers stayed.
+- Why an entry without `runtime` follows the default and is never filled in
+  by a rewrite of `state.toml`: only creating the container shows where it
+  is. The whole file is rewritten on any change, so filling it in would pin
+  every such instance, in every project, to whatever default the writing
+  process had. `rebuild` records it.
+- Why the backend is passed as a parameter: a call that forgets it doesn't
+  compile, where a global would silently reach the wrong engine.
+- Rejected: an override of `backend()` per process or thread (one daemon
+  acts on instances of several runtimes at once); looking for the container
+  on every installed engine (slow, and two may hold the same name); moving
+  an instance to the new default on `rebuild` (its volumes would stay
+  behind).
+- Code: `state::Instance::runtime`, `state::Instance::backend`,
+  `runtime::of`, `commands::run::recreated_on`
+
 ## Exec umask
 
 Every exec devsandbox starts in an instance runs its command with umask

@@ -26,7 +26,7 @@ use anyhow::Result;
 use crate::config::{parse_shorthand, SandboxProperties};
 use crate::credentials::claim::Claim;
 use crate::credentials::instance::{self, Intercept, InstanceClaim, Mount, NATIVE_WIRING, Selected};
-use crate::runtime::backend;
+use crate::runtime::Backend;
 use crate::state::Instance;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -102,6 +102,7 @@ pub(super) struct MemberCert {
 }
 
 pub(super) struct Proxying<'a> {
+    pub rt: &'a dyn Backend,
     pub(super) image: &'a str,
     pub(super) isolation_args: &'a [String],
     pub(super) proxy_env: Vec<(String, String)>,
@@ -207,7 +208,7 @@ pub(super) fn wire(
             git: planned.git,
             lfs: planned.lfs,
             proxy_env: proxying.proxy_env,
-            bundle: probe_bundle(proxying.image, proxying.isolation_args),
+            bundle: probe_bundle(proxying.rt, proxying.image, proxying.isolation_args),
             installed: None,
         };
         wired.env.extend(side_env(&intercept, &kept, &proxying.aliases));
@@ -236,18 +237,18 @@ fn data_dir() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(unix)]
-fn probe_bundle(image: &str, isolation_args: &[String]) -> String {
+fn probe_bundle(rt: &dyn Backend, image: &str, isolation_args: &[String]) -> String {
     use crate::credentials::trust;
     let script = crate::runtime::fixed_path(trust::PROBE_SCRIPT);
     let mut args = vec!["run", "--rm", "--pull=never", "--network=none"];
     args.extend(isolation_args.iter().map(String::as_str));
     args.extend(["--user", "0:0", "--entrypoint", crate::runtime::SH, image, "-c", &script]);
-    let found = backend().output_quiet(&args).ok().and_then(|out| trust::parse_probe(&out));
+    let found = rt.output_quiet(&args).ok().and_then(|out| trust::parse_probe(&out));
     found.unwrap_or(trust::DEFAULT_BUNDLE).to_string()
 }
 
 #[cfg(not(unix))]
-fn probe_bundle(_: &str, _: &[String]) -> String {
+fn probe_bundle(_: &dyn Backend, _: &str, _: &[String]) -> String {
     unreachable!("neither claims (`brokered_here`) nor cache hosts are wired off unix")
 }
 
@@ -277,8 +278,8 @@ fn member_cert(_: &[String]) -> Option<MemberCert> {
 }
 
 #[cfg(unix)]
-pub(super) fn install_trust(container: &str, intercept: &mut Intercept, pem: &str) {
-    match install_in(container, &intercept.bundle, pem) {
+pub(super) fn install_trust(rt: &dyn Backend, container: &str, intercept: &mut Intercept, pem: &str) {
+    match install_in(rt, container, &intercept.bundle, pem) {
         Ok(()) => intercept.installed = Some(crate::credentials::trust::fingerprint(pem)),
         Err(e) => super::notes::noted!("{}", install_warning(container, &intercept.bound_hosts(), &e)),
     }
@@ -293,11 +294,11 @@ fn install_warning(container: &str, hosts: &[String], why: &str) -> String {
 }
 
 #[cfg(unix)]
-fn install_in(container: &str, bundle: &str, pem: &str) -> Result<(), String> {
+fn install_in(rt: &dyn Backend, container: &str, bundle: &str, pem: &str) -> Result<(), String> {
     use crate::credentials::trust;
     let script = crate::runtime::fixed_path(trust::INSTALL_SCRIPT);
     let args = ["exec", "-i", "-u", "root", container, crate::runtime::SH, "-c", &script, "sh", bundle];
-    backend().run_with_stdin(&args, trust::install_input(pem).as_bytes()).map_err(|e| format!("{e:#}"))
+    rt.run_with_stdin(&args, trust::install_input(pem).as_bytes()).map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(unix)]
@@ -309,15 +310,16 @@ pub(super) fn reinstall_running(except: &str, pem: &str) {
         if key == except || intercept.installed.as_deref() == Some(fingerprint.as_str()) {
             continue;
         }
-        if backend().is_running(&info.container).ok().flatten() == Some(true) {
-            reinstall(key, &info.container, intercept, pem, &fingerprint);
+        if info.backend().is_running(&info.container).ok().flatten() == Some(true) {
+            reinstall(key, info, intercept, pem, &fingerprint);
         }
     }
 }
 
 #[cfg(unix)]
-fn reinstall(key: &str, container: &str, intercept: &Intercept, pem: &str, fingerprint: &str) {
-    if let Err(e) = install_in(container, &intercept.bundle, pem) {
+fn reinstall(key: &str, info: &Instance, intercept: &Intercept, pem: &str, fingerprint: &str) {
+    let container = &info.container;
+    if let Err(e) = install_in(info.backend(), container, &intercept.bundle, pem) {
         super::notes::noted!("{}", install_warning(container, &intercept.bound_hosts(), &e));
         return;
     }
@@ -338,7 +340,7 @@ pub(crate) fn refresh_trust(key: &str, info: &Instance) {
     let Some(cert) = member_cert(&intercept.bound_hosts()) else { return };
     let fingerprint = crate::credentials::trust::fingerprint(&cert.pem);
     if intercept.installed.as_deref() != Some(fingerprint.as_str()) {
-        reinstall(key, &info.container, intercept, &cert.pem, &fingerprint);
+        reinstall(key, info, intercept, &cert.pem, &fingerprint);
     }
     if cert.grew {
         reinstall_running(key, &cert.pem);
@@ -428,14 +430,14 @@ fn replaced_warning(instance: &str, kind: &str) -> String {
 }
 
 #[cfg(unix)]
-pub(super) fn install_git_config(container: &str, entries: &[(String, String)]) {
+pub(super) fn install_git_config(rt: &dyn Backend, container: &str, entries: &[(String, String)]) {
     use crate::credentials::git;
     if entries.is_empty() {
         return;
     }
     let script = crate::runtime::fixed_path(git::SYSTEM_SCRIPT);
     let args = ["exec", "-i", "-u", "root", container, crate::runtime::SH, "-c", &script];
-    if let Err(e) = backend().run_with_stdin(&args, git::system_config(entries).as_bytes()) {
+    if let Err(e) = rt.run_with_stdin(&args, git::system_config(entries).as_bytes()) {
         super::notes::noted!(
             "warning: couldn't write `{}` in `{container}` ({e:#}): git run with a cleared env there misses \
              the git-host claim's settings",
@@ -471,7 +473,7 @@ pub(crate) fn git_check(info: &Instance, no_signing_key: bool) -> Vec<String> {
         return Vec::new();
     };
     let argv = crate::commands::exec::exec_argv_with(info, false, false, &cmd, false);
-    let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    let out = info.backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
     out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
 }
 
@@ -975,14 +977,14 @@ fn unparsed_target(spec: &str) -> Option<&str> {
     })
 }
 
-pub(super) fn warn_foreign_files(container: &str, claims: &[InstanceClaim]) {
+pub(super) fn warn_foreign_files(rt: &dyn Backend, container: &str, claims: &[InstanceClaim]) {
     const SCRIPT: &str = "if [ -L \"$1\" ] || { [ -e \"$1\" ] && ! { [ -f \"$1\" ] && grep -qF -- \"$2\" \"$1\"; }; }; \
                           then echo foreign; fi";
     for (claim, file) in claims.iter().flat_map(|c| c.files.iter().map(move |f| (c, f))) {
         let script = crate::runtime::fixed_path(SCRIPT);
         let args =
             ["exec", "-u", &file.owner, container, crate::runtime::SH, "-c", &script, "sh", &file.path, &claim.phantom];
-        if backend().output_quiet(&args).is_ok_and(|out| out.trim() == "foreign") {
+        if rt.output_quiet(&args).is_ok_and(|out| out.trim() == "foreign") {
             super::notes::noted!(
                 "warning: `{}` is already in the image and not a phantom file: left alone, so the `{}` claim's \
                  tools there won't use the broker",

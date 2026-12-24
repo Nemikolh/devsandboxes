@@ -27,6 +27,7 @@ use std::sync::Mutex;
 use anyhow::Result;
 
 use crate::config::{substitute, Config, MountContext, SandboxProperties};
+use crate::runtime::Runtime;
 use crate::state::{Instance, State};
 
 mod acts;
@@ -145,7 +146,7 @@ fn held_at(record: &Path, common: &Path) -> crate::commands::run::git::Holds {
 type Binders = Option<Vec<(PathBuf, bool)>>;
 
 fn binders(acting: &str) -> Binders {
-    let list = || crate::runtime::backend().list(true, crate::runtime::NAME_PREFIX);
+    let list = |rt: Runtime| crate::runtime::of(rt).list(true, crate::runtime::NAME_PREFIX);
     let binds_of = |i: &Instance| binds(i).into_iter().map(|b| (b.base.to_path_buf(), b.off)).collect();
     binders_from(acting, State::load(), list, binds_of)
 }
@@ -153,25 +154,32 @@ fn binders(acting: &str) -> Binders {
 fn binders_from(
     acting: &str,
     state: Result<State>,
-    list: impl FnOnce() -> Result<Vec<crate::runtime::ContainerRow>>,
+    list: impl Fn(Runtime) -> Result<Vec<crate::runtime::ContainerRow>>,
     binds_of: impl Fn(&Instance) -> Vec<(PathBuf, bool)>,
 ) -> Binders {
     let state = state.ok()?;
-    let running: Option<Vec<String>> =
-        list().ok().map(|rows| rows.into_iter().filter(|r| r.is_running()).map(|r| r.name).collect());
-    Some(binding(acting, &state, running.as_deref(), binds_of))
+    let recorded: BTreeSet<Runtime> = state.instances.values().map(Instance::runtime).collect();
+    let running: BTreeMap<Runtime, Vec<String>> = recorded
+        .into_iter()
+        .filter_map(|rt| {
+            let rows = list(rt).ok()?;
+            Some((rt, rows.into_iter().filter(|r| r.is_running()).map(|r| r.name).collect()))
+        })
+        .collect();
+    let is_running = |i: &Instance| running.get(&i.runtime()).is_none_or(|r| r.contains(&i.container));
+    Some(binding(acting, &state, is_running, binds_of))
 }
 
 fn binding(
     acting: &str,
     state: &State,
-    running: Option<&[String]>,
+    running: impl Fn(&Instance) -> bool,
     binds_of: impl Fn(&Instance) -> Vec<(PathBuf, bool)>,
 ) -> Vec<(PathBuf, bool)> {
     state
         .instances
         .iter()
-        .filter(|(key, i)| key.as_str() != acting && running.is_none_or(|r| r.contains(&i.container)))
+        .filter(|(key, i)| key.as_str() != acting && running(i))
         .flat_map(|(_, i)| binds_of(i))
         .collect()
 }
@@ -398,8 +406,10 @@ pub(crate) fn watch_pass(
     for base in own.iter().filter_map(|b| b.base.canonicalize().ok()) {
         held.hold(&base);
     }
+    let listed_on = crate::runtime::default_runtime();
+    let counts = |i: &Instance| i.runtime() != listed_on || running.contains(&i.container);
     let others = match own.iter().any(|b| b.off) {
-        true => binding(key, state, Some(running), |i| binds(i).into_iter().map(|b| (b.base.to_path_buf(), b.off)).collect()),
+        true => binding(key, state, counts, |i| binds(i).into_iter().map(|b| (b.base.to_path_buf(), b.off)).collect()),
         false => Vec::new(),
     };
     let now = Instance::now();

@@ -89,14 +89,16 @@ identity and working tree:
    instance's `folder` was created with (`run::clone::switch`); a
    worktree instance, or a new base another instance binds directly, is
    refused here, the container left ([worktrees](worktrees.md#clones)).
-5. `recreate`: check the [isolation](lifecycle.md#isolation), whose
-   refusal leaves the container, `remove_force` it, apply the switch to the
+5. `recreate`: check the [isolation](lifecycle.md#isolation) and that its
+   [global services](services.md#scope-and-naming) are on its runtime, and
+   that this runtime answers; a refusal leaves the container. `remove_force` it, apply the switch to the
    record (`run::clone::apply`), then `run::materialize` with the recorded
    folder, base folder, checkout, worktree, branch and `branch_created`,
    under a `Tracker` in phase `building`, output into the instance's build
    log.
 
-Kept: instance name and `instance_id`, worktree and branch (the folder
+Kept: instance name and `instance_id`, its
+[runtime](../runtimes.md#backend) whatever the default is now, worktree and branch (the folder
 too, unless `checkout` switched it between the checkout and its clone), recorded
 `volumes` (per-instance volumes are only deleted by `rm`), shell history,
 `${instance}`-anchored host paths, the recorded dispatcher and `extra_env`.
@@ -116,7 +118,9 @@ aborting the batch.
 rewires running sandboxes in place, with no sandbox restart on any runtime:
 
 1. Remove every container labelled with this `devsandbox.project` and
-   `devsandbox.service`.
+   `devsandbox.service`, on the default runtime and, for an isolated
+   service, on the others this project's instances are recorded on (one that can't be
+   listed is a warning).
 2. For each running instance of this root that references the service:
    `ensure_services` recreates the container (rebuilding a `build` service's
    image, fresh labels), then `wire_service_dns` re-points the live

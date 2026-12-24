@@ -23,8 +23,8 @@ use anyhow::{bail, Context, Result};
 
 use super::resolve_instance;
 use crate::devsbd::control::valid_run_id;
-use crate::runtime::backend;
 use crate::runtime::procs::{parse_session, Session};
+use crate::runtime::ContainerRef;
 use crate::state::{Instance, State};
 
 pub const SHELL_FALLBACK_CMD: [&str; 3] = [
@@ -59,6 +59,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
     let stdin_tty = std::io::stdin().is_terminal();
     let terminal = stdin_tty && std::io::stdout().is_terminal();
     let helper = instance.devsbd_arch.is_some();
+    let rt = instance.backend();
 
     match what {
         Exec::Service { service, command } => {
@@ -66,18 +67,18 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
                 bail!("`exec --service` opens a terminal in the service's container: it needs a TTY");
             }
             let container = instance_service_container(&key, instance, &state, service)?;
-            if !super::services::container_running(&container) {
+            if !super::services::container_running(container.backend(), &container.name) {
                 bail!("service `{service}` of `{key}` isn't running ({container})");
             }
             #[cfg(unix)]
             let _attach = crate::serve::client::attach_hold(&instance.instance_id, None);
-            backend().run_inherit(&refs(&service_exec_argv(&container, command)))
+            container.backend().run_inherit(&refs(&service_exec_argv(&container.name, command)))
         }
         Exec::Sessions => {
             if !helper {
                 bail!("`{key}` has no devsbd helper, so no sessions");
             }
-            let listing = backend().output(&refs(&session_argv(instance, &["ls"])))?;
+            let listing = rt.output(&refs(&session_argv(instance, &["ls"])))?;
             if listing.is_empty() {
                 eprintln!("{}", crate::style::Style::stderr().dim(&format!("no sessions in `{key}`")));
             } else {
@@ -91,11 +92,12 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
                 bail!("`{key}` has no devsbd helper, so no sessions");
             }
             let argv = session_argv(instance, &["rm", id]);
-            let out = std::process::Command::new(backend().bin())
+            let out = rt
+                .command()
                 .args(&argv)
                 .stdin(std::process::Stdio::null())
                 .output()
-                .with_context(|| format!("failed to run {} (is it installed?)", backend().bin()))?;
+                .with_context(|| format!("failed to run {} (is it installed?)", rt.name()))?;
             ended(&key, id, out.status.code().unwrap_or(1), &String::from_utf8_lossy(&out.stderr))?;
             println!("{}", crate::style::Style::stdout().ok(&format!("ended session {id} in {key}")));
             Ok(0)
@@ -107,7 +109,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
             let id = match id {
                 Some(id) => checked_session_id(id)?.to_string(),
                 None => {
-                    let listing = backend().output(&refs(&session_argv(instance, &["ls"])))?;
+                    let listing = rt.output(&refs(&session_argv(instance, &["ls"])))?;
                     choose_session(&key, &listing, stdin_tty, &mut |prompt, options| super::pick(prompt, options))?
                 }
             };
@@ -134,7 +136,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
     }
 }
 
-fn instance_service_container(key: &str, instance: &Instance, state: &State, service: &str) -> Result<String> {
+fn instance_service_container(key: &str, instance: &Instance, state: &State, service: &str) -> Result<ContainerRef> {
     let Some(dir) = instance.config_dir.as_deref() else {
         bail!("`{key}` has no config root recorded, so its services can't be found");
     };
@@ -164,7 +166,7 @@ fn run_in(key: &str, instance: &Instance, interactive: bool, tty: bool, command:
     #[cfg(unix)]
     let _attach = tty.then(|| crate::serve::client::attach_hold(&instance.instance_id, None)).flatten();
     let args = exec_argv_with(instance, interactive, tty, command, host_agent);
-    let code = backend().run_inherit(&refs(&args))?;
+    let code = instance.backend().run_inherit(&refs(&args))?;
     #[cfg(unix)]
     if let Some(relay) = relay {
         relay.finish(&instance.container);
@@ -423,6 +425,7 @@ mod tests {
             instance_id: "repo-abc1".into(),
             project: "abc12345".into(),
             container: "devsandbox-repo-abc1".into(),
+            runtime: None,
             folder: PathBuf::from("/home/u/repository-1"),
             base_folder: PathBuf::from("/home/u/repository-1"),
             checkout: None,

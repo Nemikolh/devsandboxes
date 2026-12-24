@@ -56,7 +56,7 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 
 use crate::config::LifecycleCommand;
-use crate::runtime::backend;
+use crate::runtime::Backend;
 use crate::state::{Instance, State};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,31 +192,31 @@ pub fn boot_spec(
     }
 }
 
-pub fn sync_boot(container: &str, spec: Option<&bootfile::BootSpec>, quiet: bool) {
+pub fn sync_boot(rt: &dyn Backend, container: &str, spec: Option<&bootfile::BootSpec>, quiet: bool) {
     match spec {
         Some(spec) => {
             let args = root_script_argv(true, container, BOOT_WRITE_SCRIPT);
             let text = bootfile::serialize(spec);
-            if let (Err(e), false) = (backend().run_with_stdin(&as_strs(&args), text.as_bytes()), quiet) {
+            if let (Err(e), false) = (rt.run_with_stdin(&as_strs(&args), text.as_bytes()), quiet) {
                 crate::note!("couldn't write the boot hook's postStartCommand in `{container}`: {e:#}");
             }
         }
         None => {
             let args = root_script_argv(false, container, &format!("rm -f {}", bootfile::PATH));
-            let _ = backend().output_quiet(&as_strs(&args));
+            let _ = rt.output_quiet(&as_strs(&args));
         }
     }
 }
 
-pub fn sync_broker(container: &str, spec: Option<&brokerfile::BrokerSpec>) -> Result<(), String> {
+pub fn sync_broker(rt: &dyn Backend, container: &str, spec: Option<&brokerfile::BrokerSpec>) -> Result<(), String> {
     let result = match spec {
         Some(spec) => {
             let args = root_script_argv(true, container, BROKER_WRITE_SCRIPT);
-            backend().run_with_stdin(&as_strs(&args), brokerfile::serialize(spec).as_bytes())
+            rt.run_with_stdin(&as_strs(&args), brokerfile::serialize(spec).as_bytes())
         }
         None => {
             let args = root_script_argv(false, container, &format!("rm -f {}", brokerfile::PATH));
-            backend().output_quiet(&as_strs(&args)).map(drop)
+            rt.output_quiet(&as_strs(&args)).map(drop)
         }
     };
     result.map_err(|e| format!("{e:#}"))
@@ -235,17 +235,17 @@ fn candidates(recorded: Option<Arch>) -> [Arch; 2] {
     [first, first.other()]
 }
 
-fn installed_hash(container: &str) -> Option<String> {
-    let out = backend().output_quiet(&["exec", "-u", "root", container, BIN, "version"]).ok()?;
+fn installed_hash(rt: &dyn Backend, container: &str) -> Option<String> {
+    let out = rt.output_quiet(&["exec", "-u", "root", container, BIN, "version"]).ok()?;
     parse_version(&out).map(str::to_string)
 }
 
-pub fn install(container: &str, recorded: Option<Arch>) -> Result<Arch, String> {
+pub fn install(rt: &dyn Backend, container: &str, recorded: Option<Arch>) -> Result<Arch, String> {
     let order = candidates(recorded);
     if order.iter().all(|a| hash(*a).is_none()) {
         return Err("devsbd not embedded in this build (see scripts/build-devsbd.sh)".into());
     }
-    if let Some(current) = installed_hash(container) {
+    if let Some(current) = installed_hash(rt, container) {
         if let Some(arch) = order.into_iter().find(|a| hash(*a) == Some(current.as_str())) {
             return Ok(arch);
         }
@@ -256,43 +256,44 @@ pub fn install(container: &str, recorded: Option<Arch>) -> Result<Arch, String> 
             continue;
         };
         let args = root_script_argv(true, container, INSTALL_SCRIPT);
-        match backend().run_with_stdin(&as_strs(&args), &bytes) {
+        match rt.run_with_stdin(&as_strs(&args), &bytes) {
             Err(e) => last_failure = format!(": installing it failed: {e:#}"),
-            Ok(()) if installed_hash(container).as_deref() == Some(want) => return Ok(arch),
+            Ok(()) if installed_hash(rt, container).as_deref() == Some(want) => return Ok(arch),
             Ok(()) => last_failure = ": installed, but `devsbd version` didn't report this build".into(),
         }
     }
     Err(format!("devsbd couldn't run in `{container}`{last_failure}"))
 }
 
-pub fn start_daemon(container: &str) {
-    let _ = backend().output_quiet(&["exec", "-d", "-u", "root", container, BIN, "daemon"]);
+pub fn start_daemon(rt: &dyn Backend, container: &str) {
+    let _ = rt.output_quiet(&["exec", "-d", "-u", "root", container, BIN, "daemon"]);
 }
 
-pub fn ensure_or_reason(container: &str, recorded: Option<Arch>) -> Result<Arch, String> {
-    ensure_with_broker(container, recorded, None)
+pub fn ensure_or_reason(rt: &dyn Backend, container: &str, recorded: Option<Arch>) -> Result<Arch, String> {
+    ensure_with_broker(rt, container, recorded, None)
 }
 
 pub fn ensure_with_broker(
+    rt: &dyn Backend,
     container: &str,
     recorded: Option<Arch>,
     broker: Option<&brokerfile::BrokerSpec>,
 ) -> Result<Arch, String> {
-    let arch = prepare(container, recorded, broker)?;
-    start_daemon(container);
+    let arch = prepare(rt, container, recorded, broker)?;
+    start_daemon(rt, container);
     Ok(arch)
 }
 
-pub fn prepare(container: &str, recorded: Option<Arch>, broker: Option<&brokerfile::BrokerSpec>) -> Result<Arch, String> {
-    let arch = install(container, recorded)?;
-    if let Some(Err(e)) = broker.map(|spec| sync_broker(container, Some(spec))) {
+pub fn prepare(rt: &dyn Backend, container: &str, recorded: Option<Arch>, broker: Option<&brokerfile::BrokerSpec>) -> Result<Arch, String> {
+    let arch = install(rt, container, recorded)?;
+    if let Some(Err(e)) = broker.map(|spec| sync_broker(rt, container, Some(spec))) {
         crate::note!("couldn't write the credential broker file in `{container}`: {e}");
     }
     Ok(arch)
 }
 
-pub fn ensure(container: &str, recorded: Option<Arch>, quiet: bool) -> Option<Arch> {
-    match ensure_or_reason(container, recorded) {
+pub fn ensure(rt: &dyn Backend, container: &str, recorded: Option<Arch>, quiet: bool) -> Option<Arch> {
+    match ensure_or_reason(rt, container, recorded) {
         Ok(arch) => Some(arch),
         Err(note) => {
             if !quiet {
@@ -313,7 +314,7 @@ pub fn ensure_recorded(key: &str, info: &Instance, quiet: bool) -> Option<Arch> 
 
 pub fn ensure_recorded_or_reason(key: &str, info: &Instance, quiet: bool) -> Result<Arch, String> {
     let broker = crate::credentials::instance::broker_spec(&info.claims, info.intercept.as_ref());
-    let result = ensure_with_broker(&info.container, info.devsbd_arch, broker.as_ref());
+    let result = ensure_with_broker(info.backend(), &info.container, info.devsbd_arch, broker.as_ref());
     let (arch, error) = match &result {
         Ok(arch) => (Some(*arch), None),
         Err(note) => (None, Some(note.clone())),
@@ -369,6 +370,7 @@ chmod 755 {bin}/bin/remote-cli/code && chown -R u /home/u"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::backend;
 
     #[test]
     fn empty_blob_means_unavailable() {
@@ -447,14 +449,14 @@ mod tests {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
         };
         crate::test_support::with_cleanup(cleanup, || {
-            let arch = install(&name, None).unwrap();
-            assert_eq!(installed_hash(&name).as_deref(), hash(arch));
+            let arch = install(backend(), &name, None).unwrap();
+            assert_eq!(installed_hash(backend(), &name).as_deref(), hash(arch));
             let before = inode();
-            assert_eq!(install(&name, Some(arch.other())), Ok(arch));
+            assert_eq!(install(backend(), &name, Some(arch.other())), Ok(arch));
             assert_eq!(inode(), before);
             crate::test_support::runtime_cmd().args(["exec", &name, "rm", BIN]).output().unwrap();
-            let retried = install(&name, Some(Arch::host().other())).unwrap();
-            assert_eq!(installed_hash(&name).as_deref(), hash(retried));
+            let retried = install(backend(), &name, Some(Arch::host().other())).unwrap();
+            assert_eq!(installed_hash(backend(), &name).as_deref(), hash(retried));
         });
         Ok(())
     }
@@ -491,10 +493,10 @@ mod tests {
                     .success()
             };
             assert!(!pwned());
-            install(&name, None).unwrap();
+            install(backend(), &name, None).unwrap();
             let spec = bootfile::BootSpec { user: None, cwd: None, env: vec![], cmds: vec![vec!["true".into()]] };
-            sync_boot(&name, Some(&spec), false);
-            sync_boot(&name, None, false);
+            sync_boot(backend(), &name, Some(&spec), false);
+            sync_boot(backend(), &name, None, false);
             assert!(!pwned(), "a root exec ran a planted binary");
             let ok = crate::test_support::runtime_cmd().args(["exec", &name, "sh", "-c", "true"]).status().unwrap();
             assert!(ok.success() && pwned(), "the fakes are live (sanity)");
@@ -524,7 +526,7 @@ mod tests {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
         };
         crate::test_support::with_cleanup(cleanup, || {
-            install(&name, None).unwrap();
+            install(backend(), &name, None).unwrap();
             let goto = |wait: &str| exec(&[&name, BIN, "vscode-goto", "/work/a.rs:4:2", "--wait", wait]);
 
             let none = goto("1");
@@ -580,7 +582,7 @@ mod tests {
                     .output()
                     .unwrap();
                 assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
-                install(name, None).unwrap();
+                install(backend(), name, None).unwrap();
             }
             let check = |name: &str, user: &str, extra: &[&str]| {
                 let out = crate::test_support::runtime_cmd()
@@ -615,7 +617,7 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
-            install(&name, None).unwrap();
+            install(backend(), &name, None).unwrap();
             let out = crate::test_support::runtime_cmd()
                 .args(["exec", &name, BIN, "cgroup", "check"])
                 .output()
@@ -624,7 +626,7 @@ mod tests {
                 (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned()),
                 (Some(0), String::new())
             );
-            assert_eq!(crate::commands::run::cgroup::outside(&name), None);
+            assert_eq!(crate::commands::run::cgroup::outside(backend(), &name), None);
         });
         Ok(())
     }
@@ -657,7 +659,7 @@ mod tests {
                     .output()
                     .unwrap();
                 assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
-                install(name, None).unwrap();
+                install(backend(), name, None).unwrap();
             }
             let sh = |name: &str, script: &str| {
                 let out = crate::test_support::runtime_cmd().args(["exec", "-u", "root", name, "sh", "-c", script]).output().unwrap();

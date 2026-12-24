@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::Backend;
+
 pub fn parse_top(out: &str) -> Vec<(String, String, String)> {
     out.lines()
         .skip(1)
@@ -105,17 +107,16 @@ const RUN_LS_CAP: usize = 64 * 1024;
 
 const RUN_LS_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub fn run_ls(container: &str) -> Option<String> {
-    helper_ls(container, "run")
+pub fn run_ls(rt: &dyn Backend, container: &str) -> Option<String> {
+    helper_ls(rt, container, "run")
 }
 
-pub fn session_ls(container: &str) -> Option<String> {
-    helper_ls(container, "session")
+pub fn session_ls(rt: &dyn Backend, container: &str) -> Option<String> {
+    helper_ls(rt, container, "session")
 }
 
-fn helper_ls(container: &str, noun: &str) -> Option<String> {
-    let backend = super::backend();
-    let mut cmd = std::process::Command::new(backend.bin());
+fn helper_ls(rt: &dyn Backend, container: &str, noun: &str) -> Option<String> {
+    let mut cmd = rt.command();
     cmd.args(["exec", container, crate::devsbd::BIN, noun, "ls"]).stdin(std::process::Stdio::null());
     let out = super::bounded::run(&mut cmd, RUN_LS_CAP, RUN_LS_TIMEOUT).ok()?;
     (out.status.success() && !out.truncated).then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

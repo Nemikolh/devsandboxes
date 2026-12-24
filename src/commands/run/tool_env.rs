@@ -16,11 +16,11 @@
 //! because `exec -e PATH` replaces it; an unreadable `PATH` reads as unset.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::backend;
+use crate::runtime::Backend;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,8 +65,8 @@ pub(crate) fn root_plan(exec_user: Option<&str>) -> bool {
     exec_user == Some("root")
 }
 
-pub(super) fn check(argv: &[String]) -> Option<BrowserSandbox> {
-    let out = Command::new(backend().bin()).args(argv).stdin(Stdio::null()).output().ok()?;
+pub(super) fn check(rt: &dyn Backend, argv: &[String]) -> Option<BrowserSandbox> {
+    let out = rt.command().args(argv).stdin(Stdio::null()).output().ok()?;
     browser_sandbox(out.status.code(), &String::from_utf8_lossy(&out.stderr))
 }
 

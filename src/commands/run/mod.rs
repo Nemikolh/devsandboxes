@@ -17,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use crate::config::{
     sandbox_build_inputs, short_hash, substitute, Config, ContainerEnv, MountContext, ResolvedSandbox, CONFIG_FILE,
 };
-use crate::runtime::{backend, NAME_PREFIX};
+use crate::runtime::{backend, default_runtime, Backend, Runtime, NAME_PREFIX};
 use crate::state::{Instance, Phase, State};
 
 use super::{container_drift, pick, services};
@@ -223,7 +223,7 @@ pub fn run(
              no longer in state, with no worktree left"
         ));
         let project = services::project_id(&config_dir)?;
-        super::rm::remove_container(&container_name, &project, &instance_id);
+        super::rm::remove_container(backend(), &container_name, &project, &instance_id);
     }
 
     let var_ctx = MountContext {
@@ -243,6 +243,7 @@ pub fn run(
         instance_id: instance_id.clone(),
         project: project.clone(),
         container: container_name.clone(),
+        runtime: Some(backend().runtime()),
         folder: if use_worktree { planned_worktree.clone() } else { folder.clone() },
         base_folder: folder.clone(),
         checkout: checkout.clone(),
@@ -569,6 +570,7 @@ pub(crate) fn materialize(
         notes::warn(line);
     }
     let prior = state.instances.get(instance);
+    let rt = crate::runtime::of(recreated_on(prior, default_runtime()));
     let dispatcher = extras
         .dispatcher
         .clone()
@@ -641,10 +643,10 @@ pub(crate) fn materialize(
 
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
 
-    let isolation_args = isolation_decision(props.isolation, || backend().gvisor_support())?;
+    let isolation_args = isolation_decision(props.isolation, || rt.gvisor_support())?;
     let (gpu_args, warnings) = gpu_decision(
         props.host_requirements.as_ref().and_then(|h| h.gpu_need()),
-        || backend().gpu_support(),
+        || rt.gpu_support(),
         policy.as_ref().is_none_or(|p| p.allow.gpus),
         None,
     )?;
@@ -735,7 +737,7 @@ pub(crate) fn materialize(
     let project = services::project_id(dir)?;
     let service_names = props.services.clone().unwrap_or_default();
     let (networks, endpoints) =
-        services::ensure_services(config, dir, &project, instance_id, &service_names)?;
+        services::ensure_services(rt, config, dir, &project, instance_id, &service_names)?;
 
     let mut extra_mounts = match &worktree {
         Some(_) => vec![git_companion_mount(folder)],
@@ -754,7 +756,7 @@ pub(crate) fn materialize(
     let mut ssh_auth_sock = if relay_first {
         None
     } else {
-        match ssh_agent_forward(instance_id)? {
+        match ssh_agent_forward(rt, instance_id)? {
             Some((mount, target)) => {
                 extra_mounts.push(mount);
                 Some(target)
@@ -763,8 +765,8 @@ pub(crate) fn materialize(
         }
     };
     tracker.enter(Phase::Building)?;
-    let image = image_for(dir, &project, sandbox)?;
-    let facts = facts::image_facts(&image, &isolation_args);
+    let image = image_for(rt, dir, &project, sandbox)?;
+    let facts = facts::image_facts(rt, &image, &isolation_args);
     let container_env =
         ContainerEnv::resolve(props.container_env.as_ref(), facts.env.clone(), facts::home(props, &facts), &var_ctx);
     let var_ctx = MountContext { container_env: Some(&container_env), ..var_ctx };
@@ -799,7 +801,7 @@ pub(crate) fn materialize(
     extra_env.extend(run_env.iter().map(|(k, v)| (k.clone(), v.clone())));
     let shell_rc = resolve_shell_rc(dir, &var_ctx, props)?;
     mounts.extend(shell_rc.iter().map(|(mount, _)| mount.clone()));
-    let feature = feature_container_opts(props, &var_ctx, &mounts, &workspace, policy.as_ref())?;
+    let feature = feature_container_opts(rt, props, &var_ctx, &mounts, &workspace, policy.as_ref())?;
     mounts.extend(feature.mounts);
     instance_volumes.extend(feature.volumes);
     created_dirs.extend(feature.bind_dirs);
@@ -833,7 +835,7 @@ pub(crate) fn materialize(
     let (privileged, warnings) = privileged_decision(
         props.privileged == Some(true),
         &feature.privileged_by,
-        backend().supports_privileged(),
+        rt.supports_privileged(),
     );
     for warning in warnings {
         notes::warn(warning);
@@ -843,6 +845,7 @@ pub(crate) fn materialize(
     let all_binds = binds::binds_of(&run_volumes, &mounts);
     let cache_hosts = props.cache_hosts();
     let native_input = native::gather(
+        rt.name(),
         dir,
         &native::Sandbox {
             placement: placement.as_deref(),
@@ -865,13 +868,14 @@ pub(crate) fn materialize(
     }
     let (restart, warnings) = crate::commands::autostart::restart_decision(
         props.autostart,
-        backend().supports_restart_policy(),
-        backend().name(),
+        rt.supports_restart_policy(),
+        rt.name(),
     );
     for warning in warnings {
         notes::warn(warning);
     }
     let (plan, seccomp) = identity::plan_for(
+        rt,
         &image,
         facts::accounts(props, &facts),
         props,
@@ -886,6 +890,7 @@ pub(crate) fn materialize(
     }
     let layers = facts.env.iter().map(|(k, v)| (k, v)).chain(&container_env.sandbox).chain(&run_env);
     let proxying = claims::Proxying {
+        rt,
         image: &image,
         isolation_args: &isolation_args,
         proxy_env: crate::credentials::instance::original_proxy_env(layers),
@@ -932,13 +937,14 @@ pub(crate) fn materialize(
     let github = crate::git_guard::Github::of(&github_repos, props.access.as_ref(), profile.as_deref());
     crate::git_guard::guard(instance, instance_id, &guarded, &github, sandbox_hooks.as_ref());
     if let Some(sandbox) = &sandbox_hooks {
-        let (hooks_mounts, warnings) = crate::git_guard::hooks::mounts(sandbox);
+        let (hooks_mounts, warnings) = crate::git_guard::hooks::mounts(rt, sandbox);
         warnings.into_iter().for_each(notes::warn);
         mounts.extend(hooks_mounts);
         sort_parents_first(&mut mounts);
     }
     tracker.enter(Phase::Creating)?;
     run_container(
+        rt,
         dir,
         sandbox,
         image,
@@ -961,10 +967,10 @@ pub(crate) fn materialize(
     )?;
     let after_lifecycle = crate::git_guard::After::new(instance, instance_id, &guarded, &github, sandbox_hooks.as_ref());
     let container = container_name.clone();
-    isolation::connect_networks(&isolation_args, &container, &networks)?;
-    backend().wire_service_dns(&container, &endpoints)?;
+    isolation::connect_networks(rt, &isolation_args, &container, &networks)?;
+    rt.wire_service_dns(&container, &endpoints)?;
     let broker = crate::credentials::instance::broker_spec(&wired.claims, wired.intercept.as_ref());
-    let (devsbd_arch, devsbd_error) = match crate::devsbd::prepare(&container, None, broker.as_ref()) {
+    let (devsbd_arch, devsbd_error) = match crate::devsbd::prepare(rt, &container, None, broker.as_ref()) {
         Ok(arch) => (Some(arch), None),
         Err(reason) => {
             if relay_first {
@@ -977,11 +983,11 @@ pub(crate) fn materialize(
     };
     #[cfg(unix)]
     if let (Some(intercept), Some(cert)) = (wired.intercept.as_mut(), &wired.ca) {
-        claims::install_trust(&container, intercept, &cert.pem);
+        claims::install_trust(rt, &container, intercept, &cert.pem);
     }
     #[cfg(unix)]
-    claims::install_git_config(&container, &wired.git);
-    if let Some(why) = sandbox_hooks.as_ref().and_then(|_| crate::git_guard::hooks::install(&container)) {
+    claims::install_git_config(rt, &container, &wired.git);
+    if let Some(why) = sandbox_hooks.as_ref().and_then(|_| crate::git_guard::hooks::install(rt, &container)) {
         notes::warn(why);
     }
     let mut home = None;
@@ -989,7 +995,7 @@ pub(crate) fn materialize(
     let socket_gid = identity::socket_gid(plan.mode, &mounts);
     if let Some(argv) = identity::apply_argv(&container, &plan, socket_gid, &volume_targets) {
         if devsbd_arch.is_some() {
-            let account_home = identity::apply(&argv)?;
+            let account_home = identity::apply(rt, &argv)?;
             if plan.root_home {
                 home = Some(account_home);
             }
@@ -1001,12 +1007,12 @@ pub(crate) fn materialize(
         }
     }
     if devsbd_arch.is_some() {
-        crate::devsbd::start_daemon(&container);
-        claims::warn_foreign_files(&container, &wired.claims);
+        crate::devsbd::start_daemon(rt, &container);
+        claims::warn_foreign_files(rt, &container, &wired.claims);
     }
     let browser_sandbox = devsbd_arch
         .is_some()
-        .then(|| tool_env::check(&tool_env::check_argv(&container, plan.exec_user.as_deref())))
+        .then(|| tool_env::check(rt, &tool_env::check_argv(&container, plan.exec_user.as_deref())))
         .flatten();
     let user_keys = props
         .container_env
@@ -1029,9 +1035,10 @@ pub(crate) fn materialize(
         if let Some(why) = tool_env::unbrokered_login(&kinds, browser) {
             notes::warn(why);
         }
-        cgroup::warn_if_outside(&container);
+        cgroup::warn_if_outside(rt, &container);
     }
     let workspace_file = write_workspace_file(
+        rt,
         &container,
         instance,
         &workspace,
@@ -1045,6 +1052,7 @@ pub(crate) fn materialize(
         instance_id: instance_id.to_string(),
         project,
         container: container.clone(),
+        runtime: Some(rt.runtime()),
         folder: source.to_path_buf(),
         base_folder: folder.to_path_buf(),
         checkout,
@@ -1106,6 +1114,7 @@ pub(crate) fn materialize(
     let steps = lifecycle::lifecycle_steps(&feature.ordered, props);
     let post_start: Vec<_> = hook_steps(Hook::PostStart, &feature.ordered, props).into_iter().map(|s| s.cmd).collect();
     let boot = boot_spec_for(
+        rt,
         props.autostart,
         devsbd_arch.is_some(),
         &post_start,
@@ -1114,7 +1123,7 @@ pub(crate) fn materialize(
         exec_user,
         ssh_auth_sock,
     );
-    crate::devsbd::sync_boot(&container, boot.as_ref(), false);
+    crate::devsbd::sync_boot(rt, &container, boot.as_ref(), false);
     let no_signing_key = !claims::signs_git(props);
     let git_warnings = claims::git_check(inst, no_signing_key);
     for w in &git_warnings {
@@ -1131,6 +1140,7 @@ pub(crate) fn materialize(
         tracker.enter(Phase::Lifecycle("shell-rc".into()))?;
         let paths: Vec<&str> = shell_rc.iter().map(|(_, path)| path.as_str()).collect();
         exec_lifecycle(
+            rt,
             &container,
             &workspace,
             Some(&exec_env),
@@ -1143,7 +1153,7 @@ pub(crate) fn materialize(
 
     for step in &steps {
         tracker.enter(Phase::Lifecycle(step.label.clone()))?;
-        exec_lifecycle(&container, &workspace, Some(&exec_env), exec_user, ssh_auth_sock, step.cmd)
+        exec_lifecycle(rt, &container, &workspace, Some(&exec_env), exec_user, ssh_auth_sock, step.cmd)
             .with_context(|| format!("{} failed", step.label))?;
     }
     if lifecycle {
@@ -1160,6 +1170,10 @@ pub(crate) fn materialize(
     Ok(())
 }
 
+pub(super) fn recreated_on(prior: Option<&Instance>, default: Runtime) -> Runtime {
+    prior.and_then(|i| i.runtime).unwrap_or(default)
+}
+
 pub(crate) fn kept_hint(instance: &str) -> String {
     format!(
         "instance `{instance}` kept as failed: `devsandbox rebuild {instance}` retries, \
@@ -1169,6 +1183,7 @@ pub(crate) fn kept_hint(instance: &str) -> String {
 
 #[allow(clippy::too_many_arguments, reason = "the boot spec is built from each field the sandbox config may set")]
 pub(crate) fn boot_spec_for(
+    rt: &dyn Backend,
     autostart: Option<crate::config::Autostart>,
     helper: bool,
     post_start: &[&crate::config::LifecycleCommand],
@@ -1179,7 +1194,7 @@ pub(crate) fn boot_spec_for(
 ) -> Option<crate::devsbd::bootfile::BootSpec> {
     let runtime = crate::commands::autostart::runtime_restarts(
         autostart,
-        backend().supports_restart_policy(),
+        rt.supports_restart_policy(),
     );
     if post_start.is_empty() || !runtime || !helper {
         return None;
@@ -1221,9 +1236,9 @@ fn unique_instance_id(state: &State, name: &str) -> String {
         .expect("infinite range yields a free id")
 }
 
-pub(crate) fn warn_on_drift(dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Result<()> {
+pub(crate) fn warn_on_drift(rt: &dyn Backend, dir: &Path, container: &str, sandbox: &ResolvedSandbox) -> Result<()> {
     let build = sandbox_build_inputs(dir, &sandbox.properties);
-    if let Some(drift) = container_drift(container, &sandbox.config_hash, &build)? {
+    if let Some(drift) = container_drift(rt, container, &sandbox.config_hash, &build)? {
         let instance = container.strip_prefix(NAME_PREFIX).unwrap_or(container);
         notes::warn(format_args!(
             "`{container}` drifted since it was created: {drift}; \
@@ -1235,6 +1250,7 @@ pub(crate) fn warn_on_drift(dir: &Path, container: &str, sandbox: &ResolvedSandb
 
 #[allow(clippy::too_many_arguments, reason = "one runtime `run` built from every resolved sandbox part")]
 fn run_container(
+    rt: &dyn Backend,
     dir: &Path,
     sandbox: &ResolvedSandbox,
     image: String,
@@ -1290,12 +1306,12 @@ fn run_container(
         args.push(format!("{DISPATCHER_LABEL}={id}"));
     }
     let volumes: Vec<String> = std::iter::once(mount).chain(extra_mounts.iter().cloned()).collect();
-    let (identity_args, warning) = identity::create_args(plan, backend().name() == "podman", seccomp, &volumes, mounts);
+    let (identity_args, warning) = identity::create_args(plan, rt.name() == "podman", seccomp, &volumes, mounts);
     if let Some(warning) = warning {
         notes::warn(warning);
     }
     args.extend(identity_args);
-    args.extend(isolation::network_args(isolation_args, networks));
+    args.extend(isolation::network_args(rt, isolation_args, networks));
     for (key, value) in container_env {
         args.push("-e".into());
         args.push(format!("{key}={value}"));
@@ -1316,7 +1332,7 @@ fn run_container(
     binds::check_argv(dir, &args, instance)?;
     crate::worker_policy::enforce_argv(dir, &args)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    backend().run_checked(&arg_refs)?;
+    rt.run_checked(&arg_refs)?;
     Ok(())
 }
 
@@ -1395,6 +1411,7 @@ mod tests {
             instance_id: name.into(),
             project: "proj1234".into(),
             container: format!("{NAME_PREFIX}{name}"),
+            runtime: None,
             folder: "/tmp/repo".into(),
             base_folder: "/tmp/repo".into(),
             checkout: None,
@@ -1724,14 +1741,14 @@ mod tests {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
         };
         crate::test_support::with_cleanup(cleanup, || {
-            crate::devsbd::install(&name, None).unwrap();
+            crate::devsbd::install(backend(), &name, None).unwrap();
             let boot = crate::devsbd::bootfile::BootSpec {
                 user: Some("nobody".into()),
                 cwd: Some("/tmp".into()),
                 env: vec![("MARK".into(), "ok".into())],
                 cmds: vec![vec!["sh".into(), "-c".into(), "id -u > marker-$MARK; echo ran".into()]],
             };
-            crate::devsbd::sync_boot(&name, Some(&boot), false);
+            crate::devsbd::sync_boot(backend(), &name, Some(&boot), false);
             assert_eq!(in_container("cat /tmp/marker-ok"), None);
 
             let restart = crate::test_support::runtime_cmd().args(["restart", "-t", "0", &name]).output().unwrap();
@@ -1744,23 +1761,23 @@ mod tests {
             let log = in_container("cat /run/devsandbox/boot.log").unwrap_or_default();
             assert!(log.contains("devsbd boot ===") && log.contains("\nran"), "{log}");
 
-            crate::devsbd::sync_boot(&name, None, false);
+            crate::devsbd::sync_boot(backend(), &name, None, false);
             assert_eq!(in_container("test -e /run/devsandbox/boot && echo present"), None);
 
-            crate::devsbd::sync_broker(&name, Some(&spec("dsbx_old"))).unwrap();
+            crate::devsbd::sync_broker(backend(), &name, Some(&spec("dsbx_old"))).unwrap();
             let restart = crate::test_support::runtime_cmd().args(["restart", "-t", "0", &name]).output().unwrap();
             assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
             assert!(poll("test -f /root/dsbx_old").is_some(), "the hook's daemon set up the broker file it found");
             let hooks = daemon_pid();
 
-            crate::devsbd::sync_broker(&name, Some(&spec("dsbx_new"))).unwrap();
-            crate::devsbd::start_daemon(&name);
+            crate::devsbd::sync_broker(backend(), &name, Some(&spec("dsbx_new"))).unwrap();
+            crate::devsbd::start_daemon(backend(), &name);
             assert_eq!(poll("cat /root/dsbx_new").as_deref(), Some("token=dsbx_new"), "the stale daemon was not replaced");
             let replaced = daemon_pid();
             assert_ne!(replaced, hooks);
 
-            crate::devsbd::sync_broker(&name, Some(&spec("dsbx_new"))).unwrap();
-            crate::devsbd::start_daemon(&name);
+            crate::devsbd::sync_broker(backend(), &name, Some(&spec("dsbx_new"))).unwrap();
+            crate::devsbd::start_daemon(backend(), &name);
             std::thread::sleep(Duration::from_secs(1));
             assert_eq!(daemon_pid(), replaced, "an unchanged broker file keeps the running daemon");
         });
@@ -1946,7 +1963,7 @@ mod tests {
         let name = format!("phase-{}", std::process::id());
         let project = services::project_id(&cfg).unwrap();
         let container = format!("{NAME_PREFIX}{name}");
-        let cleanup = || crate::commands::rm::remove_container(&container, &project, &name);
+        let cleanup = || crate::commands::rm::remove_container(backend(), &container, &project, &name);
         crate::test_support::with_cleanup(cleanup, || {
             let err = run(&cfg, Some("t".into()), Some(name.clone()), None, None, RunExtras::default())
                 .unwrap_err();
@@ -1988,7 +2005,7 @@ mod tests {
         let name = format!("featlc-{}", std::process::id());
         let project = services::project_id(&cfg).unwrap();
         let container = format!("{NAME_PREFIX}{name}");
-        let cleanup = || crate::commands::rm::remove_container(&container, &project, &name);
+        let cleanup = || crate::commands::rm::remove_container(backend(), &container, &project, &name);
         crate::test_support::with_cleanup(cleanup, || {
             let err = run(&cfg, Some("t".into()), Some(name.clone()), None, None, RunExtras::default())
                 .unwrap_err();
@@ -2029,7 +2046,7 @@ mod tests {
         let container = format!("{NAME_PREFIX}{name}");
         let image = image::sandbox_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -2106,7 +2123,7 @@ mod tests {
         let container = format!("{NAME_PREFIX}{name}");
         let image = image::sandbox_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &image]);
         };
         let restart = || {
@@ -2176,7 +2193,7 @@ mod tests {
         let container = format!("{NAME_PREFIX}{name}");
         let (global, global_net) = (services::service_container(&project, "everyones"), services::network_name(&project));
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rm", "-f", &global]);
             let _ = backend().output_quiet(&["network", "rm", &global_net]);
         };
@@ -2238,7 +2255,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let volume = format!("cenv-{name}");
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().remove_volume(&volume);
             let _ = backend().output_quiet(&["rmi", "-f", &image]);
         };
@@ -2319,7 +2336,7 @@ mod tests {
                 State::load().ok().and_then(|s| s.instances.get(&name).map(|i| i.volumes.clone())).unwrap_or_default();
             let mounted = backend().output_quiet(&["inspect", "-f", "{{range .Mounts}}{{.Name}} {{end}}", &container]);
             volumes.extend(mounted.unwrap_or_default().split_whitespace().map(str::to_string));
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
             for v in volumes.iter().filter(|v| v.starts_with("sentry-own-")) {
                 let _ = backend().output_quiet(&["volume", "rm", "-f", v]);
@@ -2435,7 +2452,7 @@ mod tests {
                 State::load().ok().and_then(|s| s.instances.get(&name).map(|i| i.volumes.clone())).unwrap_or_default();
             let mounted = backend().output_quiet(&["inspect", "-f", "{{range .Mounts}}{{.Name}} {{end}}", &container]);
             volumes.extend(mounted.unwrap_or_default().split_whitespace().map(str::to_string));
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
             for v in volumes.iter().filter(|v| v.starts_with("codex-own-")) {
                 let _ = backend().output_quiet(&["volume", "rm", "-f", v]);
@@ -2500,8 +2517,8 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
-            crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{refused}"), &project, &refused);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &format!("{NAME_PREFIX}{refused}"), &project, &refused);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -2653,7 +2670,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -2825,7 +2842,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -2979,7 +2996,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -3131,7 +3148,7 @@ mod tests {
         let instances = [format!("{name}-a"), format!("{name}-b")];
         let cleanup = || {
             for instance in &instances {
-                crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{instance}"), &project, instance);
+                crate::commands::rm::remove_container(backend(), &format!("{NAME_PREFIX}{instance}"), &project, instance);
             }
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -3241,7 +3258,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -3329,7 +3346,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -3430,7 +3447,7 @@ mod tests {
         let container = format!("{NAME_PREFIX}{name}");
         let image = image::sandbox_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -3624,7 +3641,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -3873,7 +3890,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
-            crate::commands::rm::remove_container(&container, &project, &name);
+            crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {

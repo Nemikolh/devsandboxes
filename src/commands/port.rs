@@ -32,15 +32,16 @@ use crate::config::{Config, ServiceScope};
 use crate::devsbd::format_procs;
 #[cfg(unix)]
 use crate::devsbd::forward::HostPort;
+use crate::runtime::{default_runtime, ContainerRef};
 use crate::state::State;
 
 use super::services;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Planned {
-    Instance { key: String, container: String },
-    ViaInstance { key: String, container: String, alias: String, service_container: String },
-    Inject { service_container: String },
+    Instance { key: String, container: ContainerRef },
+    ViaInstance { key: String, container: ContainerRef, alias: String, service_container: ContainerRef },
+    Inject { service_container: ContainerRef },
 }
 
 pub fn plan(
@@ -61,7 +62,7 @@ pub fn plan(
             if !running.contains(key) {
                 return Err(format!("instance `{key}` is not running (devsandbox start {key})"));
             }
-            Ok(vec![Planned::Instance { key: key.to_string(), container: info.container.clone() }])
+            Ok(vec![Planned::Instance { key: key.to_string(), container: info.container_ref() }])
         }
         Some(service) => {
             let scope = config
@@ -84,9 +85,8 @@ pub fn plan(
                     if let Some(via) = via_instance(config, state, running, scope, project, key, service) {
                         plans.push(via);
                     }
-                    let id = instance_id_or_key(state, key);
                     plans.push(Planned::Inject {
-                        service_container: services::isolated_service_container(project, id, service),
+                        service_container: service_container_ref(scope, state, project, key, service),
                     });
                 }
                 ServiceScope::Global => {
@@ -97,7 +97,7 @@ pub fn plan(
                         plans.push(via);
                     }
                     plans.push(Planned::Inject {
-                        service_container: services::service_container(project, service),
+                        service_container: global_service_ref(project, service),
                     });
                 }
             }
@@ -129,13 +129,14 @@ fn parse_lsof_f(out: &str) -> Vec<(u32, String)> {
     procs
 }
 
-pub(crate) fn listening_procs(container: &str, port: u16) -> Option<String> {
-    let out = crate::runtime::backend()
+pub(crate) fn listening_procs(container: &ContainerRef, port: u16) -> Option<String> {
+    let out = container
+        .backend()
         .output_quiet(&[
             "exec",
             "-u",
             "root",
-            container,
+            &container.name,
             "lsof",
             "-nP",
             &format!("-iTCP:{port}"),
@@ -146,22 +147,18 @@ pub(crate) fn listening_procs(container: &str, port: u16) -> Option<String> {
     format_procs(&parse_lsof_f(&out))
 }
 
-fn instance_id_or_key<'a>(state: &'a State, key: &'a str) -> &'a str {
-    state.instances.get(key).map(|i| i.instance_id.as_str()).unwrap_or(key)
+fn global_service_ref(project: &str, service: &str) -> ContainerRef {
+    ContainerRef::new(default_runtime(), services::service_container(project, service))
 }
 
-fn via_service_container(
-    scope: ServiceScope,
-    state: &State,
-    project: &str,
-    key: &str,
-    service: &str,
-) -> String {
+fn service_container_ref(scope: ServiceScope, state: &State, project: &str, key: &str, service: &str) -> ContainerRef {
     match scope {
         ServiceScope::Isolated => {
-            services::isolated_service_container(project, instance_id_or_key(state, key), service)
+            let (runtime, id) =
+                state.instances.get(key).map_or_else(|| (default_runtime(), key), |i| (i.runtime(), i.instance_id.as_str()));
+            ContainerRef::new(runtime, services::isolated_service_container(project, id, service))
         }
-        ServiceScope::Global => services::service_container(project, service),
+        ServiceScope::Global => global_service_ref(project, service),
     }
 }
 
@@ -180,9 +177,9 @@ fn via_instance(
     }
     Some(Planned::ViaInstance {
         key: key.to_string(),
-        container: info.container.clone(),
+        container: info.container_ref(),
         alias: service.to_string(),
-        service_container: via_service_container(scope, state, project, key, service),
+        service_container: service_container_ref(scope, state, project, key, service),
     })
 }
 
@@ -198,9 +195,9 @@ fn first_referencing(
         (running.contains(key) && references(config, &info.sandbox, service)).then(|| {
             Planned::ViaInstance {
                 key: key.clone(),
-                container: info.container.clone(),
+                container: info.container_ref(),
                 alias: service.to_string(),
-                service_container: via_service_container(scope, state, project, key, service),
+                service_container: service_container_ref(scope, state, project, key, service),
             }
         })
     })
@@ -220,13 +217,13 @@ pub(crate) fn service_container_for(
     project: &str,
     key: &str,
     service: &str,
-) -> Result<String, String> {
+) -> Result<ContainerRef, String> {
     let info = state.instances.get(key).ok_or_else(|| format!("no sandbox instance `{key}`"))?;
     if !references(config, &info.sandbox, service) {
         return Err(format!("instance `{key}` doesn't use service `{service}`"));
     }
     let scope = config.resolve_service(service).map_err(|e| format!("{e:#}"))?.spec.scope;
-    Ok(via_service_container(scope, state, project, key, service))
+    Ok(service_container_ref(scope, state, project, key, service))
 }
 
 fn references(config: &Config, sandbox: &str, service: &str) -> bool {
@@ -274,7 +271,7 @@ pub fn resolver_in(
         let running: BTreeSet<String> = state
             .instances
             .iter()
-            .filter(|(_, i)| services::container_running(&i.container))
+            .filter(|(_, i)| services::container_running(i.backend(), &i.container))
             .map(|(key, _)| key.clone())
             .collect();
 
@@ -328,12 +325,12 @@ pub fn resolver_in(
                     }
                 }
                 Planned::Inject { service_container } => {
-                    if !services::container_running(&service_container) {
+                    if !services::container_running(service_container.backend(), &service_container.name) {
                         let name = service.as_deref().unwrap_or_default();
                         return Err(format!("no running container for service `{name}`"));
                     }
                     let cached = *inject_arch_cached_across_respawns.lock().unwrap();
-                    match crate::devsbd::ensure(&service_container, cached, true) {
+                    match crate::devsbd::ensure(service_container.backend(), &service_container.name, cached, true) {
                         Some(arch) => {
                             *inject_arch_cached_across_respawns.lock().unwrap() = Some(arch);
                             let alias = service.as_deref().unwrap_or_default();
@@ -475,7 +472,7 @@ pub fn port_remote(
                 }),
             )
         },
-        || Box::new(|_: &str, _: u16| None),
+        || Box::new(|_: &ContainerRef, _: u16| None),
     )
 }
 
@@ -493,7 +490,7 @@ fn parse_specs(has_name: bool, has_service: bool, ports: &[String]) -> Result<Ve
 }
 
 #[cfg(unix)]
-type Probe = Box<dyn Fn(&str, u16) -> Option<String> + Send + Sync>;
+type Probe = crate::devsbd::forward::Probe;
 
 #[cfg(unix)]
 fn forward_until_interrupted(
@@ -617,6 +614,7 @@ fn process_reprint_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Runtime;
     use crate::state::Instance;
     use std::time::Duration;
 
@@ -655,6 +653,18 @@ image = "node"
         assert!(parse_specs(true, false, &ports(&["3000", "nope"])).is_err());
     }
 
+    fn other_than_default() -> Runtime {
+        if default_runtime() == Runtime::Podman { Runtime::Docker } else { Runtime::Podman }
+    }
+
+    fn own(name: &str) -> ContainerRef {
+        ContainerRef::new(other_than_default(), name)
+    }
+
+    fn shared(name: &str) -> ContainerRef {
+        ContainerRef::new(default_runtime(), name)
+    }
+
     fn config() -> Config {
         Config::parse(CONFIG).unwrap()
     }
@@ -665,6 +675,7 @@ image = "node"
             instance_id: id.into(),
             project: String::new(),
             container: format!("devsandbox-{id}"),
+            runtime: Some(other_than_default()),
             folder: Default::default(),
             base_folder: Default::default(),
             checkout: None,
@@ -725,7 +736,7 @@ image = "node"
             plan(&config(), &state(), &running(&["app-1"]), PROJECT, Some("app-1"), None).unwrap();
         assert_eq!(
             plans,
-            vec![Planned::Instance { key: "app-1".into(), container: "devsandbox-app-1".into() }]
+            vec![Planned::Instance { key: "app-1".into(), container: own("devsandbox-app-1") }]
         );
     }
 
@@ -773,12 +784,12 @@ image = "node"
             vec![
                 Planned::ViaInstance {
                     key: "app-1".into(),
-                    container: "devsandbox-app-1".into(),
+                    container: own("devsandbox-app-1"),
                     alias: "db".into(),
-                    service_container: services::isolated_service_container(PROJECT, "app-1", "db"),
+                    service_container: own(&services::isolated_service_container(PROJECT, "app-1", "db")),
                 },
                 Planned::Inject {
-                    service_container: services::isolated_service_container(PROJECT, "app-1", "db"),
+                    service_container: own(&services::isolated_service_container(PROJECT, "app-1", "db")),
                 },
             ]
         );
@@ -790,7 +801,7 @@ image = "node"
         assert_eq!(
             plans,
             vec![Planned::Inject {
-                service_container: services::isolated_service_container(PROJECT, "app-1", "db"),
+                service_container: own(&services::isolated_service_container(PROJECT, "app-1", "db")),
             }]
         );
     }
@@ -811,7 +822,7 @@ image = "node"
         assert_eq!(
             plans[1],
             Planned::Inject {
-                service_container: services::isolated_service_container(PROJECT, "app-1", "db"),
+                service_container: own(&services::isolated_service_container(PROJECT, "app-1", "db")),
             }
         );
     }
@@ -829,9 +840,9 @@ image = "node"
         let mut state = state();
         state.instances.insert("app-renamed".into(), instance("app", "app-9"));
         let c = |key: &str, svc: &str| service_container_for(&config(), &state, PROJECT, key, svc);
-        assert_eq!(c("app-1", "db").unwrap(), services::isolated_service_container(PROJECT, "app-1", "db"));
-        assert_eq!(c("app-renamed", "db").unwrap(), services::isolated_service_container(PROJECT, "app-9", "db"), "by id");
-        assert_eq!(c("app-2", "cache").unwrap(), services::service_container(PROJECT, "cache"), "global: the shared one");
+        assert_eq!(c("app-1", "db").unwrap(), own(&services::isolated_service_container(PROJECT, "app-1", "db")));
+        assert_eq!(c("app-renamed", "db").unwrap(), own(&services::isolated_service_container(PROJECT, "app-9", "db")), "by id");
+        assert_eq!(c("app-2", "cache").unwrap(), shared(&services::service_container(PROJECT, "cache")), "global: the shared one");
         assert_eq!(c("plain-1", "db").unwrap_err(), "instance `plain-1` doesn't use service `db`");
         assert_eq!(c("foreign", "db").unwrap_err(), "instance `foreign` doesn't use service `db`", "another root's sandbox");
         assert_eq!(c("nope", "db").unwrap_err(), "no sandbox instance `nope`");
@@ -847,11 +858,11 @@ image = "node"
             vec![
                 Planned::ViaInstance {
                     key: "app-2".into(),
-                    container: "devsandbox-app-2".into(),
+                    container: own("devsandbox-app-2"),
                     alias: "cache".into(),
-                    service_container: services::service_container(PROJECT, "cache"),
+                    service_container: shared(&services::service_container(PROJECT, "cache")),
                 },
-                Planned::Inject { service_container: services::service_container(PROJECT, "cache") },
+                Planned::Inject { service_container: shared(&services::service_container(PROJECT, "cache")) },
             ]
         );
     }
@@ -865,9 +876,9 @@ image = "node"
             plans[0],
             Planned::ViaInstance {
                 key: "app-1".into(),
-                container: "devsandbox-app-1".into(),
+                container: own("devsandbox-app-1"),
                 alias: "cache".into(),
-                service_container: services::service_container(PROJECT, "cache"),
+                service_container: shared(&services::service_container(PROJECT, "cache")),
             }
         );
     }
@@ -881,9 +892,9 @@ image = "node"
             plans[0],
             Planned::ViaInstance {
                 key: "app-1".into(),
-                container: "devsandbox-app-1".into(),
+                container: own("devsandbox-app-1"),
                 alias: "cache".into(),
-                service_container: services::service_container(PROJECT, "cache"),
+                service_container: shared(&services::service_container(PROJECT, "cache")),
             }
         );
     }
@@ -893,7 +904,7 @@ image = "node"
         let plans = plan(&config(), &state(), &running(&["plain-1"]), PROJECT, None, Some("cache")).unwrap();
         assert_eq!(
             plans,
-            vec![Planned::Inject { service_container: services::service_container(PROJECT, "cache") }]
+            vec![Planned::Inject { service_container: shared(&services::service_container(PROJECT, "cache")) }]
         );
     }
 
@@ -912,9 +923,9 @@ image = "node"
             plans[0],
             Planned::ViaInstance {
                 key: "app-1".into(),
-                container: "devsandbox-app-1".into(),
+                container: own("devsandbox-app-1"),
                 alias: "cache".into(),
-                service_container: services::service_container(PROJECT, "cache"),
+                service_container: shared(&services::service_container(PROJECT, "cache")),
             }
         );
     }
@@ -1093,7 +1104,7 @@ image = "node"
             }
             let mut found = None;
             for _ in 0..50 {
-                if let Some(p) = listening_procs(&with, 8080) {
+                if let Some(p) = listening_procs(&shared(&with), 8080) {
                     found = Some(p);
                     break;
                 }
@@ -1104,7 +1115,7 @@ image = "node"
             assert!(found.contains("pid "), "expected a pid, got `{found}`");
 
             assert!(run_ok(&["run", "-d", "--name", &without, "alpine:3.20", "sleep", "300"]));
-            assert_eq!(listening_procs(&without, 8080), None, "no lsof → None");
+            assert_eq!(listening_procs(&shared(&without), 8080), None, "no lsof → None");
             Ok(())
         })
     }

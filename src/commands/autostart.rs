@@ -15,7 +15,7 @@ use std::path::Path;
 
 use super::{run, services, start};
 use crate::config::{Autostart, Config};
-use crate::runtime::backend;
+use crate::runtime::{backend, default_runtime, Backend};
 use crate::state::State;
 
 pub fn autostart(dir: &Path) {
@@ -81,8 +81,14 @@ pub fn autostart(dir: &Path) {
             not_ready: info.progress.is_some(),
         })
         .collect();
+    let mut elsewhere = super::Elsewhere::new(default_runtime());
     let actions = actions(&project, &sandboxes, &rows, |key| {
-        match backend().is_running(&state.instances[key].container) {
+        let info = &state.instances[key];
+        if let Some(why) = elsewhere.why_down(info.runtime()) {
+            crate::warning!("autostart: cannot inspect `{key}`: {why}");
+            return Liveness::Unknown;
+        }
+        match info.backend().is_running(&info.container) {
             Ok(Some(true)) => Liveness::Running,
             Ok(Some(false)) => Liveness::Stopped,
             Ok(None) => Liveness::Missing,
@@ -229,13 +235,13 @@ fn restart_update(mode: Option<Autostart>, current: Option<&str>) -> Option<&'st
     (current != Some(desired)).then_some(desired)
 }
 
-pub(crate) fn apply_restart_policy(container: &str, instance: &str, mode: Option<Autostart>) {
-    if !backend().supports_restart_policy() {
+pub(crate) fn apply_restart_policy(rt: &dyn Backend, container: &str, instance: &str, mode: Option<Autostart>) {
+    if !rt.supports_restart_policy() {
         return;
     }
-    let current = backend().restart_policy(container).ok().flatten();
+    let current = rt.restart_policy(container).ok().flatten();
     let Some(policy) = restart_update(mode, current.as_deref()) else { return };
-    if let Err(e) = backend().set_restart_policy(container, policy) {
+    if let Err(e) = rt.set_restart_policy(container, policy) {
         eprintln!(
             "warning: cannot change restart policy of {container}: {e:#}; \
              recreate with `devsandbox rebuild --force {instance}`"

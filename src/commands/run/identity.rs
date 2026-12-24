@@ -12,18 +12,19 @@
 //! to `"image"` when nothing could remap.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{bail, Context, Result};
 
 use crate::config::{parse_shorthand, SandboxProperties};
-use crate::runtime::backend;
+use crate::runtime::Backend;
 use crate::runtime::identity::{self, Accounts, Engine, FastPath, Identity, Ids, Mode, Plan, Probe};
 use crate::state::State;
 
 use super::IDENTITY_LABEL;
 
 pub(crate) fn plan_for(
+    rt: &dyn Backend,
     image: &str,
     accounts: Accounts,
     props: &SandboxProperties,
@@ -32,10 +33,10 @@ pub(crate) fn plan_for(
     isolation_args: &[String],
 ) -> (Plan, Option<PathBuf>) {
     let identity = props.identity();
-    let probe = probe(image, reprobe, isolation_args);
+    let probe = probe(rt, image, reprobe, isolation_args);
     let (mut plan, mut lines) = decide_plan(identity, probe, crate::devsbd::embedded(), accounts, host_ids());
     let mut seccomp = None;
-    if wants_seccomp(backend().name(), props.userns(), privileged) {
+    if wants_seccomp(rt.name(), props.userns(), privileged) {
         match crate::runtime::seccomp::ensure_file() {
             Ok(path) => seccomp = Some(path),
             Err(e) => lines.push(format!("warning: cannot write the seccomp profile ({e:#}): user namespaces stay blocked")),
@@ -221,12 +222,13 @@ pub(super) fn apply_argv(container: &str, plan: &Plan, socket_gid: Option<u32>, 
     Some(args)
 }
 
-pub(super) fn apply(argv: &[String]) -> Result<String> {
-    let out = Command::new(backend().bin())
+pub(super) fn apply(rt: &dyn Backend, argv: &[String]) -> Result<String> {
+    let out = rt
+        .command()
         .args(argv)
         .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("failed to run {} (is it installed?)", backend().bin()))?;
+        .with_context(|| format!("failed to run {} (is it installed?)", rt.name()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let (home, warnings) = apply_outcome(out.status.success(), &stdout, &stderr)?;
@@ -257,18 +259,17 @@ fn apply_outcome(success: bool, stdout: &str, stderr: &str) -> Result<(String, V
     }
 }
 
-pub(crate) fn probe(image: &str, reprobe: bool, isolation_args: &[String]) -> Result<Probe> {
-    let b = backend();
-    if b.name() == "container" {
+pub(crate) fn probe(rt: &dyn Backend, image: &str, reprobe: bool, isolation_args: &[String]) -> Result<Probe> {
+    if rt.name() == "container" {
         return Ok(Probe { mode: Mode::VmBacked, selinux: false });
     }
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-    let key = identity::context_key(b.name(), isolation_args, env, docker_current_context);
+    let key = identity::context_key(rt.name(), isolation_args, env, docker_current_context);
     let cached = State::load()?.identity_probes.get(&key).copied();
-    let engine = if b.name() == "podman" { Engine::Podman } else { Engine::Docker };
-    let (probe, fresh) = decide(cached, reprobe, || b.identity_fast_path(), |relabel| {
+    let engine = if rt.name() == "podman" { Engine::Podman } else { Engine::Docker };
+    let (probe, fresh) = decide(cached, reprobe, || rt.identity_fast_path(), |relabel| {
         let dir = State::path()?.with_file_name(format!("identity-probe-{}", std::process::id()));
-        let canary = with_canary_dir(&dir, |dir| b.identity_canary(image, dir, relabel, isolation_args))?;
+        let canary = with_canary_dir(&dir, |dir| rt.identity_canary(image, dir, relabel, isolation_args))?;
         let host = host_ids()?;
         identity::classify(host, canary.as_root, canary.as_1000, engine).with_context(|| {
             format!(

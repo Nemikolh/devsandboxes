@@ -445,7 +445,7 @@ impl Daemon {
             Ok(via(&socket_dir, request.clone()))
         });
         let open = tunnel::remote_opener(machine, dial);
-        let probe = Box::new(|_: &str, _: u16| None);
+        let probe = Box::new(|_: &crate::runtime::ContainerRef, _: u16| None);
         let forward = Forward::start(ForwardSpec { bind: entry.bind(), host_port, open, probe })?;
         entry.host_port = forward.status().local_addr.port();
         let id = self.next_id;

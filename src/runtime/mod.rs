@@ -98,12 +98,65 @@ pub struct ProcList {
     pub container_pids: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    Docker,
+    Podman,
+    Apple,
+}
+
+impl Runtime {
+    fn parse(name: &str) -> Option<Runtime> {
+        Some(match name {
+            "docker" => Runtime::Docker,
+            "podman" => Runtime::Podman,
+            "container" | "apple" => Runtime::Apple,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerRef {
+    pub runtime: Runtime,
+    pub name: String,
+}
+
+impl ContainerRef {
+    pub fn new(runtime: Runtime, name: impl Into<String>) -> ContainerRef {
+        ContainerRef { runtime, name: name.into() }
+    }
+
+    pub fn backend(&self) -> &'static dyn Backend {
+        of(self.runtime)
+    }
+}
+
+impl std::fmt::Display for ContainerRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 pub trait Backend: Send + Sync {
+    fn runtime(&self) -> Runtime;
     fn name(&self) -> &'static str;
     fn bin(&self) -> &'static str;
 
+    fn engine(&self) -> (String, Vec<String>) {
+        (self.bin().to_string(), Vec::new())
+    }
+
+    fn command(&self) -> Command {
+        let (program, leading) = self.engine();
+        let mut cmd = Command::new(program);
+        cmd.args(leading);
+        cmd
+    }
+
     fn run_inherit(&self, args: &[&str]) -> Result<i32> {
-        let status = Command::new(self.bin())
+        let status = self.command()
             .args(args)
             .status()
             .with_context(|| format!("failed to run {} (is it installed?)", self.bin()))?;
@@ -111,7 +164,7 @@ pub trait Backend: Send + Sync {
     }
 
     fn output(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new(self.bin())
+        let out = self.command()
             .args(args)
             .stderr(std::process::Stdio::inherit())
             .output()
@@ -128,7 +181,7 @@ pub trait Backend: Send + Sync {
     }
 
     fn output_quiet(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new(self.bin())
+        let out = self.command()
             .args(args)
             .output()
             .with_context(|| format!("failed to run {} (is it installed?)", self.bin()))?;
@@ -145,7 +198,7 @@ pub trait Backend: Send + Sync {
     }
 
     fn output_merged(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new(self.bin())
+        let out = self.command()
             .args(args)
             .output()
             .with_context(|| format!("failed to run {} (is it installed?)", self.bin()))?;
@@ -183,7 +236,7 @@ pub trait Backend: Send + Sync {
     fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> Result<()> {
         use std::io::Write;
         use std::process::Stdio;
-        let mut child = Command::new(self.bin())
+        let mut child = self.command()
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -308,15 +361,6 @@ pub(crate) fn is_missing_volume(err: &str) -> bool {
     err.contains("no such volume") || err.contains("not found")
 }
 
-pub fn backend_named(name: &str) -> Option<Box<dyn Backend>> {
-    Some(match name {
-        "docker" => Box::new(dockerlike::Dockerlike::DOCKER),
-        "podman" => Box::new(dockerlike::Dockerlike::PODMAN),
-        "container" | "apple" => Box::new(apple::AppleContainer),
-        _ => return None,
-    })
-}
-
 fn docker_on_path() -> bool {
     Command::new("docker")
         .arg("--version")
@@ -327,41 +371,44 @@ fn docker_on_path() -> bool {
         .unwrap_or(false)
 }
 
-pub fn default_backend_name(env: Option<&str>, macos: bool, docker_on_path: bool) -> &'static str {
-    match env {
-        Some("docker") => "docker",
-        Some("podman") => "podman",
-        Some("container") | Some("apple") => "container",
-        Some(_) | None if macos => {
-            if docker_on_path {
-                "docker"
-            } else {
-                "container"
-            }
+fn pick_default(env: Option<&str>, macos: bool, docker_on_path: bool) -> Runtime {
+    match env.and_then(Runtime::parse) {
+        Some(runtime) => runtime,
+        None if macos && !docker_on_path => Runtime::Apple,
+        None => Runtime::Docker,
+    }
+}
+
+pub fn default_runtime() -> Runtime {
+    static DEFAULT: OnceLock<Runtime> = OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let env = std::env::var(RUNTIME_ENV).ok();
+        let explicit = env.as_deref().and_then(Runtime::parse).is_some();
+        if let Some(value) = &env
+            && !explicit
+        {
+            eprintln!(
+                "warning: unknown {RUNTIME_ENV}=`{value}` (expected docker, podman or container); using the default"
+            );
         }
-        _ => "docker",
+        let macos = cfg!(target_os = "macos");
+        pick_default(env.as_deref(), macos, macos && !explicit && docker_on_path())
+    })
+}
+
+pub fn of(runtime: Runtime) -> &'static dyn Backend {
+    static DOCKER: dockerlike::Dockerlike = dockerlike::Dockerlike::DOCKER;
+    static PODMAN: dockerlike::Dockerlike = dockerlike::Dockerlike::PODMAN;
+    static APPLE: apple::AppleContainer = apple::AppleContainer;
+    match runtime {
+        Runtime::Docker => &DOCKER,
+        Runtime::Podman => &PODMAN,
+        Runtime::Apple => &APPLE,
     }
 }
 
 pub fn backend() -> &'static dyn Backend {
-    static BACKEND: OnceLock<Box<dyn Backend>> = OnceLock::new();
-    BACKEND
-        .get_or_init(|| {
-            let env = std::env::var(RUNTIME_ENV).ok();
-            if let Some(value) = &env
-                && backend_named(value).is_none()
-            {
-                eprintln!(
-                    "warning: unknown {RUNTIME_ENV}=`{value}` (expected docker, podman or container); using the default"
-                );
-            }
-            let macos = cfg!(target_os = "macos");
-            let explicit = matches!(env.as_deref(), Some("docker" | "podman" | "container" | "apple"));
-            let docker = macos && !explicit && docker_on_path();
-            let name = default_backend_name(env.as_deref(), macos, docker);
-            backend_named(name).expect("default backend name is valid")
-        })
-        .as_ref()
+    of(default_runtime())
 }
 
 pub(crate) const PROC_PS_ARGS: [&str; 3] = ["ps", "-eo", "pid,ppid,args"];
@@ -417,25 +464,33 @@ mod tests {
     }
 
     #[test]
-    fn default_backend_prefers_env_then_os() {
-        assert_eq!(default_backend_name(None, true, true), "docker");
-        assert_eq!(default_backend_name(None, true, false), "container");
-        assert_eq!(default_backend_name(None, false, false), "docker");
-        assert_eq!(default_backend_name(Some("docker"), true, false), "docker");
-        assert_eq!(default_backend_name(Some("podman"), true, true), "podman");
-        assert_eq!(default_backend_name(Some("podman"), false, false), "podman");
-        assert_eq!(default_backend_name(Some("container"), false, true), "container");
-        assert_eq!(default_backend_name(Some("nope"), true, true), "docker");
-        assert_eq!(default_backend_name(Some("nope"), true, false), "container");
-        assert_eq!(default_backend_name(Some("nope"), false, false), "docker");
+    fn the_default_runtime_prefers_env_then_os() {
+        use Runtime::{Apple, Docker, Podman};
+        assert_eq!(pick_default(None, true, true), Docker);
+        assert_eq!(pick_default(None, true, false), Apple);
+        assert_eq!(pick_default(None, false, false), Docker);
+        assert_eq!(pick_default(Some("docker"), true, false), Docker);
+        assert_eq!(pick_default(Some("podman"), true, true), Podman);
+        assert_eq!(pick_default(Some("podman"), false, false), Podman);
+        assert_eq!(pick_default(Some("container"), false, true), Apple);
+        assert_eq!(pick_default(Some("apple"), false, true), Apple);
+        assert_eq!(pick_default(Some("nope"), true, true), Docker);
+        assert_eq!(pick_default(Some("nope"), true, false), Apple);
+        assert_eq!(pick_default(Some("nope"), false, false), Docker);
     }
 
     #[test]
-    fn backend_named_maps_binaries() {
-        assert_eq!(backend_named("docker").unwrap().bin(), "docker");
-        assert_eq!(backend_named("podman").unwrap().bin(), "podman");
-        assert_eq!(backend_named("container").unwrap().bin(), "container");
-        assert!(backend_named("lxc").is_none());
+    fn each_runtime_has_its_backend_and_its_command_reaches_the_engine() {
+        for (runtime, bin) in [(Runtime::Docker, "docker"), (Runtime::Podman, "podman"), (Runtime::Apple, "container")] {
+            let rt = of(runtime);
+            assert_eq!((rt.runtime(), rt.name(), rt.bin()), (runtime, bin, bin));
+            assert_eq!(rt.engine(), (bin.to_string(), Vec::new()));
+            assert_eq!(rt.command().get_program(), bin);
+            assert_eq!(rt.command().get_args().count(), 0);
+            assert_eq!(Runtime::parse(rt.name()), Some(runtime), "`{RUNTIME_ENV}` takes the backend's name");
+        }
+        assert_eq!(Runtime::parse("lxc"), None);
+        assert_eq!(backend().runtime(), default_runtime());
     }
 
     #[test]

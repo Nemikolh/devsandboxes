@@ -22,7 +22,8 @@ state and `Snapshot.error` says why.
 
 - `InstanceRow`: name, sandbox, container, `status`
   (`ContainerStatus`: `running`/`exited` with the runtime's text,
-  `missing`, `unknown` before the runtime was asked), uptime, cpu/mem as
+  `missing`, `unknown` before the runtime was asked or for an instance on
+  another runtime than the default), uptime, cpu/mem as
   the runtime's preformatted strings, folders, services, `drift`
   (`Drift`: `kind` `config`/`build`/`both` and the build `parts` that
   moved, `null` when none; [drift](../instances/rebuild-and-drift.md)),

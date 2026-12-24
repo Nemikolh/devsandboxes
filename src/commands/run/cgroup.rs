@@ -6,16 +6,16 @@
 //! is reported, with what to do about it. The check execs as the container's
 //! own user: any exec is placed the same way.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-use crate::runtime::backend;
+use crate::runtime::Backend;
 
 fn check_argv(container: &str) -> Vec<String> {
     ["exec", container, crate::devsbd::BIN, "cgroup", "check"].map(String::from).to_vec()
 }
 
-pub(crate) fn outside(container: &str) -> Option<String> {
-    let out = Command::new(backend().bin()).args(check_argv(container)).stdin(Stdio::null()).output().ok()?;
+pub(crate) fn outside(rt: &dyn Backend, container: &str) -> Option<String> {
+    let out = rt.command().args(check_argv(container)).stdin(Stdio::null()).output().ok()?;
     verdict(out.status.code(), &String::from_utf8_lossy(&out.stderr))
 }
 
@@ -35,8 +35,8 @@ pub(crate) fn warning(container: &str, path: &str) -> String {
     )
 }
 
-pub(crate) fn warn_if_outside(container: &str) {
-    if let Some(path) = outside(container) {
+pub(crate) fn warn_if_outside(rt: &dyn Backend, container: &str) {
+    if let Some(path) = outside(rt, container) {
         super::notes::noted!("{}", warning(container, &path));
     }
 }

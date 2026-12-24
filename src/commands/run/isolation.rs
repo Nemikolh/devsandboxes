@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{Isolation, SandboxProperties};
 use crate::runtime::gvisor::GvisorSupport;
-use crate::runtime::{backend, every_network};
+use crate::runtime::{every_network, Backend};
 
 use super::enabled_features;
 
@@ -53,8 +53,8 @@ pub(crate) fn check_start(
     )
 }
 
-pub(crate) fn check_rebuild(dir: &Path, props: &SandboxProperties) -> Result<()> {
-    let isolation_args = isolation_decision(props.isolation, || backend().gvisor_support())?;
+pub(crate) fn check_rebuild(rt: &dyn Backend, dir: &Path, props: &SandboxProperties) -> Result<()> {
+    let isolation_args = isolation_decision(props.isolation, || rt.gvisor_support())?;
     if isolation_args.is_empty() {
         return Ok(());
     }
@@ -67,16 +67,21 @@ pub(crate) fn check_rebuild(dir: &Path, props: &SandboxProperties) -> Result<()>
     refuse_privileged(&isolation_args, &privileged_by)
 }
 
-pub(super) fn network_args(isolation_args: &[String], networks: &[String]) -> Vec<String> {
+pub(super) fn network_args(rt: &dyn Backend, isolation_args: &[String], networks: &[String]) -> Vec<String> {
     match isolation_args {
-        [] => backend().network_run_args(networks),
+        [] => rt.network_run_args(networks),
         _ => every_network(networks),
     }
 }
 
-pub(super) fn connect_networks(isolation_args: &[String], container: &str, networks: &[String]) -> Result<()> {
+pub(super) fn connect_networks(
+    rt: &dyn Backend,
+    isolation_args: &[String],
+    container: &str,
+    networks: &[String],
+) -> Result<()> {
     match isolation_args {
-        [] => backend().connect_networks(container, networks),
+        [] => rt.connect_networks(container, networks),
         _ => Ok(()),
     }
 }
@@ -84,6 +89,7 @@ pub(super) fn connect_networks(isolation_args: &[String], container: &str, netwo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::backend;
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -143,8 +149,8 @@ mod tests {
     #[test]
     fn an_isolated_container_gets_every_network_at_create() {
         let nets = strings(&["global", "own"]);
-        assert_eq!(network_args(&strings(&["--runtime", "runsc"]), &nets), ["--network", "global", "--network", "own"]);
-        assert!(network_args(&strings(&["--runtime", "runsc"]), &[]).is_empty());
-        assert!(connect_networks(&strings(&["--runtime", "runsc"]), "no-such-container", &nets).is_ok());
+        assert_eq!(network_args(backend(), &strings(&["--runtime", "runsc"]), &nets), ["--network", "global", "--network", "own"]);
+        assert!(network_args(backend(), &strings(&["--runtime", "runsc"]), &[]).is_empty());
+        assert!(connect_networks(backend(), &strings(&["--runtime", "runsc"]), "no-such-container", &nets).is_ok());
     }
 }

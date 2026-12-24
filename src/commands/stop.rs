@@ -1,27 +1,33 @@
 use anyhow::Result;
 
 use super::resolve_instance;
-use crate::runtime::{backend, ContainerRow, NAME_PREFIX};
+use crate::runtime::{default_runtime, Backend, ContainerRow, NAME_PREFIX};
 use crate::state::State;
 
 pub fn stop(name: Option<String>, all: bool) -> Result<()> {
     let state = State::load()?;
     if all {
         let mut stopped = 0;
+        let mut elsewhere = super::Elsewhere::new(default_runtime());
         for (key, info) in &state.instances {
             if let Some(why) = super::in_flight(key, info.progress.as_ref(), info.phase_view().as_ref()) {
                 eprintln!("skipping: {why}");
                 continue;
             }
-            if backend().is_running(&info.container)? != Some(true) {
+            if elsewhere.skips(key, info.runtime()) {
                 continue;
             }
-            let services = service_containers(&info.project, &info.instance_id);
-            stop_containers(&info.container, &services);
+            let running = info.backend().is_running(&info.container);
+            if elsewhere.or_skip(key, info.runtime(), running)?.flatten() != Some(true) {
+                continue;
+            }
+            let services = service_containers(info.backend(), &info.project, &info.instance_id);
+            stop_containers(info.backend(), &info.container, &services);
             crate::git_guard::guard_instance(key, info);
             println!("{}", crate::style::Style::stdout().ok(&format!("stopped {key}")));
             stopped += 1;
         }
+        elsewhere.finish()?;
         if stopped == 0 {
             println!("{}", crate::style::Style::stdout().dim("nothing to stop"));
         }
@@ -35,16 +41,16 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
         anyhow::bail!("{why}");
     }
 
-    let services = service_containers(&info.project, &info.instance_id);
-    stop_containers(&info.container, &services);
+    let services = service_containers(info.backend(), &info.project, &info.instance_id);
+    stop_containers(info.backend(), &info.container, &services);
     crate::git_guard::guard_instance(&key, info);
 
     println!("{}", crate::style::Style::stdout().ok(&format!("stopped {key}")));
     Ok(())
 }
 
-pub(crate) fn service_containers(project: &str, instance_id: &str) -> Vec<String> {
-    service_containers_in(|| backend().list(true, NAME_PREFIX), project, instance_id)
+pub(crate) fn service_containers(rt: &dyn Backend, project: &str, instance_id: &str) -> Vec<String> {
+    service_containers_in(|| rt.list(true, NAME_PREFIX), project, instance_id)
 }
 
 fn service_containers_in(
@@ -68,12 +74,12 @@ fn service_containers_in(
     }
 }
 
-pub(crate) fn stop_containers(container: &str, services: &[String]) {
+pub(crate) fn stop_containers(rt: &dyn Backend, container: &str, services: &[String]) {
     let mut targets: Vec<&str> = Vec::with_capacity(services.len() + 1);
     targets.push(container);
     targets.extend(services.iter().map(String::as_str));
     for target in targets {
-        let _ = backend().run_inherit(&["stop", target]);
+        let _ = rt.run_inherit(&["stop", target]);
     }
 }
 

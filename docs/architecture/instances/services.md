@@ -27,6 +27,11 @@ is accepted. Isolated names use the instance's persistent
 | `isolated` (default) | `devsandbox-svc-<project>-<instance_id>-<name>`, one per instance | `devsandbox-net-<project>-<instance_id>` |
 | `global` | `devsandbox-svc-<project>-<name>`, one per config root | `devsandbox-net-<project>` |
 
+Isolated services run on their instance's runtime, global ones on the
+default runtime; an instance on another runtime can't use a global one
+([runtimes](../runtimes.md#backend)). `gc` and `ls` read the default
+runtime only.
+
 Labels: `devsandbox.service`, `devsandbox.project`, `devsandbox.scope`,
 `devsandbox.instance` (isolated only), `devsandbox.config_hash`,
 `devsandbox.build_hash`. Every lookup (stop, rm, gc, rebuild, ls) goes by

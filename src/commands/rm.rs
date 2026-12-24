@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 
 use super::{confirm, resolve_instance};
 use crate::commands::run::{fetch_trusted_origin, host_git, unlock_worktree, Fetched, Refs};
-use crate::runtime::backend;
+use crate::runtime::Backend;
 use crate::state::{FolderMount, State};
 
 pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: bool) -> Result<()> {
@@ -32,6 +32,7 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     }
     let instance_id = info.instance_id.clone();
     let container = info.container.clone();
+    let rt = info.backend();
     let worktree = info.worktree.clone();
     let recorded = recorded_branch(info.branch.clone(), info.branch_created, &info.instance_id);
     let base_folder = info.base_folder.clone();
@@ -66,11 +67,11 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         check_ask(action, plan, fail_on_ask)?;
     }
 
-    remove_container(&container, &project, &instance_id);
+    remove_container(rt, &container, &project, &instance_id);
     crate::git_guard::guard_instance(&key, info);
 
     for volume in &volumes {
-        match backend().remove_volume(volume) {
+        match rt.remove_volume(volume) {
             Ok(true) => println!("{}", crate::style::Style::stdout().ok(&format!("removed volume {volume}"))),
             Ok(false) => {}
             Err(e) => crate::warning!("cannot remove volume `{volume}`: {e:#}"),
@@ -128,15 +129,15 @@ fn clones_left<'a>(state: &State, clones: &'a [(PathBuf, PathBuf)]) -> Vec<&'a (
     clones.iter().filter(|(clone, _)| !used(clone)).collect()
 }
 
-pub(crate) fn remove_container(container: &str, project: &str, instance_id: &str) {
-    let _ = backend().remove_force(container);
+pub(crate) fn remove_container(rt: &dyn Backend, container: &str, project: &str, instance_id: &str) {
+    let _ = rt.remove_force(container);
     if !project.is_empty() {
-        for svc in super::stop::service_containers(project, instance_id) {
-            let _ = backend().remove_force(&svc);
+        for svc in super::stop::service_containers(rt, project, instance_id) {
+            let _ = rt.remove_force(&svc);
         }
         let network = crate::commands::services::instance_network(project, instance_id);
-        if backend().network_exists(&network).unwrap_or(false) {
-            let _ = backend().run_inherit(&["network", "rm", &network]);
+        if rt.network_exists(&network).unwrap_or(false) {
+            let _ = rt.run_inherit(&["network", "rm", &network]);
         }
     }
 }

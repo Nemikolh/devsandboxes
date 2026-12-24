@@ -28,6 +28,7 @@ use super::wiring::{self, NotServed, WireAnswer, WireRequest};
 use crate::credentials::home::{self, Home};
 use crate::credentials::instance::File;
 use crate::devsbd::brokerfile::{SKIPPED_EXIT, WRITE_VERB};
+use crate::runtime::ContainerRef;
 use crate::serve::endpoint::Stream;
 use crate::state::{Instance, State};
 
@@ -39,7 +40,7 @@ pub const JOIN_WAIT: Duration = Duration::from_secs(3);
 
 pub type Written = Vec<(String, Result<(), String>)>;
 
-pub type Write = fn(&str, &[(String, File)]) -> Result<Written, String>;
+pub type Write = fn(&ContainerRef, &[(String, File)]) -> Result<Written, String>;
 
 pub struct Io {
     pub dir: PathBuf,
@@ -386,7 +387,7 @@ fn end(io: &Io, key: &str, inst: &Instance, answered: Option<(&WireRequest, &Wir
             return Ok(None);
         };
         i.resend = None;
-        Ok(answered.map(|(wire, answer)| (i.container.clone(), wiring::apply(&mut i.claims, wire, answer, &owner))))
+        Ok(answered.map(|(wire, answer)| (i.container_ref(), wiring::apply(&mut i.claims, wire, answer, &owner))))
     });
     match saved {
         Ok(Some((container, files))) if !files.is_empty() => match (io.write)(&container, &files) {
@@ -413,14 +414,15 @@ pub fn write_outcome(code: Option<i32>, stderr: &str) -> Result<(), String> {
     }
 }
 
-pub fn write_in(container: &str, files: &[(String, File)]) -> Result<Written, String> {
-    use crate::runtime::backend;
-    if backend().is_running(container).ok().flatten() != Some(true) {
+pub fn write_in(container: &ContainerRef, files: &[(String, File)]) -> Result<Written, String> {
+    let rt = container.backend();
+    if rt.is_running(&container.name).ok().flatten() != Some(true) {
         return Err(format!("`{container}` isn't running"));
     }
     let write = |phantom: &str, f: &File| -> Result<(), String> {
-        let args = ["exec", "-i", "-u", &f.owner, container, crate::devsbd::BIN, WRITE_VERB, &f.path, phantom];
-        let mut child = std::process::Command::new(backend().bin())
+        let args = ["exec", "-i", "-u", &f.owner, &container.name, crate::devsbd::BIN, WRITE_VERB, &f.path, phantom];
+        let mut child = rt
+            .command()
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -493,7 +495,7 @@ mod tests {
         Io { dir: base.join("sockets"), data: base.join("data"), state: base.join("data/state.toml"), every: EVERY, write, log: logged }
     }
 
-    fn unwritten(_: &str, _: &[(String, File)]) -> Result<Written, String> {
+    fn unwritten(_: &ContainerRef, _: &[(String, File)]) -> Result<Written, String> {
         Err("not running".into())
     }
 
@@ -737,7 +739,7 @@ mod tests {
 
     static WRITTEN: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 
-    fn written(container: &str, files: &[(String, File)]) -> Result<Written, String> {
+    fn written(container: &ContainerRef, files: &[(String, File)]) -> Result<Written, String> {
         WRITTEN.lock().unwrap().extend(files.iter().map(|(p, f)| (container.to_string(), p.clone(), f.path.clone())));
         Ok(files.iter().map(|(_, f)| (f.path.clone(), Ok(()))).collect())
     }

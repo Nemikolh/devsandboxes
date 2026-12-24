@@ -120,13 +120,13 @@ fn route(req: Request, files: &Files, peer: &Peer, log: fn(&str)) -> Result<Rout
 
 fn spawn_bridge(link: &Stream, route: &Route, log: fn(&str)) -> std::io::Result<Child> {
     let (stdin, stdout) = (OwnedFd::from(link.try_clone()?), OwnedFd::from(link.try_clone()?));
-    let mut child = bridge::bridge_command(&route.container)
+    let mut child = bridge::bridge_command(route.container.backend(), &route.container.name)
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(stderr) = child.stderr.take() {
-        let container = route.container.clone();
+        let container = route.container.name.clone();
         let _ = std::thread::Builder::new().name("serve-tunnel-err".into()).spawn(move || {
             use std::io::BufRead;
             for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {

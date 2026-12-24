@@ -169,14 +169,14 @@ fn skip_note(kinds: &[&str], skip: &Skip) -> String {
     format!("note: {label} skipped ({hint}): {}", skip.what())
 }
 
-pub(super) fn gather<'a>(dir: &Path, sandbox: &Sandbox<'a, '_>) -> Input<'a> {
+pub(super) fn gather<'a>(runtime: &str, dir: &Path, sandbox: &Sandbox<'a, '_>) -> Input<'a> {
     let helper = helper();
     if !helper {
         return sandbox.input(helper);
     }
     let data = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"));
     let read = |path: &Path| std::fs::read_to_string(path).ok();
-    host_input(dir, sandbox, data, || injected(crate::runtime::backend().name(), |k| std::env::var(k).ok(), read))
+    host_input(dir, sandbox, data, || injected(runtime, |k| std::env::var(k).ok(), read))
 }
 
 #[cfg(test)]
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn gather_in_test_builds_reads_nothing_and_answers_no_helper() {
         let found = Vec::new();
-        let input = gather(Path::new("/nonexistent"), &sandbox(&found, &[], Some("P-1")));
+        let input = gather("docker", Path::new("/nonexistent"), &sandbox(&found, &[], Some("P-1")));
         assert!(!input.helper && input.placed && input.home.is_none() && input.injected.is_none());
         assert_eq!(skip(&input), Some(Skip::NoHelper));
     }

@@ -979,8 +979,9 @@ follow, best effort: an error is a warning, never a failed command.
     (`git_guard::binds`, `git_guard::off`; a config that can't be read is
     on): a checkout is skipped when every bind of the acting instance into
     it says off and so does every bind into it of each other instance in
-    `state.toml` whose container runs (`git_guard::binders`; when the
-    runtime can't list containers, every instance counts; when the state
+    `state.toml` whose container runs (`git_guard::binders`; when a
+    runtime can't list containers, every instance on it counts, as does
+    one outside the default runtime in the daemon's own checks; when the state
     can't be read, the checkout is on). The record is still written and
     `host_git` still reads it. `run` warns for each checkout its own
     setting turns off. `sandbox_hash` leaves `git-guard` out, so it's no

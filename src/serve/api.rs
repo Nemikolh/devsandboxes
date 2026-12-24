@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use super::forwards::{AddRequest, Added, ForwardRow, Removed};
 use crate::broker::asks::{self, Registry};
+use crate::commands::container_backend;
 use crate::devsbd::rpc::Obj;
 use crate::config_identity::ops as identity_ops;
 use crate::inbox::wire::{self, ThreadAddress, resolve};
@@ -113,8 +114,8 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
             instances_cancel(parse(params)?, &host_state(ctx)?, crate::commands::run::cancel::interrupt)
         }
         "instances.procs" => instances_procs(parse(params)?, &host_state(ctx)?, fetch_procs),
-        "instances.signal" => instances_signal(parse(params)?, &host_state(ctx)?, |c, pid, n| {
-            crate::runtime::backend().signal_proc(c, pid, n)
+        "instances.signal" => instances_signal(parse(params)?, &host_state(ctx)?, |i, pid, n| {
+            i.backend().signal_proc(&i.container, pid, n)
         }),
         "instances.rename" => instances_rename(parse(params)?, &host_state(ctx)?),
         "instances.setProfile" => instances_set_profile(parse(params)?, &host_state(ctx)?),
@@ -123,10 +124,12 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "sessions.list" => sessions_list(parse(params)?, &host_state(ctx)?, |c, m, p| helper_rpc(c, m, p, ctx.client)),
         "sessions.rm" => sessions_rm(parse(params)?, &host_state(ctx)?, |c, m, p| helper_rpc(c, m, p, ctx.client)),
         "containers.logs" => {
-            containers_logs(parse(params)?, |c, n| crate::runtime::backend().logs_tail(c, n).map_err(ApiError::internal))
+            let state = host_state(ctx).and_then(|path| load_state(&path)).unwrap_or_default();
+            containers_logs(parse(params)?, |c, n| container_backend(&state, c).logs_tail(c, n).map_err(ApiError::internal))
         }
         "containers.inspect" => {
-            containers_inspect(parse(params)?, |c| crate::runtime::backend().inspect_json(c).map_err(ApiError::internal))
+            let state = host_state(ctx).and_then(|path| load_state(&path)).unwrap_or_default();
+            containers_inspect(parse(params)?, |c| container_backend(&state, c).inspect_json(c).map_err(ApiError::internal))
         }
         "sandboxes.list" => sandboxes_list(parse(params)?),
         "roots.list" => {
@@ -609,7 +612,7 @@ fn signal_number(name: &str) -> Option<i32> {
 fn instances_signal(
     p: SignalParams,
     state: &Path,
-    send: impl FnOnce(&str, &str, i32) -> anyhow::Result<()>,
+    send: impl FnOnce(&crate::state::Instance, &str, i32) -> anyhow::Result<()>,
 ) -> Answer {
     let num = signal_number(&p.signal)
         .ok_or_else(|| ApiError::invalid(format!("unknown signal `{}` (TERM, KILL)", p.signal)))?;
@@ -619,7 +622,7 @@ fn instances_signal(
     let s = load_state(state)?;
     let instance =
         s.instances.get(&p.instance).ok_or_else(|| ApiError::not_found(format!("no instance `{}`", p.instance)))?;
-    send(&instance.container, &p.pid, num).map_err(ApiError::internal)?;
+    send(instance, &p.pid, num).map_err(ApiError::internal)?;
     ok()
 }
 
@@ -924,7 +927,7 @@ pub type ProcsAnswer = std::collections::BTreeMap<String, InstanceProcs>;
 fn instances_procs(
     p: ProcsParams,
     state: &Path,
-    fetch: impl Fn(&str) -> Result<ProcsListing, String>,
+    fetch: impl Fn(&crate::state::Instance) -> Result<ProcsListing, String>,
 ) -> Answer {
     let state = load_state(state)?;
     let answer: ProcsAnswer = p
@@ -933,7 +936,7 @@ fn instances_procs(
         .map(|name| {
             let entry = match state.instances.get(&name) {
                 None => Err(format!("no instance `{name}`")),
-                Some(instance) => fetch(&instance.container),
+                Some(instance) => fetch(instance),
             };
             let entry = entry.map_or_else(|error| InstanceProcs::Failed { error }, InstanceProcs::Listed);
             (name, entry)
@@ -942,17 +945,20 @@ fn instances_procs(
     serde_json::to_value(answer).map_err(|e| ApiError::internal(e.into()))
 }
 
-fn fetch_procs(container: &str) -> Result<ProcsListing, String> {
+fn fetch_procs(instance: &crate::state::Instance) -> Result<ProcsListing, String> {
+    procs_in(instance.backend(), &instance.container)
+}
+
+fn procs_in(rt: &dyn crate::runtime::Backend, container: &str) -> Result<ProcsListing, String> {
     use crate::runtime::procs::{parse_runs, parse_sessions, parse_top, run_ls, session_ls};
-    let backend = crate::runtime::backend();
-    if let Ok(Some(false)) = backend.is_running(container) {
+    if let Ok(Some(false)) = rt.is_running(container) {
         return Err("not running".to_string());
     }
-    let list = backend.proc_list(container).map_err(|e| format!("{e:#}"))?;
+    let list = rt.proc_list(container).map_err(|e| format!("{e:#}"))?;
     let processes =
         parse_top(&list.text).into_iter().map(|(pid, ppid, args)| Process { pid, ppid, args }).collect();
-    let runs = run_ls(container).map(|text| parse_runs(&text)).unwrap_or_default();
-    let sessions = session_ls(container).map(|text| parse_sessions(&text));
+    let runs = run_ls(rt, container).map(|text| parse_runs(&text)).unwrap_or_default();
+    let sessions = session_ls(rt, container).map(|text| parse_sessions(&text));
     Ok(ProcsListing { processes, signalable: list.container_pids, runs, sessions })
 }
 
@@ -2299,8 +2305,8 @@ mod tests {
         let state = state_file("signal", &instance("web", "web", ""));
         let sent = std::cell::RefCell::new(Vec::new());
         let signal = |params: Value| {
-            instances_signal(parse(params)?, &state, |c, pid, n| {
-                sent.borrow_mut().push((c.to_string(), pid.to_string(), n));
+            instances_signal(parse(params)?, &state, |i, pid, n| {
+                sent.borrow_mut().push((i.container.clone(), pid.to_string(), n));
                 Ok(())
             })
         };
@@ -2566,7 +2572,7 @@ mod tests {
     #[test]
     fn instances_procs_answers_every_instance_failures_included() {
         let state = state_file("procs", &[instance("web", "web", ""), instance("off", "web", "")].concat());
-        let fetch = |container: &str| match container {
+        let fetch = |i: &crate::state::Instance| match i.container.as_str() {
             "devsandbox-web" => Ok(listing("1")),
             _ => Err("not running".to_string()),
         };
@@ -2818,7 +2824,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(inspected[0]["Name"].as_str().map(|n| n.trim_start_matches('/')), Some(name.as_str()));
-            let listing = fetch_procs(&name).unwrap();
+            let listing = procs_in(backend, &name).unwrap();
             assert!(listing.signalable);
             assert!(listing.processes.iter().any(|p| p.args == "sleep 300"), "{listing:?}");
             assert!(listing.runs.is_empty());
@@ -2827,7 +2833,7 @@ mod tests {
             });
             assert_eq!(code(missing), "internal");
             crate::test_support::runtime_cmd().args(["stop", "-t", "0", &name]).output().map_err(|_| "docker stop failed")?;
-            assert_eq!(fetch_procs(&name).unwrap_err(), "not running");
+            assert_eq!(procs_in(backend, &name).unwrap_err(), "not running");
             Ok(())
         })
     }

@@ -67,7 +67,7 @@ pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Resu
 }
 
 pub fn runtime_cmd() -> Command {
-    Command::new(crate::runtime::backend().bin())
+    crate::runtime::backend().command()
 }
 
 #[cfg(unix)]

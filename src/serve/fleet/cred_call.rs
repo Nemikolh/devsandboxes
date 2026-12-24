@@ -141,6 +141,7 @@ pub fn record(entry: &Entry) -> Instance {
         instance_id: entry.id.clone(),
         project: String::new(),
         container: String::new(),
+        runtime: None,
         folder: entry.root.clone(),
         base_folder: entry.root.clone(),
         checkout: None,

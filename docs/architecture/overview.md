@@ -61,7 +61,8 @@ are per-instance (`isolated`, the default) or shared per root (`global`).
 ## Runtimes
 
 One `Backend` trait over docker, podman and Apple `container`; runtime
-differences are capabilities, not branches at call sites.
+differences are capabilities, not branches at call sites. Each instance
+keeps the runtime it was created on.
 [runtimes.md](runtimes.md)
 
 ## The daemon

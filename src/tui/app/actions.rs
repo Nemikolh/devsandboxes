@@ -204,7 +204,7 @@ impl App {
                 self.pending_action = Some(PromptAction::Start { instance: name });
             }
             ContainerStatus::Unknown => {
-                self.status = Some(format!("{name}: status still loading"));
+                self.status = Some(format!("{name}: status not known (still loading, or on another runtime)"));
             }
             ContainerStatus::Missing => {
                 self.pending_action =
@@ -578,7 +578,7 @@ mod tests {
         app.set_snapshot(snapshot_with_status(1, ContainerStatus::Unknown));
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Char('s')));
-        assert_eq!(app.status.as_deref(), Some("inst0: status still loading"));
+        assert_eq!(app.status.as_deref(), Some("inst0: status not known (still loading, or on another runtime)"));
         assert_eq!(app.take_pending_action(), None);
     }
 

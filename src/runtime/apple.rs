@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use super::{
-    human_bytes, identity, names, without_self_ps, Backend, ContainerRow, ProcList, ServiceEndpoint, StatsRow,
+    human_bytes, identity, names, without_self_ps, Backend, ContainerRow, ProcList, Runtime, ServiceEndpoint, StatsRow,
     PROC_PS_ARGS,
 };
 
@@ -155,6 +155,10 @@ fn parse_version(json: &str) -> Result<String> {
 }
 
 impl Backend for AppleContainer {
+    fn runtime(&self) -> Runtime {
+        Runtime::Apple
+    }
+
     fn name(&self) -> &'static str {
         "container"
     }

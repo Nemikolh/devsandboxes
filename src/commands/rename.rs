@@ -85,6 +85,7 @@ mod tests {
                 instance_id: name.into(),
                 project: "abc12345".into(),
                 container: format!("devsandbox-{name}"),
+                runtime: None,
                 folder: "/home/u/web".into(),
                 base_folder: "/home/u/web".into(),
                 checkout: None,

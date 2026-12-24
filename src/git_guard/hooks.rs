@@ -18,6 +18,7 @@ use super::checks::hash;
 use super::fs::{make_dir, Budget, Kind, Tree, MAX_ITEM};
 use super::record::{key, Checkout, Record};
 use crate::commands::run::git;
+use crate::runtime::Backend;
 use crate::state::Instance;
 
 pub(crate) const DIR: &str = "git-hooks";
@@ -67,9 +68,9 @@ pub(crate) fn make_instance_dir(instance_id: &str) -> Result<PathBuf> {
     dir.canonicalize().with_context(|| format!("cannot resolve {}", dir.display()))
 }
 
-pub(crate) fn mounts(sandbox: &Sandbox) -> (Vec<String>, Vec<String>) {
+pub(crate) fn mounts(rt: &dyn Backend, sandbox: &Sandbox) -> (Vec<String>, Vec<String>) {
     let record = super::paths().and_then(|(record, _)| Record::load_at(&record));
-    sandbox.prepare(&record.unwrap_or_default(), crate::runtime::backend().supports_nested_binds())
+    sandbox.prepare(&record.unwrap_or_default(), rt.supports_nested_binds())
 }
 
 pub(crate) fn mountable(path: &str) -> bool {
@@ -502,10 +503,10 @@ if ! grep -qxF "	path = $f" /etc/gitconfig 2>/dev/null; then
 fi
 "#;
 
-pub(crate) fn install(container: &str) -> Option<String> {
+pub(crate) fn install(rt: &dyn Backend, container: &str) -> Option<String> {
     let script = crate::runtime::fixed_path(SYSTEM_SCRIPT);
     let args = ["exec", "-u", "root", container, crate::runtime::SH, "-c", &script];
-    crate::runtime::backend().output_quiet(&args).err().map(|e| {
+    rt.output_quiet(&args).err().map(|e| {
         format!(
             "couldn't include `{MOUNT}/{INCLUDE}` from `/etc/gitconfig` in `{container}` ({e:#}): a `core.hooksPath` \
              the git guard moves out of your checkout doesn't run there"

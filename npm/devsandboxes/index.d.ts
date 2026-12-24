@@ -14,7 +14,7 @@ export declare const SCHEMA: 1;
 
 /**
  * Container liveness; `text` is the runtime's raw status (e.g. "Up 3 minutes").
- * `unknown`: the runtime wasn't asked (`instances.list` with `depth: 'disk'`);
+ * `unknown`: the runtime wasn't asked (`instances.list` with `depth: 'disk'`), or the instance is on another runtime than the host's default;
  * never in `ps()`.
  */
 export type ContainerStatus =

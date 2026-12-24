@@ -233,7 +233,7 @@ fn open_fleet(machine: &str, dir: &Path, request: &Request, stop: &AtomicBool) -
         Ok(Header::Route { label, host, port, hash, helper }) => {
             let label = format!("{machine}/{label}");
             let bridge = bridge::attach(stream, writer, reader, io::empty(), hash.as_deref().unwrap_or_default(), &label, Some(machine));
-            let lookup = if helper { ProcessLookup::Helper { container: String::new() } } else { ProcessLookup::None };
+            let lookup = if helper { ProcessLookup::Helper { container: None } } else { ProcessLookup::None };
             Ok((Opened { label, host, port, lookup }, bridge))
         }
         Ok(Header::Error { error }) => give_up(error),
@@ -248,6 +248,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::runtime::{backend, default_runtime, ContainerRef};
     use crate::devsbd::forward::{Forward, ForwardSpec, ForwardState, HostPort};
 
     fn route_header() -> Header {
@@ -273,13 +274,14 @@ mod tests {
 
     #[test]
     fn the_route_header_says_where_the_port_lives() {
+        let on_default = |name: &str| ContainerRef::new(default_runtime(), name);
         let route = |process_container: &str| Route {
-            container: "c".into(),
+            container: on_default("c"),
             arch: None,
             host: "db".into(),
             port: 5432,
             label: "db:5432".into(),
-            process_container: process_container.into(),
+            process_container: on_default(process_container),
             agent: true,
         };
         let header = |helper| Header::Route { label: "db:5432".into(), host: "db".into(), port: 5432, hash: None, helper };
@@ -399,7 +401,7 @@ mod tests {
         });
         let (opened, bridge) = remote_opener("lap".into(), fleet(&socket, &web_request()))(&AtomicBool::new(false)).unwrap();
         assert_eq!((opened.label.as_str(), opened.host.as_str(), opened.port), ("lap/web:3000", "127.0.0.1", 3000));
-        assert_eq!(opened.lookup, ProcessLookup::Helper { container: String::new() });
+        assert_eq!(opened.lookup, ProcessLookup::Helper { container: None });
         assert_eq!(bridge.outcome(Duration::from_secs(5)), Some(Ok(())));
         assert_eq!(bridge.peer_caps(), Some(caps::TCP_FORWARD));
         worker.join().unwrap();
@@ -446,7 +448,7 @@ mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sh", "-c", serve])));
-            let arch = crate::devsbd::install(&name, None).unwrap();
+            let arch = crate::devsbd::install(backend(), &name, None).unwrap();
             let header = Header::Route {
                 label: "web:8080".into(),
                 host: "127.0.0.1".into(),
@@ -467,7 +469,7 @@ mod tests {
                         continue;
                     }
                     let (Ok(input), Ok(output)) = (s.try_clone(), s.try_clone()) else { continue };
-                    let _ = bridge::bridge_command(&container)
+                    let _ = bridge::bridge_command(backend(), &container)
                         .stdin(Stdio::from(OwnedFd::from(input)))
                         .stdout(Stdio::from(OwnedFd::from(output)))
                         .spawn();

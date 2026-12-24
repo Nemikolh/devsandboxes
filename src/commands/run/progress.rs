@@ -14,7 +14,6 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::runtime::backend;
 use crate::state::{Instance, Phase, Progress, State};
 
 use super::host_git;
@@ -117,10 +116,10 @@ pub(crate) fn rollback(instance_id: &str, branch_start: Option<&str>) {
         return;
     };
     let warn = |what: &str, e: anyhow::Error| crate::warning!("rollback: {what}: {e:#}");
-    crate::commands::rm::remove_container(&info.container, &info.project, &info.instance_id);
+    crate::commands::rm::remove_container(info.backend(), &info.container, &info.project, &info.instance_id);
     crate::git_guard::guard_instance(&key, &info);
     for volume in &info.volumes {
-        if let Err(e) = backend().remove_volume(volume) {
+        if let Err(e) = info.backend().remove_volume(volume) {
             warn(&format!("volume `{volume}`"), e);
         }
     }

@@ -2864,7 +2864,7 @@ impl endpoint_open::Wake for OpenWake<'_> {
         use endpoint_open::Woke;
         let gate = Arc::clone(self.shared.waking.lock().unwrap_or_else(|e| e.into_inner()).entry(self.target.instance.clone()).or_default());
         let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let running = crate::runtime::backend().is_running(&self.target.container).map_err(|e| format!("{e:#}"))?;
+        let running = crate::runtime::of(self.target.runtime).is_running(&self.target.container).map_err(|e| format!("{e:#}"))?;
         if !endpoint_open::needs_start(running) {
             return Ok(Woke::Running);
         }
@@ -4435,6 +4435,7 @@ pub(crate) mod tests {
         let target = endpoint_open::Target {
             instance: "web".into(),
             container: "devsandbox-web".into(),
+            runtime: crate::runtime::default_runtime(),
             endpoint: crate::endpoints::Endpoint {
                 name: "echo".into(),
                 via: crate::endpoints::Via::Socket("/run/echo.sock".into()),

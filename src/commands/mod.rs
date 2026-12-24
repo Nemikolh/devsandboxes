@@ -58,13 +58,14 @@ pub mod vscode;
 #[cfg(unix)]
 pub mod web;
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
 use anyhow::{bail, Result};
 
 use crate::ask::{self, Answer, Choice};
 use crate::config::{decode_build_parts, BuildInputs, BUILD_HASH_LABEL, BUILD_PARTS_LABEL};
-use crate::runtime::{backend, NAME_PREFIX};
+use crate::runtime::{backend, Backend, ContainerRef, Runtime, NAME_PREFIX};
 use crate::snapshot::{Drift, DriftKind};
 use crate::state::{Instance, PhaseView, Progress, State};
 
@@ -210,30 +211,95 @@ pub(crate) fn instance_matches(state: &State, name: &str) -> Vec<String> {
     keys(&|_, info| info.sandbox == name || info.folder.file_name().is_some_and(|f| f == name))
 }
 
-pub(crate) fn resolve_container(state: &State, name: &str) -> Result<String> {
+pub(crate) fn resolve_container(state: &State, name: &str) -> Result<ContainerRef> {
     let instance_err = match resolve_instance(state, name) {
         Ok(key) => {
             let info = state.instances.get(&key).expect("key came from state");
-            return Ok(info.container.clone());
+            return Ok(info.container_ref());
         }
         Err(e) => e,
     };
-    let prefixed = format!("{NAME_PREFIX}{name}");
-    backend()
-        .list(true, NAME_PREFIX)
+    let full = if name.starts_with(NAME_PREFIX) { name.to_string() } else { format!("{NAME_PREFIX}{name}") };
+    let rt = container_backend(state, &full);
+    rt.list(true, NAME_PREFIX)
         .unwrap_or_default()
         .into_iter()
-        .map(|row| row.name)
-        .find(|n| n == name || n == &prefixed)
+        .find(|row| row.name == name || row.name == full)
+        .map(|row| ContainerRef::new(rt.runtime(), row.name))
         .ok_or(instance_err)
 }
 
+pub(crate) struct Elsewhere {
+    default: Runtime,
+    down: BTreeMap<Runtime, Option<String>>,
+    skipped: usize,
+}
+
+impl Elsewhere {
+    pub(crate) fn new(default: Runtime) -> Elsewhere {
+        Elsewhere { default, down: BTreeMap::new(), skipped: 0 }
+    }
+
+    pub(crate) fn why_down(&mut self, runtime: Runtime) -> Option<String> {
+        self.why_down_in(runtime, |rt| rt.list(false, NAME_PREFIX).map(drop))
+    }
+
+    fn why_down_in(&mut self, runtime: Runtime, reach: impl FnOnce(&dyn Backend) -> Result<()>) -> Option<String> {
+        if runtime == self.default {
+            return None;
+        }
+        let rt = crate::runtime::of(runtime);
+        let why = || reach(rt).err().map(|e| format!("{} is not reachable ({e:#})", rt.name()));
+        self.down.entry(runtime).or_insert_with(why).clone()
+    }
+
+    pub(crate) fn skips(&mut self, key: &str, runtime: Runtime) -> bool {
+        let Some(why) = self.why_down(runtime) else { return false };
+        self.skip(key, &why);
+        true
+    }
+
+    pub(crate) fn or_skip<T>(&mut self, key: &str, runtime: Runtime, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Err(e) if runtime != self.default => {
+                self.skip(key, &format!("{e:#}"));
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn skip(&mut self, key: &str, why: &str) {
+        crate::warning!("skipping `{key}`: {why}");
+        self.skipped += 1;
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        if self.skipped > 0 {
+            bail!("{} instance(s) skipped: see the warnings above", self.skipped);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn container_backend(state: &State, container: &str) -> &'static dyn Backend {
+    let own_service = |i: &Instance| {
+        !i.project.is_empty()
+            && container.starts_with(&services::isolated_service_container(&i.project, &i.instance_id, ""))
+    };
+    let own = state.instances.values().find(|i| i.container == container);
+    let owner = own.or_else(|| {
+        state.instances.values().filter(|i| own_service(i)).max_by_key(|i| i.instance_id.len())
+    });
+    owner.map_or_else(backend, Instance::backend)
+}
+
 pub(crate) fn container_drift(
+    rt: &dyn Backend,
     container: &str,
     expected_config: &str,
     expected_build: &BuildInputs,
 ) -> Result<Option<Drift>> {
-    let rt = backend();
     let config_label = rt.label(container, "devsandbox.config_hash")?;
     let build_label = rt.label(container, BUILD_HASH_LABEL)?;
     let parts_label = rt.label(container, BUILD_PARTS_LABEL)?;
@@ -315,6 +381,7 @@ mod tests {
 
     use crate::state::{Instance, State};
 
+    use super::{container_backend, resolve_container, services, ContainerRef, Elsewhere, NAME_PREFIX};
     use super::{drift_decision, BuildInputs, in_flight, no_container_yet, not_ready, instance_matches, resolve_instance, resolve_instance_with};
     use crate::state::{Phase, PhaseView, Progress};
 
@@ -403,6 +470,7 @@ mod tests {
             instance_id: String::new(),
             project: "proj".into(),
             container: "devsandbox-x".into(),
+            runtime: None,
             folder: folder.into(),
             base_folder: folder.into(),
             checkout: None,
@@ -448,6 +516,49 @@ mod tests {
     }
 
     #[test]
+    fn a_containers_backend_is_its_instances_else_the_default() {
+        use crate::runtime::{default_runtime, Runtime};
+        let other = if default_runtime() == Runtime::Podman { Runtime::Docker } else { Runtime::Podman };
+        let mut s = state();
+        for (key, id, runtime) in [("web-aaaa", "web", default_runtime()), ("web-bbbb", "web-b", other)] {
+            let i = s.instances.get_mut(key).unwrap();
+            (i.instance_id, i.container, i.runtime) = (id.into(), format!("{NAME_PREFIX}{id}"), Some(runtime));
+        }
+        let on = |container: &str| container_backend(&s, container).runtime();
+        assert_eq!(on("devsandbox-web"), default_runtime());
+        assert_eq!(on("devsandbox-web-b"), other);
+        assert_eq!(on(&services::isolated_service_container("proj", "web", "db")), default_runtime());
+        assert_eq!(on(&services::isolated_service_container("proj", "web-b", "db")), other, "the longest id wins");
+        assert_eq!(on(&services::service_container("proj", "db")), default_runtime());
+        assert_eq!(on("devsandbox-gone"), default_runtime());
+        assert_eq!(resolve_container(&s, "web-bbbb").unwrap(), ContainerRef::new(other, "devsandbox-web-b"));
+    }
+
+    #[test]
+    fn an_all_loop_skips_a_failing_instance_only_on_another_runtime() {
+        use crate::runtime::Runtime::{Docker, Podman};
+        let failed = || anyhow::bail!("boom");
+        let mut elsewhere = Elsewhere::new(Docker);
+        assert!(elsewhere.or_skip::<()>("web", Docker, failed()).is_err(), "the default's failure ends the loop");
+        assert_eq!(elsewhere.or_skip("web", Docker, Ok(1)).unwrap(), Some(1));
+        assert_eq!(elsewhere.or_skip("api", Podman, Ok(2)).unwrap(), Some(2));
+        assert!(Elsewhere::new(Docker).finish().is_ok());
+        assert_eq!(elsewhere.or_skip::<()>("api", Podman, failed()).unwrap(), None);
+        assert_eq!(elsewhere.finish().unwrap_err().to_string(), "1 instance(s) skipped: see the warnings above");
+    }
+
+    #[test]
+    fn another_runtime_is_asked_once_whether_it_is_up_and_the_default_never() {
+        use crate::runtime::Runtime::{Apple, Docker, Podman};
+        let mut elsewhere = Elsewhere::new(Docker);
+        assert_eq!(elsewhere.why_down_in(Docker, |_| panic!("asked")), None);
+        assert_eq!(elsewhere.why_down_in(Apple, |_| Ok(())), None);
+        let why = elsewhere.why_down_in(Podman, |_| anyhow::bail!("no socket"));
+        assert_eq!(why.as_deref(), Some("podman is not reachable (no socket)"));
+        assert_eq!(elsewhere.why_down_in(Podman, |_| panic!("asked twice")), why);
+    }
+
+    #[test]
     fn matches_exact_instance_name() {
         let s = state();
         assert_eq!(resolve_instance(&s, "web-aaaa").unwrap(), "web-aaaa");
@@ -463,6 +574,7 @@ mod tests {
                 instance_id: "api-cccc".into(),
                 project: "proj".into(),
                 container: "devsandbox-x".into(),
+                runtime: None,
                 folder: "/home/u/api".into(),
                 base_folder: "/home/u/api".into(),
                 checkout: None,

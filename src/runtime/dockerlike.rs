@@ -28,21 +28,23 @@ use super::gvisor;
 use super::identity::{self, Canary, FastPath, Ids};
 use super::names;
 use super::{
-    split_kv, without_self_ps, Backend, ContainerRow, ProcList, ServiceEndpoint, StatsRow,
+    split_kv, without_self_ps, Backend, ContainerRow, ProcList, Runtime, ServiceEndpoint, StatsRow,
     PROC_PS_ARGS,
 };
 
 pub struct Dockerlike {
+    runtime: Runtime,
     name: &'static str,
     bin: &'static str,
 }
 
 impl Dockerlike {
-    pub const DOCKER: Dockerlike = Dockerlike { name: "docker", bin: "docker" };
-    pub const PODMAN: Dockerlike = Dockerlike { name: "podman", bin: "podman" };
+    pub const DOCKER: Dockerlike = Dockerlike { runtime: Runtime::Docker, name: "docker", bin: "docker" };
+    pub const PODMAN: Dockerlike = Dockerlike { runtime: Runtime::Podman, name: "podman", bin: "podman" };
 
     fn inspect_template(&self, name: &str, template: &str) -> Result<Option<String>> {
-        let out = std::process::Command::new(self.bin)
+        let out = self
+            .command()
             .args(["inspect", "-f", template, name])
             .output()
             .map_err(|e| anyhow::anyhow!("failed to run {} (is it installed?): {e}", self.bin))?;
@@ -58,6 +60,10 @@ impl Dockerlike {
 }
 
 impl Backend for Dockerlike {
+    fn runtime(&self) -> Runtime {
+        self.runtime
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }
@@ -276,7 +282,8 @@ impl Backend for Dockerlike {
 
     fn image_passwd(&self, image: &str, isolation_args: &[String]) -> Result<Option<String>> {
         let args = passwd_argv(image, isolation_args);
-        let out = std::process::Command::new(self.bin)
+        let out = self
+            .command()
             .args(&args)
             .stdin(std::process::Stdio::null())
             .output()

@@ -13,7 +13,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use super::{resolve_container, resolve_instance};
-use crate::runtime::backend;
 use crate::state::{PhaseView, State};
 
 pub(crate) const FOLLOW_POLL: Duration = Duration::from_millis(500);
@@ -21,7 +20,7 @@ pub(crate) const FOLLOW_POLL: Duration = Duration::from_millis(500);
 pub fn logs(name: &str, lines: usize) -> Result<()> {
     let state = State::load()?;
     let container = resolve_container(&state, name)?;
-    let out = backend().logs_tail(&container, lines)?;
+    let out = container.backend().logs_tail(&container.name, lines)?;
     println!("{}", render_logs(&out));
     Ok(())
 }

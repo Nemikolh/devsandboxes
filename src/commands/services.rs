@@ -21,8 +21,10 @@ use crate::commands::Envelope;
 use crate::config::{build_inputs, short_hash, Build, Config, ResolvedService, ServiceScope};
 use crate::render::Cell;
 use crate::style::{Role, Style};
-use crate::runtime::{backend, Backend, ServiceEndpoint, NAME_PREFIX};
-use crate::state::{PhaseView, State};
+use crate::runtime::{
+    backend, default_runtime, Backend, ContainerRow, Runtime, ServiceEndpoint, NAME_PREFIX, RUNTIME_ENV,
+};
+use crate::state::{Instance, PhaseView, State};
 
 pub fn project_id(dir: &Path) -> Result<String> {
     let canonical = dir
@@ -53,15 +55,15 @@ pub fn service_image_tag(project: &str, name: &str) -> String {
 
 const SUBNET_CANDIDATES_TRIED: usize = 3;
 
-pub fn ensure_network(network: &str) -> Result<()> {
-    if backend().network_exists(network)? {
+pub fn ensure_network(rt: &dyn Backend, network: &str) -> Result<()> {
+    if rt.network_exists(network)? {
         return Ok(());
     }
-    backend()
+    rt
         .run_checked(&["network", "create", network])
         .with_context(|| format!("cannot create network `{network}` (services need runtime network support)"))?;
     let host = subnet::host_nets();
-    let subnets = backend().network_subnets(&[network]).unwrap_or_default();
+    let subnets = rt.network_subnets(&[network]).unwrap_or_default();
     let Some((got, hit)) = subnets
         .iter()
         .filter_map(|s| subnet::Net::parse(s))
@@ -69,18 +71,18 @@ pub fn ensure_network(network: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    backend()
+    rt
         .output_quiet(&["network", "rm", network])
         .with_context(|| format!("network `{network}` got {got}, which overlaps the host's {hit}; removing it failed"))?;
 
-    let names = backend().network_names()?;
+    let names = rt.network_names()?;
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let taken: Vec<subnet::Net> =
-        backend().network_subnets(&names)?.iter().filter_map(|s| subnet::Net::parse(s)).collect();
+        rt.network_subnets(&names)?.iter().filter_map(|s| subnet::Net::parse(s)).collect();
     let mut last = None;
     for candidate in subnet::free_subnets(&taken, &host).take(SUBNET_CANDIDATES_TRIED) {
         let cidr = candidate.to_string();
-        match backend().output_quiet(&["network", "create", "--subnet", &cidr, network]) {
+        match rt.output_quiet(&["network", "create", "--subnet", &cidr, network]) {
             Ok(_) => {
                 crate::warning!("network `{network}` got {got}, which overlaps the host's {hit}; recreated on {cidr}");
                 return Ok(());
@@ -96,7 +98,34 @@ pub fn ensure_network(network: &str) -> Result<()> {
     )
 }
 
+pub(crate) fn check_global(config: &Config, rt: &dyn Backend, names: &[String], instance: &str) -> Result<()> {
+    check_global_on(config, rt, backend(), names, instance)
+}
+
+fn check_global_on(
+    config: &Config,
+    rt: &dyn Backend,
+    global: &dyn Backend,
+    names: &[String],
+    instance: &str,
+) -> Result<()> {
+    if rt.runtime() == global.runtime() {
+        return Ok(());
+    }
+    for name in names {
+        if config.resolve_service(name)?.spec.scope == ServiceScope::Global {
+            let (own, other) = (rt.name(), global.name());
+            bail!(
+                "`{instance}` runs on {own}, but its global service `{name}` would run on {other}, and one network \
+                 can't join both; `{RUNTIME_ENV}={own}` puts the service on {own} too"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_services(
+    rt: &dyn Backend,
     config: &Config,
     dir: &Path,
     project: &str,
@@ -116,7 +145,7 @@ pub fn ensure_services(
         match service.spec.scope {
             ServiceScope::Global => {
                 if !used_global {
-                    ensure_network(&global_net)?;
+                    ensure_network(backend(), &global_net)?;
                     used_global = true;
                 }
                 let container = service_container(project, name);
@@ -126,12 +155,12 @@ pub fn ensure_services(
                     "devsandbox.scope=global".to_string(),
                     format!("devsandbox.config_hash={}", service.config_hash),
                 ];
-                ensure_service(dir, project, &container, &global_net, &service, &labels)?;
+                ensure_service(backend(), dir, project, &container, &global_net, &service, &labels)?;
                 endpoints.push(ServiceEndpoint { alias: name.clone(), container });
             }
             ServiceScope::Isolated => {
                 if !used_isolated {
-                    ensure_network(&instance_net)?;
+                    ensure_network(rt, &instance_net)?;
                     used_isolated = true;
                 }
                 let container = isolated_service_container(project, instance_id, name);
@@ -142,7 +171,7 @@ pub fn ensure_services(
                     "devsandbox.scope=isolated".to_string(),
                     format!("devsandbox.config_hash={}", service.config_hash),
                 ];
-                ensure_service(dir, project, &container, &instance_net, &service, &labels)?;
+                ensure_service(rt, dir, project, &container, &instance_net, &service, &labels)?;
                 endpoints.push(ServiceEndpoint { alias: name.clone(), container });
             }
         }
@@ -159,6 +188,7 @@ pub fn ensure_services(
 }
 
 fn ensure_service(
+    rt: &dyn Backend,
     dir: &Path,
     project: &str,
     container: &str,
@@ -171,9 +201,9 @@ fn ensure_service(
         policy.check_service(service)?;
     }
     let build = build_inputs(dir, service.spec.build.as_ref());
-    match backend().is_running(container)? {
+    match rt.is_running(container)? {
         Some(running) => {
-            if let Some(drift) = container_drift(container, &service.config_hash, &build)? {
+            if let Some(drift) = container_drift(rt, container, &service.config_hash, &build)? {
                 eprintln!(
                     "warning: service `{}` ({container}) drifted since it started: {drift}; \
                      `devsandbox gc` (or remove the instance) then re-run to recreate",
@@ -181,13 +211,13 @@ fn ensure_service(
                 );
             }
             if !running {
-                backend().run_checked(&["start", container])?;
+                rt.run_checked(&["start", container])?;
             }
         }
         None => {
             let (gpu_args, warnings) = super::run::gpu_decision(
                 service.spec.host_requirements.as_ref().and_then(|h| h.gpu_need()),
-                || backend().gpu_support(),
+                || rt.gpu_support(),
                 policy.as_ref().is_none_or(|p| p.allow.gpus),
                 Some(&service.name),
             )?;
@@ -198,23 +228,23 @@ fn ensure_service(
                 Some(_) => service.spec.ports.iter().map(|p| crate::worker_policy::loopback_publish(p)).collect(),
                 None => service.spec.ports.clone(),
             };
-            let ports = prefer_same_host_ports(container, &ports)?;
-            check_port_conflicts(container, &ports)?;
-            let image = service_image(dir, project, service)?;
+            let ports = prefer_same_host_ports(rt, container, &ports)?;
+            check_port_conflicts(rt, container, &ports)?;
+            let image = service_image(rt, dir, project, service)?;
             let labels: Vec<String> = labels.iter().cloned().chain(build.labels()).collect();
-            let args = service_run_args(backend(), container, network, &image, service, &ports, &labels, &gpu_args);
+            let args = service_run_args(rt, container, network, &image, service, &ports, &labels, &gpu_args);
             crate::key_guard::check_argv(&args)?;
             if let Some(policy) = &policy {
                 policy.check_run(&args)?;
             }
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            backend().run_checked(&refs)?;
+            rt.run_checked(&refs)?;
         }
     }
     Ok(())
 }
 
-fn service_image(dir: &Path, project: &str, service: &ResolvedService) -> Result<String> {
+fn service_image(rt: &dyn Backend, dir: &Path, project: &str, service: &ResolvedService) -> Result<String> {
     if let Some(image) = &service.spec.image {
         return Ok(image.clone());
     }
@@ -229,11 +259,11 @@ fn service_image(dir: &Path, project: &str, service: &ResolvedService) -> Result
         .with_context(|| format!("service `{}`: `build.dockerfile` is required", service.name))?;
     let tag = service_image_tag(project, &service.name);
 
-    let args = build_args(backend(), dir, &tag, dockerfile, build, &format!("service `{}`", service.name));
+    let args = build_args(rt, dir, &tag, dockerfile, build, &format!("service `{}`", service.name));
     crate::key_guard::check_argv(&args)?;
     crate::worker_policy::enforce_argv(dir, &args)?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    backend().run_checked(&refs)?;
+    rt.run_checked(&refs)?;
     Ok(tag)
 }
 
@@ -360,11 +390,11 @@ impl BarePort<'_> {
     }
 }
 
-fn prefer_same_host_ports(container: &str, ports: &[String]) -> Result<Vec<String>> {
+fn prefer_same_host_ports(rt: &dyn Backend, container: &str, ports: &[String]) -> Result<Vec<String>> {
     if !ports.iter().any(|p| BarePort::parse(p).is_some()) {
         return Ok(ports.to_vec());
     }
-    let running = backend().list(false, "")?;
+    let running = rt.list(false, "")?;
     let published: BTreeSet<&str> = running
         .iter()
         .filter(|r| r.name != container)
@@ -401,12 +431,12 @@ fn host_port_free(bare: &BarePort) -> bool {
     TcpStream::connect_timeout(&SocketAddr::new(target, bare.port), std::time::Duration::from_millis(200)).is_err()
 }
 
-fn check_port_conflicts(container: &str, ports: &[String]) -> Result<()> {
+fn check_port_conflicts(rt: &dyn Backend, container: &str, ports: &[String]) -> Result<()> {
     let wanted: Vec<&str> = ports.iter().filter_map(|p| host_port(p)).collect();
     if wanted.is_empty() {
         return Ok(());
     }
-    let running = backend().list(false, "")?;
+    let running = rt.list(false, "")?;
     for port in wanted {
         let other = running
             .iter()
@@ -472,7 +502,7 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
         .instances
         .iter()
         .filter(|(_, i)| {
-            container_running(&i.container) || matches!(i.phase_view(), Some(PhaseView::InFlight(_)))
+            container_running(i.backend(), &i.container) || matches!(i.phase_view(), Some(PhaseView::InFlight(_)))
         })
         .map(|(name, _)| name.clone())
         .collect();
@@ -534,6 +564,26 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+fn other_runtimes(state: &State, project: &str, default: Runtime) -> BTreeSet<Runtime> {
+    state.instances.values().filter(|i| i.project == project).map(Instance::runtime).filter(|rt| *rt != default).collect()
+}
+
+fn remove_service(rt: &dyn Backend, rows: Vec<ContainerRow>, project: &str, name: &str) -> Result<usize> {
+    let mut removed = 0;
+    for row in rows {
+        if row.label("devsandbox.project") != Some(project) || row.label("devsandbox.service") != Some(name) {
+            continue;
+        }
+        let container = &row.name;
+        if rt.remove_force(container)? != 0 {
+            bail!("{} rm {container} failed", rt.name());
+        }
+        println!("{}", Style::stdout().ok(&format!("removed {container}")));
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
     #[cfg(unix)]
     crate::serve::fleet::mesh::check_root(dir)?;
@@ -542,30 +592,26 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
     let service = config.resolve_service(name)?;
     let state = State::load()?;
 
-    let mut removed = 0;
-    for row in backend().list(true, NAME_PREFIX)? {
-        if row.label("devsandbox.project") != Some(project.as_str())
-            || row.label("devsandbox.service") != Some(name)
-        {
-            continue;
+    let mut removed = remove_service(backend(), backend().list(true, NAME_PREFIX)?, &project, name)?;
+    if service.spec.scope == ServiceScope::Isolated {
+        for rt in other_runtimes(&state, &project, default_runtime()).into_iter().map(crate::runtime::of) {
+            match rt.list(true, NAME_PREFIX).and_then(|rows| remove_service(rt, rows, &project, name)) {
+                Ok(n) => removed += n,
+                Err(e) => crate::warning!("cannot remove service `{name}` on {}: {e:#}", rt.name()),
+            }
         }
-        let container = &row.name;
-        if backend().remove_force(container)? != 0 {
-            bail!("{} rm {container} failed", backend().name());
-        }
-        println!("{}", Style::stdout().ok(&format!("removed {container}")));
-        removed += 1;
     }
 
     let running: BTreeSet<String> = state
         .instances
         .iter()
-        .filter(|(_, i)| container_running(&i.container))
+        .filter(|(_, i)| container_running(i.backend(), &i.container))
         .map(|(name, _)| name.clone())
         .collect();
     let refs = service_refs(&config, &state, &running);
     let names = [name.to_string()];
     let mut recreated = 0;
+    let mut elsewhere = super::Elsewhere::new(default_runtime());
 
     for (key, inst) in &state.instances {
         if !refs.live_instances.contains(&inst.instance_id) {
@@ -581,17 +627,22 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
             continue;
         }
         let container = &inst.container;
-        let (_, endpoints) = ensure_services(&config, dir, &project, &inst.instance_id, &names)?;
-        backend()
-            .wire_service_dns(container, &endpoints)
-            .with_context(|| format!("rewiring service `{name}` into `{key}` failed"))?;
+        let rt = inst.backend();
+        let wired = check_global(&config, rt, &names, key).and_then(|()| {
+            let (_, endpoints) = ensure_services(rt, &config, dir, &project, &inst.instance_id, &names)?;
+            rt.wire_service_dns(container, &endpoints)
+                .with_context(|| format!("rewiring service `{name}` into `{key}` failed"))
+        });
+        if elsewhere.or_skip(key, inst.runtime(), wired)?.is_none() {
+            continue;
+        }
         println!("{}", Style::stdout().ok(&format!("recreated {container} (wired into {key})")));
         recreated += 1;
     }
 
-    if service.spec.scope == ServiceScope::Global && !refs.global.contains(name) {
+    if service.spec.scope == ServiceScope::Global && recreated == 0 {
         let global_net = network_name(&project);
-        ensure_network(&global_net)?;
+        ensure_network(backend(), &global_net)?;
         let container = service_container(&project, name);
         let labels = [
             format!("devsandbox.service={name}"),
@@ -599,11 +650,12 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
             "devsandbox.scope=global".to_string(),
             format!("devsandbox.config_hash={}", service.config_hash),
         ];
-        ensure_service(dir, &project, &container, &global_net, &service, &labels)?;
+        ensure_service(backend(), dir, &project, &container, &global_net, &service, &labels)?;
         println!("{}", Style::stdout().ok(&format!("recreated {container}")));
         recreated += 1;
     }
 
+    elsewhere.finish()?;
     if removed == 0 && recreated == 0 {
         println!("{}", Style::stdout().dim(&format!("no containers for service `{name}`")));
     }
@@ -895,8 +947,8 @@ fn network_in_use_or_unknown(net: &str) -> bool {
     backend().network_in_use(net).unwrap_or(true)
 }
 
-pub(crate) fn container_running(container: &str) -> bool {
-    backend().is_running(container).ok().flatten() == Some(true)
+pub(crate) fn container_running(rt: &dyn Backend, container: &str) -> bool {
+    rt.is_running(container).ok().flatten() == Some(true)
 }
 
 #[cfg(test)]
@@ -1143,6 +1195,7 @@ ports = ["5432:5432"]
             instance_id: id.into(),
             project: String::new(),
             container: format!("devsandbox-{id}"),
+            runtime: None,
             folder: Default::default(),
             base_folder: Default::default(),
             checkout: None,
@@ -1224,6 +1277,39 @@ image = "node"
         assert_eq!(refs.isolated["app-1"], BTreeSet::from(["db".to_string()]));
         assert_eq!(refs.isolated["app-2"], BTreeSet::from(["db".to_string()]));
         assert_eq!(refs.live_instances, BTreeSet::from(["app-1".to_string(), "app-2".to_string()]));
+    }
+
+    #[test]
+    fn a_global_service_is_refused_to_an_instance_on_another_runtime() {
+        use crate::runtime::of;
+        let config = Config::parse(REFS_CONFIG).unwrap();
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let check = |rt, global, list: &[&str]| check_global_on(&config, of(rt), of(global), &names(list), "app-1");
+        assert!(check(Runtime::Docker, Runtime::Docker, &["db", "cache"]).is_ok());
+        assert!(check(Runtime::Podman, Runtime::Docker, &["db"]).is_ok(), "its own service goes with it");
+        assert!(check(Runtime::Podman, Runtime::Docker, &[]).is_ok());
+        assert_eq!(
+            check(Runtime::Podman, Runtime::Docker, &["db", "cache"]).unwrap_err().to_string(),
+            "`app-1` runs on podman, but its global service `cache` would run on docker, and one network can't join \
+             both; `DEVSANDBOX_RUNTIME=podman` puts the service on podman too"
+        );
+    }
+
+    #[test]
+    fn the_other_runtimes_are_those_the_projects_instances_are_recorded_on() {
+        let mut state = refs_state();
+        for (key, project, runtime) in [
+            ("app-1", "proj", Runtime::Docker),
+            ("app-2", "proj", Runtime::Podman),
+            ("plain-1", "proj", Runtime::Podman),
+            ("foreign", "other", Runtime::Apple),
+        ] {
+            let i = state.instances.get_mut(key).unwrap();
+            (i.project, i.runtime) = (project.into(), Some(runtime));
+        }
+        let others = |default| other_runtimes(&state, "proj", default);
+        assert_eq!(others(Runtime::Docker), BTreeSet::from([Runtime::Podman]));
+        assert_eq!(others(Runtime::Apple), BTreeSet::from([Runtime::Docker, Runtime::Podman]));
     }
 
     #[test]

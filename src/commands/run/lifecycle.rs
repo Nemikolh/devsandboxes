@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{LifecycleCommand, SandboxProperties};
 use crate::features::{FeatureMetadata, ResolvedFeature};
-use crate::runtime::backend;
+use crate::runtime::Backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hook {
@@ -95,6 +95,7 @@ pub(super) fn run_host_commands(dir: &Path, cmd: &LifecycleCommand) -> Result<()
 }
 
 pub(crate) fn exec_lifecycle(
+    rt: &dyn Backend,
     container: &str,
     workspace: &str,
     env: Option<&BTreeMap<String, String>>,
@@ -108,7 +109,7 @@ pub(crate) fn exec_lifecycle(
         }
         let args = lifecycle_argv(container, workspace, env, remote_user, ssh_auth_sock, argv);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        backend().run_checked(&arg_refs)?;
+        rt.run_checked(&arg_refs)?;
     }
     Ok(())
 }

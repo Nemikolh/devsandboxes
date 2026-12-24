@@ -720,7 +720,7 @@ mod tests {
         let (one, two, child) = (format!("{sandbox}-1"), format!("{sandbox}-2"), format!("{sandbox}-child"));
         let cleanup = || {
             for name in [&one, &two, &child, &leak] {
-                crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{name}"), &project, name);
+                crate::commands::rm::remove_container(crate::runtime::backend(), &format!("{NAME_PREFIX}{name}"), &project, name);
             }
         };
         crate::test_support::with_cleanup(cleanup, || {
@@ -815,7 +815,7 @@ mod tests {
         let (one, two, other) = (format!("{sandbox}-1"), format!("{sandbox}-2"), format!("{plain}-1"));
         let cleanup = || {
             for name in [&one, &two, &other] {
-                crate::commands::rm::remove_container(&format!("{NAME_PREFIX}{name}"), &project, name);
+                crate::commands::rm::remove_container(crate::runtime::backend(), &format!("{NAME_PREFIX}{name}"), &project, name);
             }
         };
         let mounts = |container: &str| {
@@ -839,7 +839,7 @@ mod tests {
 
             write("clone");
             let resolved = crate::config::Config::load(&cfg).unwrap().resolve_sandbox(&sandbox).unwrap();
-            let (r, lines) = super::super::notes::capture(|| super::super::warn_on_drift(&cfg, &container, &resolved));
+            let (r, lines) = super::super::notes::capture(|| super::super::warn_on_drift(crate::runtime::backend(), &cfg, &container, &resolved));
             r.unwrap();
             assert!(lines.iter().any(|l| l.contains(&format!("devsandbox rebuild {one}"))), "a switch is drift: {lines:?}");
 

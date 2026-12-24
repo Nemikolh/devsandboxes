@@ -1093,13 +1093,38 @@ fn binders_are_the_running_others_or_every_other_when_the_runtime_cant_say() {
     };
     let row = |name: &str, s: &str| crate::runtime::ContainerRow { name: name.into(), state: s.into(), ..Default::default() };
     let binds_of = |i: &Instance| vec![(i.base_folder.clone(), i.instance_id == "up")];
-    let listed = || Ok(vec![row("devsandbox-me", "running"), row("devsandbox-up", "running"), row("devsandbox-down", "exited")]);
+    let listed = |_| Ok(vec![row("devsandbox-me", "running"), row("devsandbox-up", "running"), row("devsandbox-down", "exited")]);
     let got = binders_from("me", Ok(state()), listed, binds_of).unwrap();
     assert_eq!(got, [(PathBuf::from("/up"), true)]);
-    let mut got = binders_from("me", Ok(state()), || anyhow::bail!("no runtime"), binds_of).unwrap();
+    let mut got = binders_from("me", Ok(state()), |_| anyhow::bail!("no runtime"), binds_of).unwrap();
     got.sort();
     assert_eq!(got, [(PathBuf::from("/down"), false), (PathBuf::from("/up"), true)], "every other instance counts");
     assert_eq!(binders_from("me", Err(anyhow::anyhow!("unreadable")), listed, binds_of), None, "state unknown: on");
+}
+
+#[test]
+fn binders_ask_each_instances_own_runtime_and_one_down_counts_only_its_own() {
+    use crate::runtime::Runtime;
+    let mut entries = String::new();
+    for (id, runtime) in [("me", "docker"), ("d-up", "docker"), ("d-down", "docker"), ("p-up", "podman"), ("p-down", "podman")] {
+        entries += &format!(
+            "[instance.{id}]\nsandbox = \"s\"\ninstance_id = \"{id}\"\ncontainer = \"devsandbox-{id}\"\nruntime = \"{runtime}\"\nfolder = \"/{id}\"\nbase_folder = \"/{id}\"\nworkspace = \"/w\"\ncreated_unix = 0\n"
+        );
+    }
+    let state = || toml::from_str::<State>(&entries).unwrap();
+    let up = |name: &str| crate::runtime::ContainerRow { name: name.into(), state: "running".into(), ..Default::default() };
+    let binds_of = |i: &Instance| vec![(i.base_folder.clone(), false)];
+    let bases = |podman_down: bool| -> Vec<PathBuf> {
+        let list = |rt| match rt {
+            Runtime::Docker => Ok(vec![up("devsandbox-me"), up("devsandbox-d-up"), up("devsandbox-p-down")]),
+            Runtime::Podman if podman_down => anyhow::bail!("podman is down"),
+            Runtime::Podman => Ok(vec![up("devsandbox-p-up")]),
+            Runtime::Apple => panic!("no instance runs there"),
+        };
+        binders_from("me", Ok(state()), list, binds_of).unwrap().into_iter().map(|(base, _)| base).collect()
+    };
+    assert_eq!(bases(false), [PathBuf::from("/d-up"), PathBuf::from("/p-up")]);
+    assert_eq!(bases(true), ["/d-up", "/p-down", "/p-up"].map(PathBuf::from), "docker's own stay as docker says");
 }
 
 fn only_id(d: &Data) -> String {

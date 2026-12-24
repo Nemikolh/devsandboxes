@@ -12,7 +12,7 @@ use crate::config::{
     parse_shorthand, FeatureOptions, MountContext, ResolvedSandbox, SandboxProperties,
 };
 use crate::features::{self, FeatureMetadata};
-use crate::runtime::{backend, NAME_PREFIX};
+use crate::runtime::{Backend, NAME_PREFIX};
 
 use super::mounts::{
     creatable_feature_source, feature_mount_decision, guard_create, provision_bind_source, MountDecision, Provisioned,
@@ -45,6 +45,7 @@ pub(super) fn privileged_decision(sandbox: bool, features: &[String], supported:
 }
 
 pub(super) fn feature_container_opts(
+    rt: &dyn Backend,
     props: &SandboxProperties,
     ctx: &MountContext,
     existing: &[String],
@@ -100,7 +101,7 @@ pub(super) fn feature_container_opts(
             match feature_mount_decision(
                 &resolved,
                 &taken,
-                backend().supports_file_binds(),
+                rt.supports_file_binds(),
                 probe,
             ) {
                 MountDecision::Apply => {
@@ -151,18 +152,18 @@ pub(crate) fn features_image(project: &str, sandbox: &str) -> String {
     format!("{NAME_PREFIX}feat-{project}-{sandbox}")
 }
 
-pub(super) fn image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Result<String> {
-    let base = base_image_for(dir, project, sandbox)?;
+pub(super) fn image_for(rt: &dyn Backend, dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Result<String> {
+    let base = base_image_for(rt, dir, project, sandbox)?;
     let props = &sandbox.properties;
     match &props.features {
         Some(features) if !features.is_empty() => {
-            build_features_image(dir, project, sandbox, &base, features)
+            build_features_image(rt, dir, project, sandbox, &base, features)
         }
         _ => Ok(base),
     }
 }
 
-fn base_image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Result<String> {
+fn base_image_for(rt: &dyn Backend, dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Result<String> {
     let props = &sandbox.properties;
     if let Some(image) = &props.image {
         return Ok(image.clone());
@@ -177,7 +178,7 @@ fn base_image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Resul
         .with_context(|| format!("sandbox `{}`: `build.dockerfile` is required", sandbox.name))?;
     let tag = sandbox_image(project, &sandbox.name);
     let args = services::build_args(
-        backend(),
+        rt,
         dir,
         &tag,
         dockerfile,
@@ -187,7 +188,7 @@ fn base_image_for(dir: &Path, project: &str, sandbox: &ResolvedSandbox) -> Resul
     crate::key_guard::check_argv(&args)?;
     crate::worker_policy::enforce_argv(dir, &args)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    backend().run_checked(&arg_refs)?;
+    rt.run_checked(&arg_refs)?;
     Ok(tag)
 }
 
@@ -197,6 +198,7 @@ struct FeatureBuild {
 }
 
 fn build_features_image(
+    rt: &dyn Backend,
     dir: &Path,
     project: &str,
     sandbox: &ResolvedSandbox,
@@ -271,7 +273,7 @@ fn build_features_image(
     let updates_label = format!("{}={}", crate::updates::LABEL, crate::updates::to_label(&baked));
 
     let tag = features_image(project, &sandbox.name);
-    features_build(&tag, &dockerfile_path, &context, &updates_label)?;
+    features_build(rt, &tag, &dockerfile_path, &context, &updates_label)?;
 
     let entrypoints: Vec<(String, String)> = ordered
         .iter()
@@ -281,7 +283,7 @@ fn build_features_image(
         })
         .collect();
     if !entrypoints.is_empty() {
-        let image_entrypoint = backend()
+        let image_entrypoint = rt
             .image_entrypoint(&tag)
             .with_context(|| format!("cannot read the ENTRYPOINT of `{tag}`"))?;
         std::fs::write(context.join(ENTRYPOINT_WRAPPER_FILE), entrypoint_wrapper(&entrypoints))
@@ -289,19 +291,19 @@ fn build_features_image(
         let dockerfile_path = context.join("Dockerfile.devsandbox-entrypoint");
         std::fs::write(&dockerfile_path, entrypoint_dockerfile(&tag, &image_entrypoint))
             .with_context(|| format!("cannot write {}", dockerfile_path.display()))?;
-        features_build(&tag, &dockerfile_path, &context, &updates_label)?;
+        features_build(rt, &tag, &dockerfile_path, &context, &updates_label)?;
     }
     Ok(tag)
 }
 
-fn features_build(tag: &str, dockerfile: &Path, context: &Path, label: &str) -> Result<()> {
+fn features_build(rt: &dyn Backend, tag: &str, dockerfile: &Path, context: &Path, label: &str) -> Result<()> {
     let args: Vec<String> =
         ["build", "-t", tag, "--label", label, "-f", &dockerfile.to_string_lossy(), &context.to_string_lossy()]
             .map(str::to_string)
             .into();
     crate::key_guard::check_argv(&args)?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    backend().run_checked(&refs)
+    rt.run_checked(&refs)
 }
 
 const ENTRYPOINT_WRAPPER_FILE: &str = "devsandbox-entrypoint.sh";
@@ -509,6 +511,7 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::backend;
     use crate::features::FeatureOption;
 
     #[test]
@@ -787,7 +790,7 @@ chmod +x ./devcontainer-features-install.sh && \
             )])),
             ..Default::default()
         };
-        let opts = feature_container_opts(&props, &ctx, &[], "/workspaces/app", None);
+        let opts = feature_container_opts(backend(), &props, &ctx, &[], "/workspaces/app", None);
         let _ = std::fs::remove_dir_all(&dir);
         let shared = shared.to_str().unwrap();
         assert_eq!(
@@ -835,7 +838,7 @@ chmod +x ./devcontainer-features-install.sh && \
             )])),
             ..Default::default()
         };
-        let opts = feature_container_opts(&props, &ctx, &[], "/workspaces/app", None);
+        let opts = feature_container_opts(backend(), &props, &ctx, &[], "/workspaces/app", None);
         let _ = std::fs::remove_dir_all(&dir);
         let shared = shared.to_str().unwrap();
         assert_eq!(
@@ -872,7 +875,7 @@ chmod +x ./devcontainer-features-install.sh && \
             features: Some(BTreeMap::from([(fixture.to_string(), FeatureOptions::Options(BTreeMap::new()))])),
             ..Default::default()
         };
-        let opts = feature_container_opts(&props, &ctx, &[], "/workspaces/app", None);
+        let opts = feature_container_opts(backend(), &props, &ctx, &[], "/workspaces/app", None);
         let created = shared.join("codex/app-2").is_dir();
         let _ = std::fs::remove_dir_all(&dir);
         let opts = opts.unwrap();
@@ -929,7 +932,7 @@ chmod +x ./devcontainer-features-install.sh && \
             )])),
             ..Default::default()
         };
-        let opts = feature_container_opts(&props, &ctx, &[], "/workspaces/app", None);
+        let opts = feature_container_opts(backend(), &props, &ctx, &[], "/workspaces/app", None);
         let kinds = [shared.join("upd.v2").is_dir(), shared.join("conf.d").is_dir(), shared.join("token").is_file()];
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(kinds, [true, true, true]);
@@ -992,7 +995,7 @@ chmod +x ./devcontainer-features-install.sh && \
         )]);
 
         let project = services::project_id(&config_dir).unwrap();
-        let result = build_features_image(&config_dir, &project, &sandbox, "alpine:3.20", &features)
+        let result = build_features_image(backend(), &config_dir, &project, &sandbox, "alpine:3.20", &features)
             .map_err(|e| format!("{e:#}"))
             .and_then(|tag| {
                 let run = crate::test_support::runtime_cmd()

@@ -21,14 +21,15 @@ use std::time::{Duration, Instant};
 use super::bridge::{self, Bridge};
 use super::hash;
 use crate::devsbd::{format_procs, Arch};
+use crate::runtime::ContainerRef;
 
 pub struct Route {
-    pub container: String,
+    pub container: ContainerRef,
     pub arch: Option<Arch>,
     pub host: String,
     pub port: u16,
     pub label: String,
-    pub process_container: String,
+    pub process_container: ContainerRef,
     pub agent: bool,
 }
 
@@ -49,10 +50,12 @@ pub struct Opened {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessLookup {
-    Helper { container: String },
-    Probe { container: String },
+    Helper { container: Option<ContainerRef> },
+    Probe { container: ContainerRef },
     None,
 }
+
+pub type Probe = Box<dyn Fn(&ContainerRef, u16) -> Option<String> + Send + Sync>;
 
 pub type Opener = Box<dyn Fn(&AtomicBool) -> Result<(Opened, Bridge), String> + Send + Sync>;
 
@@ -70,7 +73,7 @@ pub fn local_opener(resolve: Box<dyn Fn() -> Result<Route, String> + Send + Sync
 fn lookup_for(route: &Route) -> ProcessLookup {
     let container = route.process_container.clone();
     if route.process_container == route.container {
-        ProcessLookup::Helper { container }
+        ProcessLookup::Helper { container: Some(container) }
     } else {
         ProcessLookup::Probe { container }
     }
@@ -80,7 +83,7 @@ pub struct ForwardSpec {
     pub bind: IpAddr,
     pub host_port: HostPort,
     pub open: Opener,
-    pub probe: Box<dyn Fn(&str, u16) -> Option<String> + Send + Sync>,
+    pub probe: Probe,
 }
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -125,7 +128,7 @@ struct Shared {
     notes: Mutex<Notes>,
     route_label: Mutex<String>,
     dial: Mutex<(String, u16)>,
-    probe: Box<dyn Fn(&str, u16) -> Option<String> + Send + Sync>,
+    probe: Probe,
     probe_target: Mutex<(ProcessLookup, u16)>,
     process: Mutex<Option<String>>,
     handlers: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -447,7 +450,7 @@ fn refresh_process(shared: &Arc<Shared>, bridge: &Arc<Mutex<Bridge>>) {
     let found = match lookup {
         ProcessLookup::Helper { container } => {
             helper_answer(|| bridge.lock().unwrap().listening(port, LOOKUP_TIMEOUT))
-                .unwrap_or_else(|| (shared.probe)(&container, port))
+                .unwrap_or_else(|| container.and_then(|c| (shared.probe)(&c, port)))
         }
         ProcessLookup::Probe { container } => (shared.probe)(&container, port),
         ProcessLookup::None => None,
@@ -487,6 +490,7 @@ fn sleep_interruptible(dur: Duration, stop: &Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::default_runtime;
     use std::io::{Read, Write};
     use std::net::Ipv4Addr;
 
@@ -511,17 +515,18 @@ mod tests {
 
     #[test]
     fn local_opener_lookup_follows_the_process_container() {
+        let on_default = |name: &str| ContainerRef::new(default_runtime(), name);
         let route = |process_container: &str| Route {
-            container: "c".into(),
+            container: on_default("c"),
             arch: None,
             host: "127.0.0.1".into(),
             port: 80,
             label: "x:80".into(),
-            process_container: process_container.into(),
+            process_container: on_default(process_container),
             agent: true,
         };
-        assert_eq!(lookup_for(&route("c")), ProcessLookup::Helper { container: "c".into() });
-        assert_eq!(lookup_for(&route("svc")), ProcessLookup::Probe { container: "svc".into() });
+        assert_eq!(lookup_for(&route("c")), ProcessLookup::Helper { container: Some(on_default("c")) });
+        assert_eq!(lookup_for(&route("svc")), ProcessLookup::Probe { container: on_default("svc") });
         let open = local_opener(Box::new(|| Err("no running container".into())));
         assert_eq!(open(&AtomicBool::new(false)).err().as_deref(), Some("no running container"));
     }
@@ -702,18 +707,18 @@ mod tests {
     fn loopback_route(container: String, arch: Arch, port: u16) -> Opener {
         local_opener(Box::new(move || {
             Ok(Route {
-                container: container.clone(),
+                container: ContainerRef::new(default_runtime(), &container),
                 arch: Some(arch),
                 host: "127.0.0.1".into(),
                 port,
                 label: format!("test:{port}"),
-                process_container: container.clone(),
+                process_container: ContainerRef::new(default_runtime(), &container),
                 agent: true,
             })
         }))
     }
 
-    fn no_probe() -> Box<dyn Fn(&str, u16) -> Option<String> + Send + Sync> {
+    fn no_probe() -> Probe {
         Box::new(|_, _| None)
     }
 
@@ -747,7 +752,7 @@ mod tests {
         crate::test_support::with_cleanup(cleanup, || {
             let run = ["run", "-d", "--name", &name];
             assert!(ok(crate::test_support::runtime_cmd().args(run).args(run_args).args(["alpine:3.20", "sh", "-c", serve])));
-            let arch = install(&name, None).unwrap();
+            let arch = install(crate::runtime::backend(), &name, None).unwrap();
             forwards_to_a_loopback_echo_server(&name, arch);
             listening_process_comes_from_the_helper(&name, arch)?;
             forward_to_a_closed_port_notes_refused(&name, arch);
@@ -837,7 +842,7 @@ mod tests {
     }
 
     fn listening_process_comes_from_the_helper(name: &str, arch: Arch) -> Result<(), &'static str> {
-        let fallback = || -> Box<dyn Fn(&str, u16) -> Option<String> + Send + Sync> {
+        let fallback = || -> Probe {
             Box::new(|container, _| Some(format!("fallback in {container}")))
         };
         let process_of = |forward: &Forward| {
@@ -863,19 +868,19 @@ mod tests {
         assert!(wait_active(&direct), "forward never became Active: {:?}", direct.status().state);
         let found = process_of(&direct).ok_or("listening process never found")?;
         assert!(found.contains(" (pid ") && !found.contains("fallback"), "{found}");
-        assert_eq!(crate::commands::port::listening_procs(name, 8080), None, "lsof path can't tell");
+        assert_eq!(crate::commands::port::listening_procs(&ContainerRef::new(default_runtime(), name), 8080), None, "lsof path can't tell");
         drop(direct);
 
         let elsewhere = {
             let name = name.to_string();
             Box::new(move || {
                 Ok(Route {
-                    container: name.clone(),
+                    container: ContainerRef::new(default_runtime(), &name),
                     arch: Some(arch),
                     host: "127.0.0.1".into(),
                     port: 8080,
                     label: "test:8080 (via)".into(),
-                    process_container: "svc-container".into(),
+                    process_container: ContainerRef::new(default_runtime(), "svc-container"),
                     agent: true,
                 })
             })

@@ -26,6 +26,7 @@ use super::helper::EndpointError;
 use crate::devsbd::endpoint::Request;
 use crate::devsbd::mux::Conn;
 use crate::endpoints::{Caller, Endpoint, Via};
+use crate::runtime::Runtime;
 use crate::state::State;
 
 #[derive(serde::Deserialize)]
@@ -46,6 +47,7 @@ fn yes() -> bool {
 pub struct Target {
     pub instance: String,
     pub container: String,
+    pub runtime: Runtime,
     pub endpoint: Endpoint,
     pub workspace: String,
     pub user: Option<String>,
@@ -113,6 +115,7 @@ pub fn target(state: &State, instance: &str, name: &str, start: bool, host_agent
     Ok(Target {
         instance: key.clone(),
         container: recorded.container.clone(),
+        runtime: recorded.runtime(),
         endpoint: endpoint.clone(),
         workspace: exec.cwd.to_string(),
         user: exec.user.map(str::to_string),
@@ -256,6 +259,7 @@ mod tests {
         let want = Target {
             instance: "web".into(),
             container: "devsandbox-web".into(),
+            runtime: crate::runtime::default_runtime(),
             endpoint: Endpoint { name: "zidane".into(), via: Via::Socket("/run/zidane.sock".into()), caller: CallerLine::Line },
             workspace: "/w".into(),
             user: None,

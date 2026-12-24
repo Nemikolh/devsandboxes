@@ -57,8 +57,8 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     let props = &sandbox.properties;
     let isolation_args = run::isolation_decision(props.isolation, || b.gvisor_support())?;
     let bind = host_dir(dir, baked)?;
-    let facts = run::image_facts(&image, &isolation_args);
-    let (plan, seccomp) = run::plan_for(&image, run::accounts(props, &facts), props, false, false, &isolation_args);
+    let facts = run::image_facts(b, &image, &isolation_args);
+    let (plan, seccomp) = run::plan_for(b, &image, run::accounts(props, &facts), props, false, false, &isolation_args);
     let (identity_args, warning) =
         run::create_args(&plan, b.name() == "podman", seccomp.as_deref(), &[], std::slice::from_ref(&bind));
     if let Some(warning) = warning {

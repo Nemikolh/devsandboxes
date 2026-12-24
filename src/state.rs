@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::runtime::{Backend, ContainerRef, Runtime};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub sandbox: String,
@@ -27,6 +29,8 @@ pub struct Instance {
     #[serde(default)]
     pub project: String,
     pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Runtime>,
     pub folder: PathBuf,
     #[serde(default)]
     pub base_folder: PathBuf,
@@ -233,6 +237,18 @@ fn is_true(b: &bool) -> bool {
 }
 
 impl Instance {
+    pub fn runtime(&self) -> Runtime {
+        self.runtime.unwrap_or_else(crate::runtime::default_runtime)
+    }
+
+    pub fn backend(&self) -> &'static dyn Backend {
+        crate::runtime::of(self.runtime())
+    }
+
+    pub fn container_ref(&self) -> ContainerRef {
+        ContainerRef::new(self.runtime(), &self.container)
+    }
+
     pub fn now() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -406,6 +422,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_instance_keeps_its_runtime_and_one_without_follows_the_default_unwritten() {
+        let entry = |runtime: &str| {
+            format!(
+                "sandbox = \"web\"\ncontainer = \"devsandbox-web\"\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n{runtime}"
+            )
+        };
+        for (runtime, bin) in [("docker", "docker"), ("podman", "podman"), ("apple", "container")] {
+            let line = format!("runtime = \"{runtime}\"");
+            let instance: Instance = toml::from_str(&entry(&line)).unwrap();
+            assert_eq!((instance.backend().runtime(), instance.backend().name()), (instance.runtime(), bin));
+            assert_eq!(instance.container_ref(), ContainerRef::new(instance.runtime(), "devsandbox-web"));
+            assert!(toml::to_string(&instance).unwrap().contains(&line));
+        }
+        let old: Instance = toml::from_str(&entry("")).unwrap();
+        assert_eq!(old.runtime(), crate::runtime::default_runtime());
+        assert!(!toml::to_string(&old).unwrap().contains("runtime = "), "a rewrite never pins it to the writer's default");
+        assert!(toml::from_str::<Instance>(&entry("runtime = \"lxc\"")).is_err());
+    }
+
+    #[test]
     fn roundtrips() {
         let mut state = State::default();
         state.instances.insert(
@@ -415,6 +451,7 @@ mod tests {
                 instance_id: "repo-abc1".into(),
                 project: "abc12345".into(),
                 container: "devsandbox-repo-abc1".into(),
+                runtime: Some(Runtime::Podman),
                 folder: "/home/u/repository-1".into(),
                 base_folder: "/home/u/repository-1".into(),
                 checkout: None,

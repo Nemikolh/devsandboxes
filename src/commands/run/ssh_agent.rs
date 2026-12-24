@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::runtime::backend;
+use crate::runtime::Backend;
 use crate::state::{Instance, State};
 
 pub(crate) const SSH_AGENT_TARGET: &str = "/run/devsandbox/ssh-agent.sock";
@@ -25,8 +25,8 @@ fn magic_socket(macos: bool, backend: &str) -> bool {
     macos && backend == "docker"
 }
 
-fn host_magic_socket() -> bool {
-    magic_socket(cfg!(target_os = "macos"), backend().name())
+fn host_magic_socket(rt: &dyn Backend) -> bool {
+    magic_socket(cfg!(target_os = "macos"), rt.name())
 }
 
 pub(crate) fn ssh_agent_dir() -> Option<PathBuf> {
@@ -64,14 +64,14 @@ fn symlink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
     ))
 }
 
-pub(super) fn ssh_agent_forward(instance_id: &str) -> Result<Option<(String, String)>> {
-    if !cfg!(unix) || !backend().supports_file_binds() {
+pub(super) fn ssh_agent_forward(rt: &dyn Backend, instance_id: &str) -> Result<Option<(String, String)>> {
+    if !cfg!(unix) || !rt.supports_file_binds() {
         return Ok(None);
     }
     let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") else {
         return Ok(None);
     };
-    if host_magic_socket() {
+    if host_magic_socket(rt) {
         return Ok(Some((
             format!("{MAGIC_SSH_AUTH_SOCK}:{SSH_AGENT_TARGET}"),
             SSH_AGENT_TARGET.to_string(),
@@ -104,7 +104,7 @@ pub(super) fn mount_refusal(git_hosts: &[String]) -> Option<String> {
 }
 
 pub(crate) fn ssh_agent_refresh(info: &Instance) {
-    if !cfg!(unix) || info.ssh_auth_sock.is_none() || host_magic_socket() {
+    if !cfg!(unix) || info.ssh_auth_sock.is_none() || host_magic_socket(info.backend()) {
         return;
     }
     let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") else {

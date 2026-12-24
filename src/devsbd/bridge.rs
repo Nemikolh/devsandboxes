@@ -22,7 +22,7 @@ use super::control::{self, Request, Response, Status};
 use super::proto::caps;
 use super::agent_filter::{self, Gate};
 use super::{notify, proto, relay_mode, BIN};
-use crate::runtime::backend;
+use crate::runtime::{Backend, ContainerRef};
 use crate::state::{Instance, State};
 
 pub enum Transport {
@@ -531,10 +531,10 @@ fn spawn_managed(
     });
     if with_agent {
         let gate = Gate::for_instance(info, refusal_report(key, &info.instance_id, sink, log)).map(Arc::new);
-        spawn_observed(&info.container, hash, Some(host_agent), gate, notify, Some(observe))
+        spawn_observed(&info.container_ref(), hash, Some(host_agent), gate, notify, Some(observe))
     } else {
         let none: Option<fn() -> Option<PathBuf>> = None;
-        spawn_observed(&info.container, hash, none, None, notify, Some(observe))
+        spawn_observed(&info.container_ref(), hash, none, None, notify, Some(observe))
     }
 }
 
@@ -564,11 +564,11 @@ pub(crate) fn spawn_brokered(key: &str, info: &Instance, broker: Arc<dyn Broker>
     let services =
         Services { broker: Some(broker), ..Services::new(key.to_string(), info.instance_id.clone(), sink, control) };
     let none: Option<fn() -> Option<PathBuf>> = None;
-    spawn_with(&info.container, hash, none, Some(services))
+    spawn_with(&info.container_ref(), hash, none, Some(services))
 }
 
 
-pub fn spawn_for(container: &str, hash: &str, with_agent: bool) -> Option<Bridge> {
+pub fn spawn_for(container: &ContainerRef, hash: &str, with_agent: bool) -> Option<Bridge> {
     if with_agent {
         spawn_with(container, hash, Some(host_agent), None)
     } else {
@@ -578,7 +578,7 @@ pub fn spawn_for(container: &str, hash: &str, with_agent: bool) -> Option<Bridge
 }
 
 fn spawn_with(
-    container: &str,
+    container: &ContainerRef,
     hash: &str,
     agent: Option<impl Fn() -> Option<PathBuf> + Send + 'static>,
     notify: Option<Services>,
@@ -640,14 +640,14 @@ impl Link {
 }
 
 fn spawn_observed(
-    container: &str,
+    container: &ContainerRef,
     hash: &str,
     agent: Option<impl Fn() -> Option<PathBuf> + Send + 'static>,
     gate: Option<Arc<Gate>>,
     notify: Option<Services>,
     observe: Option<Observer>,
 ) -> Option<Bridge> {
-    let mut child = bridge_command(container)
+    let mut child = bridge_command(container.backend(), &container.name)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -656,11 +656,11 @@ fn spawn_observed(
     let stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
-    Some(attach_with(child.into(), stdin, stdout, stderr, hash, container, None, agent, gate, notify, observe))
+    Some(attach_with(child.into(), stdin, stdout, stderr, hash, &container.name, None, agent, gate, notify, observe))
 }
 
-pub fn bridge_command(container: &str) -> Command {
-    let mut cmd = Command::new(backend().bin());
+pub fn bridge_command(rt: &dyn Backend, container: &str) -> Command {
+    let mut cmd = rt.command();
     cmd.args(["exec", "-i", "-u", "root", container, BIN, "bridge"]);
     cmd
 }
@@ -1116,7 +1116,7 @@ impl Bridges {
                     }
                     None => {
                         let failed =
-                            BridgeStatus::Failed(format!("cannot run `{} exec` for the bridge", backend().bin()));
+                            BridgeStatus::Failed(format!("cannot run `{} exec` for the bridge", info.backend().name()));
                         self.log_status(&info.container, &failed);
                         self.board.set(&info.container, failed);
                     }
@@ -1347,7 +1347,12 @@ impl Drop for BridgeWorker {
 pub(crate) mod tests {
     use super::*;
     use crate::devsbd::{hash, install, start_daemon};
+    use crate::runtime::backend;
     use std::process::Command;
+
+    fn on_default(name: &str) -> ContainerRef {
+        ContainerRef::new(backend().runtime(), name)
+    }
 
     fn ok(cmd: &mut Command) -> bool {
         matches!(cmd.output(), Ok(o) if o.status.success())
@@ -2348,10 +2353,10 @@ pub(crate) mod tests {
             if !ok(crate::test_support::runtime_cmd().args(["exec", &name, "apk", "add", "--no-cache", "-q", "openssh-client-default"])) {
                 return Err("apk add failed (no network?)");
             }
-            let arch = install(&name, None).unwrap();
+            let arch = install(backend(), &name, None).unwrap();
             let bridge = || {
                 let agent_path = sock.clone();
-                spawn_with(&name, hash(arch).unwrap(), Some(move || Some(agent_path.clone())), None).unwrap()
+                spawn_with(&on_default(&name), hash(arch).unwrap(), Some(move || Some(agent_path.clone())), None).unwrap()
             };
             let ssh_add = || {
                 crate::test_support::runtime_cmd()
@@ -2371,7 +2376,7 @@ pub(crate) mod tests {
             assert!(list().contains("devsbd-relay-test"), "via self-started daemon");
             drop(boot);
 
-            start_daemon(&name);
+            start_daemon(backend(), &name);
             let early = ssh_add();
             std::thread::sleep(Duration::from_millis(300));
             let long = bridge();
@@ -2398,7 +2403,7 @@ pub(crate) mod tests {
             let old_pid = old.split_whitespace().next().unwrap().to_string();
             let fake = format!("printf '{old_pid} outdated\\n' > /run/devsandbox/devsbd.pid");
             assert!(ok(crate::test_support::runtime_cmd().args(["exec", &name, "sh", "-c", &fake])));
-            start_daemon(&name);
+            start_daemon(backend(), &name);
             let mut replaced = false;
             for _ in 0..50 {
                 let now = pidfile();
@@ -2421,7 +2426,7 @@ pub(crate) mod tests {
             assert_eq!(fresh.outcome(Duration::from_secs(5)), Some(Ok(())));
             assert!(list().contains("devsbd-relay-test"), "via new daemon");
             let before = pidfile();
-            start_daemon(&name);
+            start_daemon(backend(), &name);
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(pidfile(), before);
 
@@ -2445,7 +2450,7 @@ pub(crate) mod tests {
                         })
                         .collect();
                     let none: Option<fn() -> Option<PathBuf>> = None;
-                    let port_bridge = spawn_with(&name, hash(arch).unwrap(), none, None).unwrap();
+                    let port_bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, None).unwrap();
                     assert_eq!(port_bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "agent-less bridge");
                     port_bridges.push(port_bridge);
                     clients.into_iter().map(|c| c.join().unwrap()).collect::<Vec<_>>()
@@ -2468,11 +2473,11 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             let (to, rx) = services("notify-test", no_control());
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_with(&name, hash(arch).unwrap(), none, Some(to)).unwrap();
+            let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, Some(to)).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             assert!(ok(crate::test_support::runtime_cmd().args(["exec", &name, BIN, "notify", "--key", "k", "hello"])));
             let got = rx.recv_timeout(Duration::from_secs(15)).expect("notification delivered");
@@ -2511,8 +2516,8 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             fn apply(n: Notification) -> Result<Option<(String, crate::inbox::Shown)>, String> {
                 panic!("an open reached the Inbox: {:?}", n.message)
             }
@@ -2529,7 +2534,7 @@ pub(crate) mod tests {
             };
             let to = Services::new("open-test".into(), "open-test-id".into(), sink(apply, hooks), no_control());
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_with(&name, hash(arch).unwrap(), none, Some(to)).unwrap();
+            let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, Some(to)).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             let exec = |env: &[&str], script: &str| {
                 let mut cmd = crate::test_support::runtime_cmd();
@@ -2587,7 +2592,7 @@ pub(crate) mod tests {
                     s.spawn(move || {
                         assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", name, "alpine:3.20", "sleep", "300"])));
                         sh(name, setup);
-                        install(name, None).unwrap();
+                        install(backend(), name, None).unwrap();
                         let opener = format!("readlink {}", crate::devsbd::OPENER);
                         assert_eq!(sh(name, &opener), "devsbd", "the BIN_DIR names are linked");
                     });
@@ -2620,8 +2625,8 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
 
             let put = |title: &str| {
                 let json = format!(r#"{{"key":"pr-1","title":"{title}","state":"active"}}"#);
@@ -2636,7 +2641,7 @@ pub(crate) mod tests {
 
             let (to, rx) = services("thread-test", no_control());
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_with(&name, hash(arch).unwrap(), none, Some(to)).unwrap();
+            let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, Some(to)).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
             let first = rx.recv_timeout(Duration::from_secs(15)).expect("put delivered");
@@ -2664,8 +2669,8 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             let devsbd = |args: &[&str]| crate::test_support::runtime_cmd().args(["exec", &name, BIN]).args(args).output().unwrap();
 
             let features = devsbd(&["features"]);
@@ -2690,7 +2695,7 @@ pub(crate) mod tests {
 
             let (to, rx) = services("send-test", no_control());
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_with(&name, hash(arch).unwrap(), none, Some(to)).unwrap();
+            let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, Some(to)).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             let mut got = Vec::new();
             for _ in 0..3 {
@@ -2717,8 +2722,8 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             let ensure = || crate::test_support::runtime_cmd().args(["exec", &name, BIN, "ensure", "web", "--key", "pr-1"]).output().unwrap();
 
             let out = ensure();
@@ -2733,7 +2738,7 @@ pub(crate) mod tests {
             });
             let (to, _notes) = services("control-test", control);
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_with(&name, hash(arch).unwrap(), none, Some(to)).unwrap();
+            let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, Some(to)).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             let mut out = ensure();
             for _ in 0..50 {
@@ -2913,8 +2918,8 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             host_reply(&path, OWNER, "before");
 
             let followers = Arc::new(Followers::new());
@@ -2929,7 +2934,7 @@ pub(crate) mod tests {
                     }
                 });
                 let none: Option<fn() -> Option<PathBuf>> = None;
-                let bridge = spawn_with(&name, hash(arch).unwrap(), none, Some(to)).unwrap();
+                let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, Some(to)).unwrap();
                 assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
                 let ls = || crate::test_support::runtime_cmd().args(["exec", &name, BIN, "ls"]).output().unwrap().status.code();
                 let mut code = ls();
@@ -3005,7 +3010,7 @@ pub(crate) mod tests {
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
             assert!(sh("adduser -D -u 1234 u && printf real > /home/u/.taken && chown u /home/u/.taken").0);
-            let arch = install(&name, None).unwrap();
+            let arch = install(backend(), &name, None).unwrap();
             let file = |path: &str, phantom: &str| PhantomFile {
                 owner: "u".into(),
                 path: path.into(),
@@ -3019,13 +3024,13 @@ pub(crate) mod tests {
                 proxy_env: Vec::new(),
                 credentials: Vec::new(),
             };
-            super::super::sync_broker(&name, Some(&spec)).unwrap();
-            start_daemon(&name);
+            super::super::sync_broker(backend(), &name, Some(&spec)).unwrap();
+            start_daemon(backend(), &name);
 
             let broker: Arc<dyn Broker> = Arc::new(HttpBroker);
             let (to, _notes) = services("broker-test", no_control());
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_with(&name, hash(arch).unwrap(), none, Some(Services { broker: Some(broker), ..to })).unwrap();
+            let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, Some(Services { broker: Some(broker), ..to })).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
             let mut got = (false, String::new());
@@ -3114,7 +3119,7 @@ pub(crate) mod tests {
         let pidfile = || sh("cat /run/devsandbox/devsbd.pid").1;
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
+            let arch = install(backend(), &name, None).unwrap();
             let spec = BrokerSpec {
                 listeners: vec![Listener { port: 41002, mode: Mode::BaseUrl { upstream: "sentry.io".into() } }],
                 proxy_listeners: Vec::new(),
@@ -3122,10 +3127,10 @@ pub(crate) mod tests {
                 proxy_env: Vec::new(),
                 credentials: Vec::new(),
             };
-            super::super::sync_broker(&name, Some(&spec)).unwrap();
-            start_daemon(&name);
+            super::super::sync_broker(backend(), &name, Some(&spec)).unwrap();
+            start_daemon(backend(), &name);
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge_a = spawn_with(&name, hash(arch).unwrap(), none, brokered("a")).unwrap();
+            let bridge_a = spawn_with(&on_default(&name), hash(arch).unwrap(), none, brokered("a")).unwrap();
             assert_eq!(bridge_a.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge to helper A");
             let mut through_a = served("a", "one\n");
 
@@ -3134,7 +3139,7 @@ pub(crate) mod tests {
             let old_pid = old.split_whitespace().next().unwrap().to_string();
             let outdated = format!("printf '{old_pid} outdated\\n' > /run/devsandbox/devsbd.pid");
             assert!(sh(&outdated).0);
-            start_daemon(&name);
+            start_daemon(backend(), &name);
             let mut replaced = false;
             for _ in 0..50 {
                 let now = pidfile();
@@ -3146,7 +3151,7 @@ pub(crate) mod tests {
             }
             assert!(replaced, "helper B took over");
 
-            let bridge_b = spawn_with(&name, hash(arch).unwrap(), none, brokered("b")).unwrap();
+            let bridge_b = spawn_with(&on_default(&name), hash(arch).unwrap(), none, brokered("b")).unwrap();
             assert_eq!(bridge_b.outcome(Duration::from_secs(10)), Some(Ok(())), "a new bridge reaches helper B");
             let mut through_b = served("b", "two\n");
             assert_eq!(say(&mut through_a, "still\n"), "a still\n", "the connection opened through A survived the takeover");
@@ -3186,10 +3191,10 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sh", "-c", serve])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_with(&name, hash(arch).unwrap(), none, None).unwrap();
+            let bridge = spawn_with(&on_default(&name), hash(arch).unwrap(), none, None).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             assert_eq!(
                 bridge.peer_caps(),
@@ -3250,11 +3255,11 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             let board = BridgeBoard::default();
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+            let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             let link = board.link(&name).expect("published by the handshake");
             assert_ne!(link.caps & caps::RPC, 0);
@@ -3313,8 +3318,8 @@ pub(crate) mod tests {
         crate::test_support::with_cleanup(cleanup, || {
             let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "python3", "-c", ECHO];
             assert!(ok(crate::test_support::runtime_cmd().args(run)));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             an_endpoint_stream_reaches_a_unix_socket_in_the_container(&name, arch);
             endpoint_open_on_the_daemon_reaches_the_containers_socket(&name, arch, &dirs[0]);
             the_endpoint_verb_pipes_stdio_and_listens_for_the_containers_socket(&name, arch, &dirs[1]);
@@ -3339,7 +3344,7 @@ pub(crate) mod tests {
 
         let board = BridgeBoard::default();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
         assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
         let client = HelperClient::new(board.clone(), |_| {});
 
@@ -3381,7 +3386,7 @@ pub(crate) mod tests {
 
         let board = BridgeBoard::default();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
         assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
         let state = echo_state(name, state_dir);
@@ -3423,7 +3428,7 @@ pub(crate) mod tests {
 
         let bridge = |board: &BridgeBoard| {
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+            let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             bridge
         };
@@ -3516,7 +3521,7 @@ pub(crate) mod tests {
             let echo = format!("rm -f /run/echo.sock; exec python3 -c \"{ECHO}\"");
             let run = ["run", "-d", "--name", &name, "python:3.13-alpine", "sh", "-c", &echo];
             assert!(ok(crate::test_support::runtime_cmd().args(run)));
-            let arch = install(&name, None).unwrap();
+            let arch = install(backend(), &name, None).unwrap();
             assert!(ok(crate::test_support::runtime_cmd().args(["stop", "-t", "0", &name])));
 
             std::fs::create_dir_all(&state_dir).unwrap();
@@ -3530,7 +3535,9 @@ pub(crate) mod tests {
             std::fs::write(&state, record).unwrap();
             let board = BridgeBoard::default();
             let client = HelperClient::new(board.clone(), |_| {});
-            let start = format!("exec {} start {name} >/dev/null", crate::runtime::backend().bin());
+            let (program, leading) = backend().engine();
+            let engine = [vec![program], leading].concat().join(" ");
+            let start = format!("exec {engine} start {name} >/dev/null");
             let verbs = Runner {
                 program: vec!["sh".into(), "-c".into(), start.into(), "sh".into()],
                 spool: state_dir.join("spool"),
@@ -3560,9 +3567,9 @@ pub(crate) mod tests {
                         assert!(Instant::now() < deadline, "never started");
                         std::thread::sleep(Duration::from_millis(100));
                     }
-                    start_daemon(&name);
+                    start_daemon(backend(), &name);
                     let none: Option<fn() -> Option<PathBuf>> = None;
-                    let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+                    let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
                     assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
                     bridge
                 })
@@ -3606,7 +3613,7 @@ pub(crate) mod tests {
 
         let board = BridgeBoard::default();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let bridge = spawn_observed(name, hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
         assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
         let state = echo_state(name, state_dir);
@@ -3686,11 +3693,11 @@ pub(crate) mod tests {
         };
         crate::test_support::with_cleanup(cleanup, || {
             assert!(ok(crate::test_support::runtime_cmd().args(["run", "-d", "--name", &name, "alpine:3.20", "sleep", "300"])));
-            let arch = install(&name, None).unwrap();
-            start_daemon(&name);
+            let arch = install(backend(), &name, None).unwrap();
+            start_daemon(backend(), &name);
             let board = BridgeBoard::default();
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&name, hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+            let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
             std::fs::create_dir_all(&state_dir).unwrap();

@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -31,7 +31,7 @@ use anyhow::{Context, Result};
 use super::resolve_instance;
 use crate::config::Config;
 use crate::credentials::instance::InstanceClaim;
-use crate::runtime::{backend, bounded};
+use crate::runtime::{bounded, Backend};
 use crate::state::{Instance, State};
 
 const GOTO_WAIT_SECS: u32 = 30;
@@ -134,10 +134,10 @@ pub fn goto_status(goto: &Goto, outcome: &GotoOutcome, hint: &str) -> String {
     format!("opened VS Code; --goto dropped ({why}){hint}")
 }
 
-pub fn goto_in(container: &str, workspace: &str, goto: &Goto) -> GotoOutcome {
+pub fn goto_in(rt: &dyn Backend, container: &str, workspace: &str, goto: &Goto) -> GotoOutcome {
     let arg = goto.arg_in(workspace);
     let wait = GOTO_WAIT_SECS.to_string();
-    let mut cmd = Command::new(backend().bin());
+    let mut cmd = rt.command();
     cmd.args(["exec", "-u", "root", container, crate::devsbd::BIN, "vscode-goto", &arg, "--wait", &wait])
         .stdin(Stdio::null());
     match bounded::run(&mut cmd, GOTO_OUTPUT_CAP, GOTO_TIMEOUT) {
@@ -301,8 +301,8 @@ pub fn launch(
         Some(file) => ("--file-uri", file.as_str()),
         None => ("--folder-uri", info.workspace.as_str()),
     };
-    let (authority, hint) = if backend().name() == "container" {
-        let image = apple_image_reference(&info.container).unwrap_or_default();
+    let (authority, hint) = if info.backend().name() == "container" {
+        let image = apple_image_reference(info.backend(), &info.container).unwrap_or_default();
         let payload = serde_json::json!({ "id": info.container, "image": image }).to_string();
         (
             format!("apple-container+{}", hex_encode(&payload)),
@@ -328,14 +328,14 @@ pub fn launch(
         return Ok(format!("opening VS Code → {instance}{hint}"));
     };
     let outcome = match info.devsbd_arch {
-        Some(_) => goto_in(&info.container, &info.workspace, goto),
+        Some(_) => goto_in(info.backend(), &info.container, &info.workspace, goto),
         None => GotoOutcome::NoHelper,
     };
     Ok(goto_status(goto, &outcome, hint))
 }
 
-fn apple_image_reference(container: &str) -> Option<String> {
-    let json = backend().inspect_json(container).ok()?;
+fn apple_image_reference(rt: &dyn Backend, container: &str) -> Option<String> {
+    let json = rt.inspect_json(container).ok()?;
     let v: serde_json::Value = serde_json::from_str(&json).ok()?;
     let obj = v.get(0).unwrap_or(&v);
     obj.get("configuration")?
@@ -433,9 +433,9 @@ mod tests {
             let _ = crate::test_support::runtime_cmd().args(["rm", "-f", &name]).output();
         };
         crate::test_support::with_cleanup(cleanup, || {
-            crate::devsbd::install(&name, None).unwrap();
+            crate::devsbd::install(crate::runtime::backend(), &name, None).unwrap();
             crate::devsbd::fake_vscode_window(&name);
-            let outcome = goto_in(&name, "/workspaces/repo/", &goto("src/a.rs", Some(4), Some(2)));
+            let outcome = goto_in(crate::runtime::backend(), &name, "/workspaces/repo/", &goto("src/a.rs", Some(4), Some(2)));
             assert_eq!(outcome, GotoOutcome::Opened);
             let argv = crate::test_support::runtime_cmd().args(["exec", &name, "cat", "/tmp/rec/argv"]).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&argv.stdout), "-g\n/workspaces/repo/src/a.rs:4:2\n");

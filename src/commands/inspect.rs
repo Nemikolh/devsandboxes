@@ -10,14 +10,14 @@ use anyhow::Result;
 use super::resolve_container;
 use crate::render::{classify_json_line, JsonLine};
 use crate::style::{Role, Style};
-use crate::runtime::backend;
 use crate::state::{Instance, State};
 
 pub fn inspect(name: &str, json: bool) -> Result<()> {
     let state = State::load()?;
     let container = resolve_container(&state, name)?;
-    let raw = backend().inspect_json(&container)?;
-    if let Some(info) = state.instances.values().find(|i| i.container == container) {
+    let rt = container.backend();
+    let raw = rt.inspect_json(&container.name)?;
+    if let Some(info) = state.instances.values().find(|i| i.container == container.name) {
         eprintln!("{}", browser_line(info));
         if info.profile.is_some() {
             let allowed = crate::snapshot::allowed_now(&mut Default::default(), info);
@@ -25,7 +25,7 @@ pub fn inspect(name: &str, json: bool) -> Result<()> {
         }
         match helper_line(info) {
             Some(line) => eprintln!("{line}"),
-            None => crate::commands::run::cgroup::warn_if_outside(&container),
+            None => crate::commands::run::cgroup::warn_if_outside(rt, &container.name),
         }
     }
     println!("{}", render(Style::stdout(), &raw, json));
