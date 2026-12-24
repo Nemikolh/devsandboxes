@@ -2050,7 +2050,7 @@ mod tests {
         };
         let is_snapshot = |u: &DaemonUpdate| matches!(u, DaemonUpdate::Snapshot(..));
         let DaemonUpdate::Snapshot(first, machines) = next(is_snapshot) else { unreachable!() };
-        assert_eq!(first.snapshot.runtime_name, "Disk", "a new watch's first push");
+        assert_eq!(first.snapshot.depth, crate::snapshot::Depth::Disk, "a new watch's first push");
         assert!(machines.is_empty(), "a machines watch, none registered");
 
         let mut other = client::connect_with(&sock, "test", &version, Duration::from_secs(5), &|_, _| Ok(())).unwrap();
@@ -2061,7 +2061,7 @@ mod tests {
 
         let daemon = spawn_daemon(&sock, opts(1, 2000));
         let DaemonUpdate::Snapshot(again, _) = next(is_snapshot) else { unreachable!() };
-        assert_eq!(again.snapshot.runtime_name, "Disk", "watched again");
+        assert_eq!(again.snapshot.depth, crate::snapshot::Depth::Disk, "watched again");
         drop(tx);
         worker.join().unwrap();
         let _ = daemon.join();
@@ -2073,7 +2073,7 @@ mod tests {
     fn snapshot_pushes_parse_or_say_why() {
         let wire = json!({
             "dir": "/cfg", "instances": [], "sandboxes": [], "services": [], "sandbox_count": 2,
-            "runtime_name": "docker", "runtime_version": "24", "error": null,
+            "runtimes": [{"name": "docker", "installed": true, "version": "24", "error": null}], "error": null,
             "thread_children": {"d-id": {"k": "web-k"}},
         });
         let DaemonUpdate::Snapshot(list, machines) = snapshot_update(wire) else { panic!("not parsed") };
@@ -2086,7 +2086,7 @@ mod tests {
         assert_eq!(watch_call(Path::new("/cfg")), ("instances.watch", json!({"dir": "/cfg", "machines": true})));
         let federated = json!({
             "dir": "/cfg", "instances": [], "sandboxes": [], "services": [], "sandbox_count": 0,
-            "runtime_name": "docker", "runtime_version": null, "error": null,
+            "runtimes": [], "error": null,
             "machines": [{"name": "box", "kind": "ssh", "target": "me@box", "state": "unreachable", "error": "refused",
                 "version": null, "runtime": null, "command": null, "agent": false}],
         });

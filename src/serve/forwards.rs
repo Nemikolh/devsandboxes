@@ -36,7 +36,7 @@ use super::machines::inbound::Neighbors;
 use crate::commands::{port, services, tunnel};
 use crate::config::{Config, ForwardPort, ServiceScope};
 use crate::devsbd::forward::{local_opener, Forward, ForwardSpec, ForwardState, ForwardStatus, HostPort, PREFER_SPAN};
-use crate::state::State;
+use crate::state::{Running, State};
 
 pub const POLL: Duration = Duration::from_millis(500);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -130,7 +130,7 @@ enum Cmd {
     Add { req: AddRequest, reply: Sender<Result<Added, ApiError>> },
     Remove { id: u64, reply: Sender<Result<Removed, ApiError>> },
     Open { req: OpenRequest, reply: Sender<Result<OpenForward, ApiError>> },
-    Sync(Vec<String>),
+    Sync(Running),
     Stop,
 }
 
@@ -190,7 +190,7 @@ impl Drop for Registry {
 }
 
 impl Handle {
-    pub fn sync(&self, running: Vec<String>) {
+    pub fn sync(&self, running: Running) {
         let _ = self.tx.send(Cmd::Sync(running));
     }
 
@@ -631,7 +631,7 @@ impl Daemon {
         started.map(|(_, now)| now)
     }
 
-    fn sync(&mut self, running: &[String]) {
+    fn sync(&mut self, running: &Running) {
         self.drop_unregistered();
         let Ok(state) = State::load() else { return };
         for dir in super::host::config_roots(&state) {
@@ -736,11 +736,11 @@ fn bind_open<T>(
     start(HostPort::Prefer(0)).map_err(|e| (bind_failed(HostPort::Prefer(port), &e), None))
 }
 
-fn running_keys(state: &State, running: &[String], root: &Path) -> BTreeSet<String> {
+fn running_keys(state: &State, running: &Running, root: &Path) -> BTreeSet<String> {
     state
         .instances
         .iter()
-        .filter(|(_, i)| running.contains(&i.container))
+        .filter(|(_, i)| running.has(i))
         .filter(|(_, i)| i.config_dir.as_deref().is_none_or(|d| d == root))
         .map(|(key, _)| key.clone())
         .collect()
@@ -1358,10 +1358,10 @@ forwardPorts = ["redis:6379"]
         add("b", "devsandbox-b", Some("/cfg/b"));
         add("old", "devsandbox-old", None);
         add("stopped", "devsandbox-stopped", Some("/cfg/a"));
-        let running: Vec<String> = ["devsandbox-a", "devsandbox-b", "devsandbox-old"].map(String::from).into();
+        let running = Running::on_default(&["devsandbox-a", "devsandbox-b", "devsandbox-old"]);
         let keys = running_keys(&state, &running, Path::new("/cfg/a"));
         assert_eq!(keys, ["a", "old"].map(String::from).into());
-        assert!(running_keys(&state, &[], Path::new("/cfg/a")).is_empty());
+        assert!(running_keys(&state, &Running::on_default(&[]), Path::new("/cfg/a")).is_empty());
     }
 
     #[test]

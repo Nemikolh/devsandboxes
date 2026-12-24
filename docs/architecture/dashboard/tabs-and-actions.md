@@ -299,9 +299,10 @@ Credentials are always listed. Each keeps its own selected row.
   credential or a secret `d` says it revokes rules and kept answers only,
   a credential or a secret being `devsandbox access revoke`'s.
 
-The header's totals line (`data.rs` `totals_line`) ends with the runtime
-and its version (`docker 24.0.7`, `docker ?` while unknown), or `no
-runtime` on a host without one (`Snapshot.no_runtime`, a driver:
+The header's totals line (`data.rs` `totals_line`) ends with each installed
+runtime in use and its version (`docker 24.0.7, podman 5.4.0`, `docker ?`
+while unknown), or `no runtime` on a host without one
+(`Snapshot::no_runtime`, a driver:
 [../daemon/host-poll.md](../daemon/host-poll.md#a-host-with-no-runtime)).
 It marks the snapshot stale with why when the daemon
 connection is down, or after `STALE_AFTER_SECS` without a push.

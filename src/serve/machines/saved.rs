@@ -146,7 +146,7 @@ mod tests {
         let dir = scratch("trip");
         let path = dir.join("remotes.json");
         assert_eq!(load(&path).unwrap(), Saved::default(), "missing: empty");
-        let rows = json!({"dir": "/r", "instances": [{"name": "web-1"}], "runtime_name": "docker"});
+        let rows = json!({"dir": "/r", "instances": [{"name": "web-1"}], "runtimes": [{"name": "docker", "installed": true}]});
         let never = Machine { name: "never".into(), ..Machine::default() };
         let lap = Machine { default_root: Some("/r".into()), ..machine("lap", &[("/r", rows.clone())], Some(1_761_550_000)) };
         let saved = of(&[lap, machine("box", &[], None), never], 42);
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn restored_rows_are_unreachable_until_the_link_connects() {
-        let rows = json!({"dir": "/r", "instances": [{"name": "web-1", "root": "/r"}], "runtime_name": "podman"});
+        let rows = json!({"dir": "/r", "instances": [{"name": "web-1", "root": "/r"}], "runtimes": [{"name": "podman", "installed": true}]});
         let at = 1_761_566_400;
         let saved = of(&[machine("lap", &[("/r", rows.clone()), ("/old", json!({}))], Some(at)), machine("gone", &[], None)], 0);
         let remotes = Remotes::default();

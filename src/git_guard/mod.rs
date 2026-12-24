@@ -28,7 +28,7 @@ use anyhow::Result;
 
 use crate::config::{substitute, Config, MountContext, SandboxProperties};
 use crate::runtime::Runtime;
-use crate::state::{Instance, State};
+use crate::state::{Instance, Running, State};
 
 mod acts;
 mod asks;
@@ -393,7 +393,7 @@ pub(crate) struct Guarded {
 pub(crate) fn watch_pass(
     key: &str,
     state: &State,
-    running: &[String],
+    running: &Running,
     held: &mut Held,
     deep: bool,
     stop: &dyn Fn() -> bool,
@@ -406,8 +406,7 @@ pub(crate) fn watch_pass(
     for base in own.iter().filter_map(|b| b.base.canonicalize().ok()) {
         held.hold(&base);
     }
-    let listed_on = crate::runtime::default_runtime();
-    let counts = |i: &Instance| i.runtime() != listed_on || running.contains(&i.container);
+    let counts = |i: &Instance| running.may_have(i);
     let others = match own.iter().any(|b| b.off) {
         true => binding(key, state, counts, |i| binds(i).into_iter().map(|b| (b.base.to_path_buf(), b.off)).collect()),
         false => Vec::new(),

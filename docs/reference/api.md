@@ -389,12 +389,21 @@ first:
 
 | `depth` | adds | cost |
 |---|---|---|
-| `disk` | state + config only; every container status is `{"state": "unknown"}`, no drift, cpu/mem or `runtime_version` | no runtime call |
-| `listing` | container statuses, drift, `runtime_version` | tens of ms |
+| `disk` | state + config only; every container status is `{"state": "unknown"}`, no drift, cpu/mem or runtime `version` | no runtime call |
+| `listing` | container statuses, drift, each runtime's `version` | tens of ms |
 | `full` (absent) | `cpu`/`mem` | about 1.5 s on docker (a stats sample) |
 
 The result's top-level `depth` says how far it went (`disk`, `listing`,
 `full`): the asked one, `disk` on a host with no runtime.
+
+`runtimes` lists the container runtimes in use, the default one first, then
+those instances are recorded on: `[{"name": "docker", "installed": true,
+"version": "27.3.1", "error": null}]`, `name` being `docker`, `podman` or
+`apple`. They are asked in parallel. One that is down, slow or not
+installed has an `error` (in the snapshot's `error` too), and its
+containers are `unknown`, or in a watched root's pushes their last known
+status, never `missing`. Each instance row says its `runtime`, and a
+service's `containers` are `[name, status, runtime]`.
 
 Each instance row carries `profile` (absent when it has none) and
 `profile_disallowed` (`true` when its sandbox no longer allows that
@@ -420,11 +429,10 @@ thread's `child` key names, as the control ops resolve it (a key ambiguous
 across sandboxes is left out). `{}` when there are none or the state
 doesn't read (the snapshot's `error` says why). Not in `ps --json`.
 
-On a host with no container runtime installed (its binary isn't on
-`PATH`: a driver) any `depth` is `disk` and nothing is asked of a runtime;
-the snapshot's `no_runtime` is `true` and its `error` says nothing about
-the runtime ([host-poll.md](../architecture/daemon/host-poll.md#a-host-with-no-runtime)).
-`no_runtime` is `false` everywhere else.
+On a host with none of its `runtimes` installed (no binary on `PATH`: a
+driver) any `depth` is `disk` and nothing is asked of a runtime;
+each entry is `"installed": false` with a `null` `error`
+([host-poll.md](../architecture/daemon/host-poll.md#a-host-with-no-runtime)).
 
 Errors: `invalid` (missing or relative `dir`, unknown `depth`), `not-found`
 (no such directory).
@@ -445,7 +453,7 @@ watch, and so does hanging up. A client re-watches after a reconnect.
 While at least one connection watches a root, the daemon's container poll
 runs every 2 s (otherwise on container events and a timer, see
 `instances.changed`) and joins every watched root against its
-one listing; stats (`cpu`/`mem`) are asked at most every 7 s, and at once
+one listing of each runtime in use; stats (`cpu`/`mem`) are asked at most every 7 s, and at once
 for a root that hasn't had them yet. A snapshot between stats passes
 carries each running container's last `cpu`/`mem` over and says `depth`
 `full` like a stats pass: a push's `depth` is how complete it is (`disk`:
@@ -1998,7 +2006,7 @@ remote `thread_children` aren't merged. Plus, top-level:
 
 | field | |
 |---|---|
-| `machines` | every machine (registered, and the inbound neighbors up now), by name, then those seen through this host's control plane: `{"name", "kind", "target", "command", "state", "error", "behind", "behind_here", "version", "runtime", "depth", "agent", "capacity", "via", "exposed_by"}`; `kind` and `target` as `machines.list`'s, `command` the remote devsandbox (`null`: `devsandbox`), `runtime` its `runtime_name` once a snapshot came (`null` for one with `no_runtime`), `depth` the shallowest `depth` of its roots' last pushes once every root it listed has pushed (`full` for one with no roots, `null` before), `agent` this host's grant (as `machines.list`'s), `capacity` its [capacity](#capacity) from its last push (`null` before one carried it), `via` `null`, `exposed_by` as `machines.list`'s (this host's graph, on a lifted entry too), `behind` and `behind_here` as `machines.list`'s (a lifted entry's `behind` the control plane's view's while the control plane is connected, its `behind_here` `null`) |
+| `machines` | every machine (registered, and the inbound neighbors up now), by name, then those seen through this host's control plane: `{"name", "kind", "target", "command", "state", "error", "behind", "behind_here", "version", "runtime", "depth", "agent", "capacity", "via", "exposed_by"}`; `kind` and `target` as `machines.list`'s, `command` the remote devsandbox (`null`: `devsandbox`), `runtime` the `name` of the first installed of its `runtimes` once a snapshot came (`null` when none is), `depth` the shallowest `depth` of its roots' last pushes once every root it listed has pushed (`full` for one with no roots, `null` before), `agent` this host's grant (as `machines.list`'s), `capacity` its [capacity](#capacity) from its last push (`null` before one carried it), `via` `null`, `exposed_by` as `machines.list`'s (this host's graph, on a lifted entry too), `behind` and `behind_here` as `machines.list`'s (a lifted entry's `behind` the control plane's view's while the control plane is connected, its `behind_here` `null`) |
 
 On a fleet member, the machines its control plane sees (the control plane's federated push to
 this host's watch of it, this host left out) follow, each one `via` the

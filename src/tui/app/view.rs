@@ -12,6 +12,7 @@ use crate::commands::vscode::Goto;
 use crate::config::SandboxText;
 use crate::daemon_config::WebReaches;
 use crate::serve::api::WebReachChoice;
+use crate::runtime::Runtime;
 use crate::snapshot::PhaseRow;
 use crate::tui::data::{ContainerStatus, InstanceRow, Node};
 use crate::tui::settings::{SETTINGS, Settings};
@@ -1098,17 +1099,18 @@ fn inspect_target(instances: &[InstanceRow], target: Target) -> Option<String> {
     }
 }
 
-fn service_inspect_target(containers: &[(String, ContainerStatus)]) -> Option<String> {
+fn service_inspect_target(containers: &[(String, ContainerStatus, Runtime)]) -> Option<String> {
     containers
         .iter()
-        .find(|(_, s)| matches!(s, ContainerStatus::Running(_)))
+        .find(|(_, s, _)| matches!(s, ContainerStatus::Running(_)))
         .or_else(|| containers.first())
-        .map(|(name, _)| name.clone())
+        .map(|(name, _, _)| name.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::default_runtime;
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
 
@@ -1369,7 +1371,7 @@ mod tests {
         assert_eq!(view(&app).inspect, "(no containers)");
         assert_eq!(app.take_pending_fetch(), [Fetch::Config { kind: ConfigKind::Service, name: "svc".into() }]);
         let mut app = new_app();
-        app.set_snapshot(service_snapshot(vec![("devsandbox-svc-1".into(), ContainerStatus::Running("Up".into()))]));
+        app.set_snapshot(service_snapshot(vec![("devsandbox-svc-1".into(), ContainerStatus::Running("Up".into()), default_runtime())]));
         app.tab = Tab::Services;
         app.on_key(key(KeyCode::Char('e')));
         assert_eq!(view(&app).kind, ConfigKind::Service);
@@ -1841,6 +1843,7 @@ mod tests {
             name: name.into(),
             sandbox: sandbox.into(),
             container: format!("devsandbox-{name}"),
+            runtime: crate::runtime::default_runtime(),
             status,
             uptime_secs: 0,
             cpu: None,
@@ -1886,14 +1889,14 @@ mod tests {
     fn service_inspect_target_prefers_running() {
         use crate::tui::data::ContainerStatus;
         let running = vec![
-            ("svc-1".to_string(), ContainerStatus::Exited("x".into())),
-            ("svc-2".to_string(), ContainerStatus::Running("Up".into())),
+            ("svc-1".to_string(), ContainerStatus::Exited("x".into()), default_runtime()),
+            ("svc-2".to_string(), ContainerStatus::Running("Up".into()), default_runtime()),
         ];
         assert_eq!(service_inspect_target(&running), Some("svc-2".into()));
 
         let none_running = vec![
-            ("svc-1".to_string(), ContainerStatus::Exited("x".into())),
-            ("svc-2".to_string(), ContainerStatus::Missing),
+            ("svc-1".to_string(), ContainerStatus::Exited("x".into()), default_runtime()),
+            ("svc-2".to_string(), ContainerStatus::Missing, default_runtime()),
         ];
         assert_eq!(service_inspect_target(&none_running), Some("svc-1".into()));
 

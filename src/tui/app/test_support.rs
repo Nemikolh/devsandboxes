@@ -81,6 +81,7 @@ pub(super) fn snapshot_with(n: usize) -> Snapshot {
             name: format!("inst{i}"),
             sandbox: "s".into(),
             container: format!("devsandbox-inst{i}"),
+            runtime: crate::runtime::default_runtime(),
             status: ContainerStatus::Missing,
             uptime_secs: 0,
             cpu: None,
@@ -128,12 +129,10 @@ pub(super) fn snapshot_with(n: usize) -> Snapshot {
         sandboxes,
         services: Vec::new(),
         sandbox_count: 1,
-        runtime_name: "docker".into(),
-        runtime_version: None,
+        runtimes: vec![crate::snapshot::RuntimeRow { name: crate::runtime::default_runtime(), installed: true, version: None, error: None }],
         collected_at: std::time::Instant::now(),
         depth: crate::snapshot::Depth::Full,
         error: None,
-        no_runtime: false,
     }
 }
 
@@ -151,7 +150,7 @@ pub(super) fn machine_app() -> App {
     }
     s.instances.extend(remote.instances);
     s.sandboxes.extend(remote.sandboxes);
-    let mut db = service_snapshot(vec![("devsandbox-svc-db".into(), running())]).services.remove(0);
+    let mut db = service_snapshot(vec![("devsandbox-svc-db".into(), running(), crate::runtime::default_runtime())]).services.remove(0);
     db.name = "db".into();
     db.machine = Some("box".into());
     db.root = Some("/r/one".into());
@@ -194,6 +193,7 @@ pub(super) fn orphan_snapshot() -> Snapshot {
         name: "orphan0".into(),
         sandbox: "gone".into(),
         container: "devsandbox-orphan0".into(),
+        runtime: crate::runtime::default_runtime(),
         status: ContainerStatus::Missing,
         uptime_secs: 0,
         cpu: None,
@@ -222,12 +222,10 @@ pub(super) fn orphan_snapshot() -> Snapshot {
         sandboxes: Vec::new(),
         services: Vec::new(),
         sandbox_count: 0,
-        runtime_name: "docker".into(),
-        runtime_version: None,
+        runtimes: vec![crate::snapshot::RuntimeRow { name: crate::runtime::default_runtime(), installed: true, version: None, error: None }],
         collected_at: std::time::Instant::now(),
         depth: crate::snapshot::Depth::Full,
         error: None,
-        no_runtime: false,
     }
 }
 
@@ -316,7 +314,7 @@ pub(super) fn toks(line: &str) -> Vec<String> {
     line.split_whitespace().map(str::to_string).collect()
 }
 
-pub(super) fn service_snapshot(containers: Vec<(String, ContainerStatus)>) -> Snapshot {
+pub(super) fn service_snapshot(containers: Vec<(String, ContainerStatus, crate::runtime::Runtime)>) -> Snapshot {
     Snapshot {
         instances: Vec::new(),
         sandboxes: Vec::new(),
@@ -336,12 +334,10 @@ pub(super) fn service_snapshot(containers: Vec<(String, ContainerStatus)>) -> Sn
             machine: None,
         }],
         sandbox_count: 0,
-        runtime_name: "docker".into(),
-        runtime_version: None,
+        runtimes: vec![crate::snapshot::RuntimeRow { name: crate::runtime::default_runtime(), installed: true, version: None, error: None }],
         collected_at: std::time::Instant::now(),
         depth: crate::snapshot::Depth::Full,
         error: None,
-        no_runtime: false,
     }
 }
 

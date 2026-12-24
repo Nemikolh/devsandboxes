@@ -1201,7 +1201,7 @@ impl Executor for Subprocess {
         #[cfg(unix)]
         {
             crate::serve::helper::shared()
-                .is_some_and(|c| c.offers(&child.container, method, &self.caller).unwrap_or(false))
+                .is_some_and(|c| c.offers(&child.container_ref(), method, &self.caller).unwrap_or(false))
         }
         #[cfg(not(unix))]
         {
@@ -1223,7 +1223,7 @@ impl Executor for Subprocess {
             use std::sync::{mpsc, Arc};
             let client = crate::serve::helper::shared().ok_or("no host daemon to call the child's helper")?;
             let mut call = client
-                .call(&child.container, method, params, Obj::new(), &self.caller, &|| false)
+                .call(&child.container_ref(), method, params, Obj::new(), &self.caller, &|| false)
                 .map_err(|e| format!("`{method}` in the child: {e}"))?;
             let (done, disarmed) = mpsc::channel::<()>();
             let timed_out = Arc::new(AtomicBool::new(false));

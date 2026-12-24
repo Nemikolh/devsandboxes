@@ -16,8 +16,8 @@ limitation means editing this file in the same commit.
   "gvisor"` on a sandbox or template (runsc on docker, refused where the
   host can't). Next: a `runtime` key pinning a
   sandbox to docker, podman or Apple `container` (an instance keeps the
-  runtime it was created on, but `ps`, the dashboard, `gc` and the daemon's
-  bridges only see the default one's containers); then `isolation = "vm"`, a VM per sandbox.
+  runtime it was created on, but `gc`, `service ls`, `update` and the
+  daemon's capacity report only see the default one); then `isolation = "vm"`, a VM per sandbox.
   → [plan](plans/active/isolation.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints

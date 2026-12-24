@@ -217,12 +217,13 @@ pub fn totals_line(snapshot: &Snapshot, age: std::time::Duration, error: Option<
         .services
         .iter()
         .flat_map(|s| &s.containers)
-        .filter(|(_, st)| !matches!(st, ContainerStatus::Missing | ContainerStatus::Unknown))
+        .filter(|(_, st, _)| !matches!(st, ContainerStatus::Missing | ContainerStatus::Unknown))
         .count();
-    let runtime = match snapshot.no_runtime {
-        true => "no runtime".to_string(),
-        false => format!("{} {}", snapshot.runtime_name, snapshot.runtime_version.as_deref().unwrap_or("?")),
-    };
+    let installed = snapshot.runtimes.iter().filter(|r| r.installed);
+    let runtimes: Vec<String> = installed
+        .map(|r| format!("{} {}", crate::runtime::of(r.name).name(), r.version.as_deref().unwrap_or("?")))
+        .collect();
+    let runtime = if runtimes.is_empty() { "no runtime".to_string() } else { runtimes.join(", ") };
 
     let mut line = format!(
         "{} {} · {running} running / {stopped} stopped · {service_containers} service {} · {runtime}",
@@ -254,6 +255,7 @@ fn plural<'a>(n: usize, singular: &'a str, plural: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{default_runtime, Runtime};
     use std::time::Instant;
 
     #[test]
@@ -271,6 +273,7 @@ mod tests {
             name: name.into(),
             sandbox: "s".into(),
             container: format!("devsandbox-{name}"),
+            runtime: crate::runtime::default_runtime(),
             status,
             uptime_secs: 0,
             cpu: None,
@@ -305,7 +308,7 @@ mod tests {
             containers: containers
                 .into_iter()
                 .enumerate()
-                .map(|(i, s)| (format!("c{i}"), s))
+                .map(|(i, s)| (format!("c{i}"), s, default_runtime()))
                 .collect(),
             used_by: Vec::new(),
             env_len: 0,
@@ -316,6 +319,10 @@ mod tests {
             mesh_root: None,
             machine: None,
         }
+    }
+
+    fn runtime(name: Runtime, version: Option<&str>) -> crate::snapshot::RuntimeRow {
+        crate::snapshot::RuntimeRow { name, installed: true, version: version.map(str::to_string), error: None }
     }
 
     fn snap(
@@ -329,12 +336,10 @@ mod tests {
             sandboxes: Vec::new(),
             services,
             sandbox_count,
-            runtime_name: "docker".into(),
-            runtime_version: runtime_version.map(str::to_string),
+            runtimes: vec![runtime(Runtime::Docker, runtime_version)],
             collected_at: Instant::now(),
             depth: crate::snapshot::Depth::Full,
             error: None,
-            no_runtime: false,
         }
     }
 
@@ -384,11 +389,19 @@ mod tests {
 
     #[test]
     fn totals_line_names_no_runtime_on_a_driver() {
-        let s = Snapshot { no_runtime: true, ..snap(Vec::new(), Vec::new(), 1, None) };
+        let mut s = snap(Vec::new(), Vec::new(), 1, None);
+        s.runtimes[0].installed = false;
         assert_eq!(
             totals_line(&s, std::time::Duration::from_secs(0), None),
             "1 sandbox · 0 running / 0 stopped · 0 service containers · no runtime",
         );
+    }
+
+    #[test]
+    fn totals_line_names_every_runtime_in_use() {
+        let mut s = snap(Vec::new(), Vec::new(), 1, Some("27"));
+        s.runtimes.push(runtime(Runtime::Podman, Some("5.4")));
+        assert!(totals_line(&s, std::time::Duration::ZERO, None).ends_with(" · docker 27, podman 5.4"));
     }
 
     #[test]

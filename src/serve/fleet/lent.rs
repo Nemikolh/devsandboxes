@@ -1354,8 +1354,8 @@ mod tests {
             "services": [
                 {"name": "db", "used_by": ["in", "own"]},
                 {"name": "cache", "scope": "isolated", "used_by": ["in", "own"], "containers": [
-                    ["devsandbox-svc-p-i1-cache", {"Running": "Up"}], ["devsandbox-svc-p-o1-cache", {"Running": "Up"}]]},
-                {"name": "pg", "scope": "global", "used_by": ["in"], "containers": [["devsandbox-svc-p-pg", {"Running": "Up"}]]},
+                    ["devsandbox-svc-p-i1-cache", {"state": "running", "text": "Up"}, "docker"], ["devsandbox-svc-p-o1-cache", {"state": "running", "text": "Up"}, "docker"]]},
+                {"name": "pg", "scope": "global", "used_by": ["in"], "containers": [["devsandbox-svc-p-pg", {"state": "running", "text": "Up"}, "docker"]]},
             ],
             "sandboxes": [{"name": "web"}],
             "thread_children": {"id-own": {"k": "own"}, "id-in": {"k": "in", "j": "own"}},
@@ -1373,7 +1373,7 @@ mod tests {
         filter_snapshot(&mut snap, root);
         assert_eq!(snap["instances"], json!([{"name": "in", "root": "/nonexistent/fleet/control_plane/cfg", "instance_id": "i1"}]));
         assert_eq!(snap["services"][0]["used_by"], json!(["in"]));
-        assert_eq!(snap["services"][1]["containers"], json!([["devsandbox-svc-p-i1-cache", {"Running": "Up"}]]), "another root's isolated copy cut");
+        assert_eq!(snap["services"][1]["containers"], json!([["devsandbox-svc-p-i1-cache", {"state": "running", "text": "Up"}, "docker"]]), "another root's isolated copy cut");
         assert_eq!(snap["services"][2]["containers"].as_array().unwrap().len(), 1, "a global one kept");
         assert_eq!(snap["thread_children"], json!({"id-in": {"k": "in"}}));
         assert_eq!(snap["sandboxes"], json!([{"name": "web"}]), "the root's own config, as is");

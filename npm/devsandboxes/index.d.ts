@@ -14,8 +14,8 @@ export declare const SCHEMA: 1;
 
 /**
  * Container liveness; `text` is the runtime's raw status (e.g. "Up 3 minutes").
- * `unknown`: the runtime wasn't asked (`instances.list` with `depth: 'disk'`), or the instance is on another runtime than the host's default;
- * never in `ps()`.
+ * `unknown`: its runtime wasn't asked (`instances.list` with `depth: 'disk'`), or has never answered since it's
+ * been asked ({@link RuntimeRow.error} says why); one that answered before keeps its last statuses.
  */
 export type ContainerStatus =
   | { state: 'running'; text: string }
@@ -33,6 +33,20 @@ export type PhaseRow =
   | { state: 'in-flight'; step: string }
   | { state: 'failed'; step: string; error: string };
 
+/** A container runtime, as `state.toml` names it (`apple`: Apple container). */
+export type Runtime = 'docker' | 'podman' | 'apple';
+
+/** One container runtime in use on a host: its default one, or one an instance is recorded on. */
+export interface RuntimeRow {
+  name: Runtime;
+  /** Its binary is on `PATH`; nothing is asked of one that isn't. */
+  installed: boolean;
+  /** `null` when it wasn't asked, has never answered or its version probe failed. */
+  version: string | null;
+  /** Why it didn't answer: its containers' rows are then its last known ones, or `unknown`. */
+  error: string | null;
+}
+
 /** Why a container no longer matches what its current config produces; `rebuild` recreates it. */
 export interface Drift {
   /** `config`: the merged sandbox (or service) table changed; `build`: what the image is built from changed; `both`. */
@@ -46,6 +60,8 @@ export interface InstanceRow {
   name: string;
   sandbox: string;
   container: string;
+  /** The runtime `container` is on. */
+  runtime: Runtime;
   status: ContainerStatus;
   uptime_secs: number;
   cpu: string | null;
@@ -128,8 +144,8 @@ export interface ServiceRow {
   scope: 'global' | 'isolated';
   source: string;
   ports: string[];
-  /** Backing containers as `[containerName, status]` pairs. */
-  containers: Array<[string, ContainerStatus]>;
+  /** Backing containers as `[containerName, status, runtime]`. */
+  containers: Array<[string, ContainerStatus, Runtime]>;
   /** Instances whose sandbox references this service. */
   used_by: string[];
   env_len: number;
@@ -151,14 +167,15 @@ export interface Snapshot {
   sandboxes: SandboxRow[];
   services: ServiceRow[];
   sandbox_count: number;
-  runtime_name: 'docker' | 'podman' | 'container';
-  runtime_version: string | null;
-  /** Collection problem (e.g. runtime down); rows still come from local state. */
-  error: string | null;
-  /** No container runtime is installed on this host (a driver): nothing was asked of one, `error` says nothing about it. */
-  no_runtime: boolean;
   /**
-   * How far the runtime was asked: `disk` (statuses `unknown`), `listing` (statuses, no cpu/mem), `full`
+   * The runtimes in use, the default one first. None `installed`: a host that only drives other machines;
+   * nothing was asked of a runtime and no `error` says so.
+   */
+  runtimes: RuntimeRow[];
+  /** Every collection problem in one line, `runtimes`' errors included; rows still come from local state. */
+  error: string | null;
+  /**
+   * How far the runtimes were asked: `disk` (statuses `unknown`), `listing` (statuses, no cpu/mem), `full`
    * (cpu/mem too). A watched root's `listing` pass says `full` once the root has had stats: its cpu/mem are
    * carried over.
    */
@@ -226,7 +243,7 @@ export interface SnapshotMachine {
   behind_here: string | null;
   /** Its devsandbox semver, once reached. */
   version: string | null;
-  /** Its runtime (`runtime_name`), once a snapshot came; `null` for a host with none installed (`no_runtime`). */
+  /** The first installed of its `runtimes`, once a snapshot came; `null` for a host with none installed. */
   runtime: string | null;
   /** The shallowest {@link Snapshot.depth} of its roots' last snapshots, once every root it listed sent one (`full` for a machine with no roots); `null` before. */
   depth: SnapshotDepth | null;

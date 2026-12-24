@@ -319,7 +319,7 @@ mod tests {
         let code = |r: Result<Target, ApiError>| r.unwrap_err().code;
 
         let t = gate(&req("web-1", "echo"), &state, &worker, false).unwrap();
-        assert_eq!((t.instance.as_str(), t.container.as_str(), t.start), ("web-1", "devsandbox-fe-web-1", true));
+        assert_eq!((t.instance.as_str(), t.container.name.as_str(), t.start), ("web-1", "devsandbox-fe-web-1", true));
         assert_eq!(gate(&req("id-web-1", "echo"), &state, &worker, false).unwrap().instance, "web-1", "by id");
         assert_eq!(code(gate(&req("web", "echo"), &state, &worker, false)), "not-found", "exact names only");
         assert_eq!(code(gate(&req("web-1", "nope"), &state, &worker, false)), "no-endpoint");
@@ -450,7 +450,7 @@ mod tests {
         fn ensure_started(&mut self) -> Result<endpoint_open::Woke, String> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             if self.bridge == Bridge::Comes {
-                self.fake.add(&self.target.container, ALL, 1, respond);
+                self.fake.add(&self.target.container.name, ALL, 1, respond);
             }
             Ok(endpoint_open::Woke::Started)
         }

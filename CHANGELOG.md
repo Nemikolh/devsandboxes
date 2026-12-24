@@ -15,7 +15,7 @@
 
 ### Fixed
 
-- An instance created or rebuilt from this version on stays on the runtime it was created on: changing `DEVSANDBOX_RUNTIME`, or installing docker on a Mac that used Apple's `container`, no longer makes `exec`, `start`, `stop`, `logs`, `rebuild` or `rm` treat it as gone. `ps` and the dashboard still list the containers of the default runtime only. `rebuild` stops before touching the instance when its runtime doesn't answer.
+- An instance created or rebuilt from this version on stays on the runtime it was created on: changing `DEVSANDBOX_RUNTIME`, or installing docker on a Mac that used Apple's `container`, no longer makes `exec`, `start`, `stop`, `logs`, `rebuild` or `rm` treat it as gone. `ps`, the dashboard and the daemon follow the containers of every runtime your instances are on: `ps` adds a RUNTIME column when there is more than one, and `ps --json` has a `runtimes` list in place of `runtime_name`, `runtime_version` and `no_runtime`, with each instance's `runtime`. A runtime that is down or hangs is named, and its instances keep their last known status, or read `unknown`, instead of `missing`. `rebuild` stops before touching the instance when its runtime doesn't answer.
 
 ## 0.14.0
 

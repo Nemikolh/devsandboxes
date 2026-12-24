@@ -57,8 +57,8 @@ struct FakePasses {
 }
 
 impl Passes for FakePasses {
-    fn keys(&mut self, running: &[String]) -> Option<BTreeSet<String>> {
-        Some(running.iter().cloned().collect())
+    fn keys(&mut self, running: &Running) -> Option<BTreeSet<String>> {
+        Some(running.up.iter().map(|c| c.name.clone()).collect())
     }
 
     fn pass(&mut self, key: &str, deep: bool) -> Outcome {
@@ -90,8 +90,8 @@ fn armed(keys: &[(&str, Watch)]) -> (Watcher<FakeOs, FakePasses>, FakePasses, In
     }
     let mut w = Watcher::new(FakeOs::default(), passes.clone());
     let t0 = Instant::now();
-    let running: Vec<String> = keys.iter().map(|(k, _)| k.to_string()).collect();
-    w.running(&running, t0);
+    let running: Vec<&str> = keys.iter().map(|(k, _)| *k).collect();
+    w.running(&Running::on_default(&running), t0);
     w.run_due(t0, &|| false);
     w.run_due(t0, &|| false);
     assert_eq!(w.next_due(), None, "settled once every watch is armed");
@@ -109,7 +109,7 @@ fn arming_runs_a_pass_then_one_more_once_its_watches_are_armed() {
     passes.watches.borrow_mut().insert("web".into(), watch(&["/r", "/r/.git"], &["/r/.git/index"]));
     let mut w = Watcher::new(FakeOs::default(), passes.clone());
     let t0 = Instant::now();
-    w.running(&["web".to_string()], t0);
+    w.running(&Running::on_default(&["web"]), t0);
     assert_eq!(w.next_due(), Some(t0));
     w.run_due(t0, &|| false);
     assert_eq!(*passes.passes.borrow(), [("web".to_string(), false)]);
@@ -161,14 +161,14 @@ fn an_overflow_runs_a_full_pass_of_every_instance() {
 fn stopping_drops_its_watches_but_not_a_shared_one() {
     let (mut w, passes, t0) = armed(&[("a", watch(&["/r", "/a"], &[])), ("b", watch(&["/r", "/b"], &[]))]);
     let (shared, own) = (id_of(&w, "/r"), id_of(&w, "/a"));
-    w.running(&["b".to_string()], t0);
+    w.running(&Running::on_default(&["b"]), t0);
     assert_eq!(*passes.forgot.borrow(), ["a"]);
     assert!(!w.os.live.contains(&own));
     assert!(w.os.live.contains(&shared), "b still watches it");
     w.events(vec![Raw::Changed(shared, None)], t0);
     w.run_due(t0 + DEBOUNCE, &|| false);
     assert_eq!(*passes.passes.borrow(), [("b".to_string(), false)]);
-    w.running(&[], t0);
+    w.running(&Running::on_default(&[]), t0);
     assert!(w.os.live.is_empty());
     assert_eq!(w.next_due(), None);
 }
@@ -196,7 +196,7 @@ fn past_the_cap_an_instance_is_told_once_and_left_to_the_commands() {
     passes.watches.borrow_mut().insert("small".into(), watch(&["/s"], &[]));
     let mut w = Watcher::new(FakeOs::default(), passes.clone());
     let t0 = Instant::now();
-    w.running(&["big".to_string(), "small".to_string()], t0);
+    w.running(&Running::on_default(&["big", "small"]), t0);
     w.run_due(t0, &|| false);
     w.run_due(t0, &|| false);
     let warnings = w.take_warnings();
@@ -215,7 +215,7 @@ fn watches_running_out_falls_back_to_the_commands() {
     passes.watches.borrow_mut().insert("web".into(), watch(&["/r"], &[]));
     let mut w = Watcher::new(FakeOs { full: true, ..FakeOs::default() }, passes.clone());
     let t0 = Instant::now();
-    w.running(&["web".to_string()], t0);
+    w.running(&Running::on_default(&["web"]), t0);
     w.run_due(t0, &|| false);
     let warnings = w.take_warnings();
     assert!(warnings.len() == 1 && warnings[0].contains("ran out"), "{warnings:?}");
@@ -329,7 +329,7 @@ fn a_panicking_pass_rests_its_instance_until_it_next_starts_and_the_others_go_on
     passes.panics.borrow_mut().insert("bad".into());
     let mut w = Watcher::new(FakeOs::default(), passes.clone());
     let t0 = Instant::now();
-    w.running(&["bad".to_string(), "good".to_string()], t0);
+    w.running(&Running::on_default(&["bad", "good"]), t0);
     w.run_due(t0, &|| false);
     w.run_due(t0, &|| false);
     let warnings = w.take_warnings();
@@ -341,8 +341,8 @@ fn a_panicking_pass_rests_its_instance_until_it_next_starts_and_the_others_go_on
     assert_eq!(*passes.passes.borrow(), [("good".to_string(), true)]);
 
     passes.panics.borrow_mut().clear();
-    w.running(&["good".to_string()], t0);
-    w.running(&["bad".to_string(), "good".to_string()], t0);
+    w.running(&Running::on_default(&["good"]), t0);
+    w.running(&Running::on_default(&["bad", "good"]), t0);
     w.run_due(t0 + DEBOUNCE, &|| false);
     assert!(passes.passes.borrow().contains(&("bad".to_string(), false)), "watched again once it starts again");
 }
@@ -352,7 +352,7 @@ fn no_pass_starts_once_stopping() {
     let passes = FakePasses::default();
     let mut w = Watcher::new(FakeOs::default(), passes.clone());
     let t0 = Instant::now();
-    w.running(&["a".to_string(), "b".to_string()], t0);
+    w.running(&Running::on_default(&["a", "b"]), t0);
     w.run_due(t0, &|| true);
     assert!(passes.passes.borrow().is_empty());
 }
@@ -361,8 +361,8 @@ fn no_pass_starts_once_stopping() {
 fn a_pass_put_off_runs_deep_when_its_time_comes() {
     struct Later(Instant, Vec<bool>);
     impl Passes for Later {
-        fn keys(&mut self, running: &[String]) -> Option<BTreeSet<String>> {
-            Some(running.iter().cloned().collect())
+        fn keys(&mut self, running: &Running) -> Option<BTreeSet<String>> {
+            Some(running.up.iter().map(|c| c.name.clone()).collect())
         }
         fn pass(&mut self, _: &str, deep: bool) -> Outcome {
             self.1.push(deep);
@@ -372,7 +372,7 @@ fn a_pass_put_off_runs_deep_when_its_time_comes() {
     }
     let t0 = Instant::now();
     let mut w = Watcher::new(FakeOs::default(), Later(t0 + ACTS_WINDOW, Vec::new()));
-    w.running(&["web".to_string()], t0);
+    w.running(&Running::on_default(&["web"]), t0);
     w.run_due(t0, &|| false);
     assert_eq!(w.next_due(), Some(t0 + ACTS_WINDOW));
     w.run_due(t0 + ACTS_WINDOW, &|| false);
@@ -432,7 +432,7 @@ fn the_watch_keys_running_instances_that_bind_a_checkout_and_forgets_them_whole(
     };
     let text = [instance("up", &repo), instance("down", &repo), instance("nogit", &plain)].concat();
     let state: State = toml::from_str(&text).unwrap();
-    let running: Vec<String> = ["devsandbox-up", "devsandbox-nogit"].iter().map(|s| s.to_string()).collect();
+    let running = Running::on_default(&["devsandbox-up", "devsandbox-nogit"]);
     assert_eq!(binding_keys(&state, &running), BTreeSet::from(["up".to_string()]));
 
     fn quiet(_: &str) {}
@@ -502,8 +502,8 @@ mod live {
     }
 
     impl Passes for TempPasses {
-        fn keys(&mut self, running: &[String]) -> Option<BTreeSet<String>> {
-            Some(running.iter().cloned().collect())
+        fn keys(&mut self, running: &Running) -> Option<BTreeSet<String>> {
+            Some(running.up.iter().map(|c| c.name.clone()).collect())
         }
 
         fn pass(&mut self, key: &str, deep: bool) -> Outcome {
@@ -540,7 +540,7 @@ mod live {
         let passes = Arc::new(AtomicUsize::new(0));
         let temp_passes = TempPasses { root: root.clone(), base: base.clone(), held: Held::default(), passes: Arc::clone(&passes) };
         let worker = GuardWorker::spawn_with(inotify::Inotify::new().unwrap(), temp_passes, Arc::default(), quiet).unwrap();
-        worker.feed().send(vec!["web".into()]);
+        worker.feed().send(Running::on_default(&["web"]));
         until("the watch arms", Duration::from_secs(5), || passes.load(Ordering::SeqCst) >= 2);
         std::thread::sleep(DEBOUNCE * 2);
         let armed = passes.load(Ordering::SeqCst);

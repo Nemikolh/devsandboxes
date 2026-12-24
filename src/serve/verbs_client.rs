@@ -1789,14 +1789,13 @@ mod tests {
         let e = prep_fed(&CliVerb::ServicesRebuild { name: "db".into() }, &on("a"), false, None, &none, 0).0.unwrap_err();
         assert_eq!(e.to_string(), "no service `db` on machine `a` (roots: /r1, /r2)");
         let row = |name: &str, root: &str| {
-            json!({"name": name, "sandbox": "web", "container": "c", "status": {"state": "running", "text": "Up"}, "uptime_secs": 0,
+            json!({"name": name, "sandbox": "web", "container": "c", "runtime": "docker", "status": {"state": "running", "text": "Up"}, "uptime_secs": 0,
                 "cpu": null, "mem": null, "folder": "", "worktree": false, "services": [], "workspace": "",
                 "remote_user": null, "remote_env_len": 0, "base_folder": "", "drift": null, "instance_id": "id",
                 "done": false, "root": root})
         };
         let listing = |rows: Vec<Value>, error: Option<&str>| {
-            ok(json!({"instances": rows, "sandboxes": [], "services": [], "sandbox_count": 0, "runtime_name": "docker",
-                "runtime_version": null, "error": error}))
+            ok(json!({"instances": rows, "sandboxes": [], "services": [], "sandbox_count": 0, "runtimes": [], "error": error}))
         };
         let gc = [
             machine(),

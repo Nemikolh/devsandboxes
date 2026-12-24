@@ -11,7 +11,7 @@
 //! [`Progress::view`], which derives "interrupted" from pid and boot id rather
 //! than rewriting the record.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +20,32 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::{Backend, ContainerRef, Runtime};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Running {
+    pub up: BTreeSet<ContainerRef>,
+    pub listed: BTreeSet<Runtime>,
+    pub answering: BTreeSet<Runtime>,
+}
+
+impl Running {
+    pub fn has(&self, info: &Instance) -> bool {
+        self.up.contains(&info.container_ref())
+    }
+
+    pub fn may_have(&self, info: &Instance) -> bool {
+        !self.listed.contains(&info.runtime()) || self.has(info)
+    }
+}
+
+#[cfg(test)]
+impl Running {
+    pub fn on_default(names: &[&str]) -> Running {
+        let default = BTreeSet::from([crate::runtime::default_runtime()]);
+        let up = names.iter().map(|n| ContainerRef::new(crate::runtime::default_runtime(), *n)).collect();
+        Running { up, listed: default.clone(), answering: default }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {

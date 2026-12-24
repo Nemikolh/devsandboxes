@@ -462,7 +462,9 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
                 on_snapshot: Box::new(move |dir, params| publishing.publish_snapshot(dir, params)),
                 own: Box::new(move || owning.own()),
                 capacity: Arc::clone(&shared.host_capacity),
-                installed: Arc::clone(&shared.installed),
+                engines: Arc::new(crate::snapshot::HostEngines),
+                stream: Arc::new(|rt| super::events::stream(crate::runtime::of(rt))),
+                state: Box::new(crate::state::State::load),
             }
         };
         let attaches = shared.attaches.clone();
@@ -535,9 +537,9 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         Host::start(
             log,
             sink,
-            Box::new(move |running: &[String]| {
+            Box::new(move |running: &crate::state::Running| {
                 if let Some(sync) = &sync {
-                    sync.sync(running.to_vec());
+                    sync.sync(running.clone());
                 }
             }),
             observers,
@@ -2864,7 +2866,7 @@ impl endpoint_open::Wake for OpenWake<'_> {
         use endpoint_open::Woke;
         let gate = Arc::clone(self.shared.waking.lock().unwrap_or_else(|e| e.into_inner()).entry(self.target.instance.clone()).or_default());
         let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let running = crate::runtime::of(self.target.runtime).is_running(&self.target.container).map_err(|e| format!("{e:#}"))?;
+        let running = self.target.container.backend().is_running(&self.target.container.name).map_err(|e| format!("{e:#}"))?;
         if !endpoint_open::needs_start(running) {
             return Ok(Woke::Running);
         }
@@ -3196,7 +3198,7 @@ fn helper_call(id: Option<u64>, params: Value, shared: &Shared, conn: &ConnState
         Err(e) => return Some(Response::err(id, e.code, e.message)),
     };
     let container = match crate::state::State::load_at(&shared.state) {
-        Ok(state) => state.instances.get(&p.instance).map(|i| i.container.clone()),
+        Ok(state) => state.instances.get(&p.instance).map(crate::state::Instance::container_ref),
         Err(e) => {
             log(&format!("{}: helper.call: {e:#}", conn.label()));
             return Some(Response::err(id, "internal", format!("{e:#}")));
@@ -3745,7 +3747,12 @@ fn watch_root(params: Value, shared: &Shared, conn: &ConnState) -> Result<Value,
         None => {
             let view = match (shared.installed)() {
                 true => crate::snapshot::RuntimeView::disk(),
-                false => crate::snapshot::RuntimeView::driver(),
+                false => {
+                    let state = crate::state::State::load_at(&shared.state).unwrap_or_default();
+                    let default = crate::runtime::default_runtime();
+                    let in_use = crate::snapshot::runtimes_in_use(default, &state);
+                    crate::snapshot::RuntimeView::unasked(&in_use, |rt| rt != default && crate::runtime::installed::installed_on(rt))
+                }
             };
             snapshots::params(&dir, &(shared.join)(&dir, &view))
         }
@@ -3953,7 +3960,7 @@ pub(crate) mod tests {
         Arc::new(|_, view| api::InstancesList {
             snapshot: {
                 let mut s = crate::serve::snapshots::tests::snapshot(Vec::new(), view.depth == crate::snapshot::Depth::Full);
-                s.runtime_name = format!("{:?}", view.depth);
+                s.depth = view.depth;
                 s
             },
             thread_children: Default::default(),
@@ -4028,6 +4035,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn hosting(bridges: Vec<(String, crate::devsbd::bridge::Bridge)>) -> Option<HostSeam> {
+        let on_default = |(name, b): (String, _)| (crate::runtime::ContainerRef::new(crate::runtime::default_runtime(), name), b);
+        let bridges = bridges.into_iter().map(on_default).collect();
         Some(Arc::new(Mutex::new(Some(Host::holding(Bridges::holding(bridges, None))))))
     }
 
@@ -4434,8 +4443,7 @@ pub(crate) mod tests {
         assert!(!verbs::Peer::hung_up(&peer, Duration::ZERO), "no drain, no hang-up");
         let target = endpoint_open::Target {
             instance: "web".into(),
-            container: "devsandbox-web".into(),
-            runtime: crate::runtime::default_runtime(),
+            container: crate::runtime::ContainerRef::new(crate::runtime::default_runtime(), "devsandbox-web"),
             endpoint: crate::endpoints::Endpoint {
                 name: "echo".into(),
                 via: crate::endpoints::Via::Socket("/run/echo.sock".into()),
@@ -4707,7 +4715,7 @@ pub(crate) mod tests {
         assert_eq!(r["result"], json!({"ok": true}), "{r}");
         let first = next_snapshot(&mut on_a, &mut notes, Duration::from_secs(3)).expect("no first snapshot");
         assert_eq!(first["dir"], a.to_str().unwrap());
-        assert_eq!(first["runtime_name"], "Disk", "nothing cached: from disk");
+        assert_eq!(first["depth"], "disk", "nothing cached: from disk");
         let (_, mut notes_b) = ask(&mut on_b, "instances.watch", json!({"dir": b}));
         next_snapshot(&mut on_b, &mut notes_b, Duration::from_secs(3)).expect("no first snapshot");
         assert_eq!(shared.watched_roots(), [a.clone(), b.clone()].into());
@@ -4753,7 +4761,7 @@ pub(crate) mod tests {
         let mut conn = subscribed(&shared, 1, json!(["instances"]));
         let (_, mut notes) = ask(&mut conn, "instances.watch", json!({"dir": a}));
         let first = next_snapshot(&mut conn, &mut notes, Duration::from_secs(3)).expect("no cached snapshot");
-        assert_eq!(first["runtime_name"], "Full");
+        assert_eq!(first["depth"], "full");
         let _ = std::fs::remove_dir_all(&a);
     }
 

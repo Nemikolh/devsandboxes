@@ -140,7 +140,7 @@ pub fn run(
         bail!(
             "this host has no container runtime ({}): it drives other machines \
              (`devsandbox run <machine>/{sandbox_name}`) but runs no sandbox itself",
-            crate::runtime::installed::missing_note()
+            crate::runtime::installed::missing_note(crate::runtime::default_runtime())
         );
     }
 

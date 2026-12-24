@@ -197,8 +197,8 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
 
 5. **`ps [-a] [--json]`** — list instances, as the dashboard shows them: the running
    ones (and those still being created); `-a` adds stopped and missing ones. Columns:
-   NAME, SANDBOX, STATUS, UPTIME, CPU, MEM (plus PROFILE when an instance has one, and
-   MACHINE when machines are registered: `@` is this host). With machines, their
+   NAME, SANDBOX, STATUS, UPTIME, CPU, MEM (plus PROFILE when an instance has one,
+   RUNTIME when they are on more than one container runtime, and MACHINE when machines are registered: `@` is this host). With machines, their
    instances are listed too; one that doesn't answer is a `warning:` line. `--json` is
    the full snapshot (sandboxes, instances, services) for scripts; an instance's or
    service's `drift` is `null` or `{"kind": "config"|"build"|"both", "parts": [...]}`. Services aren't

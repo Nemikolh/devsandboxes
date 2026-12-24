@@ -4,8 +4,8 @@
 //! snapshot of the root (`instances.watch {machines: true}`, one push waited
 //! for), machines' rows included. Under `--in-process`, off unix, or with no
 //! daemon to ask, this host's own collection instead.
-//! The runtime being down is data, not a failure: the rows still come from
-//! state and the snapshot's `error` says why. This host's rows show `@` as
+//! A runtime being down is data, not a failure: the rows still come from
+//! state and its entry in the snapshot's `runtimes` says why. This host's rows show `@` as
 //! their MACHINE, as `@/<name>` names one of them. `watch_once` takes the last
 //! push once one is complete or the deadline passes; its `Err` is the reason
 //! for the local fallback's warning.
@@ -22,8 +22,9 @@ use serde_json::json;
 
 use crate::commands::Envelope;
 use crate::render::{humanize_secs, table, Cell};
+use crate::runtime::of;
 use crate::style::{Role, Style};
-use crate::snapshot::{collect_from, ContainerStatus, Depth, InstanceRow, PhaseRow, RuntimeView, Snapshot};
+use crate::snapshot::{collect_with, ContainerStatus, Depth, InstanceRow, PhaseRow, RuntimeRow, Snapshot};
 #[cfg(unix)]
 use crate::serve::{
     client::Conn,
@@ -41,11 +42,10 @@ pub fn ps(dir: &Path, all: bool, json: bool) -> Result<()> {
             Err(why) => crate::warning!("devsandbox serve: {why} (listing this host only)"),
         }
     }
-    let view = RuntimeView::gather(Depth::Full);
-    let snapshot = collect_from(dir, &view);
+    let snapshot = collect_with(dir, Depth::Full);
     if !json {
         no_state(&snapshot)?;
-        for e in &view.errors {
+        for e in runtime_errors(&snapshot) {
             crate::warning!("{e}");
         }
     }
@@ -87,7 +87,7 @@ fn show_push(mut params: Value, all: bool, json: bool) -> Result<()> {
         for e in runtime_errors(&snapshot) {
             crate::warning!("{e}");
         }
-        if snapshot.depth == Depth::Disk && !snapshot.no_runtime {
+        if snapshot.depth == Depth::Disk && !snapshot.no_runtime() {
             crate::warning!("the runtime wasn't listed in time: statuses unknown");
         }
     }
@@ -98,10 +98,8 @@ fn show_push(mut params: Value, all: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn runtime_errors(snapshot: &Snapshot) -> Vec<&str> {
-    let runtime = format!("{} ", snapshot.runtime_name);
-    snapshot.error.as_deref().into_iter().flat_map(|e| e.split("; ")).filter(|e| e.starts_with(&runtime)).collect()
+fn runtime_errors(snapshot: &Snapshot) -> impl Iterator<Item = &str> {
+    snapshot.runtimes.iter().filter_map(|r| r.error.as_deref())
 }
 
 #[cfg(unix)]
@@ -159,9 +157,10 @@ pub(crate) fn watch_once(conn: &mut dyn Watcher, dir: &Path, want: Depth, deadli
 #[cfg(unix)]
 pub(crate) fn complete(params: &Value, want: Depth) -> bool {
     let depth: Depth = params.get("depth").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default();
-    let no_runtime = params.get("no_runtime").and_then(Value::as_bool) == Some(true);
-    let error = params.get("error").is_some_and(|e| !e.is_null());
-    let here = no_runtime || depth >= want || (depth == Depth::Listing && error);
+    let runtimes: Vec<RuntimeRow> = params.get("runtimes").cloned().and_then(|r| serde_json::from_value(r).ok()).unwrap_or_default();
+    let mut installed = runtimes.iter().filter(|r| r.installed).peekable();
+    let none = !runtimes.is_empty() && installed.peek().is_none();
+    let here = none || depth >= want || (depth == Depth::Listing && installed.all(|r| r.error.is_some()));
     here && machines_of(params).iter().all(settled)
 }
 
@@ -222,9 +221,13 @@ pub(crate) fn rows(mut rows: Vec<InstanceRow>, all: bool) -> Vec<InstanceRow> {
 
 fn table_of(style: Style, rows: &[InstanceRow], machines: bool) -> String {
     let profiles = rows.iter().any(|r| r.profile.is_some());
+    let runtimes = rows.windows(2).any(|w| w[0].runtime != w[1].runtime);
     let mut headers = vec!["NAME", "SANDBOX", "STATUS", "UPTIME", "CPU", "MEM"];
     if profiles {
         headers.push("PROFILE");
+    }
+    if runtimes {
+        headers.push("RUNTIME");
     }
     if machines {
         headers.push("MACHINE");
@@ -247,6 +250,9 @@ fn table_of(style: Style, rows: &[InstanceRow], machines: bool) -> String {
                     (Some(p), false) => p.as_str().into(),
                     (None, _) => "".into(),
                 });
+            }
+            if runtimes {
+                row.push(of(r.runtime).name().into());
             }
             if machines {
                 row.push(r.machine.as_deref().unwrap_or(LOCAL_MACHINE).into());
@@ -272,12 +278,14 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::runtime::{default_runtime, Runtime};
 
     fn row(name: &str, status: ContainerStatus) -> InstanceRow {
         InstanceRow {
             name: name.into(),
             sandbox: "web".into(),
             container: format!("devsandbox-{name}"),
+            runtime: default_runtime(),
             status,
             uptime_secs: 2 * 3600 + 5 * 60,
             cpu: None,
@@ -313,12 +321,10 @@ mod tests {
             sandboxes: Vec::new(),
             services: Vec::new(),
             sandbox_count: 0,
-            runtime_name: "docker".into(),
-            runtime_version: None,
+            runtimes: vec![RuntimeRow { name: default_runtime(), installed: true, version: None, error: None }],
             collected_at: Instant::now(),
             depth: crate::snapshot::Depth::Full,
             error: None,
-            no_runtime: false,
         }
     }
 
@@ -384,6 +390,19 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_column_shows_when_the_rows_are_on_several() {
+        let on = |name: &str, runtime| InstanceRow { runtime, ..up(name) };
+        let table = |rows| render(Style::plain(), snapshot(rows), &[], false, false).unwrap();
+        assert_eq!(
+            table(vec![on("a", Runtime::Docker), on("b", Runtime::Podman)]),
+            "NAME  SANDBOX  STATUS   UPTIME  CPU  MEM  RUNTIME\n\
+             a     web      running  2h05m   -    -    docker\n\
+             b     web      running  2h05m   -    -    podman\n"
+        );
+        assert!(!table(vec![on("a", Runtime::Podman), on("b", Runtime::Podman)]).contains("RUNTIME"));
+    }
+
+    #[test]
     fn json_is_the_snapshot_envelope_with_the_shown_instances() {
         let rows = vec![up("up"), row("gone", ContainerStatus::Missing)];
         let json: serde_json::Value = serde_json::from_str(&render(Style::plain(), snapshot(rows.clone()), &[], false, true).unwrap()).unwrap();
@@ -414,9 +433,13 @@ mod tests {
                 "command": null, "agent": false, "capacity": null, "via": null, "exposed_by": null})
         }
 
+        fn runtime(name: &str, error: Option<&str>) -> Value {
+            json!({"name": name, "installed": true, "version": null, "error": error})
+        }
+
         fn push(depth: &str, machines: Vec<Value>) -> Value {
             json!({"dir": "/cfg", "instances": [], "sandboxes": [], "services": [], "sandbox_count": 0,
-                "runtime_name": "docker", "runtime_version": null, "error": null, "no_runtime": false,
+                "runtimes": [runtime("docker", None)], "error": null,
                 "depth": depth, "thread_children": {}, "machines": machines})
         }
 
@@ -523,10 +546,12 @@ mod tests {
             assert!(!full(&push("listing", vec![])));
             assert!(complete(&push("listing", vec![]), Depth::Listing), "statuses are enough for a pick");
             let mut down = push("listing", vec![]);
-            down["error"] = json!("docker unavailable: refused");
+            down["runtimes"] = json!([runtime("docker", Some("docker unavailable: refused"))]);
             assert!(full(&down), "runtime down: no stats pass follows");
+            down["runtimes"].as_array_mut().unwrap().push(runtime("podman", None));
+            assert!(!full(&down), "another is up: its stats follow");
             let mut driver = push("disk", vec![]);
-            driver["no_runtime"] = json!(true);
+            driver["runtimes"][0]["installed"] = json!(false);
             assert!(full(&driver), "no runtime: nothing more to ask");
             let unreachable = machine("box", "unreachable", Some("box: Connection refused"), None);
             assert!(full(&push("full", vec![unreachable.clone(), machine("lap", "connected", None, Some("listing"))])));
@@ -551,6 +576,7 @@ mod tests {
             let json: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(json["data"]["machines"][0]["name"], "box");
             crate::serve::dts::assert_matches("PsSnapshot", &json["data"]);
+            crate::serve::dts::assert_matches("RuntimeRow", &json["data"]["runtimes"][0]);
             assert!(render(Style::plain(), list.snapshot, machines, true, false).unwrap().starts_with("NAME  SANDBOX  STATUS  UPTIME  CPU  MEM  MACHINE"));
         }
     }

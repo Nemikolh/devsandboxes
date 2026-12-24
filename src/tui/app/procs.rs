@@ -359,6 +359,7 @@ mod tests {
             name: name.into(),
             sandbox: "s".into(),
             container: format!("devsandbox-{name}"),
+            runtime: crate::runtime::default_runtime(),
             status,
             uptime_secs: 0,
             cpu: None,
@@ -407,12 +408,10 @@ mod tests {
             }],
             services: Vec::new(),
             sandbox_count: 1,
-            runtime_name: "docker".into(),
-            runtime_version: None,
+            runtimes: vec![crate::snapshot::RuntimeRow { name: crate::runtime::default_runtime(), installed: true, version: None, error: None }],
             collected_at: std::time::Instant::now(),
             depth: crate::snapshot::Depth::Full,
             error: None,
-            no_runtime: false,
         };
         app.set_snapshot(snap);
         app.expanded_procs.insert("up".into());
@@ -513,6 +512,7 @@ mod tests {
             name: "up".into(),
             sandbox: "s".into(),
             container: "devsandbox-up".into(),
+            runtime: crate::runtime::default_runtime(),
             status: ContainerStatus::Running("Up".into()),
             uptime_secs: 0,
             cpu: None,
@@ -558,12 +558,10 @@ mod tests {
             }],
             services: Vec::new(),
             sandbox_count: 1,
-            runtime_name: "docker".into(),
-            runtime_version: None,
+            runtimes: vec![crate::snapshot::RuntimeRow { name: crate::runtime::default_runtime(), installed: true, version: None, error: None }],
             collected_at: std::time::Instant::now(),
             depth: crate::snapshot::Depth::Full,
             error: None,
-            no_runtime: false,
         });
 
         assert!(app.proc_fetch_targets().is_empty());

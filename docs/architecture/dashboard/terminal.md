@@ -57,9 +57,9 @@ arrives on reader threads and only shows on the next draw.
   the helper (`devsbd session new`, `commands::exec::session_for`; see
   [../helper/in-container.md](../helper/in-container.md)). Its errors
   print in the tab.
-- A service (Services tab, first running container): `<runtime> exec -i
-  -t <container>` + `SHELL_FALLBACK_CMD`, the binary named by the
-  snapshot's `runtime_name`. The one place the dashboard runs the runtime
+- A service (Services tab, first running container): `<engine> exec -i
+  -t <container>` + `SHELL_FALLBACK_CMD`, the `Backend::engine` of the
+  runtime the service row gives for that container (`term_argv`). The one place the dashboard runs the runtime
   itself.
 - A machine's instance row (`box/…` key), whatever kind of machine:
   this host's `devsandbox exec -i -t --reserve-255 --session=<id> --

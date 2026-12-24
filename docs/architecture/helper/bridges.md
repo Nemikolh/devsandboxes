@@ -57,8 +57,9 @@ whose instance `wanted` one, and drops the rest (dropping a `Bridge` kills its
 - Retry (`retry_decision`): a dead bridge is respawned after `RETRY` (10 s), or
   `MISMATCH_RETRY` (300 s) after a protocol mismatch; an `urgent` container
   is respawned at once.
-- Runtime unreachable: the last list stands; bridges aren't torn down on a
-  blip.
+- Runtime unreachable: its last list stands; bridges aren't torn down on a
+  blip, and none is spawned there until it answers
+  ([several runtimes](../daemon/host-poll.md#several-runtimes)).
 - `serve.log` (`Bridges::observe`, `status_line`): a bridge failure is
   `bridge <container>: <why>` (handshake error or timeout, `cannot run
   `<runtime> exec``, the bridge ended), once per distinct reason while it

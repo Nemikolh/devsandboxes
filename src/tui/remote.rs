@@ -132,7 +132,7 @@ pub fn attach_argv(m: &SnapshotMachine, name: &str, id: &str, exe: Exe) -> Resul
 
 pub fn service_instance<'a>(row: &'a ServiceRow, container: &str) -> Option<&'a str> {
     if row.scope == "isolated" {
-        let at = row.containers.iter().position(|(c, _)| c == container)?;
+        let at = row.containers.iter().position(|(c, _, _)| c == container)?;
         return row.used_by.get(at).map(String::as_str);
     }
     row.used_by.first().map(String::as_str)
@@ -413,7 +413,7 @@ pub(crate) mod tests {
             scope: scope.into(),
             source: "image postgres".into(),
             ports: Vec::new(),
-            containers: containers.iter().map(|c| (c.to_string(), crate::snapshot::ContainerStatus::Missing)).collect(),
+            containers: containers.iter().map(|c| (c.to_string(), crate::snapshot::ContainerStatus::Missing, crate::runtime::default_runtime())).collect(),
             used_by: used_by.iter().map(|s| s.to_string()).collect(),
             env_len: 0,
             command: None,

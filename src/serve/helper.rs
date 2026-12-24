@@ -28,6 +28,7 @@ use crate::devsbd::endpoint;
 use crate::devsbd::mux::{Conn, Mux};
 use crate::devsbd::proto::{caps, channel};
 use crate::devsbd::rpc::{self, Exit, Json, MAX_DEPTH, Obj, Record};
+use crate::runtime::ContainerRef;
 
 pub const MAX_CALLS: usize = 16;
 
@@ -50,11 +51,11 @@ pub fn shared() -> Option<HelperClient> {
 }
 
 pub trait Links: Send + Sync {
-    fn link(&self, container: &str) -> Option<Link>;
+    fn link(&self, container: &ContainerRef) -> Option<Link>;
 }
 
 impl Links for BridgeBoard {
-    fn link(&self, container: &str) -> Option<Link> {
+    fn link(&self, container: &ContainerRef) -> Option<Link> {
         BridgeBoard::link(self, container)
     }
 }
@@ -123,10 +124,10 @@ fn may_start(lane: &Lane, me: u64, limit: usize) -> bool {
 struct Inner {
     links: Box<dyn Links>,
     limit: usize,
-    lanes: Mutex<HashMap<String, Lane>>,
+    lanes: Mutex<HashMap<ContainerRef, Lane>>,
     cv: Condvar,
     next_waiter: AtomicU64,
-    methods: Mutex<HashMap<String, (u64, Arc<Vec<String>>)>>,
+    methods: Mutex<HashMap<ContainerRef, (u64, Arc<Vec<String>>)>>,
     log: fn(&str),
 }
 
@@ -156,7 +157,7 @@ impl HelperClient {
 
     pub fn call(
         &self,
-        container: &str,
+        container: &ContainerRef,
         method: &str,
         params: Obj,
         meta: Obj,
@@ -168,7 +169,7 @@ impl HelperClient {
 
     pub fn call_with_input(
         &self,
-        container: &str,
+        container: &ContainerRef,
         method: &str,
         params: Obj,
         meta: Obj,
@@ -182,7 +183,7 @@ impl HelperClient {
     #[allow(clippy::too_many_arguments, reason = "one helper call: target, method, params, meta, caller, cancel probe and stdin flag")]
     fn open(
         &self,
-        container: &str,
+        container: &ContainerRef,
         method: &str,
         params: Obj,
         meta: Obj,
@@ -227,7 +228,7 @@ impl HelperClient {
             outcome: None,
             done: false,
             started,
-            container: container.to_string(),
+            container: container.clone(),
             method: method.to_string(),
             caller: caller.to_string(),
             log: self.inner.log,
@@ -236,7 +237,7 @@ impl HelperClient {
         Ok((call, input))
     }
 
-    pub fn offers(&self, container: &str, method: &str, caller: &str) -> Result<bool, CallError> {
+    pub fn offers(&self, container: &ContainerRef, method: &str, caller: &str) -> Result<bool, CallError> {
         let link = match self.usable(container) {
             Ok(link) => link,
             Err(CallError::Unsupported(_)) => return Ok(false),
@@ -248,14 +249,14 @@ impl HelperClient {
             None => {
                 let (attach, list) = self.methods_now(container, caller)?;
                 let list = Arc::new(list);
-                self.inner.methods.lock().unwrap().insert(container.to_string(), (attach, Arc::clone(&list)));
+                self.inner.methods.lock().unwrap().insert(container.clone(), (attach, Arc::clone(&list)));
                 list
             }
         };
         Ok(offered(&list, method))
     }
 
-    fn methods_now(&self, container: &str, caller: &str) -> Result<(u64, Vec<String>), CallError> {
+    fn methods_now(&self, container: &ContainerRef, caller: &str) -> Result<(u64, Vec<String>), CallError> {
         let mut call = self.call(container, "rpc.methods", Obj::new(), Obj::new(), caller, &|| false)?;
         let attach = call.attach;
         let bad = |what: String| CallError::Io(io::Error::new(io::ErrorKind::InvalidData, format!("rpc.methods: {what}")));
@@ -268,7 +269,7 @@ impl HelperClient {
         }
     }
 
-    pub fn open_endpoint(&self, container: &str, what: &str, request: &endpoint::Request) -> Result<Conn, EndpointError> {
+    pub fn open_endpoint(&self, container: &ContainerRef, what: &str, request: &endpoint::Request) -> Result<Conn, EndpointError> {
         let link = self.inner.links.link(container).ok_or_else(|| EndpointError::NoBridge(container.to_string()))?;
         if link.caps & caps::ENDPOINT == 0 {
             return Err(EndpointError::Unsupported(container.to_string(), "endpoints"));
@@ -333,7 +334,7 @@ impl HelperClient {
         }
     }
 
-    fn usable(&self, container: &str) -> Result<Link, CallError> {
+    fn usable(&self, container: &ContainerRef) -> Result<Link, CallError> {
         let link = self.inner.links.link(container).ok_or_else(|| CallError::NoBridge(container.to_string()))?;
         if link.caps & caps::RPC == 0 {
             return Err(CallError::Unsupported(container.to_string()));
@@ -341,10 +342,10 @@ impl HelperClient {
         Ok(link)
     }
 
-    fn acquire(&self, container: &str, abandoned: &dyn Fn() -> bool) -> Result<Slot, CallError> {
+    fn acquire(&self, container: &ContainerRef, abandoned: &dyn Fn() -> bool) -> Result<Slot, CallError> {
         let me = self.inner.next_waiter.fetch_add(1, Ordering::Relaxed);
         let mut lanes = self.inner.lanes.lock().unwrap();
-        lanes.entry(container.to_string()).or_default().queue.push_back(me);
+        lanes.entry(container.clone()).or_default().queue.push_back(me);
         loop {
             let lane = lanes.get_mut(container).expect("our lane");
             if may_start(lane, me, self.inner.limit) {
@@ -352,7 +353,7 @@ impl HelperClient {
                 lane.active += 1;
                 drop(lanes);
                 self.inner.cv.notify_all();
-                return Ok(Slot { inner: Arc::clone(&self.inner), container: container.to_string() });
+                return Ok(Slot { inner: Arc::clone(&self.inner), container: container.clone() });
             }
             lanes = self.inner.cv.wait_timeout(lanes, TICK).unwrap().0;
             drop(lanes);
@@ -391,7 +392,7 @@ fn offered(list: &[String], method: &str) -> bool {
 
 struct Slot {
     inner: Arc<Inner>,
-    container: String,
+    container: ContainerRef,
 }
 
 impl Drop for Slot {
@@ -457,7 +458,7 @@ pub struct Call {
     outcome: Option<String>,
     done: bool,
     started: Instant,
-    container: String,
+    container: ContainerRef,
     method: String,
     caller: String,
     log: fn(&str),
@@ -533,7 +534,7 @@ fn log_endpoint_end(log: fn(&str), said: &str, told: &str) {
     log(&format!("{said}: {}", crate::devsbd::escape::escape_controls(&told[..end])));
 }
 
-fn log_call(log: fn(&str), container: &str, method: &str, caller: &str, outcome: &str, started: Instant) {
+fn log_call(log: fn(&str), container: &ContainerRef, method: &str, caller: &str, outcome: &str, started: Instant) {
     log(&format!("helper {container}: {method} from {caller}: {outcome} ({} ms)", started.elapsed().as_millis()));
 }
 
@@ -628,7 +629,7 @@ fn relay(request: Option<u64>, rec: &Record) -> Result<Relay, String> {
     })
 }
 
-pub fn serve(client: &HelperClient, container: &str, p: CallParams, request: Option<u64>, caller: &str, peer: &dyn Peer) -> Outcome {
+pub fn serve(client: &HelperClient, container: &ContainerRef, p: CallParams, request: Option<u64>, caller: &str, peer: &dyn Peer) -> Outcome {
     let abandoned = || peer.hung_up(Duration::ZERO);
     let mut call = match client.call(container, &p.method, p.params, Obj::new(), caller, &abandoned) {
         Ok(call) => call,
@@ -684,10 +685,14 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Default, Clone)]
-    pub(crate) struct Fake(Arc<Mutex<HashMap<String, Link>>>);
+    pub(crate) struct Fake(Arc<Mutex<HashMap<ContainerRef, Link>>>);
+
+    pub(crate) fn on(container: &str) -> ContainerRef {
+        ContainerRef::new(crate::runtime::default_runtime(), container)
+    }
 
     impl Links for Fake {
-        fn link(&self, container: &str) -> Option<Link> {
+        fn link(&self, container: &ContainerRef) -> Option<Link> {
             self.0.lock().unwrap().get(container).cloned()
         }
     }
@@ -726,7 +731,7 @@ pub(crate) mod tests {
             std::thread::spawn(move || daemon.serve(d_r, |_, _| Err("")));
             let h = Arc::clone(&host);
             std::thread::spawn(move || h.serve(h_r, |_, _| Err("")));
-            self.0.lock().unwrap().insert(container.to_string(), Link { mux: host, caps, attach, held: Arc::default() });
+            self.0.lock().unwrap().insert(on(container), Link { mux: host, caps, attach, held: Arc::default() });
         }
     }
 
@@ -850,7 +855,7 @@ pub(crate) mod tests {
         fake.add("c1", caps::RPC, 1, respond);
         let params = Obj::new().with("argv", vec!["ls".to_string()]);
         let meta = Obj::new().with("caller", "spoofed").with("deadline", 5i64);
-        let mut call = c.call("c1", "echo", params.clone(), meta, "disp-1", &|| false).unwrap();
+        let mut call = c.call(&on("c1"), "echo", params.clone(), meta, "disp-1", &|| false).unwrap();
         let Some(Record::Result(o)) = call.next().unwrap() else { panic!() };
         assert_eq!(o.obj("params"), Some(&params));
         assert_eq!(o.obj("meta").unwrap().str("caller"), Some("disp-1"), "stamped over");
@@ -859,7 +864,7 @@ pub(crate) mod tests {
         drop(call);
         assert!(logged("helper c1: echo from disp-1: ok ("), "{:?}", LINES.lock().unwrap());
 
-        let mut call = c.call("c1", "chatty", no(), no(), "cli", &|| false).unwrap();
+        let mut call = c.call(&on("c1"), "chatty", no(), no(), "cli", &|| false).unwrap();
         let mut recs = Vec::new();
         while let Some(rec) = call.next().unwrap() {
             recs.push(rec);
@@ -874,7 +879,7 @@ pub(crate) mod tests {
     fn a_call_with_input_sends_stdin_resize_and_eof() {
         let (c, fake) = client(4);
         fake.add("c5", caps::RPC, 1, respond);
-        let (mut call, mut input) = c.call_with_input("c5", "cat", no(), no(), "control_plane", &|| false).unwrap();
+        let (mut call, mut input) = c.call_with_input(&on("c5"), "cat", no(), no(), "control_plane", &|| false).unwrap();
         let big = vec![b'x'; rpc::MAX_RECORD as usize + 10];
         let writer = std::thread::spawn(move || {
             input.stdin(b"hi").unwrap();
@@ -896,10 +901,10 @@ pub(crate) mod tests {
         drop((input, call));
         assert!(logged("helper c5: cat from control_plane: exit 0 ("));
 
-        let (mut call, input) = c.call_with_input("c5", "cat", no(), no(), "control_plane", &|| false).unwrap();
+        let (mut call, input) = c.call_with_input(&on("c5"), "cat", no(), no(), "control_plane", &|| false).unwrap();
         drop(input);
         assert_eq!(call.next().unwrap(), Some(Record::Exit(Exit::Code(1))), "dropped: Eof");
-        let mut call = c.call("c5", "cat", no(), no(), "control_plane", &|| false).unwrap();
+        let mut call = c.call(&on("c5"), "cat", no(), no(), "control_plane", &|| false).unwrap();
         assert_eq!(call.next().unwrap(), Some(Record::Exit(Exit::Code(1))));
     }
 
@@ -907,11 +912,11 @@ pub(crate) mod tests {
     fn no_bridge_and_no_rpc_cap_fail_before_any_stream() {
         let (c, fake) = client(4);
         fake.add("old", caps::TCP_FORWARD, 1, respond);
-        assert!(matches!(c.call("none", "echo", no(), no(), "cli", &|| false), Err(CallError::NoBridge(_))));
-        let Err(e) = c.call("old", "echo", no(), no(), "cli", &|| false) else { panic!() };
+        assert!(matches!(c.call(&on("none"), "echo", no(), no(), "cli", &|| false), Err(CallError::NoBridge(_))));
+        let Err(e) = c.call(&on("old"), "echo", no(), no(), "cli", &|| false) else { panic!() };
         assert!(matches!(e, CallError::Unsupported(_)));
         assert_eq!(e.failure().code, "unsupported");
-        assert_eq!(c.offers("old", "run.start", "cli").unwrap(), false, "falls back like an unoffered method");
+        assert_eq!(c.offers(&on("old"), "run.start", "cli").unwrap(), false, "falls back like an unoffered method");
         assert!(logged("helper old: echo from cli: the helper in old has no RPC"));
     }
 
@@ -922,17 +927,17 @@ pub(crate) mod tests {
         fake.add("old", caps::RPC, 1, respond);
         fake.add("c1", caps::RPC | caps::ENDPOINT, 1, respond);
         let echo = socket("/run/echo.sock");
-        assert!(matches!(c.open_endpoint("none", "e of i", &echo), Err(EndpointError::NoBridge(_))));
-        assert!(matches!(c.open_endpoint("old", "e of i", &echo), Err(EndpointError::Unsupported(_, "endpoints"))));
+        assert!(matches!(c.open_endpoint(&on("none"), "e of i", &echo), Err(EndpointError::NoBridge(_))));
+        assert!(matches!(c.open_endpoint(&on("old"), "e of i", &echo), Err(EndpointError::Unsupported(_, "endpoints"))));
 
-        let mut conn = c.open_endpoint("c1", "e of i", &echo).unwrap();
+        let mut conn = c.open_endpoint(&on("c1"), "e of i", &echo).unwrap();
         conn.write_all(b"ping").unwrap();
         conn.shutdown(Shutdown::Write).unwrap();
         let mut back = Vec::new();
         conn.read_to_end(&mut back).unwrap();
         assert_eq!(back, b"ping", "only the socket's bytes after the answer");
 
-        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", "e of i", &socket("/run/nope.sock")) else { panic!("not refused") };
+        let Err(EndpointError::Refused(why)) = c.open_endpoint(&on("c1"), "e of i", &socket("/run/nope.sock")) else { panic!("not refused") };
         assert_eq!(why, "no such socket (/run/nope.sock)");
     }
 
@@ -941,7 +946,7 @@ pub(crate) mod tests {
         use std::io::{Read, Write};
         let (c, fake) = client(4);
         fake.add("c1", caps::RPC | caps::ENDPOINT, 1, respond);
-        let held = fake.link("c1").unwrap().held;
+        let held = fake.link(&on("c1")).unwrap().held;
         let count = || held.load(Ordering::SeqCst);
         let settled = |n: usize| {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -950,13 +955,13 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        let mut conn = c.open_endpoint("c1", "e of i", &socket("/run/echo.sock")).unwrap();
+        let mut conn = c.open_endpoint(&on("c1"), "e of i", &socket("/run/echo.sock")).unwrap();
         assert_eq!(count(), 1);
-        assert!(matches!(c.open_endpoint("c1", "e of i", &socket("/run/nope.sock")), Err(EndpointError::Refused(_))));
+        assert!(matches!(c.open_endpoint(&on("c1"), "e of i", &socket("/run/nope.sock")), Err(EndpointError::Refused(_))));
         settled(1);
-        let (call, input) = c.call_with_input("c1", "cat", no(), no(), "control_plane", &|| false).unwrap();
+        let (call, input) = c.call_with_input(&on("c1"), "cat", no(), no(), "control_plane", &|| false).unwrap();
         assert_eq!(count(), 2);
-        let mut plain = c.call("c1", "echo", no(), no(), "cli", &|| false).unwrap();
+        let mut plain = c.call(&on("c1"), "echo", no(), no(), "cli", &|| false).unwrap();
         assert_eq!(count(), 2, "a call without input isn't held");
         while plain.next().unwrap().is_some() {}
         drop((input, call));
@@ -987,19 +992,19 @@ pub(crate) mod tests {
         let (c, fake) = client(4);
         fake.add("sockets-only", caps::RPC | caps::ENDPOINT, 1, respond);
         fake.add("c1", caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND, 1, respond);
-        let Err(e) = c.open_endpoint("sockets-only", "e of i", &command("/bin/cat", None)) else { panic!("opened") };
+        let Err(e) = c.open_endpoint(&on("sockets-only"), "e of i", &command("/bin/cat", None)) else { panic!("opened") };
         assert!(matches!(e, EndpointError::Unsupported(_, _)));
         assert_eq!(e.to_string(), "the helper in sockets-only has no command endpoints: restart the instance");
-        assert!(c.open_endpoint("sockets-only", "e of i", &socket("/run/echo.sock")).is_ok(), "its sockets still open");
+        assert!(c.open_endpoint(&on("sockets-only"), "e of i", &socket("/run/echo.sock")).is_ok(), "its sockets still open");
 
-        let mut conn = c.open_endpoint("c1", "e of i", &command("/bin/cat", Some("vscode"))).unwrap();
+        let mut conn = c.open_endpoint(&on("c1"), "e of i", &command("/bin/cat", Some("vscode"))).unwrap();
         conn.write_all(b"ping").unwrap();
         conn.shutdown(Shutdown::Write).unwrap();
         let mut back = String::new();
         conn.read_to_string(&mut back).unwrap();
         assert_eq!(back, "/w vscode [EDITOR=vi] user\nping", "the request carried cwd, user, env and caller; no caller line");
 
-        let Err(EndpointError::Refused(why)) = c.open_endpoint("c1", "e of i", &command("/bin/nope", None)) else { panic!("not refused") };
+        let Err(EndpointError::Refused(why)) = c.open_endpoint(&on("c1"), "e of i", &command("/bin/nope", None)) else { panic!("not refused") };
         assert_eq!(why, "cannot run `/bin/nope`: no such file or directory");
 
         let huge = endpoint::Request::Command {
@@ -1009,7 +1014,7 @@ pub(crate) mod tests {
             env: vec![("BIG".into(), "x".repeat(endpoint::MAX_REQUEST))],
             caller: "user".into(),
         };
-        let Err(EndpointError::Io(e)) = c.open_endpoint("c1", "e of i", &huge) else { panic!("sent") };
+        let Err(EndpointError::Io(e)) = c.open_endpoint(&on("c1"), "e of i", &huge) else { panic!("sent") };
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -1018,7 +1023,7 @@ pub(crate) mod tests {
         use std::io::{Read, Write};
         let (c, fake) = client(4);
         fake.add("c7", caps::RPC | caps::ENDPOINT | caps::ENDPOINT_COMMAND, 1, respond);
-        let mut conn = c.open_endpoint("c7", "claude of web-1", &command("/bin/fail", None)).unwrap();
+        let mut conn = c.open_endpoint(&on("c7"), "claude of web-1", &command("/bin/fail", None)).unwrap();
         let mut back = String::new();
         conn.read_to_string(&mut back).unwrap();
         assert_eq!(back, "partial", "stdout untouched, the reason out of band");
@@ -1029,15 +1034,15 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "{:?}", LINES.lock().unwrap());
             std::thread::sleep(TICK);
         }
-        let mut conn = c.open_endpoint("c7", "cat of web-1", &command("/bin/cat", None)).unwrap();
+        let mut conn = c.open_endpoint(&on("c7"), "cat of web-1", &command("/bin/cat", None)).unwrap();
         conn.write_all(b"x").unwrap();
         conn.shutdown(Shutdown::Write).unwrap();
         conn.read_to_end(&mut Vec::new()).unwrap();
         drop(conn);
-        let mut conn = c.open_endpoint("c7", "abort of web-1", &command("/bin/abort", None)).unwrap();
+        let mut conn = c.open_endpoint(&on("c7"), "abort of web-1", &command("/bin/abort", None)).unwrap();
         conn.read_to_end(&mut Vec::new()).unwrap();
         drop(conn);
-        let mut conn = c.open_endpoint("c7", "long of web-1", &command("/bin/long", None)).unwrap();
+        let mut conn = c.open_endpoint(&on("c7"), "long of web-1", &command("/bin/long", None)).unwrap();
         conn.read_to_end(&mut Vec::new()).unwrap();
         conn.shutdown(Shutdown::Write).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1076,7 +1081,7 @@ pub(crate) mod tests {
     fn dropping_or_cancelling_a_call_closes_its_stream() {
         let (c, fake) = client(4);
         fake.add("c2", caps::RPC, 1, respond);
-        let mut call = c.call("c2", "hang", no(), no(), "cli", &|| false).unwrap();
+        let mut call = c.call(&on("c2"), "hang", no(), no(), "cli", &|| false).unwrap();
         assert_eq!(call.next().unwrap(), Some(Record::Stdout(b"working".to_vec())));
         let cancel = call.canceller();
         let reader = std::thread::spawn(move || {
@@ -1089,7 +1094,7 @@ pub(crate) mod tests {
         assert_eq!(why, "cancelled");
         drop(call);
         assert!(logged("helper c2: hang from cli: cancelled ("));
-        let call = c.call("c2", "hang", no(), no(), "drop", &|| false).unwrap();
+        let call = c.call(&on("c2"), "hang", no(), no(), "drop", &|| false).unwrap();
         drop(call);
         assert!(logged("helper c2: hang from drop: cancelled ("));
         assert!(c.inner.lanes.lock().unwrap().is_empty(), "slots freed");
@@ -1099,13 +1104,13 @@ pub(crate) mod tests {
     fn calls_past_the_limit_queue_in_order_and_an_abandoned_one_leaves() {
         let (c, fake) = client(2);
         fake.add("c3", caps::RPC, 1, respond);
-        let a = c.call("c3", "hang", no(), no(), "a", &|| false).unwrap();
-        let b = c.call("c3", "hang", no(), no(), "b", &|| false).unwrap();
+        let a = c.call(&on("c3"), "hang", no(), no(), "a", &|| false).unwrap();
+        let b = c.call(&on("c3"), "hang", no(), no(), "b", &|| false).unwrap();
         let started = Arc::new(AtomicBool::new(false));
         let waiter = {
             let (c, started) = (c.clone(), Arc::clone(&started));
             std::thread::spawn(move || {
-                let call = c.call("c3", "echo", no(), no(), "third", &|| false);
+                let call = c.call(&on("c3"), "echo", no(), no(), "third", &|| false);
                 started.store(true, Ordering::SeqCst);
                 call.map(|mut call| call.next().unwrap())
             })
@@ -1113,14 +1118,14 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!started.load(Ordering::SeqCst), "queued behind the limit");
         let t = Instant::now();
-        let gone = c.call("c3", "echo", no(), no(), "fourth", &|| t.elapsed() > Duration::from_millis(100));
+        let gone = c.call(&on("c3"), "echo", no(), no(), "fourth", &|| t.elapsed() > Duration::from_millis(100));
         assert!(matches!(gone, Err(CallError::Abandoned)));
         assert!(logged("helper c3: echo from fourth: abandoned in the queue"));
         assert!(!started.load(Ordering::SeqCst));
         drop(a);
         let answered = waiter.join().unwrap().unwrap();
         assert!(matches!(answered, Some(Record::Result(_))));
-        assert_eq!(c.inner.lanes.lock().unwrap()["c3"].active, 1, "b still runs");
+        assert_eq!(c.inner.lanes.lock().unwrap()[&on("c3")].active, 1, "b still runs");
         drop(b);
         assert!(c.inner.lanes.lock().unwrap().is_empty());
     }
@@ -1138,15 +1143,15 @@ pub(crate) mod tests {
         let (c, fake) = client(4);
         fake.add("c4", caps::RPC, 1, respond);
         let before = ASKED.load(Ordering::SeqCst);
-        assert!(c.offers("c4", "run.start", "cli").unwrap());
-        assert!(c.offers("c4", "run.start@2", "cli").unwrap());
-        assert!(!c.offers("c4", "run.start@1", "cli").unwrap());
-        assert!(!c.offers("c4", "run.wait", "cli").unwrap());
+        assert!(c.offers(&on("c4"), "run.start", "cli").unwrap());
+        assert!(c.offers(&on("c4"), "run.start@2", "cli").unwrap());
+        assert!(!c.offers(&on("c4"), "run.start@1", "cli").unwrap());
+        assert!(!c.offers(&on("c4"), "run.wait", "cli").unwrap());
         assert_eq!(ASKED.load(Ordering::SeqCst) - before, 1, "asked once");
         fake.add("c4", caps::RPC, 2, respond);
-        assert!(c.offers("c4", "rpc.methods", "cli").unwrap());
+        assert!(c.offers(&on("c4"), "rpc.methods", "cli").unwrap());
         assert_eq!(ASKED.load(Ordering::SeqCst) - before, 2);
-        assert!(matches!(c.offers("gone", "x", "cli"), Err(CallError::NoBridge(_))));
+        assert!(matches!(c.offers(&on("gone"), "x", "cli"), Err(CallError::NoBridge(_))));
     }
 
     #[test]
@@ -1233,7 +1238,7 @@ pub(crate) mod tests {
         let (c, fake) = client(4);
         fake.add("c5", caps::RPC, 1, respond);
         let peer = Conn1::default();
-        let Outcome::Answer(Ok(answer)) = serve(&c, "c5", call_params("chatty"), Some(9), "cli", &peer) else { panic!() };
+        let Outcome::Answer(Ok(answer)) = serve(&c, &on("c5"), call_params("chatty"), Some(9), "cli", &peer) else { panic!() };
         assert_eq!(answer, json!({"exit": 3}));
         let notes = peer.notes.lock().unwrap();
         assert_eq!(notes.len(), 2);
@@ -1241,9 +1246,9 @@ pub(crate) mod tests {
         assert_eq!(notes[1].1["data"], json!({"state": "running"}));
         drop(notes);
 
-        let Outcome::Answer(Ok(answer)) = serve(&c, "c5", call_params("nope"), Some(1), "cli", &peer) else { panic!() };
+        let Outcome::Answer(Ok(answer)) = serve(&c, &on("c5"), call_params("nope"), Some(1), "cli", &peer) else { panic!() };
         assert_eq!(answer["error"]["code"], "unknown-method");
-        let Outcome::Answer(Err(f)) = serve(&c, "none", call_params("echo"), Some(1), "cli", &peer) else { panic!() };
+        let Outcome::Answer(Err(f)) = serve(&c, &on("none"), call_params("echo"), Some(1), "cli", &peer) else { panic!() };
         assert_eq!(f.code, "not-found");
     }
 
@@ -1257,7 +1262,7 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(150));
             hanger.hang_up.store(true, Ordering::SeqCst);
         });
-        assert!(matches!(serve(&c, "c6", call_params("hang"), Some(1), "cli", &*peer), Outcome::Gone));
+        assert!(matches!(serve(&c, &on("c6"), call_params("hang"), Some(1), "cli", &*peer), Outcome::Gone));
         assert!(logged("helper c6: hang from cli: cancelled ("));
         assert!(c.inner.lanes.lock().unwrap().is_empty());
     }

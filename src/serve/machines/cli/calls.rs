@@ -352,7 +352,7 @@ mod tests {
     }
 
     fn row(name: &str, container: &str, root: &str, done: bool) -> Value {
-        json!({"name": name, "sandbox": "web", "container": container, "status": {"state": "running", "text": "Up 3 minutes"}, "uptime_secs": 0,
+        json!({"name": name, "sandbox": "web", "container": container, "runtime": "docker", "status": {"state": "running", "text": "Up 3 minutes"}, "uptime_secs": 0,
             "cpu": null, "mem": null, "folder": "", "worktree": false, "services": [], "workspace": "",
             "remote_user": null, "remote_env_len": 0, "base_folder": "", "drift": null, "instance_id": "id",
             "done": done, "root": root})
@@ -364,8 +364,7 @@ mod tests {
     }
 
     fn listing(rows: Vec<Value>, sandboxes: Vec<Value>, error: Option<&str>) -> Value {
-        json!({"instances": rows, "sandboxes": sandboxes, "services": [], "sandbox_count": 0, "runtime_name": "docker",
-            "runtime_version": null, "error": error})
+        json!({"instances": rows, "sandboxes": sandboxes, "services": [], "sandbox_count": 0, "runtimes": [], "error": error})
     }
 
     struct Fake<F> {
@@ -669,9 +668,9 @@ mod tests {
     fn service_ls_prints_as_the_local_command_per_config_root() {
         let services = json!([
             {"name": "db", "scope": "isolated", "source": "image postgres", "ports": ["5432"],
-             "containers": [["devsandbox-svc-p-db-id", {"state": "running", "text": "Up 1 hour"}]], "used_by": ["w"],
+             "containers": [["devsandbox-svc-p-db-id", {"state": "running", "text": "Up 1 hour"}, "docker"]], "used_by": ["w"],
              "env_len": 0, "command": null, "config_hash": "h", "drift": null, "root": "/f/cfg"},
-            {"name": "cache", "scope": "global", "source": "?", "ports": [], "containers": [["devsandbox-svc-p-cache", {"state": "missing"}]],
+            {"name": "cache", "scope": "global", "source": "?", "ports": [], "containers": [["devsandbox-svc-p-cache", {"state": "missing"}, "docker"]],
              "used_by": [], "env_len": 0, "command": null, "config_hash": "", "drift": null, "root": "/f/cfg"},
         ]);
         let depths = std::cell::RefCell::new(Vec::new());

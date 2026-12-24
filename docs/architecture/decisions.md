@@ -134,6 +134,27 @@ recorded one. Mechanism: [runtimes](runtimes.md#backend).
 - Code: `state::Instance::runtime`, `state::Instance::backend`,
   `runtime::of`, `commands::run::recreated_on`
 
+## A silent runtime doesn't make its instances gone
+
+A container is `missing` only when its runtime answered without it. While
+a runtime is down, slow or not installed, its containers keep their last
+known status, or are `unknown` when it was never listed, and an error
+names it; the default one is no exception. Mechanism:
+[host poll](daemon/host-poll.md#several-runtimes).
+
+- Why: `missing` invites acting on it. The dashboard's `s` on a missing
+  instance rebuilds it, which removes a container that only couldn't be
+  seen.
+- Why each runtime has its own wait: an engine that hangs (a VM
+  suspended, a socket nobody serves) would otherwise freeze the rows and
+  bridges of one that works.
+- Rejected: treating the default one's outage as its instances being gone
+  (true of none of them); asking every installed runtime (a spawn per
+  pass for engines nobody uses, and a container found by name on another
+  isn't the instance's).
+- Code: `snapshot::RuntimeView`, `serve::runtimes::Runtimes`,
+  `state::Running`
+
 ## Exec umask
 
 Every exec devsandbox starts in an instance runs its command with umask

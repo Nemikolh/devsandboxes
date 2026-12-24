@@ -22,8 +22,8 @@ state and `Snapshot.error` says why.
 
 - `InstanceRow`: name, sandbox, container, `status`
   (`ContainerStatus`: `running`/`exited` with the runtime's text,
-  `missing`, `unknown` before the runtime was asked or for an instance on
-  another runtime than the default), uptime, cpu/mem as
+  `missing`, `unknown` while its runtime wasn't asked or has never
+  answered), `runtime` (the one its container is on), uptime, cpu/mem as
   the runtime's preformatted strings, folders, services, `drift`
   (`Drift`: `kind` `config`/`build`/`both` and the build `parts` that
   moved, `null` when none; [drift](../instances/rebuild-and-drift.md)),
@@ -46,14 +46,16 @@ state and `Snapshot.error` says why.
   `config_identity::identity_findings`); `sandbox_rows` takes the root's
   acked ids (`State::identity_acks` under its project id) from its
   caller: the join's loaded state, `ls --json`'s own `State::load`.
-- `ServiceRow`: scope, source, ports, backing `containers` with status,
+- `ServiceRow`: scope, source, ports, backing `containers` (name, status,
+  runtime: an isolated one's is its instance's, a global one's the default),
   `used_by`, `drift` (its containers' `Drift`s merged), `root`,
   `machine`.
-- Header data: `sandbox_count`, `runtime_name`, `runtime_version`,
-  `no_runtime` (no runtime installed here: `RuntimeView::driver`, nothing
-  asked, no runtime `error`).
+- Header data: `sandbox_count`, and `runtimes`, a `RuntimeRow` (`name`,
+  `installed`, `version`, `error`) per runtime in use, the default first.
+  Their errors are in `Snapshot.error` too. None installed: nothing was
+  asked, and no error says so (`Snapshot::no_runtime`).
   `collected_at` is `#[serde(skip)]`.
-- `depth`: how far the runtime was asked (`disk`, `listing`, `full`).
+- `depth`: how far the runtimes were asked (`disk`, `listing`, `full`).
   The daemon's poll says `full` for a listing pass on a root that has had
   stats (`serve::snapshots::Snapshots::collect`: its cpu/mem are carried
   over), so `full` means the cpu/mem are in.
@@ -63,16 +65,19 @@ federated snapshot's remote rows.
 
 ## Collection
 
-`collect_with(dir, depth)` = `RuntimeView::gather(depth)` + a join of
-state and config for `dir`. `Depth` is how much of the runtime is asked:
+`collect_with(dir, depth)` = `RuntimeView::gather(depth, state)` + a join of
+state and config for `dir`. The view holds an `EngineView` per runtime in
+use (`runtimes_in_use`), several asked in parallel; one that doesn't answer
+within `OTHERS_GRACE` (5 s) of the first is left out, with an error naming
+it. `Depth` is how much of each runtime is asked:
 `Disk` (nothing: statuses `unknown`), `Listing` (`ps` + version: statuses
 and drift), `Full` (plus `stats`, which dominates collection time).
 `collect_from(dir, view)` joins against a `RuntimeView` already gathered,
 which is how the daemon's one poll serves every watched root
 ([../daemon/host-poll.md](../daemon/host-poll.md)).
 
-Callers: `ps`'s local fallback (`RuntimeView::gather(Full)` +
-`collect_from`, so it warns on the runtime's own errors only), the daemon's poll
+Callers: `ps`'s local fallback (`collect_with(Full)`; it warns on the
+runtimes' own errors only), the daemon's poll
 (`collect_from`, pushed as `instances.snapshot`), `instances.list`
 (`collect_with` at the requested `depth`). The dashboard collects nothing
 itself.
@@ -96,7 +101,8 @@ one with `-a`), this host's first, then by machine, each by name.
 `table_of` prints `NAME SANDBOX STATUS UPTIME CPU MEM`: STATUS is
 `InstanceRow::status_label` (` (done)` added for a done instance),
 UPTIME `render::humanize_secs` for a running one; then PROFILE when some
-row has a profile (`<p> (not allowed)` when flagged), and MACHINE when
+row has a profile (`<p> (not allowed)` when flagged), RUNTIME when the
+rows are on more than one runtime, and MACHINE when
 the snapshot has `machines` entries (`LOCAL_MACHINE`, `@`, for this
 host's rows). Services are `service ls`'s.
 
@@ -107,7 +113,7 @@ The rows are what the dashboard's tree reads: `ps` connects to the daemon
 trait) until one is `ps::complete` or `ps::WAIT` (5 s, connecting
 included) passes, then `instances.unwatch`es and prints the last one.
 Complete: this host's `depth` is `full` (or nothing more comes: no
-runtime, or a listing that failed with the runtime down), and every
+runtime, or a listing every installed runtime failed), and every
 `machines` entry is settled (`ps::settled`: it has an `error`, or it's
 `connected` with its `depth` at least `listing`). Each machine with an
 `error` or not settled is one `warning: machine `<name>`: …` line on

@@ -1,19 +1,22 @@
-//! Whether this host has a container runtime at all: the backend's binary
-//! resolves on `PATH` (docs/architecture/daemon/host-poll.md, *A host with
-//! no runtime*). A host without one is a driver: it drives other machines
-//! and runs nothing itself, so the daemon's poll asks no runtime, its
-//! snapshots carry no runtime error, its capacity says `runtime: false`
+//! Whether this host has a container runtime: the backend's binary resolves
+//! on `PATH` (docs/architecture/daemon/host-poll.md, *A host with no
+//! runtime*). A host with none of those it uses is a driver: it drives other
+//! machines and runs nothing itself, so the daemon's poll asks no runtime,
+//! its snapshots carry no runtime error, its capacity says `runtime: false`
 //! and it lists no signed copies as roots.
 //!
-//! A cheap check (no spawn), cached for [`INSTALL_TTL`], so a runtime
+//! A cheap check (no spawn), cached per runtime for [`INSTALL_TTL`], so one
 //! installed later is picked up without a daemon restart. The lookup and
 //! the cache are pure over their inputs; [`installed`] is the process-wide
-//! answer for [`super::backend`].
+//! answer for [`super::default_runtime`], [`installed_on`] for any.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use super::{default_runtime, of, Runtime};
 
 pub const INSTALL_TTL: Duration = Duration::from_secs(60);
 
@@ -60,13 +63,17 @@ impl InstallCache {
 }
 
 pub fn installed() -> bool {
-    static CACHE: Mutex<InstallCache> = Mutex::new(InstallCache { last: None });
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.get(Instant::now(), || on_path(super::backend().bin(), std::env::var_os("PATH").as_deref()))
+    installed_on(default_runtime())
 }
 
-pub fn missing_note() -> String {
-    format!("`{}` isn't on PATH", super::backend().bin())
+pub fn installed_on(rt: Runtime) -> bool {
+    static CACHES: Mutex<BTreeMap<Runtime, InstallCache>> = Mutex::new(BTreeMap::new());
+    let mut caches = CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    caches.entry(rt).or_default().get(Instant::now(), || on_path(of(rt).bin(), std::env::var_os("PATH").as_deref()))
+}
+
+pub fn missing_note(rt: Runtime) -> String {
+    format!("`{}` isn't on PATH", of(rt).bin())
 }
 
 #[cfg(test)]

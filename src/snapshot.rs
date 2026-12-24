@@ -7,13 +7,17 @@
 //! and config only), `Listing` (the listing and version, tens of ms), `Full`
 //! (stats, which samples twice and dominates, ~1.5s on docker). The daemon
 //! walks all three for a newly watched root so the tree renders at once. One
-//! [`RuntimeView`] per poll tick serves every watched root, and the runtime's
+//! [`RuntimeView`] per poll tick serves every watched root, and a runtime's
 //! version is asked once per process, as a call per tick would be waste.
+//!
+//! The view covers every runtime in use ([`runtimes_in_use`]), and a container
+//! is always looked up on its own: one name may exist on two. A runtime that
+//! can't answer says nothing about its containers, so they are never `missing`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +27,7 @@ use crate::config::{
     build_inputs, parse_shorthand, sandbox_build_inputs, BuildInputs, Config, Mount, MountContext, ResolvedSandbox, ServiceScope,
     BUILD_HASH_LABEL, BUILD_PARTS_LABEL, INSTANCE_VARS,
 };
-use crate::runtime::{backend, ContainerRow, NAME_PREFIX};
+use crate::runtime::{default_runtime, of, Backend, ContainerRow, Runtime, StatsRow, NAME_PREFIX};
 use crate::state::{Instance, PhaseView, State};
 
 /// Container liveness. Internally tagged: JSON consumers switch on `state`
@@ -38,7 +42,8 @@ pub enum ContainerStatus {
     Exited(String),
     /// No container by that name in the runtime's listing.
     Missing,
-    /// The runtime wasn't asked ([`Depth::Disk`]); never in CLI output.
+    /// Its runtime wasn't asked ([`Depth::Disk`]), or has never answered
+    /// ([`RuntimeRow::error`] says why).
     Unknown,
 }
 
@@ -137,6 +142,8 @@ pub struct InstanceRow {
     pub name: String,
     pub sandbox: String,
     pub container: String,
+    /// The runtime `container` is on.
+    pub runtime: Runtime,
     pub status: ContainerStatus,
     pub uptime_secs: u64,
     pub cpu: Option<String>,
@@ -268,8 +275,8 @@ pub struct ServiceRow {
     pub source: String,
     pub ports: Vec<String>,
     /// Backing containers (one for global, one per referencing instance for
-    /// isolated) with their liveness.
-    pub containers: Vec<(String, ContainerStatus)>,
+    /// isolated) with their liveness and the runtime they are on.
+    pub containers: Vec<(String, ContainerStatus, Runtime)>,
     /// Instance names whose resolved sandbox lists this service.
     pub used_by: Vec<String>,
     /// Number of `env` entries (`0` when unresolved).
@@ -290,8 +297,23 @@ pub struct ServiceRow {
     pub machine: Option<String>,
 }
 
+/// One container runtime in use on this host: the default one, or one an
+/// instance is recorded on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeRow {
+    pub name: Runtime,
+    /// Its binary is on `PATH`; nothing is asked of one that isn't.
+    pub installed: bool,
+    /// `None` when it wasn't asked, has never answered or its version probe
+    /// failed.
+    pub version: Option<String>,
+    /// Why it didn't answer: its containers' rows are then its last known
+    /// ones, or `unknown`.
+    pub error: Option<String>,
+}
+
 /// A point-in-time view of instances plus any collection error. Rows are
-/// always present from state even when the runtime is down.
+/// always present from state even when a runtime is down.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub instances: Vec<InstanceRow>,
@@ -300,23 +322,24 @@ pub struct Snapshot {
     pub sandboxes: Vec<SandboxRow>,
     pub services: Vec<ServiceRow>,
     pub sandbox_count: usize,
-    /// `docker`, `podman` or `container`.
-    pub runtime_name: String,
-    /// `None` when the runtime is down or the version probe failed.
-    pub runtime_version: Option<String>,
+    /// The runtimes in use, the default one first.
+    pub runtimes: Vec<RuntimeRow>,
     /// Skipped in JSON: a monotonic `Instant` has no wall-clock meaning
     /// off-process, so a reader gets its arrival time instead.
     #[serde(skip, default = "Instant::now")]
     pub collected_at: Instant,
-    /// How far the runtime was asked: what a reader can wait on (`ps` waits
+    /// How far the runtimes were asked: what a reader can wait on (`ps` waits
     /// for `full`).
     #[serde(default)]
     pub depth: Depth,
+    /// Every problem in one line, `runtimes`' errors included.
     pub error: Option<String>,
-    /// This host has no container runtime installed: nothing was asked of one
-    /// and `error` says nothing about it.
-    #[serde(default)]
-    pub no_runtime: bool,
+}
+
+impl Snapshot {
+    pub fn no_runtime(&self) -> bool {
+        self.runtimes.iter().all(|r| !r.installed)
+    }
 }
 
 struct ServiceInput {
@@ -355,12 +378,19 @@ fn service_source(spec: &crate::config::Service) -> String {
     "?".into()
 }
 
+pub struct ServiceUser {
+    pub instance: String,
+    pub id: String,
+    pub runtime: Runtime,
+    pub services: Vec<String>,
+}
+
 pub fn service_rows(
     dir: &Path,
     project: &str,
     config: &Config,
-    instance_services: &[(String, String, Vec<String>)],
-    ps: &[ContainerRow],
+    users: &[ServiceUser],
+    view: &RuntimeView,
 ) -> (Vec<ServiceRow>, Vec<String>) {
     let mut errors = Vec::new();
     let inputs: Vec<ServiceInput> = config
@@ -385,7 +415,7 @@ pub fn service_rows(
             }
         })
         .collect();
-    let mut rows = build_service_rows(project, &inputs, instance_services, ps);
+    let mut rows = build_service_rows(project, &inputs, users, view);
     let root = root_label(dir);
     for row in &mut rows {
         row.root = Some(root.clone());
@@ -400,18 +430,14 @@ fn root_label(dir: &Path) -> String {
 fn build_service_rows(
     project: &str,
     services: &[ServiceInput],
-    instance_services: &[(String, String, Vec<String>)],
-    ps: &[ContainerRow],
+    users: &[ServiceUser],
+    view: &RuntimeView,
 ) -> Vec<ServiceRow> {
     services
         .iter()
         .map(|svc| {
-            let users: Vec<(&str, &str)> = instance_services
-                .iter()
-                .filter(|(_, _, list)| list.iter().any(|s| s == &svc.name))
-                .map(|(name, id, _)| (name.as_str(), id.as_str()))
-                .collect();
-            let used_by: Vec<String> = users.iter().map(|(name, _)| name.to_string()).collect();
+            let users: Vec<&ServiceUser> = users.iter().filter(|u| u.services.contains(&svc.name)).collect();
+            let used_by: Vec<String> = users.iter().map(|u| u.instance.clone()).collect();
 
             let (scope, source, ports, env_len, command, config_hash, build) =
                 match &svc.resolved {
@@ -435,25 +461,21 @@ fn build_service_rows(
                     ),
                 };
 
-            let containers: Vec<(String, ContainerStatus)> = match scope {
-                ServiceScope::Global => {
-                    let c = service_container(project, &svc.name);
-                    let status = classify(&c, ps);
-                    vec![(c, status)]
-                }
+            let on = |rt: Runtime, container: String| {
+                let status = view.status(rt, &container);
+                (container, status, rt)
+            };
+            let containers: Vec<(String, ContainerStatus, Runtime)> = match scope {
+                ServiceScope::Global => vec![on(view.default, service_container(project, &svc.name))],
                 ServiceScope::Isolated => users
                     .iter()
-                    .map(|(_, id)| {
-                        let c = isolated_service_container(project, id, &svc.name);
-                        let status = classify(&c, ps);
-                        (c, status)
-                    })
+                    .map(|u| on(u.runtime, isolated_service_container(project, &u.id, &svc.name)))
                     .collect(),
             };
 
             let drift = containers
                 .iter()
-                .filter_map(|(name, _)| listed_drift(name, &config_hash, &build, ps))
+                .filter_map(|(name, _, rt)| listed_drift(view.container(*rt, name), &config_hash, &build))
                 .reduce(Drift::merge);
 
             ServiceRow {
@@ -479,13 +501,8 @@ fn build_service_rows(
         .collect()
 }
 
-fn listed_drift(
-    container: &str,
-    expected_config: &str,
-    expected_build: &BuildInputs,
-    ps: &[ContainerRow],
-) -> Option<Drift> {
-    let row = ps.iter().find(|row| row.name == container)?;
+fn listed_drift(row: Option<&ContainerRow>, expected_config: &str, expected_build: &BuildInputs) -> Option<Drift> {
+    let row = row?;
     drift_decision(
         row.label("devsandbox.config_hash"),
         expected_config,
@@ -495,16 +512,12 @@ fn listed_drift(
     )
 }
 
-fn classify(container: &str, ps: &[ContainerRow]) -> ContainerStatus {
-    for row in ps {
-        if row.name == container {
-            if row.is_running() {
-                return ContainerStatus::Running(row.status.clone());
-            }
-            return ContainerStatus::Exited(row.status.clone());
-        }
+fn classify(row: Option<&ContainerRow>) -> ContainerStatus {
+    match row {
+        Some(row) if row.is_running() => ContainerStatus::Running(row.status.clone()),
+        Some(row) => ContainerStatus::Exited(row.status.clone()),
+        None => ContainerStatus::Missing,
     }
-    ContainerStatus::Missing
 }
 
 fn validate_sandbox(dir: &Path, sb: &ResolvedSandbox) -> Vec<String> {
@@ -667,90 +680,195 @@ pub enum Depth {
     Full,
 }
 
+type Usage = BTreeMap<String, (String, String)>;
+
+#[derive(Clone, Debug, Default)]
+pub struct EngineView {
+    pub installed: bool,
+    pub ps: Option<Vec<ContainerRow>>,
+    pub stats: Option<Usage>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+}
+
+impl EngineView {
+    pub fn listed(&mut self, rt: Runtime, listing: anyhow::Result<Vec<ContainerRow>>, version: Option<String>) {
+        match listing {
+            Ok(rows) => {
+                self.ps = Some(rows);
+                self.version = version;
+                self.error = None;
+            }
+            Err(e) => self.unavailable(rt, &format!("{e:#}")),
+        }
+    }
+
+    pub fn unavailable(&mut self, rt: Runtime, why: &str) {
+        self.error = Some(format!("{} unavailable: {why}", of(rt).name()));
+    }
+
+    pub fn sampled(&mut self, rt: Runtime, stats: anyhow::Result<Vec<StatsRow>>) {
+        match stats {
+            Ok(rows) => self.stats = Some(rows.into_iter().map(|s| (s.name, (s.cpu, s.mem))).collect()),
+            Err(e) => {
+                self.stats = Some(BTreeMap::new());
+                self.error.get_or_insert_with(|| format!("{} stats: {e:#}", of(rt).name()));
+            }
+        }
+    }
+}
+
+pub trait Engines: Send + Sync {
+    fn installed(&self, rt: Runtime) -> bool;
+    fn list(&self, rt: Runtime) -> anyhow::Result<Vec<ContainerRow>>;
+    fn stats(&self, rt: Runtime) -> anyhow::Result<Vec<StatsRow>>;
+    fn version(&self, rt: Runtime) -> Option<String>;
+}
+
+pub struct HostEngines;
+
+impl Engines for HostEngines {
+    fn installed(&self, rt: Runtime) -> bool {
+        crate::runtime::installed::installed_on(rt)
+    }
+
+    fn list(&self, rt: Runtime) -> anyhow::Result<Vec<ContainerRow>> {
+        of(rt).list(true, NAME_PREFIX)
+    }
+
+    fn stats(&self, rt: Runtime) -> anyhow::Result<Vec<StatsRow>> {
+        of(rt).stats()
+    }
+
+    fn version(&self, rt: Runtime) -> Option<String> {
+        runtime_version(of(rt))
+    }
+}
+
+pub fn runtimes_in_use(default: Runtime, state: &State) -> Vec<Runtime> {
+    let recorded: BTreeSet<Runtime> = state.instances.values().map(Instance::runtime).filter(|rt| *rt != default).collect();
+    std::iter::once(default).chain(recorded).collect()
+}
+
+const OTHERS_GRACE: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug)]
 pub struct RuntimeView {
     pub depth: Depth,
-    pub ps: Vec<ContainerRow>,
-    pub stats: BTreeMap<String, (String, String)>,
-    pub runtime_name: String,
-    pub runtime_version: Option<String>,
-    pub errors: Vec<String>,
     pub at: Instant,
-    pub no_runtime: bool,
+    pub default: Runtime,
+    pub engines: BTreeMap<Runtime, EngineView>,
 }
 
 impl RuntimeView {
     pub fn disk() -> Self {
-        Self::from_parts(backend(), None, None)
+        Self::unasked(&[default_runtime()], |_| true)
     }
 
-    pub fn driver() -> Self {
-        Self { no_runtime: true, ..Self::disk() }
+    pub fn unasked(in_use: &[Runtime], installed: impl Fn(Runtime) -> bool) -> Self {
+        let engines = in_use.iter().map(|rt| (*rt, EngineView { installed: installed(*rt), ..EngineView::default() })).collect();
+        let default = in_use.first().copied().unwrap_or_else(default_runtime);
+        Self { depth: Depth::Disk, at: Instant::now(), default, engines }.naming_absent()
     }
 
-    pub fn gather(depth: Depth) -> Self {
-        if depth != Depth::Disk && !crate::runtime::installed::installed() {
-            return Self::driver();
-        }
-        let rt = backend();
-        let listing = (depth != Depth::Disk).then(|| rt.list(true, NAME_PREFIX));
-        let stats = (depth == Depth::Full).then(|| rt.stats());
-        Self::from_parts(rt, listing, stats)
-    }
-
-    pub fn from_parts(
-        rt: &dyn crate::runtime::Backend,
-        listing: Option<anyhow::Result<Vec<ContainerRow>>>,
-        stats: Option<anyhow::Result<Vec<crate::runtime::StatsRow>>>,
-    ) -> Self {
-        let at = Instant::now();
-        let mut errors: Vec<String> = Vec::new();
-        let listed = listing.is_some();
-        let ps = match listing {
-            None => Vec::new(),
-            Some(Ok(rows)) => rows,
-            Some(Err(e)) => {
-                errors.push(format!("{} unavailable: {e:#}", rt.name()));
-                Vec::new()
+    pub fn naming_absent(mut self) -> Self {
+        if !self.no_runtime() {
+            for (rt, engine) in self.engines.iter_mut().filter(|(_, e)| !e.installed) {
+                engine.unavailable(*rt, &crate::runtime::installed::missing_note(*rt));
             }
-        };
-        let runtime_version = if listed { runtime_version(rt) } else { None };
-        let depth = if listed { Depth::Listing } else { Depth::Disk };
-        let mut view = Self {
-            depth,
-            ps,
-            stats: BTreeMap::new(),
-            runtime_name: rt.name().to_string(),
-            runtime_version,
-            errors,
-            at,
-            no_runtime: false,
-        };
-        if let Some(stats) = stats {
-            view.add_stats(stats);
+        }
+        self
+    }
+
+    pub fn gather(depth: Depth, state: &State) -> Self {
+        Self::gather_from(&(Arc::new(HostEngines) as Arc<dyn Engines>), depth, &runtimes_in_use(default_runtime(), state), OTHERS_GRACE)
+    }
+
+    fn gather_from(engines: &Arc<dyn Engines>, depth: Depth, in_use: &[Runtime], grace: Duration) -> Self {
+        let mut view = Self::unasked(in_use, |rt| depth == Depth::Disk || engines.installed(rt));
+        if depth == Depth::Disk || view.no_runtime() {
+            return view;
+        }
+        view.depth = depth;
+        let mut waiting: BTreeSet<Runtime> = view.engines.iter().filter(|(_, e)| e.installed).map(|(rt, _)| *rt).collect();
+        if let [only] = Vec::from_iter(&waiting)[..] {
+            view.engines.insert(*only, ask(&**engines, *only, depth));
+            return view;
+        }
+        let (tx, rx) = mpsc::channel();
+        for rt in waiting.clone() {
+            let (tx, engines) = (tx.clone(), Arc::clone(engines));
+            std::thread::spawn(move || tx.send((rt, ask(&*engines, rt, depth))));
+        }
+        drop(tx);
+        let mut answer = rx.recv().ok();
+        let deadline = Instant::now() + grace;
+        while let Some((rt, engine)) = answer {
+            view.engines.insert(rt, engine);
+            waiting.remove(&rt);
+            answer = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
+        }
+        for rt in waiting {
+            view.engines.entry(rt).or_default().unavailable(rt, NO_ANSWER);
         }
         view
     }
 
-    pub fn add_stats(&mut self, stats: anyhow::Result<Vec<crate::runtime::StatsRow>>) {
-        if self.depth == Depth::Disk {
-            return;
-        }
-        self.depth = Depth::Full;
-        match stats {
-            Ok(rows) => self.stats = rows.into_iter().map(|s| (s.name, (s.cpu, s.mem))).collect(),
-            Err(e) => {
-                if self.errors.is_empty() {
-                    self.errors.push(format!("{} stats: {e:#}", self.runtime_name));
-                }
-            }
+    pub fn no_runtime(&self) -> bool {
+        self.engines.values().all(|e| !e.installed)
+    }
+
+    pub fn container(&self, rt: Runtime, name: &str) -> Option<&ContainerRow> {
+        self.engines.get(&rt)?.ps.as_ref()?.iter().find(|row| row.name == name)
+    }
+
+    pub fn status(&self, rt: Runtime, name: &str) -> ContainerStatus {
+        match self.engines.get(&rt) {
+            Some(EngineView { ps: Some(_), .. }) => classify(self.container(rt, name)),
+            _ => ContainerStatus::Unknown,
         }
     }
+
+    fn usage(&self, rt: Runtime, name: &str) -> Option<(String, String)> {
+        self.engines.get(&rt)?.stats.as_ref()?.get(name).cloned()
+    }
+
+    pub fn sampled(&self, rt: Runtime) -> bool {
+        self.engines.get(&rt).is_some_and(|e| e.stats.is_some())
+    }
+
+    pub fn rows(&self) -> Vec<RuntimeRow> {
+        let row = |(rt, e): (&Runtime, &EngineView)| RuntimeRow {
+            name: *rt,
+            installed: e.installed,
+            version: e.version.clone(),
+            error: e.error.clone(),
+        };
+        let mut rows: Vec<RuntimeRow> = self.engines.iter().map(row).collect();
+        rows.sort_by_key(|r| r.name != self.default);
+        rows
+    }
+}
+
+pub const NO_ANSWER: &str = "no answer yet";
+
+fn ask(engines: &dyn Engines, rt: Runtime, depth: Depth) -> EngineView {
+    let mut view = EngineView { installed: true, ..EngineView::default() };
+    let listing = engines.list(rt);
+    let version = listing.is_ok().then(|| engines.version(rt)).flatten();
+    view.listed(rt, listing, version);
+    if depth == Depth::Full && view.ps.is_some() {
+        view.sampled(rt, engines.stats(rt));
+    }
+    view
 }
 
 pub fn collect_with(dir: &Path, depth: Depth) -> Snapshot {
     match State::load() {
-        Ok(state) => join(dir, Ok(state), &RuntimeView::gather(depth)),
+        Ok(state) => {
+            let view = RuntimeView::gather(depth, &state);
+            join(dir, Ok(state), &view)
+        }
         Err(e) => join(dir, Err(e), &RuntimeView::disk()),
     }
 }
@@ -762,6 +880,7 @@ pub fn collect_from(dir: &Path, view: &RuntimeView) -> Snapshot {
 fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapshot {
     let collected_at = view.at;
     let now_unix = Instance::now();
+    let runtimes = view.rows();
 
     let state = match state {
         Ok(s) => s,
@@ -771,19 +890,15 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
                 sandboxes: Vec::new(),
                 services: Vec::new(),
                 sandbox_count: 0,
-                runtime_name: view.runtime_name.clone(),
-                runtime_version: None,
+                runtimes,
                 collected_at,
                 depth: view.depth,
                 error: Some(format!("state: {e:#}")),
-                no_runtime: view.no_runtime,
             };
         }
     };
 
-    let mut errors: Vec<String> = view.errors.clone();
-    let (ps, stats) = (&view.ps, &view.stats);
-    let listed = view.depth != Depth::Disk;
+    let mut errors: Vec<String> = runtimes.iter().filter_map(|r| r.error.clone()).collect();
 
     let config = Config::load(dir);
     let mut resolved: BTreeMap<String, SandboxFacts> = BTreeMap::new();
@@ -806,24 +921,23 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
     let mut instances = Vec::with_capacity(state.instances.len());
     for (name, inst) in &state.instances {
         let phase = inst.phase_view().map(PhaseRow::from);
-        instances.push(instance_row(name, inst, phase, ps, stats, &resolved, now_unix));
+        instances.push(instance_row(name, inst, phase, view, &resolved, now_unix));
     }
 
-    let instance_services: Vec<(String, String, Vec<String>)> = state
+    let users: Vec<ServiceUser> = state
         .instances
         .iter()
-        .map(|(name, inst)| {
-            let services = resolved
-                .get(&inst.sandbox)
-                .map(|f| f.services.clone())
-                .unwrap_or_default();
-            (name.clone(), inst.instance_id.clone(), services)
+        .map(|(name, inst)| ServiceUser {
+            instance: name.clone(),
+            id: inst.instance_id.clone(),
+            runtime: inst.runtime(),
+            services: resolved.get(&inst.sandbox).map(|f| f.services.clone()).unwrap_or_default(),
         })
         .collect();
 
-    let mut services = match (&config, project_id(dir)) {
+    let services = match (&config, project_id(dir)) {
         (Ok(cfg), Ok(project)) => {
-            let (rows, mut svc_errors) = service_rows(dir, &project, cfg, &instance_services, ps);
+            let (rows, mut svc_errors) = service_rows(dir, &project, cfg, &users, view);
             errors.append(&mut svc_errors);
             rows
         }
@@ -834,27 +948,15 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
         _ => Vec::new(),
     };
 
-    if !listed {
-        let statuses = instances.iter_mut().map(|r| &mut r.status);
-        let service_statuses = services
-            .iter_mut()
-            .flat_map(|s| s.containers.iter_mut().map(|(_, st)| st));
-        for status in statuses.chain(service_statuses) {
-            *status = ContainerStatus::Unknown;
-        }
-    }
-
     Snapshot {
         instances,
         sandboxes,
         services,
         sandbox_count,
-        runtime_name: view.runtime_name.clone(),
-        runtime_version: view.runtime_version.clone(),
+        runtimes,
         collected_at,
         depth: view.depth,
         error: if errors.is_empty() { None } else { Some(errors.join("; ")) },
-        no_runtime: view.no_runtime,
     }
 }
 
@@ -901,22 +1003,15 @@ fn instance_row(
     name: &str,
     inst: &crate::state::Instance,
     phase: Option<PhaseRow>,
-    ps: &[ContainerRow],
-    stats: &BTreeMap<String, (String, String)>,
+    view: &RuntimeView,
     resolved: &BTreeMap<String, SandboxFacts>,
     now_unix: u64,
 ) -> InstanceRow {
-    let status = match inst.runtime() == crate::runtime::default_runtime() {
-        true => classify(&inst.container, ps),
-        false => ContainerStatus::Unknown,
-    };
-    let (cpu, mem) = match stats.get(&inst.container) {
-        Some((c, m)) => (Some(c.clone()), Some(m.clone())),
-        None => (None, None),
-    };
+    let runtime = inst.runtime();
+    let (cpu, mem) = view.usage(runtime, &inst.container).unzip();
     let facts = resolved.get(&inst.sandbox);
     let (services, drift) = match facts {
-        Some(f) => (f.services.clone(), listed_drift(&inst.container, &f.config_hash, &f.build, ps)),
+        Some(f) => (f.services.clone(), listed_drift(view.container(runtime, &inst.container), &f.config_hash, &f.build)),
         None => (Vec::new(), None),
     };
     let profile_disallowed = profile_disallowed(inst.profile.as_deref(), facts.map(|f| f.profiles.as_slice()));
@@ -924,7 +1019,8 @@ fn instance_row(
         name: name.to_string(),
         sandbox: inst.sandbox.clone(),
         container: inst.container.clone(),
-        status,
+        runtime,
+        status: view.status(runtime, &inst.container),
         uptime_secs: now_unix.saturating_sub(inst.created_unix),
         cpu,
         mem,
@@ -954,13 +1050,15 @@ fn instance_row(
     }
 }
 
-fn runtime_version(rt: &dyn crate::runtime::Backend) -> Option<String> {
-    static CACHED: Mutex<Option<String>> = Mutex::new(None);
-    let mut cached = CACHED.lock().unwrap_or_else(|e| e.into_inner());
-    if cached.is_none() {
-        *cached = rt.server_version().ok().filter(|v| !v.is_empty());
+fn runtime_version(rt: &dyn Backend) -> Option<String> {
+    static CACHED: Mutex<BTreeMap<Runtime, String>> = Mutex::new(BTreeMap::new());
+    let cached = || CACHED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(version) = cached().get(&rt.runtime()) {
+        return Some(version.clone());
     }
-    cached.clone()
+    let version = rt.server_version().ok().filter(|v| !v.is_empty())?;
+    cached().insert(rt.runtime(), version.clone());
+    Some(version)
 }
 
 #[cfg(test)]
@@ -975,28 +1073,139 @@ mod tests {
     }
 
     #[test]
-    fn a_stats_error_never_adds_to_a_listing_error_and_a_disk_view_ignores_stats() {
-        let view = |depth: Depth, errors: Vec<String>| RuntimeView {
-            depth,
-            ps: Vec::new(),
-            stats: BTreeMap::new(),
-            runtime_name: "docker".into(),
-            runtime_version: None,
-            errors,
-            at: Instant::now(),
-            no_runtime: false,
+    fn a_stats_error_never_adds_to_a_listing_error() {
+        let mut engine = EngineView::default();
+        engine.listed(Runtime::Docker, Err(anyhow::anyhow!("no")), None);
+        engine.sampled(Runtime::Docker, Err(anyhow::anyhow!("stats down")));
+        assert_eq!(engine.error.as_deref(), Some("docker unavailable: no"));
+
+        let mut stats_only_failed = EngineView::default();
+        stats_only_failed.sampled(Runtime::Docker, Err(anyhow::anyhow!("stats down")));
+        assert_eq!(stats_only_failed.error.as_deref(), Some("docker stats: stats down"));
+    }
+
+    struct Fakes {
+        installed: Vec<Runtime>,
+        hang: Option<(Runtime, Mutex<mpsc::Receiver<()>>)>,
+        down: Option<Runtime>,
+        listed: Mutex<Vec<Runtime>>,
+    }
+
+    impl Engines for Fakes {
+        fn installed(&self, rt: Runtime) -> bool {
+            self.installed.contains(&rt)
+        }
+        fn list(&self, rt: Runtime) -> anyhow::Result<Vec<ContainerRow>> {
+            self.listed.lock().unwrap().push(rt);
+            if let Some((hung, until)) = &self.hang
+                && *hung == rt
+            {
+                let _ = until.lock().unwrap().recv();
+            }
+            if self.down == Some(rt) {
+                anyhow::bail!("refused");
+            }
+            Ok(vec![ps_line("devsandbox-web", &format!("Up on {}", of(rt).name()), "running")])
+        }
+        fn stats(&self, _: Runtime) -> anyhow::Result<Vec<StatsRow>> {
+            Ok(Vec::new())
+        }
+        fn version(&self, _: Runtime) -> Option<String> {
+            Some("1".into())
+        }
+    }
+
+    fn up_on(rt: Runtime) -> ContainerStatus {
+        ContainerStatus::Running(format!("Up on {}", of(rt).name()))
+    }
+
+    #[test]
+    fn a_gather_asks_each_runtime_once_and_none_that_is_not_installed() {
+        let (here, other) = (default_runtime(), other_runtime());
+        let fakes = |installed: &[Runtime], down| {
+            Arc::new(Fakes { installed: installed.to_vec(), hang: None, down, listed: Mutex::default() })
         };
-        let mut listing_failed = view(Depth::Listing, vec!["docker unavailable: no".into()]);
-        listing_failed.add_stats(Err(anyhow::anyhow!("stats down")));
-        assert_eq!(listing_failed.errors, ["docker unavailable: no"]);
+        let gather = |fakes: &Arc<Fakes>, in_use: &[Runtime]| {
+            RuntimeView::gather_from(&(Arc::clone(fakes) as Arc<dyn Engines>), Depth::Full, in_use, OTHERS_GRACE)
+        };
+        let one = fakes(&[here, other], None);
+        let view = gather(&one, &[here]);
+        assert_eq!(*one.listed.lock().unwrap(), [here], "nobody uses the other");
+        assert_eq!((view.status(here, "devsandbox-web"), view.depth), (up_on(here), Depth::Full));
 
-        let mut stats_only_failed = view(Depth::Listing, Vec::new());
-        stats_only_failed.add_stats(Err(anyhow::anyhow!("stats down")));
-        assert_eq!(stats_only_failed.errors, ["docker stats: stats down"]);
+        let two = fakes(&[here, other], Some(here));
+        let view = gather(&two, &[here, other]);
+        assert_eq!(two.listed.lock().unwrap().len(), 2);
+        assert_eq!(view.status(here, "devsandbox-web"), ContainerStatus::Unknown, "down isn't gone");
+        assert_eq!(view.status(other, "devsandbox-web"), up_on(other));
+        let rows = view.rows();
+        assert_eq!((rows[0].name, rows[1].name), (here, other), "the default first");
+        assert_eq!(rows[0].error, Some(format!("{} unavailable: refused", of(here).name())));
+        assert_eq!((rows[1].error.as_ref(), rows[1].version.as_deref()), (None, Some("1")));
 
-        let mut disk = view(Depth::Disk, Vec::new());
-        disk.add_stats(Ok(Vec::new()));
-        assert_eq!(disk.depth, Depth::Disk);
+        let absent = fakes(&[here], None);
+        let view = gather(&absent, &[here, other]);
+        assert_eq!(*absent.listed.lock().unwrap(), [here]);
+        assert!(view.rows()[1].error.as_ref().unwrap().starts_with(of(other).name()), "{:?}", view.rows());
+        let driver = gather(&fakes(&[], None), &[here, other]);
+        assert!(driver.no_runtime() && driver.depth == Depth::Disk && driver.rows().iter().all(|r| r.error.is_none()));
+    }
+
+    #[test]
+    fn a_hanging_runtime_never_holds_a_gather_up() {
+        let (here, other) = (default_runtime(), other_runtime());
+        let (release, until) = mpsc::channel();
+        let fakes = Fakes { installed: vec![here, other], hang: Some((here, Mutex::new(until))), down: None, listed: Mutex::default() };
+        let engines: Arc<dyn Engines> = Arc::new(fakes);
+        let view = RuntimeView::gather_from(&engines, Depth::Listing, &[here, other], Duration::ZERO);
+        assert_eq!(view.status(other, "devsandbox-web"), up_on(other));
+        assert_eq!(view.status(here, "devsandbox-web"), ContainerStatus::Unknown);
+        assert_eq!(view.rows()[0].error, Some(format!("{} unavailable: {NO_ANSWER}", of(here).name())));
+        drop(release);
+    }
+
+    #[test]
+    fn a_container_name_on_two_runtimes_reads_as_its_own() {
+        let (here, other) = (default_runtime(), other_runtime());
+        let state: State = toml::from_str(&format!(
+            "[instance.a]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n\
+             [instance.b]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n\
+             runtime = {}\n",
+            serde_json::json!(other)
+        ))
+        .unwrap();
+        assert_eq!(runtimes_in_use(here, &state), [here, other]);
+        assert_eq!(runtimes_in_use(here, &State::default()), [here]);
+        let mut view = listing(&[ps_labeled("c", "h", "")]);
+        engine(&mut view).stats = Some(usage("c", "1%"));
+        let theirs = EngineView {
+            installed: true,
+            ps: Some(vec![ps_line("c", "Exited (1)", "exited"), ps_labeled("devsandbox-svc-proj-b-db", "deadbeef", "")]),
+            stats: Some(usage("c", "9%")),
+            ..EngineView::default()
+        };
+        view.engines.insert(other, theirs);
+        let resolved = BTreeMap::from([("web".to_string(), facts(&[], &[]))]);
+        let row = |name: &str| instance_row(name, &state.instances[name], None, &view, &resolved, 0);
+        let (a, b) = (row("a"), row("b"));
+        assert_eq!((a.runtime, a.status, a.cpu.as_deref()), (here, ContainerStatus::Running("Up 1s".into()), Some("1%")));
+        assert_eq!((b.runtime, b.status, b.cpu.as_deref()), (other, ContainerStatus::Exited("Exited (1)".into()), Some("9%")));
+
+        let inputs = [
+            ServiceInput { name: "db".into(), resolved: Some(resolved_isolated()) },
+            ServiceInput { name: "pg".into(), resolved: Some(resolved_input()) },
+        ];
+        let users = [user("a", "a", &["db"]), ServiceUser { runtime: other, ..user("b", "b", &["db", "pg"]) }];
+        let rows = build_service_rows("proj", &inputs, &users, &view);
+        assert_eq!(rows[0].containers, [
+            ("devsandbox-svc-proj-a-db".to_string(), ContainerStatus::Missing, here),
+            ("devsandbox-svc-proj-b-db".to_string(), ContainerStatus::Running("Up 1s".into()), other),
+        ]);
+        assert_eq!(rows[1].containers[0].2, here, "a global one is on the default");
+    }
+
+    fn resolved_isolated() -> ResolvedServiceInput {
+        resolved(ServiceScope::Isolated, "image redis:7", &["6379"])
     }
 
     #[test]
@@ -1079,12 +1288,12 @@ extends = "does-not-exist"
             "[instance.a]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n",
         )
         .unwrap();
-        let (ps, stats, resolved) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
-        let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
+        let (view, resolved) = (listing(&[]), BTreeMap::new());
+        let row = instance_row("a", &state.instances["a"], None, &view, &resolved, 0);
         assert!(!row.done);
         assert_eq!(serde_json::to_value(&row).unwrap()["done"], false);
         state.instances.get_mut("a").unwrap().done = Some(5);
-        let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
+        let row = instance_row("a", &state.instances["a"], None, &view, &resolved, 0);
         assert!(row.done);
         assert_eq!(serde_json::to_value(&row).unwrap()["done"], true);
     }
@@ -1095,8 +1304,8 @@ extends = "does-not-exist"
             "[instance.a]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n",
         )
         .unwrap();
-        let (ps, stats, resolved) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
-        let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
+        let (view, resolved) = (listing(&[]), BTreeMap::new());
+        let row = instance_row("a", &state.instances["a"], None, &view, &resolved, 0);
         assert!(row.endpoints.is_empty());
         assert!(serde_json::to_value(&row).unwrap().get("endpoints").is_none());
         let endpoint = |name: &str| crate::endpoints::Endpoint {
@@ -1105,7 +1314,7 @@ extends = "does-not-exist"
             caller: crate::endpoints::CallerLine::Line,
         };
         state.instances.get_mut("a").unwrap().endpoints = vec![endpoint("logs"), endpoint("zidane")];
-        let row = instance_row("a", &state.instances["a"], None, &ps, &stats, &resolved, 0);
+        let row = instance_row("a", &state.instances["a"], None, &view, &resolved, 0);
         assert_eq!(serde_json::to_value(&row).unwrap()["endpoints"], serde_json::json!(["logs", "zidane"]));
     }
 
@@ -1124,9 +1333,9 @@ extends = "does-not-exist"
             "[instance.a]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n",
         )
         .unwrap();
-        let (ps, stats) = (Vec::new(), BTreeMap::new());
+        let view = listing(&[]);
         let row = |state: &crate::state::State, resolved: &BTreeMap<String, SandboxFacts>| {
-            instance_row("a", &state.instances["a"], None, &ps, &stats, resolved, 0)
+            instance_row("a", &state.instances["a"], None, &view, resolved, 0)
         };
         let allows = |p: &[&str]| BTreeMap::from([("web".to_string(), facts(&[], p))]);
 
@@ -1178,15 +1387,15 @@ extends = "does-not-exist"
         )
         .unwrap();
         let inst = &state.instances["a"];
-        let ps = vec![ps_line("c", "Up 1s", "running")];
-        let (stats, resolved) = (BTreeMap::new(), BTreeMap::new());
+        let view = listing(&[ps_line("c", "Up 1s", "running")]);
+        let resolved = BTreeMap::new();
 
-        let ready = instance_row("a", inst, None, &ps, &stats, &resolved, 0);
+        let ready = instance_row("a", inst, None, &view, &resolved, 0);
         assert_eq!(ready.status_label(), "running");
         assert!(serde_json::to_value(&ready).unwrap().get("phase").is_none());
 
         let building = PhaseView::InFlight("postCreateCommand".into()).into();
-        let row = instance_row("a", inst, Some(building), &ps, &stats, &resolved, 0);
+        let row = instance_row("a", inst, Some(building), &view, &resolved, 0);
         assert_eq!(row.status_label(), "postCreateCommand");
         assert_eq!(row.status, ContainerStatus::Running("Up 1s".into()), "container status kept");
         assert_eq!(
@@ -1195,7 +1404,7 @@ extends = "does-not-exist"
         );
 
         let failed = PhaseView::Failed { at: "building".into(), error: "interrupted".into() }.into();
-        let row = instance_row("a", inst, Some(failed), &[], &stats, &resolved, 0);
+        let row = instance_row("a", inst, Some(failed), &listing(&[]), &resolved, 0);
         assert_eq!(row.status_label(), "failed");
         assert_eq!(
             serde_json::to_value(&row).unwrap()["phase"],
@@ -1211,8 +1420,8 @@ extends = "does-not-exist"
              [instance.b]\nsandbox = \"web\"\ncontainer = \"c2\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n",
         )
         .unwrap();
-        let ps = vec![ps_line("c", "Up 1s", "running")];
-        let stats = BTreeMap::from([("c".to_string(), ("1%".to_string(), "2MiB".to_string()))]);
+        let mut view = listing(&[ps_line("c", "Up 1s", "running")]);
+        engine(&mut view).stats = Some(usage("c", "1%"));
         let resolved = BTreeMap::from([("web".to_string(), facts(&["db"], &["work"]))]);
         let building = Some(PhaseRow::InFlight { step: "building".into() });
         let failed = Some(PhaseRow::Failed { step: "postCreateCommand".into(), error: "exit 1".into() });
@@ -1224,25 +1433,26 @@ extends = "does-not-exist"
         let mut services = build_service_rows(
             "proj",
             &[ServiceInput { name: "db".into(), resolved: Some(resolved_input()) }, ServiceInput { name: "x".into(), resolved: None }],
-            &[("a".into(), "a".into(), vec!["db".into(), "x".into()])],
-            &[ps_line("devsandbox-svc-proj-db", "Exited (0) 1s ago", "exited")],
+            &[user("a", "a", &["db", "x"])],
+            &listing(&[ps_line("devsandbox-svc-proj-db", "Exited (0) 1s ago", "exited")]),
         );
-        services[0].containers.push(("gone".into(), ContainerStatus::Missing));
-        services[0].containers.push(("asked-not".into(), ContainerStatus::Unknown));
+        services[0].containers.push(("gone".into(), ContainerStatus::Missing, Runtime::Podman));
+        services[0].containers.push(("asked-not".into(), ContainerStatus::Unknown, Runtime::Apple));
         let snapshot = Snapshot {
             instances: vec![
-                instance_row("a", &state.instances["a"], building, &ps, &stats, &resolved, 0),
-                instance_row("b", &state.instances["b"], failed, &ps, &stats, &resolved, 0),
+                instance_row("a", &state.instances["a"], building, &view, &resolved, 0),
+                instance_row("b", &state.instances["b"], failed, &view, &resolved, 0),
             ],
             sandbox_count: sandboxes.len(),
             sandboxes,
             services,
-            runtime_name: "docker".into(),
-            runtime_version: Some("24.0.7".into()),
+            runtimes: vec![
+                RuntimeRow { name: Runtime::Podman, installed: true, version: Some("5.4".into()), error: None },
+                RuntimeRow { name: Runtime::Apple, installed: false, version: None, error: Some("e".into()) },
+            ],
             collected_at: Instant::now(),
             depth: crate::snapshot::Depth::Full,
             error: Some("e".into()),
-            no_runtime: false,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         let back: Snapshot = serde_json::from_value(json.clone()).unwrap();
@@ -1251,7 +1461,8 @@ extends = "does-not-exist"
         assert_eq!(json["sandboxes"][1]["worktree_branch"], "agent/${instance}");
         assert_eq!(json["sandboxes"][0]["worktree_branch"], serde_json::Value::Null, "unresolved");
         assert_eq!(json["sandboxes"][1]["dispatcher"], false);
-        assert_eq!(json["services"][0]["containers"][2][1], serde_json::json!({"state": "unknown"}));
+        assert_eq!(json["services"][0]["containers"][2], serde_json::json!(["asked-not", {"state": "unknown"}, "apple"]));
+        assert_eq!(json["instances"][0]["runtime"], serde_json::json!(default_runtime()));
     }
 
     fn resolved_input() -> ResolvedServiceInput {
@@ -1265,15 +1476,38 @@ extends = "does-not-exist"
             ps_line("devsandbox-repo-xyz2", "Exited (0) 1 hour ago", "exited"),
         ];
 
-        assert_eq!(
-            classify("devsandbox-repo-abc1", &ps),
-            ContainerStatus::Running("Up 3 minutes".into()),
-        );
-        assert_eq!(
-            classify("devsandbox-repo-xyz2", &ps),
-            ContainerStatus::Exited("Exited (0) 1 hour ago".into()),
-        );
-        assert_eq!(classify("devsandbox-nope", &ps), ContainerStatus::Missing);
+        let view = listing(&ps);
+        let status = |name: &str| view.status(view.default, name);
+        assert_eq!(status("devsandbox-repo-abc1"), ContainerStatus::Running("Up 3 minutes".into()));
+        assert_eq!(status("devsandbox-repo-xyz2"), ContainerStatus::Exited("Exited (0) 1 hour ago".into()));
+        assert_eq!(status("devsandbox-nope"), ContainerStatus::Missing);
+    }
+
+    fn listing(ps: &[ContainerRow]) -> RuntimeView {
+        let mut view = RuntimeView { depth: Depth::Listing, ..RuntimeView::disk() };
+        engine(&mut view).ps = Some(ps.to_vec());
+        view
+    }
+
+    fn engine(view: &mut RuntimeView) -> &mut EngineView {
+        view.engines.get_mut(&view.default).unwrap()
+    }
+
+    fn usage(container: &str, cpu: &str) -> Usage {
+        BTreeMap::from([(container.to_string(), (cpu.to_string(), "2MiB".to_string()))])
+    }
+
+    fn user(instance: &str, id: &str, services: &[&str]) -> ServiceUser {
+        ServiceUser {
+            instance: instance.into(),
+            id: id.into(),
+            runtime: default_runtime(),
+            services: services.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn other_runtime() -> Runtime {
+        if default_runtime() == Runtime::Podman { Runtime::Docker } else { Runtime::Podman }
     }
 
     fn ps_line(name: &str, status: &str, state: &str) -> ContainerRow {
@@ -1313,9 +1547,11 @@ extends = "does-not-exist"
             ps_labeled("devsandbox-b", "old", "bld"),
         ];
         let bld = BuildInputs { hash: "bld".into(), parts: BTreeMap::new() };
-        assert_eq!(listed_drift("devsandbox-a", "cfg", &bld, &ps), None);
-        assert_eq!(listed_drift("devsandbox-b", "cfg", &bld, &ps).unwrap().kind, DriftKind::Config);
-        assert_eq!(listed_drift("devsandbox-gone", "cfg", &bld, &ps), None, "absent: no drift");
+        let view = listing(&ps);
+        let drift = |name: &str| listed_drift(view.container(view.default, name), "cfg", &bld);
+        assert_eq!(drift("devsandbox-a"), None);
+        assert_eq!(drift("devsandbox-b").unwrap().kind, DriftKind::Config);
+        assert_eq!(drift("devsandbox-gone"), None, "absent: no drift");
     }
 
     #[test]
@@ -1341,13 +1577,13 @@ extends = "does-not-exist"
             name: "db".into(),
             resolved: Some(resolved(ServiceScope::Global, "image postgres:16", &["5432"])),
         }];
-        let instance_services = vec![
-            ("repo".to_string(), "repo".to_string(), vec!["db".to_string()]),
-            ("other".to_string(), "other".to_string(), vec![]),
+        let users = vec![
+            user("repo", "repo", &["db"]),
+            user("other", "other", &[]),
         ];
         let ps = vec![ps_line("devsandbox-svc-proj-db", "Up 2 minutes", "running")];
 
-        let rows = build_service_rows("proj", &inputs, &instance_services, &ps);
+        let rows = build_service_rows("proj", &inputs, &users, &listing(&ps));
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.scope, "global");
@@ -1367,10 +1603,10 @@ extends = "does-not-exist"
             name: "cache".into(),
             resolved: Some(resolved(ServiceScope::Isolated, "image redis:7", &["6379"])),
         }];
-        let instance_services = vec![
-            ("repo".to_string(), "repo".to_string(), vec!["cache".to_string()]),
-            ("renamed".to_string(), "repo-2".to_string(), vec!["cache".to_string()]),
-            ("nope".to_string(), "nope".to_string(), vec![]),
+        let users = vec![
+            user("repo", "repo", &["cache"]),
+            user("renamed", "repo-2", &["cache"]),
+            user("nope", "nope", &[]),
         ];
         let ps = vec![
             ps_line("devsandbox-svc-proj-repo-cache", "Up 1s", "running"),
@@ -1381,7 +1617,7 @@ extends = "does-not-exist"
             ),
         ];
 
-        let rows = build_service_rows("proj", &inputs, &instance_services, &ps);
+        let rows = build_service_rows("proj", &inputs, &users, &listing(&ps));
         let row = &rows[0];
         assert_eq!(row.scope, "isolated");
         assert_eq!(row.used_by, vec!["repo".to_string(), "renamed".to_string()]);
@@ -1398,7 +1634,7 @@ extends = "does-not-exist"
     #[test]
     fn unresolved_service_renders_placeholder_row() {
         let inputs = vec![ServiceInput { name: "broken".into(), resolved: None }];
-        let rows = build_service_rows("proj", &inputs, &[], &[]);
+        let rows = build_service_rows("proj", &inputs, &[], &listing(&[]));
         let row = &rows[0];
         assert_eq!(row.source, "?");
         assert_eq!(row.scope, "isolated");
@@ -1414,7 +1650,7 @@ extends = "does-not-exist"
             name: "cache".into(),
             resolved: Some(resolved(ServiceScope::Isolated, "image redis:7", &["6379"])),
         }];
-        let rows = build_service_rows("proj", &inputs, &[], &[]);
+        let rows = build_service_rows("proj", &inputs, &[], &listing(&[]));
         assert!(rows[0].used_by.is_empty());
         assert!(rows[0].containers.is_empty());
     }
@@ -1425,11 +1661,10 @@ extends = "does-not-exist"
         input.config_hash = "cfg".into();
         input.build = BuildInputs { hash: "bld".into(), parts: BTreeMap::from([("dockerfile".into(), "bld".into())]) };
         let inputs = vec![ServiceInput { name: "db".into(), resolved: Some(input) }];
-        let instance_services =
-            vec![("repo".to_string(), "repo".to_string(), vec!["db".to_string()])];
+        let users = vec![user("repo", "repo", &["db"])];
         let name = "devsandbox-svc-proj-db";
 
-        let drift = |ps: &[ContainerRow]| build_service_rows("proj", &inputs, &instance_services, ps)[0].drift.clone();
+        let drift = |ps: &[ContainerRow]| build_service_rows("proj", &inputs, &users, &listing(ps))[0].drift.clone();
         let ps = vec![ps_labeled(name, "cfg", "bld")];
         assert_eq!(drift(&ps), None);
 
@@ -1451,15 +1686,15 @@ extends = "does-not-exist"
         let mut input = resolved(ServiceScope::Isolated, "dockerfile Dockerfile", &["6379"]);
         input.config_hash = "cfg".into();
         let inputs = vec![ServiceInput { name: "cache".into(), resolved: Some(input) }];
-        let instance_services = vec![
-            ("repo".to_string(), "repo".to_string(), vec!["cache".to_string()]),
-            ("repo-2".to_string(), "repo-2".to_string(), vec!["cache".to_string()]),
+        let users = vec![
+            user("repo", "repo", &["cache"]),
+            user("repo-2", "repo-2", &["cache"]),
         ];
         let ps = vec![
             ps_labeled("devsandbox-svc-proj-repo-cache", "cfg", ""),
             ps_labeled("devsandbox-svc-proj-repo-2-cache", "old", ""),
         ];
-        assert_eq!(build_service_rows("proj", &inputs, &instance_services, &ps)[0].drift.as_ref().unwrap().kind, DriftKind::Config);
+        assert_eq!(build_service_rows("proj", &inputs, &users, &listing(&ps))[0].drift.as_ref().unwrap().kind, DriftKind::Config);
     }
 
     #[test]
@@ -1553,48 +1788,51 @@ extends = "does-not-exist"
             created_unix = 0
         "#;
         let dir = std::env::temp_dir().join(format!("dsv-join-{}", std::process::id()));
-        let view = |depth: Depth| RuntimeView {
-            depth,
-            ps: if depth == Depth::Disk { Vec::new() } else { vec![ps_line("devsandbox-web", "Up 1s", "running")] },
-            stats: if depth == Depth::Full {
-                BTreeMap::from([("devsandbox-web".to_string(), ("1%".to_string(), "2MiB".to_string()))])
-            } else {
-                BTreeMap::new()
-            },
-            runtime_name: "docker".into(),
-            runtime_version: (depth != Depth::Disk).then(|| "27.0".to_string()),
-            errors: Vec::new(),
-            at: Instant::now(),
-            no_runtime: false,
+        let view = |depth: Depth| {
+            let mut view = RuntimeView { depth, ..RuntimeView::disk() };
+            if depth != Depth::Disk {
+                *engine(&mut view) = EngineView {
+                    installed: true,
+                    ps: Some(vec![ps_line("devsandbox-web", "Up 1s", "running")]),
+                    stats: (depth == Depth::Full).then(|| usage("devsandbox-web", "1%")),
+                    version: Some("27.0".into()),
+                    error: None,
+                };
+            }
+            view
         };
         let load = || toml::from_str::<State>(STATE).unwrap();
 
         let disk = join(&dir, Ok(load()), &view(Depth::Disk));
         assert_eq!(disk.instances[0].status, ContainerStatus::Unknown);
-        assert!(disk.depth == Depth::Disk && disk.runtime_version.is_none());
+        assert!(disk.depth == Depth::Disk && disk.runtimes[0].version.is_none());
 
         let listing = join(&dir, Ok(load()), &view(Depth::Listing));
         assert_eq!(listing.instances[0].status, ContainerStatus::Running("Up 1s".into()));
         assert_eq!((listing.instances[0].cpu.as_deref(), listing.depth), (None, Depth::Listing));
-        assert_eq!(listing.runtime_version.as_deref(), Some("27.0"));
+        assert_eq!(listing.runtimes[0].version.as_deref(), Some("27.0"));
 
         let full = join(&dir, Ok(load()), &view(Depth::Full));
         assert_eq!((full.instances[0].cpu.as_deref(), full.instances[0].mem.as_deref()), (Some("1%"), Some("2MiB")));
         assert_eq!(full.depth, Depth::Full);
 
         let mut elsewhere = load();
-        let default = crate::runtime::default_runtime();
-        let other = [crate::runtime::Runtime::Docker, crate::runtime::Runtime::Podman].into_iter().find(|r| *r != default);
-        elsewhere.instances.get_mut("web").unwrap().runtime = other;
+        elsewhere.instances.get_mut("web").unwrap().runtime = Some(other_runtime());
         let elsewhere = join(&dir, Ok(elsewhere), &view(Depth::Full));
         assert_eq!(elsewhere.instances[0].status, ContainerStatus::Unknown, "the default runtime can't say it's gone");
 
         let mut down = view(Depth::Listing);
-        down.ps.clear();
-        down.errors.push("docker unavailable: no".into());
+        let kept = down.clone();
+        *engine(&mut down) = EngineView { installed: true, ..EngineView::default() };
+        engine(&mut down).listed(Runtime::Docker, Err(anyhow::anyhow!("no")), None);
         let down = join(&dir, Ok(load()), &down);
-        assert_eq!(down.instances[0].status, ContainerStatus::Missing);
+        assert_eq!(down.instances[0].status, ContainerStatus::Unknown, "down, never listed: not gone");
         assert!(down.error.as_deref().unwrap().starts_with("docker unavailable: no"), "{:?}", down.error);
+        let mut down = kept;
+        engine(&mut down).listed(Runtime::Docker, Err(anyhow::anyhow!("no")), None);
+        let down = join(&dir, Ok(load()), &down);
+        assert_eq!(down.instances[0].status, ContainerStatus::Running("Up 1s".into()), "its last list");
+        assert_eq!(down.runtimes[0].error.as_deref(), Some("docker unavailable: no"));
 
         let broken = join(&dir, Err(anyhow::anyhow!("bad")), &view(Depth::Full));
         assert_eq!((broken.instances.len(), broken.error.as_deref()), (0, Some("state: bad")));

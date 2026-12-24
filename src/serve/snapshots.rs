@@ -1,6 +1,6 @@
 //! The shared poll's snapshots (docs/reference/api.md `instances.watch`):
 //! while at least one dashboard watches a config root, the host poll
-//! (`host.rs`) asks the runtime once per tick, joins every watched root
+//! (`host.rs`) asks each runtime in use once per tick, joins every watched root
 //! against that one pass, and the daemon pushes each root's snapshot as
 //! `instances.snapshot`. With nothing watched, nothing is collected.
 //!
@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 use super::api::InstancesList;
 use super::capacity::Capacity;
 use super::machines::{Entry, MachineKind};
+use crate::runtime::Runtime;
 use crate::snapshot::{ContainerStatus, Depth, RuntimeView, Snapshot};
 
 pub const LISTING_INTERVAL: Duration = Duration::from_secs(2);
@@ -35,7 +36,7 @@ pub const STATS_INTERVAL: Duration = Duration::from_secs(7);
 
 pub type Join = Arc<dyn Fn(&Path, &RuntimeView) -> InstancesList + Send + Sync>;
 
-type Usage = BTreeMap<String, (Option<String>, Option<String>)>;
+type Usage = BTreeMap<(Runtime, String), (Option<String>, Option<String>)>;
 
 #[derive(Default)]
 pub struct Snapshots {
@@ -94,7 +95,7 @@ impl Snapshots {
             let mut list = join(dir, view);
             let stats = list.snapshot.depth == Depth::Full;
             let had = self.lock().roots.get(dir).is_some_and(|r| r.had_stats);
-            carry_over(&mut list.snapshot, &prev);
+            carry_over(&mut list.snapshot, view, &prev);
             if had && list.snapshot.depth == Depth::Listing {
                 list.snapshot.depth = Depth::Full;
             }
@@ -287,7 +288,7 @@ pub struct SnapshotMachine {
     #[serde(default)]
     pub behind_here: Option<String>,
     pub version: Option<String>,
-    /// The remote's runtime (`runtime_name`), once a snapshot came.
+    /// The first installed of the remote's `runtimes`, once a snapshot came.
     pub runtime: Option<String>,
     /// The shallowest `depth` of its roots' last pushes, once every root
     /// it listed has pushed one (`None` before; a machine with no roots,
@@ -472,11 +473,8 @@ fn why_without<'a>(machine: &str, error: &'a str) -> &'a str {
 
 fn snapshot_machine(m: &Machine) -> SnapshotMachine {
     let runtime = m.roots.iter().find_map(|r| {
-        let row = m.rows.get(r)?;
-        if row.get("no_runtime").and_then(Value::as_bool) == Some(true) {
-            return None;
-        }
-        row.get("runtime_name")?.as_str().map(str::to_string)
+        let installed = |r: &&Value| r.get("installed").and_then(Value::as_bool) == Some(true);
+        rows(m.rows.get(r)?, "runtimes").find(installed)?.get("name")?.as_str().map(str::to_string)
     });
     SnapshotMachine {
         depth: machine_depth(m),
@@ -535,10 +533,11 @@ pub fn carry_remote_status(prev: &Value, next: &mut Value) {
     if next_rows.is_empty() || !next_rows.iter().all(unknown) {
         return;
     }
-    let before: BTreeMap<&str, &Value> =
-        rows(prev, "instances").filter_map(|r| Some((r.get("container")?.as_str()?, r))).collect();
+    let text = |row: &Value, field: &str| row.get(field).and_then(Value::as_str).map(str::to_string);
+    let key = |row: &Value| Some((text(row, "runtime"), text(row, "container")?));
+    let before: BTreeMap<(Option<String>, String), &Value> = rows(prev, "instances").filter_map(|r| Some((key(r)?, r))).collect();
     for row in next_rows {
-        let Some(old) = row.get("container").and_then(Value::as_str).and_then(|c| before.get(c)) else { continue };
+        let Some(old) = key(row).and_then(|k| before.get(&k)) else { continue };
         if unknown(old) {
             continue;
         }
@@ -551,15 +550,12 @@ pub fn carry_remote_status(prev: &Value, next: &mut Value) {
     }
 }
 
-fn carry_over(snapshot: &mut Snapshot, prev: &Usage) {
-    if snapshot.depth == Depth::Full {
-        return;
-    }
+fn carry_over(snapshot: &mut Snapshot, view: &RuntimeView, prev: &Usage) {
     for row in &mut snapshot.instances {
-        if !matches!(row.status, ContainerStatus::Running(_)) {
+        if view.sampled(row.runtime) || !matches!(row.status, ContainerStatus::Running(_)) {
             continue;
         }
-        if let Some((cpu, mem)) = prev.get(&row.container) {
+        if let Some((cpu, mem)) = prev.get(&(row.runtime, row.container.clone())) {
             row.cpu.clone_from(cpu);
             row.mem.clone_from(mem);
         }
@@ -571,13 +567,14 @@ fn usage(snapshot: &Snapshot) -> Usage {
         .instances
         .iter()
         .filter(|r| matches!(r.status, ContainerStatus::Running(_)))
-        .map(|r| (r.container.clone(), (r.cpu.clone(), r.mem.clone())))
+        .map(|r| ((r.runtime, r.container.clone()), (r.cpu.clone(), r.mem.clone())))
         .collect()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::runtime::default_runtime;
     use crate::snapshot::InstanceRow;
 
     #[test]
@@ -593,7 +590,7 @@ pub(crate) mod tests {
     pub(crate) fn row(container: &str, running: bool, cpu: Option<&str>) -> InstanceRow {
         let status = if running { ContainerStatus::Running("Up".into()) } else { ContainerStatus::Exited("Exited".into()) };
         let json = serde_json::json!({
-            "name": container, "sandbox": "s", "container": container, "status": status,
+            "name": container, "sandbox": "s", "container": container, "runtime": default_runtime(), "status": status,
             "uptime_secs": 0, "cpu": cpu, "mem": cpu.map(|c| format!("{c}MiB")), "folder": "/w",
             "worktree": false, "services": [], "workspace": "/w", "remote_user": null,
             "remote_env_len": 0, "base_folder": "/w", "drift": null, "instance_id": container,
@@ -605,7 +602,7 @@ pub(crate) mod tests {
     pub(crate) fn snapshot(instances: Vec<InstanceRow>, stats: bool) -> Snapshot {
         let json = serde_json::json!({
             "instances": instances, "sandboxes": [], "services": [], "sandbox_count": 0,
-            "runtime_name": "docker", "runtime_version": null, "error": null,
+            "runtimes": RuntimeView::disk().rows(), "error": null,
         });
         let mut s: Snapshot = serde_json::from_value(json).unwrap();
         s.depth = if stats { Depth::Full } else { Depth::Listing };
@@ -617,17 +614,28 @@ pub(crate) mod tests {
         let full = snapshot(vec![row("a", true, Some("1%")), row("b", true, Some("2%"))], true);
         let prev = usage(&full);
         let mut listing = snapshot(vec![row("a", true, None), row("b", false, None), row("c", true, None)], false);
-        carry_over(&mut listing, &prev);
+        carry_over(&mut listing, &view(Depth::Listing), &prev);
         let cpu: Vec<_> = listing.instances.iter().map(|r| r.cpu.as_deref()).collect();
         assert_eq!(cpu, [Some("1%"), None, None]);
         assert_eq!(listing.instances[0].mem.as_deref(), Some("1%MiB"));
         let prev = usage(&listing);
         let mut restarted = snapshot(vec![row("b", true, None)], false);
-        carry_over(&mut restarted, &prev);
+        carry_over(&mut restarted, &view(Depth::Listing), &prev);
         assert_eq!(restarted.instances[0].cpu, None);
         let mut fresh = snapshot(vec![row("a", true, None)], true);
-        carry_over(&mut fresh, &usage(&full));
+        carry_over(&mut fresh, &view(Depth::Full), &usage(&full));
         assert_eq!(fresh.instances[0].cpu, None);
+    }
+
+    #[test]
+    fn cpu_mem_carry_over_only_for_the_runtime_not_sampled() {
+        let other = if default_runtime() == Runtime::Podman { Runtime::Docker } else { Runtime::Podman };
+        let on = |cpu: Option<&str>| vec![row("a", true, cpu), InstanceRow { runtime: other, ..row("a", true, cpu.map(|_| "9%")) }];
+        let prev = usage(&snapshot(on(Some("1%")), true));
+        let mut next = snapshot(on(None), true);
+        carry_over(&mut next, &view(Depth::Full), &prev);
+        let cpu: Vec<_> = next.instances.iter().map(|r| r.cpu.as_deref()).collect();
+        assert_eq!(cpu, [None, Some("9%")], "the default was sampled, `{other:?}` not");
     }
 
     fn remote(dir: &str, instances: &[(&str, Option<&str>)]) -> Arc<Value> {
@@ -635,7 +643,7 @@ pub(crate) mod tests {
         let tag = Path::new(dir).file_name().unwrap().to_string_lossy().into_owned();
         Arc::new(serde_json::json!({
             "dir": dir, "instances": rows, "sandboxes": [{"name": format!("sb-{tag}"), "root": "/elsewhere"}],
-            "services": [{"name": format!("svc-{tag}")}], "runtime_name": "podman", "thread_children": {"x": {}},
+            "services": [{"name": format!("svc-{tag}")}], "runtimes": [{"name": "podman", "installed": true}], "thread_children": {"x": {}},
         }))
     }
 
@@ -657,7 +665,7 @@ pub(crate) mod tests {
     fn merge_tags_remote_rows_and_takes_each_instance_once() {
         let local = serde_json::json!({
             "dir": "/here", "instances": [{"name": "mine", "root": "/here"}], "sandboxes": [{"name": "s"}],
-            "services": [], "runtime_name": "docker", "thread_children": {"local": {}},
+            "services": [], "runtimes": [{"name": "docker"}], "thread_children": {"local": {}},
         });
         let mut a = machine("a", &["/r/one", "/r/two"], LinkState::Connected);
         a.version = Some("0.6.1".into());
@@ -688,7 +696,7 @@ pub(crate) mod tests {
         assert_eq!(merged["services"][0]["root"], "/r/one");
         assert_eq!(merged["instances"][3]["root"], Value::Null);
         assert!(merged["instances"][0].get("machine").is_none(), "local rows untouched");
-        assert_eq!((&merged["dir"], &merged["runtime_name"]), (&serde_json::json!("/here"), &serde_json::json!("docker")));
+        assert_eq!((&merged["dir"], &merged["runtimes"]), (&serde_json::json!("/here"), &serde_json::json!([{"name": "docker"}])));
         assert_eq!(merged["thread_children"], serde_json::json!({"local": {}}));
         let cap = serde_json::to_value(&capacity).unwrap();
         assert_eq!(
@@ -750,7 +758,7 @@ pub(crate) mod tests {
                 "behind": "its why", "behind_here": "the control plane's why", "version": "0.6.0", "runtime": "docker", "command": "~/ds", "agent": true, "capacity": null, "via": via})
         };
         serde_json::json!({
-            "dir": "/fleet/me", "runtime_name": "docker",
+            "dir": "/fleet/me", "runtimes": [],
             "instances": [{"name": "control-plane-own", "root": "/k"}, {"name": "xi", "machine": "x", "root": "/x"},
                           {"name": "mine", "machine": "me", "root": "/m"}, {"name": "yi", "machine": "y", "root": "/y"}],
             "sandboxes": [{"name": "control-plane-sb"}, {"name": "x-sb", "machine": "x", "root": "/x"}],
@@ -921,16 +929,11 @@ pub(crate) mod tests {
     }
 
     fn view(depth: Depth) -> RuntimeView {
-        RuntimeView {
-            depth,
-            ps: Vec::new(),
-            stats: BTreeMap::new(),
-            runtime_name: "docker".into(),
-            runtime_version: None,
-            errors: Vec::new(),
-            at: Instant::now(),
-            no_runtime: false,
+        let mut view = RuntimeView { depth, ..RuntimeView::disk() };
+        if depth == Depth::Full {
+            view.engines.get_mut(&view.default).unwrap().stats = Some(BTreeMap::new());
         }
+        view
     }
 
     #[test]
@@ -1032,9 +1035,12 @@ pub(crate) mod tests {
     fn a_host_with_no_runtime_names_none() {
         let mut m = machine("a", &["/r"], LinkState::Connected);
         let mut p = (*remote("/r", &[])).clone();
-        p["no_runtime"] = true.into();
-        m.rows.insert("/r".into(), Arc::new(p));
+        p["runtimes"][0]["installed"] = false.into();
+        m.rows.insert("/r".into(), Arc::new(p.clone()));
         assert_eq!(snapshot_machine(&m).runtime, None);
+        p["runtimes"] = serde_json::json!([{"name": "docker", "installed": false}, {"name": "podman", "installed": true}]);
+        m.rows.insert("/r".into(), Arc::new(p.clone()));
+        assert_eq!(snapshot_machine(&m).runtime.as_deref(), Some("podman"), "the first installed");
         m.rows.insert("/r".into(), remote("/r", &[]));
         assert_eq!(snapshot_machine(&m).runtime.as_deref(), Some("podman"));
     }

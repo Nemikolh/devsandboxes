@@ -424,7 +424,7 @@ fn start_in(
         }
         Mode::Session { id, create } => (id, create),
     };
-    let offers = instance.devsbd_arch.is_some().then(|| helper.offers(&instance.container, METHOD, caller));
+    let offers = instance.devsbd_arch.is_some().then(|| helper.offers(&instance.container_ref(), METHOD, caller));
     let (argv, note, end): (_, _, EndOf) = match decide(create.is_some(), offers, name)? {
         Terminal::Attach => (None, None, tty_exit_record),
         Terminal::Client => (Some(client_command(id, create.as_deref())), None, client_exit_record),
@@ -436,7 +436,7 @@ fn start_in(
     }
     let params = attach_params(id, create.as_deref(), instance, host_agent());
     let abandoned = || crate::serve::daemon::hung_up(link, Duration::ZERO);
-    let (call, input) = helper.call_with_input(&instance.container, METHOD, params, Obj::new(), caller, &abandoned).map_err(|e| match e {
+    let (call, input) = helper.call_with_input(&instance.container_ref(), METHOD, params, Obj::new(), caller, &abandoned).map_err(|e| match e {
         CallError::NoBridge(_) | CallError::Unsupported(_) => refusal(e, name),
         CallError::Abandoned => Record::error(code::FAILED, "the caller hung up while the attach queued"),
         CallError::Io(e) => Record::error(code::LOST, format!("cannot reach `{name}`'s helper: {e}")),

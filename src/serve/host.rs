@@ -5,17 +5,16 @@
 //! (`guard/`); plus the once-per-boot `autostart = true` pass at start and the
 //! scheduled feature updates (`updates.rs`).
 //!
-//! A `serve-poll` thread is the daemon's one container poll: one listing per
-//! pass feeds everything that reads it, bridges first so an urgent bridge
-//! never waits on stats. [`Observers::on_snapshot`] and [`OnRunning`] run on
-//! that thread and must not block. A failing runtime or state load keeps the
-//! last list and count: bridges and holders aren't torn down on a blip.
+//! A `serve-poll` thread is the daemon's one container poll: one listing of
+//! each runtime in use (`runtimes.rs`) per pass feeds everything that reads
+//! it, bridges first so an urgent bridge never waits on stats.
+//! [`Observers::on_snapshot`] and [`OnRunning`] run on that thread and must
+//! not block. A failing runtime or state load keeps the last list and count:
+//! bridges and holders aren't torn down on a blip.
 //!
-//! The event watcher is declared after the bridge worker, so it drops first
-//! (child killed, thread joined). [`Host::quiesce`] stops only the poll and
-//! hands back the live bridges, quiesced, for a draining daemon's lame duck
-//! (docs/architecture/daemon/role.md, *Drain*); the other threads are joined
-//! when the [`Host`] drops.
+//! [`Host::quiesce`] stops only the poll and hands back the live bridges,
+//! quiesced, for a draining daemon's lame duck (docs/architecture/daemon/role.md,
+//! *Drain*); the other threads are joined when the [`Host`] drops.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -26,21 +25,21 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::capacity::{HostCapacity, InstalledFn};
-use super::events::{self, EVENTS_RETRY, EventWatcher};
+use super::capacity::HostCapacity;
 use super::capacity::Own;
 use super::guard::{Feed, GuardWorker};
+use super::runtimes::{Runtimes, StreamFn};
 use super::snapshots::{self, Join, Snapshots};
 use crate::devsbd::bridge::{self, BridgeBoard, BridgeWorker, Bridges, Readiness, SinkHooks};
-use crate::runtime::{ContainerRow, NAME_PREFIX};
-use crate::snapshot::RuntimeView;
-use crate::state::State;
+use crate::runtime::{ContainerRef, Runtime, default_runtime};
+use crate::snapshot::{Engines, runtimes_in_use};
+use crate::state::{Running, State};
 
 pub const POLL: Duration = Duration::from_secs(5);
 
 pub const QUIET_POLL: Duration = Duration::from_secs(60);
 
-pub type OnRunning = Box<dyn Fn(&[String]) + Send>;
+pub type OnRunning = Box<dyn Fn(&Running) + Send>;
 
 pub struct Observers {
     pub watched: Box<dyn Fn() -> BTreeSet<PathBuf> + Send>,
@@ -49,14 +48,17 @@ pub struct Observers {
     pub on_snapshot: Box<dyn Fn(&Path, Arc<Value>) + Send>,
     pub own: Box<dyn Fn() -> Own + Send>,
     pub capacity: Arc<HostCapacity>,
-    pub installed: InstalledFn,
+    pub engines: Arc<dyn Engines>,
+    pub stream: StreamFn,
+    pub state: Box<dyn Fn() -> anyhow::Result<State> + Send>,
 }
 
 #[derive(Default)]
 struct Signal {
     stop: bool,
-    urgent: Vec<(String, u64)>,
+    urgent: Vec<(ContainerRef, u64)>,
     refresh: bool,
+    answered: bool,
 }
 
 type Shared = Arc<(Mutex<Signal>, Condvar)>;
@@ -65,7 +67,7 @@ type Shared = Arc<(Mutex<Signal>, Condvar)>;
 pub struct Waker(Shared, BridgeBoard);
 
 impl Waker {
-    pub fn wake(&self, container: String) -> u64 {
+    pub fn wake(&self, container: ContainerRef) -> u64 {
         let ticket = self.1.ticket();
         let (lock, cvar) = &*self.0;
         lock.lock().unwrap_or_else(|e| e.into_inner()).urgent.push((container, ticket));
@@ -79,25 +81,29 @@ impl Waker {
 }
 
 fn refresh(shared: &Shared) {
+    signal(shared, |s| s.refresh = true);
+}
+
+fn signal(shared: &Shared, set: impl FnOnce(&mut Signal)) {
     let (lock, cvar) = &**shared;
-    lock.lock().unwrap_or_else(|e| e.into_inner()).refresh = true;
+    set(&mut lock.lock().unwrap_or_else(|e| e.into_inner()));
     cvar.notify_all();
 }
 
 impl super::api::Bridging for Waker {
-    fn container(&self, instance: &str) -> anyhow::Result<Option<String>> {
-        Ok(State::load()?.instances.get(instance).map(|i| i.container.clone()))
+    fn container(&self, instance: &str) -> anyhow::Result<Option<ContainerRef>> {
+        Ok(State::load()?.instances.get(instance).map(|i| i.container_ref()))
     }
 
     fn report_agent(&self, path: PathBuf) {
         bridge::report_agent(path);
     }
 
-    fn reconcile_now(&self, container: String) -> u64 {
+    fn reconcile_now(&self, container: ContainerRef) -> u64 {
         self.wake(container)
     }
 
-    fn wait_ready(&self, container: &str, ticket: u64, timeout: Duration) -> Readiness {
+    fn wait_ready(&self, container: &ContainerRef, ticket: u64, timeout: Duration) -> Readiness {
         self.1.wait(container, ticket, timeout)
     }
 }
@@ -258,45 +264,34 @@ fn poll(
 ) -> BridgeWorker {
     let broker = broker.map(|b| b as Arc<dyn bridge::Broker>);
     let worker = Bridges::spawn_worker(Some(sink), broker, Some(Arc::clone(&asks)), board.clone());
-    let rt = crate::runtime::backend();
-    let mut events: Option<EventWatcher> = None;
-    let mut down = false;
-    let mut absent = false;
-    let mut last: Vec<String> = Vec::new();
-    let mut urgent: Vec<(String, u64)> = Vec::new();
+    let default = default_runtime();
+    let mut runtimes = {
+        let (changed, answered) = (Arc::clone(stop), Arc::clone(stop));
+        let answered = Arc::new(move || signal(&answered, |s| s.answered = true));
+        Runtimes::new(default, Arc::clone(&observers.engines), Arc::clone(&observers.stream), Arc::new(move || refresh(&changed)), answered, log)
+    };
+    let mut in_use: BTreeSet<Runtime> = BTreeSet::from([default]);
+    let mut last: BTreeSet<ContainerRef> = BTreeSet::new();
+    let mut urgent: Vec<(ContainerRef, u64)> = Vec::new();
+    let (mut asking, mut woken) = (true, false);
+    let mut watching = false;
+    let mut asked_at = Instant::now();
     loop {
-        let installed = (observers.installed)();
-        if installed == absent {
-            log(&match installed {
-                true => "a container runtime is installed".to_string(),
-                false => format!(
-                    "no container runtime ({}): this host drives other machines and runs nothing",
-                    crate::runtime::installed::missing_note()
-                ),
-            });
-            absent = !installed;
+        if asking {
+            if let Ok(state) = (observers.state)() {
+                in_use = runtimes_in_use(default, &state).into_iter().collect();
+            }
+            in_use.extend(urgent.iter().map(|(c, _)| c.runtime));
+            runtimes.follow(&in_use);
+            runtimes.list(std::mem::take(&mut urgent), woken);
         }
-        if !installed {
-            events = None;
-        } else if events.is_none() {
-            let (program, argv) = events::stream(rt);
-            let shared = Arc::clone(stop);
-            events = Some(EventWatcher::start(&program, argv, Box::new(move || refresh(&shared)), log, EVENTS_RETRY));
-        }
-        let listing = installed.then(|| rt.list(true, NAME_PREFIX));
-        match listing.as_ref().map(|l| l.as_ref().map(|rows| running(rows))) {
-            None => urgent.clear(),
-            Some(Ok(mut running)) => {
-                running.sort();
-                if running != last {
+        if asking || runtimes.absorb() {
+            if let Some((running, served)) = runtimes.take_running() {
+                if running.up != last {
                     changes.fetch_add(1, Ordering::Release);
-                    last.clone_from(&running);
+                    last.clone_from(&running.up);
                 }
-                if down {
-                    log("the container runtime answers again");
-                    down = false;
-                }
-                if let Ok(state) = State::load() {
+                if let Ok(state) = (observers.state)() {
                     live.store(live_instances(&running, &state, |key| expects_host(&state, key)), Ordering::Release);
                     observers.capacity.set_running(running_instances(&running, &state));
                 }
@@ -304,49 +299,48 @@ fn poll(
                 if let Some(guard) = &guard {
                     guard.send(running.clone());
                 }
-                worker.send(running, std::mem::take(&mut urgent));
+                worker.send(running, served);
             }
-            Some(Err(e)) => {
-                if !down {
-                    log(&format!("cannot list containers ({e:#}); retrying every {}s", POLL.as_secs()));
-                    down = true;
+            let watched = (observers.watched)();
+            watching = !watched.is_empty();
+            observers.cache.prune(&watched);
+            if watching {
+                let publish = |pushed: Vec<(PathBuf, Arc<Value>)>| {
+                    for (dir, params) in pushed {
+                        (observers.on_snapshot)(&dir, params);
+                    }
+                };
+                if !runtimes.default_holds() {
+                    let own = (observers.own)();
+                    observers.cache.set_capacity(&observers.capacity.report(&own));
                 }
-            }
-        }
-        let watched = (observers.watched)();
-        observers.cache.prune(&watched);
-        if !watched.is_empty() {
-            let publish = |pushed: Vec<(PathBuf, Arc<Value>)>| {
-                for (dir, params) in pushed {
-                    (observers.on_snapshot)(&dir, params);
+                let due = asking && runtimes.answering() && observers.cache.stats_due(&watched, Instant::now());
+                let mut view = runtimes.take_view();
+                if due {
+                    publish(observers.cache.collect(&view, &observers.cache.uncached(&watched), &*observers.join));
+                    runtimes.sample();
+                    view = runtimes.take_view();
                 }
-            };
-            let own = (observers.own)();
-            observers.cache.set_capacity(&observers.capacity.report(&own));
-            let listed = matches!(listing, Some(Ok(_)));
-            let due = listed && observers.cache.stats_due(&watched, Instant::now());
-            let mut view = match listing {
-                Some(listing) => RuntimeView::from_parts(rt, Some(listing), None),
-                None => RuntimeView::driver(),
-            };
-            if due {
-                publish(observers.cache.collect(&view, &observers.cache.uncached(&watched), &*observers.join));
-                view.add_stats(rt.stats());
+                publish(observers.cache.collect(&view, &watched, &*observers.join));
             }
-            publish(observers.cache.collect(&view, &watched, &*observers.join));
+            asks.prune();
         }
-        asks.prune();
-        let quiet = !installed || events.as_ref().is_some_and(EventWatcher::is_live);
-        let sleep = tick(!watched.is_empty(), quiet, board.settled());
+        if asking {
+            asked_at = Instant::now();
+        }
+        let next = asked_at + tick(watching, runtimes.quiet(), board.settled());
         let (lock, cvar) = &**stop;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let left = next.saturating_duration_since(Instant::now());
         let (mut guard, _) = cvar
-            .wait_timeout_while(guard, sleep, |s| !s.stop && s.urgent.is_empty() && !s.refresh)
+            .wait_timeout_while(guard, left, |s| !s.stop && s.urgent.is_empty() && !s.refresh && !s.answered)
             .unwrap_or_else(|e| e.into_inner());
         if guard.stop {
             break worker;
         }
-        guard.refresh = false;
+        woken = guard.refresh || !guard.urgent.is_empty();
+        asking = woken || Instant::now() >= next;
+        (guard.refresh, guard.answered) = (false, false);
         urgent.append(&mut guard.urgent);
     }
 }
@@ -359,10 +353,6 @@ fn tick(watched: bool, quiet: bool, bridges_settled: bool) -> Duration {
     } else {
         POLL
     }
-}
-
-fn running(rows: &[ContainerRow]) -> Vec<String> {
-    rows.iter().filter(|r| r.is_running()).map(|r| r.name.clone()).collect()
 }
 
 fn expects_host(state: &State, key: &str) -> bool {
@@ -378,15 +368,15 @@ fn holds_host(info: &crate::state::Instance, props: &crate::config::SandboxPrope
     is_dispatcher(info, props) || is_inbox_owner(props)
 }
 
-fn live_instances(running: &[String], state: &State, expects: impl Fn(&str) -> bool) -> usize {
+fn live_instances(running: &Running, state: &State, expects: impl Fn(&str) -> bool) -> usize {
     state
         .instances
         .iter()
-        .filter(|(key, info)| running.contains(&info.container) && expects(key))
+        .filter(|(key, info)| running.has(info) && expects(key))
         .count()
 }
 
-fn running_instances(running: &[String], state: &State) -> usize {
+fn running_instances(running: &Running, state: &State) -> usize {
     live_instances(running, state, |_| true)
 }
 
@@ -424,6 +414,8 @@ fn autostart_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::runtimes::tests::{Fakes, other_runtime};
+    use crate::snapshot::RuntimeView;
 
     fn state(text: &str) -> State {
         toml::from_str(text).unwrap()
@@ -487,7 +479,7 @@ mod tests {
             "{STATE}\n[[instance.old.claims]]\nkind = \"sentry\"\nfeatures = [\"./s\"]\nversion = \"v\"\nclaim = \"{{}}\"\nphantom = \"p\"\n"
         ));
         assert!(expects_host(&s, "old"));
-        assert_eq!(live_instances(&["devsandbox-old".to_string()], &s, |k| expects_host(&s, k)), 1);
+        assert_eq!(live_instances(&Running::on_default(&["devsandbox-old"]), &s, |k| expects_host(&s, k)), 1);
     }
 
     #[test]
@@ -509,9 +501,9 @@ mod tests {
         let folders = format!("        folders = [{{ target = \"/w/sub\", base = \"{}\" }}]\n", sub.display());
         assert!(expects_host(&with(&plain, &folders), "old"), "a folders entry that is a checkout");
         let s = with(&repo, "");
-        assert_eq!(live_instances(&["devsandbox-old".to_string()], &s, |k| expects_host(&s, k)), 1);
-        assert_eq!(live_instances(&[], &s, |k| expects_host(&s, k)), 0, "stopped, it holds nothing");
-        assert_eq!(live_instances(&["devsandbox-other".to_string()], &s, |k| expects_host(&s, k)), 0);
+        assert_eq!(live_instances(&Running::on_default(&["devsandbox-old"]), &s, |k| expects_host(&s, k)), 1);
+        assert_eq!(live_instances(&Running::default(), &s, |k| expects_host(&s, k)), 0, "stopped, it holds nothing");
+        assert_eq!(live_instances(&Running::on_default(&["devsandbox-other"]), &s, |k| expects_host(&s, k)), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -530,7 +522,7 @@ mod tests {
     fn live_instances_are_running_ones_that_expect_a_host() {
         let s = state(STATE);
         let dispatchers = |k: &str| k == "disp" || k == "other";
-        let running = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let running = Running::on_default;
         assert_eq!(live_instances(&running(&[]), &s, dispatchers), 0);
         assert_eq!(live_instances(&running(&["devsandbox-disp", "devsandbox-disp-pr-1"]), &s, dispatchers), 1);
         assert_eq!(live_instances(&running(&["devsandbox-disp", "devsandbox-other"]), &s, dispatchers), 2);
@@ -538,13 +530,12 @@ mod tests {
         assert_eq!(live_instances(&running(&["devsandbox-stray"]), &s, |_| true), 0);
         let all = running(&["devsandbox-disp", "devsandbox-disp-pr-1", "devsandbox-old", "devsandbox-svc-pg"]);
         assert_eq!(running_instances(&all, &s), 3);
+        let elsewhere = Running { up: all.up.iter().map(|c| ContainerRef::new(other_runtime(), &c.name)).collect(), ..all };
+        assert_eq!(running_instances(&elsewhere, &s), 0, "another runtime's containers by those names");
     }
 
     #[test]
-    fn one_listing_feeds_the_running_list_and_the_tick_follows_watches() {
-        let row = |name: &str, state: &str| ContainerRow { name: name.into(), state: state.into(), ..Default::default() };
-        let rows = [row("devsandbox-a", "running"), row("devsandbox-b", "exited"), row("devsandbox-c", "running")];
-        assert_eq!(running(&rows), ["devsandbox-a", "devsandbox-c"]);
+    fn the_tick_follows_watches_streams_and_bridges() {
         for (live, settled) in [(false, false), (false, true), (true, false), (true, true)] {
             assert_eq!(tick(true, live, settled), snapshots::LISTING_INTERVAL, "watched wins");
         }
@@ -571,18 +562,17 @@ mod tests {
             let listed = Arc::clone(&listed);
             Box::new(move |_| listed.store(true, Ordering::SeqCst))
         };
-        let asked = Arc::new(AtomicUsize::new(0));
+        let fakes = Arc::new(Fakes { absent: BTreeSet::from([default_runtime()]), ..Fakes::default() });
         let pushed: Arc<Mutex<Vec<Arc<Value>>>> = Arc::default();
         let observers = {
-            let (asked, pushed) = (Arc::clone(&asked), Arc::clone(&pushed));
+            let pushed = Arc::clone(&pushed);
             Observers {
                 watched: Box::new(|| BTreeSet::from([PathBuf::from("/r")])),
                 cache: Arc::default(),
                 join: Arc::new(|_, view: &RuntimeView| super::super::api::InstancesList {
                     snapshot: {
                         let mut s = snapshots::tests::snapshot(Vec::new(), view.depth == crate::snapshot::Depth::Full);
-                        s.no_runtime = view.no_runtime;
-                        s.error = (!view.errors.is_empty()).then(|| view.errors.join("; "));
+                        s.runtimes = view.rows();
                         s
                     },
                     thread_children: Default::default(),
@@ -590,10 +580,9 @@ mod tests {
                 on_snapshot: Box::new(move |_, params| pushed.lock().unwrap().push(params)),
                 own: Box::new(Own::default),
                 capacity: Arc::new(HostCapacity::new(Arc::new(|| panic!("info asked")), Arc::new(|| panic!("gpu asked")), Arc::new(|| false))),
-                installed: Arc::new(move || {
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    false
-                }),
+                engines: Arc::clone(&fakes) as Arc<dyn Engines>,
+                stream: Arc::new(|_| panic!("a stream started")),
+                state: Box::new(|| Ok(State::default())),
             }
         };
         let sink = SinkHooks { on_shown: None, opener: Arc::new(|_, _, _| {}), on_open_done: None, log: logged, wait_on_placer: None };
@@ -615,10 +604,11 @@ mod tests {
         let pushed = pushed.lock().unwrap();
         assert!(pushed.len() >= 2, "{pushed:?}");
         for p in pushed.iter() {
-            assert_eq!((&p["no_runtime"], &p["error"], &p["capacity"]["runtime"]), (&json!(true), &Value::Null, &json!(false)), "{p}");
+            let runtime = &p["runtimes"][0];
+            assert_eq!((&runtime["installed"], &runtime["error"], &p["capacity"]["runtime"]), (&json!(false), &Value::Null, &json!(false)), "{p}");
         }
         assert!(!listed.load(Ordering::SeqCst), "nothing listed");
-        assert!(asked.load(Ordering::SeqCst) >= 2, "asked each pass");
+        assert!(fakes.asked.lock().unwrap().is_empty(), "nothing asked");
         let lines = LOGGED.lock().unwrap();
         assert_eq!(lines.iter().filter(|l| l.starts_with("no container runtime")).count(), 1, "{lines:?}");
     }

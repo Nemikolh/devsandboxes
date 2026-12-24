@@ -29,6 +29,7 @@ use crate::commands::container_backend;
 use crate::devsbd::rpc::Obj;
 use crate::config_identity::ops as identity_ops;
 use crate::inbox::wire::{self, ThreadAddress, resolve};
+use crate::runtime::ContainerRef;
 use crate::inbox::{Inbox, Kind, Op, View, ops};
 use crate::web_devices::devices::{Device, Devices, InvalidName};
 use crate::web_devices::pairing::{DecideError, DecideOutcome, Decision, Pairings, Refused, WaitOutcome};
@@ -60,10 +61,10 @@ pub trait Forwarding {
 }
 
 pub trait Bridging {
-    fn container(&self, instance: &str) -> anyhow::Result<Option<String>>;
+    fn container(&self, instance: &str) -> anyhow::Result<Option<ContainerRef>>;
     fn report_agent(&self, path: PathBuf);
-    fn reconcile_now(&self, container: String) -> u64;
-    fn wait_ready(&self, container: &str, ticket: u64, timeout: Duration) -> Readiness;
+    fn reconcile_now(&self, container: ContainerRef) -> u64;
+    fn wait_ready(&self, container: &ContainerRef, ticket: u64, timeout: Duration) -> Readiness;
 }
 
 pub trait WebPairing {
@@ -713,7 +714,7 @@ pub struct SessionsList {
     pub sessions: Vec<String>,
 }
 
-fn session_container(state: &Path, root: &Path, name: &str) -> Result<String, ApiError> {
+fn session_container(state: &Path, root: &Path, name: &str) -> Result<ContainerRef, ApiError> {
     if !root.is_absolute() {
         return Err(ApiError::invalid(format!("`root` must be absolute, got `{}`", root.display())));
     }
@@ -730,17 +731,17 @@ fn session_container(state: &Path, root: &Path, name: &str) -> Result<String, Ap
     if instance.devsbd_arch.is_none() {
         return Err(ApiError::unsupported(format!("`{key}` has no devsbd helper, so no sessions")));
     }
-    Ok(instance.container.clone())
+    Ok(instance.container_ref())
 }
 
-fn sessions_list(p: SessionsParams, state: &Path, rpc: impl FnOnce(&str, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
+fn sessions_list(p: SessionsParams, state: &Path, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
     let container = session_container(state, &p.root, &p.instance)?;
     let result = rpc(&container, "session.ls", Obj::new())?;
     let sessions = result.strs("sessions").ok_or_else(|| ApiError::failed("session.ls answered no `sessions`"))?.to_vec();
     to_value(SessionsList { sessions })
 }
 
-fn sessions_rm(p: SessionRmParams, state: &Path, rpc: impl FnOnce(&str, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
+fn sessions_rm(p: SessionRmParams, state: &Path, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
     if !crate::devsbd::control::valid_run_id(&p.id) {
         return Err(ApiError::invalid(format!("bad session id `{}`", p.id)));
     }
@@ -749,7 +750,7 @@ fn sessions_rm(p: SessionRmParams, state: &Path, rpc: impl FnOnce(&str, &str, Ob
     ok()
 }
 
-fn helper_rpc(container: &str, method: &str, params: Obj, caller: &str) -> Result<Obj, ApiError> {
+fn helper_rpc(container: &ContainerRef, method: &str, params: Obj, caller: &str) -> Result<Obj, ApiError> {
     use super::helper::CallError;
     use crate::devsbd::rpc::{Record, code};
     let client = super::helper::shared().ok_or_else(|| ApiError::failed("this daemon runs no bridges"))?;
@@ -1712,18 +1713,22 @@ mod tests {
         call(method, params, &Ctx { inbox: path, client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: None })
     }
 
+    fn on_default(container: &str) -> ContainerRef {
+        ContainerRef::new(crate::runtime::default_runtime(), container)
+    }
+
     #[derive(Default)]
     struct FakeBridges {
         agents: std::cell::RefCell<Vec<PathBuf>>,
-        woken: std::cell::RefCell<Vec<String>>,
+        woken: std::cell::RefCell<Vec<ContainerRef>>,
         waits: std::cell::RefCell<Vec<(u64, Duration)>>,
         readiness: Option<Readiness>,
     }
 
     impl Bridging for FakeBridges {
-        fn container(&self, instance: &str) -> anyhow::Result<Option<String>> {
+        fn container(&self, instance: &str) -> anyhow::Result<Option<ContainerRef>> {
             match instance {
-                "web" => Ok(Some("devsandbox-web".into())),
+                "web" => Ok(Some(on_default("devsandbox-web"))),
                 "broken" => anyhow::bail!("state unreadable"),
                 _ => Ok(None),
             }
@@ -1731,12 +1736,12 @@ mod tests {
         fn report_agent(&self, path: PathBuf) {
             self.agents.borrow_mut().push(path);
         }
-        fn reconcile_now(&self, container: String) -> u64 {
+        fn reconcile_now(&self, container: ContainerRef) -> u64 {
             self.woken.borrow_mut().push(container);
             self.woken.borrow().len() as u64
         }
-        fn wait_ready(&self, container: &str, ticket: u64, timeout: Duration) -> Readiness {
-            assert_eq!(container, "devsandbox-web");
+        fn wait_ready(&self, container: &ContainerRef, ticket: u64, timeout: Duration) -> Readiness {
+            assert_eq!(*container, on_default("devsandbox-web"));
             self.waits.borrow_mut().push((ticket, timeout));
             self.readiness.clone().unwrap()
         }
@@ -1781,7 +1786,7 @@ mod tests {
         assert_eq!(ensure(json!({"instance": "web", "agent": null})).unwrap(), json!({"ok": true}));
         assert_eq!(ensure(json!({"instance": "web"})).unwrap(), json!({"ok": true}));
         assert_eq!(*fake.agents.borrow(), [PathBuf::from("/tmp/ssh-x/agent.1")]);
-        assert_eq!(*fake.woken.borrow(), ["devsandbox-web"; 3]);
+        assert_eq!(*fake.woken.borrow(), vec![on_default("devsandbox-web"); 3]);
 
         assert_eq!(code(ensure(json!({"instance": "nope", "agent": "/a"}))), "not-found");
         assert_eq!(code(ensure(json!({"instance": "web", "agent": "rel/agent"}))), "invalid");
@@ -2170,12 +2175,10 @@ mod tests {
             sandboxes: Vec::new(),
             services: Vec::new(),
             sandbox_count: 0,
-            runtime_name: "docker".into(),
-            runtime_version: None,
+            runtimes: crate::snapshot::RuntimeView::disk().rows(),
             collected_at: std::time::Instant::now(),
             depth: crate::snapshot::Depth::Disk,
             error: None,
-            no_runtime: false,
         }
     }
 
@@ -2248,7 +2251,7 @@ mod tests {
         }
         let (v, _) = list(json!({"dir": dir})).unwrap();
         assert_eq!(v["thread_children"], json!({"d": {"one": "web-one"}}));
-        assert_eq!(v["runtime_name"], "docker");
+        assert_eq!(v["runtimes"][0]["installed"], true);
         assert_eq!(v["instances"], json!([]));
         let bad = list(json!({"dir": dir, "depth": "deep"})).unwrap_err();
         assert_eq!((bad.code, bad.message.as_str()), ("invalid", "unknown depth `deep` (disk, listing, full)"));
@@ -2351,7 +2354,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let rpc = |answer: Result<Obj, ApiError>| {
             let asked = &asked;
-            move |c: &str, m: &str, p: Obj| {
+            move |c: &ContainerRef, m: &str, p: Obj| {
                 asked.borrow_mut().push((c.to_string(), m.to_string(), p));
                 answer
             }

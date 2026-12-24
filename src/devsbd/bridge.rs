@@ -22,8 +22,8 @@ use super::control::{self, Request, Response, Status};
 use super::proto::caps;
 use super::agent_filter::{self, Gate};
 use super::{notify, proto, relay_mode, BIN};
-use crate::runtime::{Backend, ContainerRef};
-use crate::state::{Instance, State};
+use crate::runtime::{Backend, ContainerRef, Runtime};
+use crate::state::{Instance, Running, State};
 
 pub enum Transport {
     Child(Child),
@@ -858,10 +858,20 @@ impl Readiness {
 
 #[derive(Default)]
 struct Board {
-    handled: u64,
+    handled: HashMap<Runtime, u64>,
     next_id: u64,
-    bridges: HashMap<String, (u64, BridgeStatus)>,
-    links: HashMap<String, Link>,
+    bridges: HashMap<ContainerRef, (u64, BridgeStatus)>,
+    links: HashMap<ContainerRef, Link>,
+}
+
+impl Board {
+    fn reached(&self, container: &ContainerRef, ticket: u64) -> bool {
+        self.handled.get(&container.runtime).is_some_and(|at| *at >= ticket)
+    }
+}
+
+fn on_running<'a>(state: &'a State, running: &Running) -> Vec<(&'a str, &'a Instance)> {
+    state.instances.iter().filter(|(_, info)| running.has(info)).map(|(key, info)| (key.as_str(), info)).collect()
 }
 
 #[derive(Clone, Default)]
@@ -892,15 +902,15 @@ impl BridgeBoard {
         }
     }
 
-    fn spawning(&self, container: &str) -> Observer {
+    fn spawning(&self, container: &ContainerRef) -> Observer {
         let mut id = 0;
         self.update(|b| {
             b.next_id += 1;
             id = b.next_id;
-            b.bridges.insert(container.to_string(), (id, BridgeStatus::Pending));
+            b.bridges.insert(container.clone(), (id, BridgeStatus::Pending));
             b.links.remove(container);
         });
-        let (board, name) = (self.clone(), container.to_string());
+        let (board, name) = (self.clone(), container.clone());
         let on_status = Box::new(move |status: BridgeStatus| {
             let failed = matches!(status, BridgeStatus::Failed(_));
             let mut applied = false;
@@ -915,7 +925,7 @@ impl BridgeBoard {
             });
             board.notify(failed && applied);
         });
-        let (board, name) = (self.clone(), container.to_string());
+        let (board, name) = (self.clone(), container.clone());
         let on_link = Box::new(move |mux: &Arc<Mux>, caps: u32, held: &Arc<AtomicUsize>| {
             board.update(|b| {
                 if b.bridges.get(&name).is_some_and(|(at, _)| *at == id) {
@@ -926,28 +936,31 @@ impl BridgeBoard {
         Observer { on_status, on_link }
     }
 
-    pub fn link(&self, container: &str) -> Option<Link> {
+    pub fn link(&self, container: &ContainerRef) -> Option<Link> {
         self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).links.get(container).cloned()
     }
 
-    fn set(&self, container: &str, status: BridgeStatus) {
+    fn set(&self, container: &ContainerRef, status: BridgeStatus) {
         self.update(|b| {
             b.next_id += 1;
             let id = b.next_id;
-            b.bridges.insert(container.to_string(), (id, status));
+            b.bridges.insert(container.clone(), (id, status));
             b.links.remove(container);
         });
     }
 
-    fn retain(&self, keep: &[String]) {
+    fn retain(&self, keep: &[ContainerRef]) {
         self.update(|b| {
             b.bridges.retain(|c, _| keep.contains(c));
             b.links.retain(|c, _| keep.contains(c));
         });
     }
 
-    fn handled(&self, ticket: u64) {
-        self.update(|b| b.handled = b.handled.max(ticket));
+    fn handled(&self, runtime: Runtime, ticket: u64) {
+        self.update(|b| {
+            let at = b.handled.entry(runtime).or_default();
+            *at = (*at).max(ticket);
+        });
     }
 
     pub fn settled(&self) -> bool {
@@ -955,18 +968,18 @@ impl BridgeBoard {
         b.bridges.values().all(|(_, s)| *s == BridgeStatus::Ready)
     }
 
-    pub fn wait(&self, container: &str, ticket: u64, timeout: Duration) -> Readiness {
+    pub fn wait(&self, container: &ContainerRef, ticket: u64, timeout: Duration) -> Readiness {
         let (lock, cvar) = &*self.inner;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (guard, _) = cvar
             .wait_timeout_while(guard, timeout, |b| verdict(b, container, ticket).is_none())
             .unwrap_or_else(|e| e.into_inner());
-        verdict(&guard, container, ticket).unwrap_or_else(|| timed_out(&guard, ticket, timeout))
+        verdict(&guard, container, ticket).unwrap_or_else(|| timed_out(guard.reached(container, ticket), timeout))
     }
 }
 
-fn verdict(b: &Board, container: &str, ticket: u64) -> Option<Readiness> {
-    if b.handled < ticket {
+fn verdict(b: &Board, container: &ContainerRef, ticket: u64) -> Option<Readiness> {
+    if !b.reached(container, ticket) {
         return None;
     }
     match b.bridges.get(container).map(|(_, s)| s) {
@@ -977,38 +990,43 @@ fn verdict(b: &Board, container: &str, ticket: u64) -> Option<Readiness> {
     }
 }
 
-fn timed_out(b: &Board, ticket: u64, waited: Duration) -> Readiness {
+fn timed_out(reached: bool, waited: Duration) -> Readiness {
     let secs = waited.as_secs_f64();
-    if b.handled < ticket {
+    if !reached {
         Readiness::not(format!("the host daemon didn't get to it within {secs}s (container runtime slow?)"))
     } else {
         Readiness::not(format!("the helper handshake didn't finish within {secs}s"))
     }
 }
 
-#[derive(Default)]
-struct Dedupe(Mutex<HashMap<String, String>>);
+struct Dedupe<K>(Mutex<HashMap<K, String>>);
 
-impl Dedupe {
-    fn fresh(&self, key: &str, why: &str) -> bool {
+impl<K> Default for Dedupe<K> {
+    fn default() -> Self {
+        Dedupe(Mutex::default())
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Dedupe<K> {
+    fn fresh(&self, key: &K, why: &str) -> bool {
         let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if last.get(key).is_some_and(|w| w == why) {
             return false;
         }
-        last.insert(key.to_string(), why.to_string());
+        last.insert(key.clone(), why.to_string());
         true
     }
 
-    fn clear(&self, key: &str) -> bool {
+    fn clear(&self, key: &K) -> bool {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(key).is_some()
     }
 
-    fn retain(&self, keep: &[String]) {
+    fn retain(&self, keep: &[K]) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| keep.contains(k));
     }
 }
 
-fn status_line(logged: &Dedupe, container: &str, status: &BridgeStatus) -> Option<String> {
+fn status_line(logged: &Dedupe<ContainerRef>, container: &ContainerRef, status: &BridgeStatus) -> Option<String> {
     match status {
         BridgeStatus::Pending => None,
         BridgeStatus::Ready => logged.clear(container).then(|| format!("bridge {container}: ready")),
@@ -1018,20 +1036,20 @@ fn status_line(logged: &Dedupe, container: &str, status: &BridgeStatus) -> Optio
 
 #[derive(Default)]
 pub struct Bridges {
-    live: HashMap<String, (Bridge, Instant, bool)>,
+    live: HashMap<ContainerRef, (Bridge, Instant, bool)>,
     sink: Option<Sink>,
     broker: Option<Arc<dyn Broker>>,
     asks: Option<Asks>,
     wait_on_placer: Option<PlacedWait>,
     board: BridgeBoard,
     log: Option<fn(&str)>,
-    logged: Arc<Dedupe>,
+    logged: Arc<Dedupe<ContainerRef>>,
     state_error: Option<String>,
-    healing: std::collections::HashSet<String>,
+    healing: std::collections::HashSet<ContainerRef>,
 }
 
-fn heal_now(tried: &mut std::collections::HashSet<String>, info: &Instance, in_flight: bool) -> bool {
-    info.devsbd_arch.is_none() && !in_flight && tried.insert(info.container.clone())
+fn heal_now(tried: &mut std::collections::HashSet<ContainerRef>, info: &Instance, in_flight: bool) -> bool {
+    info.devsbd_arch.is_none() && !in_flight && tried.insert(info.container_ref())
 }
 
 fn in_flight(info: &Instance) -> bool {
@@ -1040,9 +1058,9 @@ fn in_flight(info: &Instance) -> bool {
 }
 
 impl Bridges {
-    pub fn reconcile(&mut self, running: &[&str], urgent: &[String]) {
-        self.live.retain(|c, _| running.contains(&c.as_str()));
-        self.healing.retain(|c| running.contains(&c.as_str()));
+    pub fn reconcile(&mut self, running: &Running, urgent: &[ContainerRef]) {
+        self.live.retain(|c, _| running.up.contains(c));
+        self.healing.retain(|c| running.up.contains(c));
         let host_agent = has_host_agent();
         if !host_agent && self.sink.is_none() {
             self.live.clear();
@@ -1064,8 +1082,10 @@ impl Bridges {
             }
         };
         let mut keep = Vec::new();
-        for (key, info) in &state.instances {
-            if !running.contains(&info.container.as_str()) {
+        for (key, info) in on_running(&state, running) {
+            let container = info.container_ref();
+            if !running.answering.contains(&container.runtime) {
+                keep.extend(self.live.contains_key(&container).then_some(container));
                 continue;
             }
             let installed;
@@ -1090,14 +1110,14 @@ impl Bridges {
             let Some(with_agent) = wanted(helper, relay_mode(info), host_agent, self.sink.is_some()) else {
                 continue;
             };
-            keep.push(info.container.clone());
+            keep.push(container.clone());
             let entry = self
                 .live
-                .get(&info.container)
+                .get(&container)
                 .filter(|(.., agent)| *agent == with_agent)
                 .map(|(b, at, _)| (b.is_done(), b.is_mismatch(), at.elapsed()));
-            if retry_decision(entry, urgent.contains(&info.container)) != Retry::Keep {
-                self.live.remove(&info.container);
+            if retry_decision(entry, urgent.contains(&container)) != Retry::Keep {
+                self.live.remove(&container);
                 let healed;
                 let recheck = helper && !just_healed;
                 let info = match recheck.then(|| crate::devsbd::ensure_recorded(key, info, true)).flatten() {
@@ -1107,18 +1127,18 @@ impl Bridges {
                     }
                     _ => info,
                 };
-                let observe = self.observe(&info.container);
+                let observe = self.observe(&container);
                 let (sink, broker, asks) = (self.sink.as_ref(), self.broker.as_ref(), self.asks.as_ref());
                 let on_placer = self.wait_on_placer.as_ref();
                 match spawn_managed(key, info, with_agent, sink, broker, asks, on_placer, self.log, observe) {
                     Some(b) => {
-                        self.live.insert(info.container.clone(), (b, Instant::now(), with_agent));
+                        self.live.insert(container, (b, Instant::now(), with_agent));
                     }
                     None => {
                         let failed =
                             BridgeStatus::Failed(format!("cannot run `{} exec` for the bridge", info.backend().name()));
-                        self.log_status(&info.container, &failed);
-                        self.board.set(&info.container, failed);
+                        self.log_status(&container, &failed);
+                        self.board.set(&container, failed);
                     }
                 }
             }
@@ -1128,10 +1148,10 @@ impl Bridges {
         self.logged.retain(&keep);
     }
 
-    fn observe(&self, container: &str) -> Observer {
+    fn observe(&self, container: &ContainerRef) -> Observer {
         let Observer { on_status, on_link } = self.board.spawning(container);
         let Some(log) = self.log else { return Observer { on_status, on_link } };
-        let (logged, name) = (Arc::clone(&self.logged), container.to_string());
+        let (logged, name) = (Arc::clone(&self.logged), container.clone());
         let on_status = Box::new(move |status: BridgeStatus| {
             if let Some(line) = status_line(&logged, &name, &status) {
                 log(&line);
@@ -1141,7 +1161,7 @@ impl Bridges {
         Observer { on_status, on_link }
     }
 
-    fn log_status(&self, container: &str, status: &BridgeStatus) {
+    fn log_status(&self, container: &ContainerRef, status: &BridgeStatus) {
         if let (Some(log), Some(line)) = (self.log, status_line(&self.logged, container, status)) {
             log(&line);
         }
@@ -1187,7 +1207,7 @@ impl Bridges {
     }
 
     #[cfg(test)]
-    pub(crate) fn holding(bridges: Vec<(String, Bridge)>, broker: Option<Arc<dyn Broker>>) -> Bridges {
+    pub(crate) fn holding(bridges: Vec<(ContainerRef, Bridge)>, broker: Option<Arc<dyn Broker>>) -> Bridges {
         let live = bridges.into_iter().map(|(name, b)| (name, (b, Instant::now(), false))).collect();
         Bridges { live, broker, ..Bridges::default() }
     }
@@ -1201,7 +1221,7 @@ impl Bridges {
         let log = sink.as_ref().map(|hooks| hooks.log);
         let wait_on_placer = sink.as_ref().and_then(|hooks| hooks.wait_on_placer.clone());
         let sink = sink.map(|hooks| self::sink(apply_message, hooks));
-        let (tx, rx) = mpsc::channel::<(Vec<String>, Vec<(String, u64)>)>();
+        let (tx, rx) = mpsc::channel::<(Running, Vec<(ContainerRef, u64)>)>();
         let handle = std::thread::spawn(move || {
             let mut bridges = Bridges { sink, broker, asks, wait_on_placer, board, log, ..Bridges::default() };
             while let Ok((mut running, mut urgent)) = rx.recv() {
@@ -1209,11 +1229,10 @@ impl Bridges {
                     running = next;
                     urgent.extend(more);
                 }
-                let refs: Vec<&str> = running.iter().map(String::as_str).collect();
-                let containers: Vec<String> = urgent.iter().map(|(c, _)| c.clone()).collect();
-                bridges.reconcile(&refs, &containers);
-                if let Some(ticket) = urgent.iter().map(|(_, t)| *t).max() {
-                    bridges.board.handled(ticket);
+                let containers: Vec<ContainerRef> = urgent.iter().map(|(c, _)| c.clone()).collect();
+                bridges.reconcile(&running, &containers);
+                for (container, ticket) in urgent {
+                    bridges.board.handled(container.runtime, ticket);
                 }
             }
             bridges
@@ -1307,12 +1326,12 @@ fn apply_message(n: Notification) -> Result<Option<(String, crate::inbox::Shown)
 }
 
 pub struct BridgeWorker {
-    tx: Option<mpsc::Sender<(Vec<String>, Vec<(String, u64)>)>>,
+    tx: Option<mpsc::Sender<(Running, Vec<(ContainerRef, u64)>)>>,
     handle: Option<std::thread::JoinHandle<Bridges>>,
 }
 
 impl BridgeWorker {
-    pub fn send(&self, running: Vec<String>, urgent: Vec<(String, u64)>) {
+    pub fn send(&self, running: Running, urgent: Vec<(ContainerRef, u64)>) {
         if let Some(tx) = &self.tx {
             let _ = tx.send((running, urgent));
         }
@@ -1325,7 +1344,7 @@ impl BridgeWorker {
 
     #[cfg(test)]
     pub(crate) fn holding(bridges: Bridges) -> BridgeWorker {
-        let (tx, rx) = mpsc::channel::<(Vec<String>, Vec<(String, u64)>)>();
+        let (tx, rx) = mpsc::channel::<(Running, Vec<(ContainerRef, u64)>)>();
         let handle = std::thread::spawn(move || {
             while rx.recv().is_ok() {}
             bridges
@@ -1348,6 +1367,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::devsbd::{hash, install, start_daemon};
     use crate::runtime::backend;
+    use std::collections::BTreeSet;
     use std::process::Command;
 
     fn on_default(name: &str) -> ContainerRef {
@@ -1426,15 +1446,16 @@ pub(crate) mod tests {
     fn board_verdict_waits_for_the_ticket_then_the_handshake() {
         let board = BridgeBoard::default();
         let t = board.ticket();
-        let at = |b: &BridgeBoard| verdict(&b.inner.0.lock().unwrap(), "c", t);
-        board.set("c", BridgeStatus::Ready);
+        let c = on_default("c");
+        let at = |b: &BridgeBoard| verdict(&b.inner.0.lock().unwrap(), &c, t);
+        board.set(&on_default("c"), BridgeStatus::Ready);
         assert_eq!(at(&board), None);
-        let observe = board.spawning("c");
-        board.handled(t);
+        let observe = board.spawning(&on_default("c"));
+        board.handled(backend().runtime(), t);
         assert_eq!(at(&board), None, "pending");
         observe.status(BridgeStatus::Failed("helper in c is outdated".into()));
         assert_eq!(at(&board), Some(Readiness::not("helper in c is outdated")));
-        let fresh = board.spawning("c");
+        let fresh = board.spawning(&on_default("c"));
         observe.status(BridgeStatus::Ready);
         assert_eq!(at(&board), None, "stale observer ignored");
         fresh.status(BridgeStatus::Ready);
@@ -1443,23 +1464,66 @@ pub(crate) mod tests {
         assert!(!at(&board).unwrap().ready);
         let t2 = board.ticket();
         assert!(t2 > t);
-        board.handled(t2);
-        board.handled(t);
-        assert_eq!(board.inner.0.lock().unwrap().handled, t2);
+        board.handled(c.runtime, t2);
+        board.handled(c.runtime, t);
+        assert_eq!(board.inner.0.lock().unwrap().handled[&c.runtime], t2);
+    }
+
+    fn elsewhere(name: &str) -> ContainerRef {
+        let other = if backend().runtime() == Runtime::Podman { Runtime::Docker } else { Runtime::Podman };
+        ContainerRef::new(other, name)
+    }
+
+    #[test]
+    fn one_container_name_on_two_runtimes_has_two_bridges_and_two_tickets() {
+        let board = BridgeBoard::default();
+        let (here, there) = (on_default("c"), elsewhere("c"));
+        let (first, second) = (board.ticket(), board.ticket());
+        board.spawning(&here).status(BridgeStatus::Ready);
+        board.handled(here.runtime, second);
+        let verdict = |c: &ContainerRef, t| super::verdict(&board.inner.0.lock().unwrap(), c, t);
+        assert_eq!(verdict(&here, second), Some(Readiness::ready()));
+        assert_eq!(verdict(&there, first), None, "its runtime hasn't been listed since");
+        board.handled(there.runtime, first);
+        assert!(!verdict(&there, first).unwrap().ready, "no bridge of its own");
+    }
+
+    #[test]
+    fn a_bridge_is_wanted_where_the_instances_container_runs() {
+        let there = elsewhere("c");
+        let state: State = toml::from_str(&format!(
+            "[instance.a]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n\
+             [instance.b]\nsandbox = \"web\"\ncontainer = \"c\"\nfolder = \"/f\"\nworkspace = \"/w\"\ncreated_unix = 0\n\
+             runtime = {}\n",
+            serde_json::json!(there.runtime)
+        ))
+        .unwrap();
+        let up = |refs: &[&ContainerRef]| {
+            let up: BTreeSet<ContainerRef> = refs.iter().map(|c| (*c).clone()).collect();
+            let running = Running { listed: up.iter().map(|c| c.runtime).collect(), up, ..Running::default() };
+            on_running(&state, &running).into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+        };
+        let here = on_default("c");
+        assert_eq!(up(&[&there]), ["b"]);
+        assert_eq!(up(&[&here]), ["a"]);
+        assert_eq!(up(&[&here, &there]), ["a", "b"]);
+        let running = Running { listed: BTreeSet::from([here.runtime]), ..Running::default() };
+        assert!(!running.may_have(&state.instances["a"]), "listed: down");
+        assert!(running.may_have(&state.instances["b"]), "its runtime never answered");
     }
 
     #[test]
     fn board_is_settled_with_every_bridge_ready() {
         let board = BridgeBoard::default();
         assert!(board.settled(), "no bridges");
-        let a = board.spawning("a");
+        let a = board.spawning(&on_default("a"));
         assert!(!board.settled(), "pending");
         a.status(BridgeStatus::Ready);
         assert!(board.settled());
-        let b = board.spawning("b");
+        let b = board.spawning(&on_default("b"));
         b.status(BridgeStatus::Failed("the bridge ended".into()));
         assert!(!board.settled(), "failed");
-        board.retain(&["a".into()]);
+        board.retain(&[on_default("a")]);
         assert!(board.settled(), "the failed one dropped");
     }
 
@@ -1472,15 +1536,15 @@ pub(crate) mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         }));
         let n = || fired.load(Ordering::SeqCst);
-        let a = board.spawning("a");
+        let a = board.spawning(&on_default("a"));
         assert_eq!(n(), 0, "pending");
         a.status(BridgeStatus::Ready);
         assert_eq!(n(), 0, "ready");
         a.status(BridgeStatus::Failed("the bridge ended".into()));
         assert_eq!(n(), 1, "failed via the observer");
-        board.set("b", BridgeStatus::Failed("cannot run exec".into()));
+        board.set(&on_default("b"), BridgeStatus::Failed("cannot run exec".into()));
         assert_eq!(n(), 1, "no wake via set");
-        let _fresh = board.spawning("a");
+        let _fresh = board.spawning(&on_default("a"));
         a.status(BridgeStatus::Failed("late".into()));
         assert_eq!(n(), 1);
         let other = BridgeBoard::default();
@@ -1488,7 +1552,7 @@ pub(crate) mod tests {
         let out = Arc::clone(&seen);
         let inner = other.clone();
         other.on_failed(Box::new(move || *out.lock().unwrap() = Some(inner.settled())));
-        other.spawning("c").status(BridgeStatus::Failed("x".into()));
+        other.spawning(&on_default("c")).status(BridgeStatus::Failed("x".into()));
         assert_eq!(*seen.lock().unwrap(), Some(false));
     }
 
@@ -1497,34 +1561,34 @@ pub(crate) mod tests {
         let board = BridgeBoard::default();
         let mux = Mux::new(std::io::sink());
         let held = Arc::default();
-        let a = board.spawning("c");
-        assert!(board.link("c").is_none(), "pending");
+        let a = board.spawning(&on_default("c"));
+        assert!(board.link(&on_default("c")).is_none(), "pending");
         a.link(&mux, caps::RPC, &held);
         a.status(BridgeStatus::Ready);
-        let link = board.link("c").unwrap();
+        let link = board.link(&on_default("c")).unwrap();
         assert!(Arc::ptr_eq(&link.mux, &mux));
         assert_eq!(link.caps, caps::RPC);
         a.status(BridgeStatus::Failed("the bridge ended".into()));
-        assert!(board.link("c").is_none(), "ended");
+        assert!(board.link(&on_default("c")).is_none(), "ended");
 
-        let b = board.spawning("c");
+        let b = board.spawning(&on_default("c"));
         b.link(&mux, caps::RPC, &held);
-        let first = board.link("c").unwrap().attach;
-        let fresh = board.spawning("c");
-        assert!(board.link("c").is_none(), "the replaced bridge's link went with it");
+        let first = board.link(&on_default("c")).unwrap().attach;
+        let fresh = board.spawning(&on_default("c"));
+        assert!(board.link(&on_default("c")).is_none(), "the replaced bridge's link went with it");
         b.link(&mux, caps::RPC, &held);
-        assert!(board.link("c").is_none(), "a late link from the replaced bridge");
+        assert!(board.link(&on_default("c")).is_none(), "a late link from the replaced bridge");
         fresh.link(&mux, caps::RPC, &held);
-        assert_ne!(board.link("c").unwrap().attach, first, "a new attach");
+        assert_ne!(board.link(&on_default("c")).unwrap().attach, first, "a new attach");
         b.status(BridgeStatus::Failed("late".into()));
-        assert!(board.link("c").is_some(), "a late failure from the replaced bridge");
+        assert!(board.link(&on_default("c")).is_some(), "a late failure from the replaced bridge");
 
-        let other = board.spawning("d");
+        let other = board.spawning(&on_default("d"));
         other.link(&mux, 0, &held);
-        board.set("d", BridgeStatus::Failed("cannot run exec".into()));
-        assert!(board.link("d").is_none());
+        board.set(&on_default("d"), BridgeStatus::Failed("cannot run exec".into()));
+        assert!(board.link(&on_default("d")).is_none());
         board.retain(&[]);
-        assert!(board.link("c").is_none(), "dropped by a reconcile");
+        assert!(board.link(&on_default("c")).is_none(), "dropped by a reconcile");
     }
 
     #[test]
@@ -1539,14 +1603,14 @@ pub(crate) mod tests {
         let board = BridgeBoard::default();
         let t = board.ticket();
         let short = Duration::from_millis(30);
-        assert!(board.wait("c", t, short).error.unwrap().contains("didn't get to it"));
-        let observe = board.spawning("c");
-        board.handled(t);
-        assert!(board.wait("c", t, short).error.unwrap().contains("handshake didn't finish"));
+        assert!(board.wait(&on_default("c"), t, short).error.unwrap().contains("didn't get to it"));
+        let observe = board.spawning(&on_default("c"));
+        board.handled(backend().runtime(), t);
+        assert!(board.wait(&on_default("c"), t, short).error.unwrap().contains("handshake didn't finish"));
         let started = Instant::now();
         let waiter = {
             let board = board.clone();
-            std::thread::spawn(move || board.wait("c", t, Duration::from_secs(10)))
+            std::thread::spawn(move || board.wait(&on_default("c"), t, Duration::from_secs(10)))
         };
         std::thread::sleep(Duration::from_millis(50));
         observe.status(BridgeStatus::Ready);
@@ -1848,8 +1912,8 @@ pub(crate) mod tests {
         assert_eq!(idle.open_streams(), 0);
 
         let mut bridges = Bridges { broker: Some(broker.clone() as Arc<dyn Broker>), ..Bridges::default() };
-        bridges.live.insert("busy".into(), (busy, Instant::now(), false));
-        bridges.live.insert("idle".into(), (idle, Instant::now(), false));
+        bridges.live.insert(on_default("busy"), (busy, Instant::now(), false));
+        bridges.live.insert(on_default("idle"), (idle, Instant::now(), false));
         bridges.quiesce();
         for end in [&busy_end, &idle_end] {
             assert_eq!(end.caps.recv_timeout(Duration::from_secs(5)), Ok(0), "nothing served to new streams");
@@ -1934,7 +1998,7 @@ pub(crate) mod tests {
         ls.read_to_end(&mut Vec::new()).unwrap();
         wait_for("a read-only op isn't waited for once parsed", || bridge.writing() == 0);
         let mut ensure = send_control(&end, 3, &Request { key: Some("pr-1".into()), ..Request::new(control::Op::Ensure) });
-        let bridges = Bridges::holding(vec![("c".into(), bridge)], None);
+        let bridges = Bridges::holding(vec![(on_default("c"), bridge)], None);
         wait_for("the ensure never counted", || bridges.writing() == 1);
         assert!(!bridges.settle_writes(Instant::now() + Duration::from_millis(100)), "still writing at the bound");
         assert!(end.queries.try_recv().is_err());
@@ -2180,7 +2244,7 @@ pub(crate) mod tests {
     fn bridge_status_lines_skip_repeats() {
         let logged = Dedupe::default();
         let failed = |why: &str| BridgeStatus::Failed(why.into());
-        let line = |s: &BridgeStatus| status_line(&logged, "c", s);
+        let line = |s: &BridgeStatus| status_line(&logged, &on_default("c"), s);
         assert_eq!(line(&BridgeStatus::Ready), None, "no failure logged yet");
         assert_eq!(line(&BridgeStatus::Pending), None);
         assert_eq!(line(&failed("no daemon")).as_deref(), Some("bridge c: no daemon"));
@@ -2301,7 +2365,8 @@ pub(crate) mod tests {
     fn worker_coalesces_and_joins() {
         let worker = Bridges::spawn_worker(None, None, None, BridgeBoard::default());
         for i in 0..100 {
-            worker.send(vec![format!("devsandbox-c{i}")], vec![(format!("devsandbox-c{i}"), i)]);
+            let name = format!("devsandbox-c{i}");
+            worker.send(Running::on_default(&[&name]), vec![(on_default(&name), i)]);
         }
         drop(worker);
     }
@@ -3259,9 +3324,9 @@ pub(crate) mod tests {
             start_daemon(backend(), &name);
             let board = BridgeBoard::default();
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+            let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&on_default(&name)))).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
-            let link = board.link(&name).expect("published by the handshake");
+            let link = board.link(&on_default(&name)).expect("published by the handshake");
             assert_ne!(link.caps & caps::RPC, 0);
 
             let (tx, closed) = mpsc::channel();
@@ -3281,7 +3346,7 @@ pub(crate) mod tests {
 
             drop(bridge);
             let deadline = Instant::now() + Duration::from_secs(10);
-            while board.link(&name).is_some() {
+            while board.link(&on_default(&name)).is_some() {
                 assert!(Instant::now() < deadline, "the link outlived its bridge");
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -3344,13 +3409,13 @@ pub(crate) mod tests {
 
         let board = BridgeBoard::default();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&on_default(name)))).unwrap();
         assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
         let client = HelperClient::new(board.clone(), |_| {});
 
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut conn = loop {
-            match client.open_endpoint(name, "e of i", &crate::devsbd::endpoint::Request::Socket("/run/echo.sock".into())) {
+            match client.open_endpoint(&on_default(name), "e of i", &crate::devsbd::endpoint::Request::Socket("/run/echo.sock".into())) {
                 Ok(conn) => break conn,
                 Err(EndpointError::Refused(_)) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
                 Err(e) => panic!("open_endpoint: {e}"),
@@ -3368,7 +3433,7 @@ pub(crate) mod tests {
         assert!(rest.is_empty(), "the server closed on our Eof: {rest:?}");
 
         let nope = crate::devsbd::endpoint::Request::Socket("/run/nope.sock".into());
-        let Err(EndpointError::Refused(why)) = client.open_endpoint(name, "e of i", &nope) else {
+        let Err(EndpointError::Refused(why)) = client.open_endpoint(&on_default(name), "e of i", &nope) else {
             panic!("a missing socket was not refused")
         };
         assert_eq!(why, "no such socket (/run/nope.sock)");
@@ -3386,7 +3451,7 @@ pub(crate) mod tests {
 
         let board = BridgeBoard::default();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&on_default(name)))).unwrap();
         assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
         let state = echo_state(name, state_dir);
@@ -3428,7 +3493,7 @@ pub(crate) mod tests {
 
         let bridge = |board: &BridgeBoard| {
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+            let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&on_default(name)))).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             bridge
         };
@@ -3464,7 +3529,7 @@ pub(crate) mod tests {
 
         let (board_a, board_b) = (BridgeBoard::default(), BridgeBoard::default());
         let bridge_a = bridge(&board_a);
-        let held_a = board_a.link(name).unwrap().held;
+        let held_a = board_a.link(&on_default(name)).unwrap().held;
         let host_seam = crate::serve::daemon::tests::hosting(vec![(name.to_string(), bridge_a)]);
         let client_a = HelperClient::new(board_a.clone(), |_| {});
         let old = spawn_daemon(dir, Options { helper: Some(client_a), state: Some(state.clone()), host_seam, ..opts(1, 60_000) });
@@ -3478,7 +3543,7 @@ pub(crate) mod tests {
         let successor = spawn_daemon(dir, Options { helper: Some(client_b), state: Some(state), ..opts(2, 300) });
         let mut through_new = open(2);
         assert_eq!(echo(&mut through_new, "two\n"), "two\n");
-        assert_eq!(board_b.link(name).unwrap().held.load(Ordering::SeqCst), 1, "the new stream went through the successor");
+        assert_eq!(board_b.link(&on_default(name)).unwrap().held.load(Ordering::SeqCst), 1, "the new stream went through the successor");
         assert_eq!(held_a.load(Ordering::SeqCst), 1, "and not through the lame duck");
 
         assert_eq!(echo(&mut through_old, "still\n"), "still\n", "the old stream survived the handoff");
@@ -3569,7 +3634,7 @@ pub(crate) mod tests {
                     }
                     start_daemon(backend(), &name);
                     let none: Option<fn() -> Option<PathBuf>> = None;
-                    let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+                    let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&on_default(&name)))).unwrap();
                     assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
                     bridge
                 })
@@ -3613,7 +3678,7 @@ pub(crate) mod tests {
 
         let board = BridgeBoard::default();
         let none: Option<fn() -> Option<PathBuf>> = None;
-        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(name))).unwrap();
+        let bridge = spawn_observed(&on_default(name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&on_default(name)))).unwrap();
         assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
         let state = echo_state(name, state_dir);
@@ -3697,7 +3762,7 @@ pub(crate) mod tests {
             start_daemon(backend(), &name);
             let board = BridgeBoard::default();
             let none: Option<fn() -> Option<PathBuf>> = None;
-            let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&name))).unwrap();
+            let bridge = spawn_observed(&on_default(&name), hash(arch).unwrap(), none, None, None, Some(board.spawning(&on_default(&name)))).unwrap();
             assert_eq!(bridge.outcome(Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
 
             std::fs::create_dir_all(&state_dir).unwrap();

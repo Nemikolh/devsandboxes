@@ -26,8 +26,13 @@ uses:
   given only a container's name (the API's `containers.logs`) looks its
   instance up with `commands::container_backend`.
 - **What has no instance** uses `backend()`, the [default](#selection): a
-  new instance, image work not tied to one (`update`), the host-wide
-  listing, events and capacity, `gc`, `service ls`, global services.
+  new instance, image work not tied to one (`update`), capacity, `gc`,
+  `service ls`, global services.
+- **What shows or watches every instance** (a snapshot, the daemon's poll,
+  its event streams) asks each runtime in use: the default and those
+  instances are recorded on (`snapshot::runtimes_in_use`,
+  [host poll](daemon/host-poll.md#several-runtimes)). It finds a container
+  by its runtime and name, never by name alone.
 
 An instance on another runtime than the default can't use a global
 service, as no network joins containers of two engines: `start` and
@@ -35,9 +40,7 @@ service, as no network joins containers of two engines: `start` and
 (`services::check_global`). `--all` loops ask such a runtime once whether
 it is up, skip its instances with a warning when it isn't or when one
 can't be inspected, go on with the others and exit with an error
-(`commands::Elsewhere`). A snapshot lists the default runtime only, so an
-instance on another reads `unknown`, never `missing`: the dashboard offers
-a missing one a rebuild.
+(`commands::Elsewhere`).
 
 The engine is reached through `Backend::command`, or `Backend::engine`
 (program and leading arguments) where an argv is built. Its binary's name

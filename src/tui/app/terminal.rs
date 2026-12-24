@@ -365,8 +365,8 @@ impl App {
                 let container = row
                     .containers
                     .iter()
-                    .find(|(_, status)| matches!(status, ContainerStatus::Running(_)))
-                    .map(|(name, _)| name.clone())
+                    .find(|(_, status, _)| matches!(status, ContainerStatus::Running(_)))
+                    .map(|(name, _, _)| name.clone())
                     .ok_or_else(|| {
                         format!("terminal: no running container for `{}`", service_key(row))
                     })?;
@@ -540,13 +540,20 @@ impl App {
             let row = snapshot
                 .services
                 .iter()
-                .find(|r| r.machine.as_deref() == Some(machine) && r.containers.iter().any(|(c, _)| c == container))
+                .find(|r| r.machine.as_deref() == Some(machine) && r.containers.iter().any(|(c, _, _)| c == container))
                 .ok_or_else(|| terminal(format!("`{machine}/{container}` not in the snapshot")))?;
             let exe = || self.local_exe();
             return remote::service_argv(self.machine_entry(machine)?, row, container, &exe).map(|argv| (argv, None)).map_err(terminal);
         }
-        let mut argv = vec![snapshot.runtime_name.clone(), "exec".into(), "-i".into(), "-t".into(), container.into()];
-        argv.extend(SHELL_FALLBACK_CMD.iter().map(|s| s.to_string()));
+        let own = snapshot.services.iter().filter(|r| r.machine.is_none()).flat_map(|r| &r.containers);
+        let runtime = own
+            .filter(|(c, _, _)| c == container)
+            .map(|(_, _, runtime)| *runtime)
+            .next()
+            .ok_or_else(|| terminal(format!("`{container}` not in the snapshot")))?;
+        let (program, leading) = crate::runtime::of(runtime).engine();
+        let exec = ["exec", "-i", "-t", container].into_iter().chain(SHELL_FALLBACK_CMD);
+        let argv = std::iter::once(program).chain(leading).chain(exec.map(String::from)).collect();
         Ok((argv, None))
     }
 
@@ -584,6 +591,7 @@ fn instance_term_target(row: &InstanceRow, what: &str) -> Result<(String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Runtime;
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
 
@@ -1026,6 +1034,7 @@ mod tests {
         app.set_snapshot(service_snapshot(vec![(
             "devsandbox-svc-web-1".into(),
             ContainerStatus::Exited("Exited (0)".into()),
+            Runtime::Docker,
         )]));
         assert_eq!(
             app.term_target(),
@@ -1035,8 +1044,9 @@ mod tests {
             (
                 "devsandbox-svc-web-1".into(),
                 ContainerStatus::Exited("Exited (0)".into()),
+                Runtime::Docker,
             ),
-            ("devsandbox-svc-api-2".into(), running()),
+            ("devsandbox-svc-api-2".into(), running(), Runtime::Docker),
         ]));
         assert_eq!(
             app.term_target(),
@@ -1191,15 +1201,21 @@ mod tests {
     }
 
     #[test]
-    fn service_terminal_runs_the_snapshots_runtime() {
+    fn service_terminal_runs_its_containers_runtime() {
         let mut app = new_app();
-        let mut snap = service_snapshot(vec![("devsandbox-svc-api-2".into(), running())]);
-        snap.runtime_name = "podman".into();
-        app.set_snapshot(snap);
-        let (argv, attach) = app.term_argv("svc-api-2", "devsandbox-svc-api-2", false, ID).unwrap();
-        assert_eq!(attach, None);
-        assert_eq!(argv[..5], ["podman", "exec", "-i", "-t", "devsandbox-svc-api-2"]);
-        assert_eq!(argv[5..], SHELL_FALLBACK_CMD);
+        app.set_snapshot(service_snapshot(vec![
+            ("devsandbox-svc-api-1".into(), running(), Runtime::Docker),
+            ("devsandbox-svc-api-2".into(), running(), Runtime::Podman),
+        ]));
+        for (container, runtime) in [("devsandbox-svc-api-1", Runtime::Docker), ("devsandbox-svc-api-2", Runtime::Podman)] {
+            let (argv, attach) = app.term_argv("svc", container, false, ID).unwrap();
+            assert_eq!(attach, None);
+            let (program, leading) = crate::runtime::of(runtime).engine();
+            let engine: Vec<String> = std::iter::once(program).chain(leading).collect();
+            assert_eq!(argv[..engine.len()], engine);
+            assert_eq!(argv[engine.len()..], [&["exec", "-i", "-t", container][..], &SHELL_FALLBACK_CMD[..]].concat());
+        }
+        assert!(app.term_argv("svc", "devsandbox-svc-gone", false, ID).unwrap_err().contains("not in the snapshot"));
         assert!(app.exec_cli.is_err());
     }
 

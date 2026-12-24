@@ -26,7 +26,7 @@ use super::helper::EndpointError;
 use crate::devsbd::endpoint::Request;
 use crate::devsbd::mux::Conn;
 use crate::endpoints::{Caller, Endpoint, Via};
-use crate::runtime::Runtime;
+use crate::runtime::ContainerRef;
 use crate::state::State;
 
 #[derive(serde::Deserialize)]
@@ -46,8 +46,7 @@ fn yes() -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Target {
     pub instance: String,
-    pub container: String,
-    pub runtime: Runtime,
+    pub container: ContainerRef,
     pub endpoint: Endpoint,
     pub workspace: String,
     pub user: Option<String>,
@@ -114,8 +113,7 @@ pub fn target(state: &State, instance: &str, name: &str, start: bool, host_agent
     let exec = crate::commands::exec::exec_context(recorded, host_agent);
     Ok(Target {
         instance: key.clone(),
-        container: recorded.container.clone(),
-        runtime: recorded.runtime(),
+        container: recorded.container_ref(),
         endpoint: endpoint.clone(),
         workspace: exec.cwd.to_string(),
         user: exec.user.map(str::to_string),
@@ -258,8 +256,7 @@ mod tests {
     fn an_instance_by_name_or_id_resolves_to_its_container_and_socket() {
         let want = Target {
             instance: "web".into(),
-            container: "devsandbox-web".into(),
-            runtime: crate::runtime::default_runtime(),
+            container: ContainerRef::new(crate::runtime::default_runtime(), "devsandbox-web"),
             endpoint: Endpoint { name: "zidane".into(), via: Via::Socket("/run/zidane.sock".into()), caller: CallerLine::Line },
             workspace: "/w".into(),
             user: None,

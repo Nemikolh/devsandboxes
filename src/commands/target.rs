@@ -189,8 +189,7 @@ fn rows(dir: &Path, in_process: bool) -> Result<Vec<InstanceRow>> {
         }
     }
     let _ = in_process;
-    let view = crate::snapshot::RuntimeView::gather(crate::snapshot::Depth::Listing);
-    let snapshot = crate::snapshot::collect_from(dir, &view);
+    let snapshot = crate::snapshot::collect_with(dir, crate::snapshot::Depth::Listing);
     if let Some(e) = snapshot.error.as_deref().filter(|e| e.starts_with("state: ")) {
         bail!("{e}");
     }
@@ -210,6 +209,7 @@ mod tests {
             name: name.into(),
             sandbox: "web".into(),
             container: format!("devsandbox-{name}"),
+            runtime: crate::runtime::default_runtime(),
             status,
             uptime_secs: 0,
             cpu: None,

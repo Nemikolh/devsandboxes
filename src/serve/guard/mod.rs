@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::devsbd::desktop::RateLimit;
 use crate::git_guard::{self, Acted, Held, Watch};
-use crate::state::State;
+use crate::state::{Running, State};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod inotify;
@@ -107,7 +107,7 @@ pub(super) enum Outcome {
 }
 
 pub(super) trait Passes {
-    fn keys(&mut self, running: &[String]) -> Option<BTreeSet<String>>;
+    fn keys(&mut self, running: &Running) -> Option<BTreeSet<String>>;
     fn pass(&mut self, key: &str, deep: bool) -> Outcome;
     fn forget(&mut self, key: &str);
 }
@@ -134,7 +134,7 @@ impl<O: Os, P: Passes> Watcher<O, P> {
         Watcher { os, passes, armed: BTreeMap::new(), ids: BTreeMap::new(), warnings: Vec::new() }
     }
 
-    pub(super) fn running(&mut self, running: &[String], now: Instant) {
+    pub(super) fn running(&mut self, running: &Running, now: Instant) {
         let Some(keys) = self.passes.keys(running) else { return };
         let gone: Vec<String> = self.armed.keys().filter(|k| !keys.contains(*k)).cloned().collect();
         for key in gone {
@@ -335,13 +335,13 @@ fn wanted(watch: &Watch, per_file: bool) -> BTreeMap<PathBuf, Interest> {
 
 #[derive(Clone)]
 pub(super) struct Feed {
-    running: Arc<Mutex<Option<Vec<String>>>>,
+    running: Arc<Mutex<Option<Running>>>,
     stop: Arc<AtomicBool>,
     wake: Wake,
 }
 
 impl Feed {
-    pub(super) fn send(&self, running: Vec<String>) {
+    pub(super) fn send(&self, running: Running) {
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(running);
         (self.wake)();
     }
@@ -454,7 +454,7 @@ struct Live {
     held: BTreeMap<String, Held>,
     told: BTreeMap<String, BTreeSet<String>>,
     acts: Acts,
-    running: Vec<String>,
+    running: Running,
     popups: RateLimit,
     notify: Notify,
     stop: Arc<AtomicBool>,
@@ -467,7 +467,7 @@ impl Live {
             held: BTreeMap::new(),
             told: BTreeMap::new(),
             acts: Acts::default(),
-            running: Vec::new(),
+            running: Running::default(),
             popups: RateLimit::default(),
             notify,
             stop,
@@ -477,8 +477,8 @@ impl Live {
 }
 
 impl Passes for Live {
-    fn keys(&mut self, running: &[String]) -> Option<BTreeSet<String>> {
-        self.running = running.to_vec();
+    fn keys(&mut self, running: &Running) -> Option<BTreeSet<String>> {
+        self.running = running.clone();
         Some(binding_keys(&State::load().ok()?, running))
     }
 
@@ -510,8 +510,8 @@ impl Passes for Live {
     }
 }
 
-fn binding_keys(state: &State, running: &[String]) -> BTreeSet<String> {
-    let binding = state.instances.iter().filter(|(_, i)| running.contains(&i.container) && git_guard::binds_checkout(i));
+fn binding_keys(state: &State, running: &Running) -> BTreeSet<String> {
+    let binding = state.instances.iter().filter(|(_, i)| running.has(i) && git_guard::binds_checkout(i));
     binding.map(|(k, _)| k.clone()).collect()
 }
 

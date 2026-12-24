@@ -105,7 +105,8 @@ cancelled.
 
 ## Shared host poll
 
-One loop lists every devsandbox container once per pass and feeds
+One loop lists the devsandbox containers of each runtime in use once per
+pass and feeds
 bridges, forwards, holders and watched roots' snapshots. Container
 events wake it at once; it sleeps 2 s while a root is watched, 60 s
 while events are live and bridges settled, else 5 s. Watchers get
@@ -113,7 +114,7 @@ coalesced pushes, stats at most every 7 s; a slow client is cut off.
 `instances.list` stays per request.
 
 - Why: runtime load is independent of the number of dashboards, and an
-  idle daemon costs one blocked `events` child.
+  idle daemon costs one blocked `events` child per runtime in use.
 - Rejected: each dashboard polling: N listings and N `docker stats`,
   each up to a second; a fixed 5 s poll: mostly learns nothing changed;
   events with no timer: missed events and a new host agent announce

@@ -668,16 +668,15 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
     let config = Config::load(dir)?;
     let project = project_id(dir)?;
 
-    let ps = match backend().list(true, NAME_PREFIX) {
-        Ok(rows) => rows,
-        Err(e) => {
-            eprintln!("{} unavailable: {e:#}", backend().name());
-            Vec::new()
-        }
-    };
+    let mut view = crate::snapshot::RuntimeView::disk();
+    let engine = view.engines.entry(view.default).or_default();
+    engine.listed(view.default, backend().list(true, NAME_PREFIX), None);
+    if let Some(e) = &engine.error {
+        eprintln!("{e}");
+    }
 
     let state = State::load()?;
-    let instance_services: Vec<(String, String, Vec<String>)> = state
+    let users: Vec<crate::snapshot::ServiceUser> = state
         .instances
         .iter()
         .filter(|(_, inst)| config.sandboxes.contains_key(&inst.sandbox))
@@ -687,12 +686,11 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
                 .ok()
                 .and_then(|sb| sb.properties.services.clone())
                 .unwrap_or_default();
-            (name.clone(), inst.instance_id.clone(), services)
+            crate::snapshot::ServiceUser { instance: name.clone(), id: inst.instance_id.clone(), runtime: inst.runtime(), services }
         })
         .collect();
 
-    let (rows, errors) =
-        crate::snapshot::service_rows(dir, &project, &config, &instance_services, &ps);
+    let (rows, errors) = crate::snapshot::service_rows(dir, &project, &config, &users, &view);
 
     if !json {
         for err in &errors {
@@ -729,19 +727,20 @@ pub(crate) fn ls_render(style: Style, rows: &[crate::snapshot::ServiceRow], json
     Ok(crate::render::table(style, &LS_HEADERS, &cells))
 }
 
-fn ls_status_cell(containers: &[(String, crate::snapshot::ContainerStatus)]) -> Cell {
+fn ls_status_cell(containers: &[(String, crate::snapshot::ContainerStatus, crate::runtime::Runtime)]) -> Cell {
     use crate::snapshot::ContainerStatus;
     if containers.is_empty() {
         return Cell::new("-", Role::Dim);
     }
-    if containers.iter().all(|(_, s)| matches!(s, ContainerStatus::Missing)) {
+    let known: Vec<&ContainerStatus> = containers.iter().map(|(_, s, _)| s).filter(|s| **s != ContainerStatus::Unknown).collect();
+    if known.is_empty() {
+        return Cell::new("unknown", Role::Dim);
+    }
+    if known.iter().all(|s| matches!(s, ContainerStatus::Missing)) {
         return Cell::new("missing", Role::Warn);
     }
-    let running = containers
-        .iter()
-        .filter(|(_, s)| matches!(s, ContainerStatus::Running(_)))
-        .count();
-    let total = containers.len();
+    let running = known.iter().filter(|s| matches!(s, ContainerStatus::Running(_))).count();
+    let total = known.len();
     if running == total {
         Cell::new("running", Role::Ok)
     } else if running == 0 {
@@ -982,10 +981,10 @@ mod tests {
 
     #[test]
     fn ls_status_cell_summarizes_containers_and_says_missing_not_stopped_when_none_exist() {
-        use crate::snapshot::ContainerStatus::{Exited, Missing, Running};
-        let up = |n: &str| (n.to_string(), Running("Up".into()));
-        let down = |n: &str| (n.to_string(), Exited("Exited".into()));
-        let gone = |n: &str| (n.to_string(), Missing);
+        use crate::snapshot::ContainerStatus::{Exited, Missing, Running, Unknown};
+        let up = |n: &str| (n.to_string(), Running("Up".into()), default_runtime());
+        let down = |n: &str| (n.to_string(), Exited("Exited".into()), default_runtime());
+        let gone = |n: &str| (n.to_string(), Missing, default_runtime());
 
         assert_eq!(ls_status_cell(&[]).text, "-");
         assert_eq!(ls_status_cell(&[up("a")]).text, "running");
@@ -995,6 +994,9 @@ mod tests {
         assert_eq!(ls_status_cell(&[up("a"), up("b")]).text, "running");
         assert_eq!(ls_status_cell(&[up("a"), down("b")]).text, "1/2 running");
         assert_eq!(ls_status_cell(&[up("a"), gone("b"), down("c")]).text, "1/3 running");
+        let unasked = |n: &str| (n.to_string(), Unknown, default_runtime());
+        assert_eq!(ls_status_cell(&[unasked("a")]).text, "unknown");
+        assert_eq!(ls_status_cell(&[gone("a"), unasked("b")]).text, "missing");
     }
 
     #[test]
