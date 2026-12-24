@@ -100,9 +100,9 @@ is frozen: no new work on it.
   networking; each paired from a phone, IPv6 included).
   → [plan](plans/active/web-tsnet.md)
 - **runtimes**: `isolation = "gvisor"` on a sandbox or template (runsc on
-  docker/podman, refused where the host can't), Kata after. Proposed
-  beside it: a `runtime` key pinning a sandbox to docker, podman or Apple
-  `container` (one process talks to one runtime today), and a managed VM.
+  docker/podman, refused where the host can't), then a `runtime` key
+  pinning a sandbox to docker, podman or Apple `container` (one process
+  talks to one runtime today); Kata after. A managed VM is proposed.
   → [plan](plans/active/isolation.md)
 - **credentials**: npm's registry with no feature. Wired in every
   sandbox with JS tooling, created by this release or later, unless the
