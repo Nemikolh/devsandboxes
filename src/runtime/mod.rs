@@ -241,6 +241,8 @@ pub trait Backend: Send + Sync {
     }
 
     fn run_checked(&self, args: &[&str]) -> Result<()> {
+        #[cfg(test)]
+        let _images = crate::test_support::no_rmi_during(args);
         let code = self.run_inherit(args)?;
         if code != 0 {
             bail!("{} {} exited with status {code}", self.bin(), args.first().unwrap_or(&""));

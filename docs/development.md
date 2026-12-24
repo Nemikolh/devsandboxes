@@ -180,7 +180,12 @@ against (x86_64 Linux; it uses `sudo` and restarts docker). Those marked
 `docker_test(two_runtimes)` (`tests/two_runtimes.rs`) drive the built binary
 with docker and podman side by side, whatever `DEVSANDBOX_RUNTIME` says:
 they need both to answer. On CI they apply to the `test-podman` job only,
-where a missing one fails. `cargo test --test docs_links` checks every `docs/…` path
+where a missing one fails. A test removes an image with
+`test_support::rmi_between_builds`, never a bare `rmi`, and holds
+`test_support::no_rmi_during` around a build it spawns itself
+(`Backend::run_checked` does for the others): `podman build` looks up the
+top layer of every image in the store and fails with `layer not known` when
+one is removed under it. `cargo test --test docs_links` checks every `docs/…` path
 cited in code and every relative link in the docs.
 
 ## CI

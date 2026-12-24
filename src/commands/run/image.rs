@@ -1003,7 +1003,7 @@ chmod +x ./devcontainer-features-install.sh && \
                     .output()
                     .unwrap();
                 let labels = backend().image_labels(&tag);
-                let _ = crate::test_support::runtime_cmd().args(["rmi", "-f", &tag]).output();
+                crate::test_support::rmi_between_builds(&["-f", &tag]);
                 let label = labels.map_err(|e| format!("{e:#}"))?.unwrap_or_default();
                 let baked = crate::updates::from_label(&label[crate::updates::LABEL]).map_err(|e| format!("{e:#}"))?;
                 if baked.len() != 1 || baked[0].source != "${sharedVolumes}/marker" || baked[0].feature != "./features/marker" {
@@ -1035,6 +1035,7 @@ chmod +x ./devcontainer-features-install.sh && \
         let build = |dockerfile: &str| {
             let path = ctx.join("Dockerfile");
             std::fs::write(&path, dockerfile).unwrap();
+            let _images = crate::test_support::no_rmi_during(&["build"]);
             crate::test_support::runtime_cmd()
                 .args(["build", "-q", "-t", &tag, "-f", &path.to_string_lossy(), &ctx.to_string_lossy()])
                 .output()
@@ -1042,7 +1043,7 @@ chmod +x ./devcontainer-features-install.sh && \
         };
         let cleanup = || {
             let _ = std::fs::remove_dir_all(&ctx);
-            let _ = crate::test_support::runtime_cmd().args(["rmi", "-f", &tag]).output();
+            crate::test_support::rmi_between_builds(&["-f", &tag]);
         };
 
         let base = build(

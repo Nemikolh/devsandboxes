@@ -2049,7 +2049,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &image]);
+            crate::test_support::rmi_between_builds(&["-f", &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -2126,7 +2126,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &image]);
+            crate::test_support::rmi_between_builds(&["-f", &image]);
         };
         let restart = || {
             crate::commands::stop::stop(Some(name.clone()), false).unwrap();
@@ -2259,7 +2259,7 @@ mod tests {
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
             let _ = backend().remove_volume(&volume);
-            let _ = backend().output_quiet(&["rmi", "-f", &image]);
+            crate::test_support::rmi_between_builds(&["-f", &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -2339,7 +2339,7 @@ mod tests {
             let mounted = backend().output_quiet(&["inspect", "-f", "{{range .Mounts}}{{.Name}} {{end}}", &container]);
             volumes.extend(mounted.unwrap_or_default().split_whitespace().map(str::to_string));
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
             for v in volumes.iter().filter(|v| v.starts_with("sentry-own-")) {
                 let _ = backend().output_quiet(&["volume", "rm", "-f", v]);
             }
@@ -2455,7 +2455,7 @@ mod tests {
             let mounted = backend().output_quiet(&["inspect", "-f", "{{range .Mounts}}{{.Name}} {{end}}", &container]);
             volumes.extend(mounted.unwrap_or_default().split_whitespace().map(str::to_string));
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
             for v in volumes.iter().filter(|v| v.starts_with("codex-own-")) {
                 let _ = backend().output_quiet(&["volume", "rm", "-f", v]);
             }
@@ -2521,7 +2521,7 @@ mod tests {
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
             crate::commands::rm::remove_container(backend(), &format!("{NAME_PREFIX}{refused}"), &project, &refused);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -2673,7 +2673,7 @@ mod tests {
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -2845,7 +2845,7 @@ mod tests {
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -2999,7 +2999,7 @@ mod tests {
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -3261,7 +3261,7 @@ mod tests {
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -3349,7 +3349,7 @@ mod tests {
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -3450,7 +3450,7 @@ mod tests {
         let image = image::sandbox_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &image]);
+            crate::test_support::rmi_between_builds(&["-f", &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -3644,7 +3644,7 @@ mod tests {
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
@@ -3893,7 +3893,7 @@ mod tests {
         let features_image = image::features_image(&project, &name);
         let cleanup = || {
             crate::commands::rm::remove_container(backend(), &container, &project, &name);
-            let _ = backend().output_quiet(&["rmi", "-f", &features_image, &image]);
+            crate::test_support::rmi_between_builds(&["-f", &features_image, &image]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();

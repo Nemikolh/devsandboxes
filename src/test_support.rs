@@ -20,6 +20,7 @@
 //! cleanup can't delete. Removing the child's dirs removes only the links.
 
 use std::fmt::Display;
+use std::fs::File;
 use std::process::Command;
 
 use crate::runtime::gvisor::GvisorSupport;
@@ -72,6 +73,24 @@ pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Resu
 
 pub fn runtime_cmd() -> Command {
     crate::runtime::backend().command()
+}
+
+fn podman_image_store(lock: impl FnOnce(&File) -> std::io::Result<()>) -> Option<File> {
+    if crate::runtime::backend().name() != "podman" {
+        return None;
+    }
+    let shared_with_isolated_children = File::open(std::env::current_exe().unwrap()).unwrap();
+    lock(&shared_with_isolated_children).unwrap();
+    Some(shared_with_isolated_children)
+}
+
+pub fn no_rmi_during(args: &[&str]) -> Option<File> {
+    (args.first() == Some(&"build")).then(|| podman_image_store(File::lock_shared)).flatten()
+}
+
+pub fn rmi_between_builds(args: &[&str]) {
+    let _no_build = podman_image_store(File::lock);
+    let _ = runtime_cmd().arg("rmi").args(args).output();
 }
 
 #[cfg(unix)]

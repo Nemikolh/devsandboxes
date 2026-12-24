@@ -474,7 +474,7 @@ mod tests {
         let tagged = crate::test_support::runtime_cmd().args(["tag", "alpine:3.20", &tag]).output().unwrap();
         assert!(tagged.status.success(), "tag: {}", String::from_utf8_lossy(&tagged.stderr));
         let cleanup = || {
-            let _ = crate::test_support::runtime_cmd().args(["rmi", &tag]).output();
+            crate::test_support::rmi_between_builds(&[&tag]);
         };
         crate::test_support::with_cleanup(cleanup, || {
             let e = format!("{:#}", update(&cfg, "upd", &[]).unwrap_err());
@@ -493,11 +493,13 @@ mod tests {
             let context = root.join("image");
             std::fs::create_dir_all(&context).unwrap();
             std::fs::write(context.join("Dockerfile"), "FROM alpine:3.20\n").unwrap();
+            let images = crate::test_support::no_rmi_during(&["build"]);
             let built = crate::test_support::runtime_cmd()
                 .args(["build", "-q", "-t", &tag, "--label", &format!("{}={label}", updates::LABEL)])
                 .arg(&context)
                 .output()
                 .unwrap();
+            drop(images);
             assert!(built.status.success(), "build: {}", String::from_utf8_lossy(&built.stderr));
 
             update(&cfg, "upd", &["1.2.3".into(), "--pin".into()]).unwrap();
