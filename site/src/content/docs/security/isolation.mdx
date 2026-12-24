@@ -34,6 +34,8 @@ devsandbox run untrusted
 devsandbox exec untrusted cat /proc/version   # 4.19.0-gvisor
 ```
 
+If docker isn't the runtime your host uses by default, add `runtime = "docker"` to the sandbox. That key only picks where it runs; `isolation` is what sets the boundary.
+
 Podman isn't supported yet, and Apple `container` is refused: it already runs each container in its own VM, which isn't gVisor. macOS and rootless docker are untested.
 
 ## Turn it on for an existing sandbox

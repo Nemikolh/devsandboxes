@@ -11,6 +11,7 @@
 //! VM, so facts are read fresh and there is no engine host to report.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -330,18 +331,16 @@ impl Backend for AppleContainer {
         Ok(identity::FastPath { mode: Ok(identity::Mode::VmBacked), selinux: false })
     }
 
-    fn engine_info(&self) -> Result<identity::EngineInfo> {
+    fn engine_info(&self, _within: Duration) -> Result<identity::EngineInfo> {
         Ok(identity::EngineInfo::default())
     }
 
-    fn gpu_support(&self) -> Result<super::gpu::GpuSupport> {
+    fn gpu_support(&self, _within: Option<Duration>) -> Result<super::gpu::GpuSupport> {
         Ok(super::gpu::GpuSupport::None("Apple `container` has no GPU passthrough".into()))
     }
 
     fn gvisor_support(&self) -> Result<super::gvisor::GvisorSupport> {
-        Ok(super::gvisor::GvisorSupport::None(
-            "Apple `container` runs each container in a VM of its own, not under gVisor".into(),
-        ))
+        Ok(super::gvisor::GvisorSupport::None(super::gvisor::never_on(Runtime::Apple).unwrap_or_default()))
     }
 
     fn under_gvisor(&self, _container: &str) -> Result<bool> {

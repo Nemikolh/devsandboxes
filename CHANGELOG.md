@@ -13,6 +13,8 @@
   isolation = "gvisor"
   ```
 
+- **A sandbox can pick its container runtime.** `runtime = "docker"`, `"podman"` or `"apple"` on a sandbox or template creates its instances there, whatever the host's default or `DEVSANDBOX_RUNTIME` says. A host where that runtime isn't installed or doesn't answer refuses the `run` before making anything, and `run --place` only picks a machine that has it. Changing the key is drift, and `devsandbox rebuild` moves the instance: its container and its own services are removed from the old runtime, then made on the new one, where the services start empty. It asks in a terminal before deleting those services' data, and is refused without one. An instance with named volumes of its own isn't moved, as they can't follow, nor is one whose service needs a fixed host port that a container staying behind holds. In a host's capacity report, `runtimes` lists what is installed, in place of `runtime`.
+
 ### Fixed
 
 - An instance created or rebuilt from this version on stays on the runtime it was created on: changing `DEVSANDBOX_RUNTIME`, or installing docker on a Mac that used Apple's `container`, no longer makes `exec`, `start`, `stop`, `logs`, `rebuild` or `rm` treat it as gone. `ps`, the dashboard and the daemon follow the containers of every runtime your instances are on: `ps` adds a RUNTIME column when there is more than one, and `ps --json` has a `runtimes` list in place of `runtime_name`, `runtime_version` and `no_runtime`, with each instance's `runtime`. A runtime that is down or hangs is named, and its instances keep their last known status, or read `unknown`, instead of `missing`. `rebuild` stops before touching the instance when its runtime doesn't answer.

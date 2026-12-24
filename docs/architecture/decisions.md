@@ -87,8 +87,8 @@ warn, fall back). Mechanism: [runtimes](runtimes.md).
 ## Isolation is a requirement
 
 `isolation` on a sandbox states the boundary around its container, never
-which engine makes it. The engine is chosen apart from it
-(`DEVSANDBOX_RUNTIME`, else the host's default). A host whose engine can't
+which engine makes it. The engine is chosen apart from it (the sandbox's
+`runtime`, else `DEVSANDBOX_RUNTIME`, else the host's default). A host whose engine can't
 give the boundary refuses the `run`, saying why and, where there is one,
 the fix. Mechanism: [lifecycle](instances/lifecycle.md#isolation).
 
@@ -105,15 +105,20 @@ the fix. Mechanism: [lifecycle](instances/lifecycle.md#isolation).
   Apple `container`'s VM as gVisor (the config names a specific boundary);
   accepting any runtime registered with docker by name (an unknown one may
   isolate less, or lose files at a stop).
-- Code: `config::Isolation`, `commands::run::isolation::isolation_decision`,
+- Why a refusal off docker names `runtime = "docker"` instead of switching to
+  it: the engine is the user's choice, and the instance's volumes and
+  services live there.
+- Code: `config::Isolation`, `commands::run::isolation::isolation_on`,
   `runtime::Backend::gvisor_support`
 
 ## An instance keeps its runtime
 
 An instance records the runtime its container was created on, and every
-call that acts on it uses that one. The default (`DEVSANDBOX_RUNTIME`, else
-the host's) only picks a new instance's, and `rebuild` recreates on the
-recorded one. Mechanism: [runtimes](runtimes.md#backend).
+call that acts on it uses that one. The sandbox's `runtime`, else the default
+(`DEVSANDBOX_RUNTIME`, else the host's) only picks a new instance's.
+`rebuild` recreates on the recorded one, unless the config pins another:
+then it moves the instance. Mechanism: [runtimes](runtimes.md#pinning),
+[moving](instances/rebuild-and-drift.md#moving-to-another-runtime).
 
 - Why: the container, its volumes and its services exist in one engine.
   With the default deciding on every call, changing `DEVSANDBOX_RUNTIME` or
@@ -126,13 +131,30 @@ recorded one. Mechanism: [runtimes](runtimes.md#backend).
   process had. `rebuild` records it.
 - Why the backend is passed as a parameter: a call that forgets it doesn't
   compile, where a global would silently reach the wrong engine.
+- Why a pin moves it and a changed default doesn't: the pin is in the
+  config, asked for by name on that sandbox; the default changes with an
+  environment variable or an install. Removing the pin asks for nothing,
+  so the instance stays.
+- Why a move is refused with named volumes, and no flag drops them: they
+  can't follow, and an empty volume of the same name looks like lost data.
+  `rm` already deletes them, on purpose.
+- Why isolated services' data takes a yes in a terminal, and `--force` isn't
+  one: `--force` means "rebuild without drift", and scripts and dashboards
+  pass it without a thought for data.
+- Why the old container goes first, and the record changes only once the old
+  runtime lists nothing of the instance: a record names one runtime, so
+  whatever stayed behind would be out of `rm`'s reach.
+- Why the pin is hashed like any other key, so that pinning an instance to
+  the runtime it is already on reads as drift: leaving it out of the hash
+  only then would need the instance's runtime at every place that computes
+  drift, to save one rebuild in place.
 - Rejected: an override of `backend()` per process or thread (one daemon
   acts on instances of several runtimes at once); looking for the container
   on every installed engine (slow, and two may hold the same name); moving
   an instance to the new default on `rebuild` (its volumes would stay
   behind).
 - Code: `state::Instance::runtime`, `state::Instance::backend`,
-  `runtime::of`, `commands::run::recreated_on`
+  `runtime::of`, `commands::run::pin`
 
 ## A silent runtime doesn't make its instances gone
 

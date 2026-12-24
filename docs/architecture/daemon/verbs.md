@@ -121,7 +121,12 @@ the child has no stdin: sandbox and location picks and example config
 (`sandboxes.list`; `member.get` for whether `auto` is a location),
 instance pick (`instances.resolve`; a missing name was already picked in
 `main`, `commands::target`), the identity prompt (below), rm's branch
-question (`ask` → `confirm` → resend). One
+question (`ask` → `confirm` → resend). A `rebuild` that may
+[move an instance](../instances/rebuild-and-drift.md#moving-to-another-runtime)
+(`rebuild::may_move`: the config pins another runtime than the recorded one),
+from a TTY, here and not `-d`, isn't sent: it runs in the CLI's process,
+which can ask before a service's data goes. Any other sender's is refused
+where it would ask. One
 question can't come first: a claim version the run's credential hasn't
 approved, known once the features image is built. A `run` here (not a
 machine's, not `--json`, `-d` or `--place`) on a TTY is sent with `ask`;

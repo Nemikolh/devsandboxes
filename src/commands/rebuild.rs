@@ -13,17 +13,20 @@
 //! drift. A `checkout` switch on the main folder is decided before the
 //! container goes (`run::clone::switch`, so a refusal leaves it) and applied
 //! to the record before `materialize`, so the record names what the new
-//! container binds even when the build fails.
+//! container binds even when the build fails. So is a move to the runtime
+//! the config now pins (`run::pin`).
 
+use std::io::IsTerminal;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
 use super::{container_drift, resolve_instance, run, services};
 use run::clone::Switch;
+use run::pin::{self, Rehome};
 
 use crate::config::{sandbox_build_inputs, Checkout, Config, ResolvedSandbox};
-use crate::runtime::{default_runtime, Backend, NAME_PREFIX};
+use crate::runtime::{default_runtime, of, Backend, NAME_PREFIX};
 use crate::state::{Instance, Phase, PhaseView, State};
 
 pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe: bool) -> Result<()> {
@@ -52,11 +55,19 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
                     continue;
                 }
             };
+            let rehome = match rehome(dir, &config, &state, &project, &key, &sandbox) {
+                Ok(rehome) => rehome,
+                Err(e) => {
+                    elsewhere.skip(&key, &format!("{e:#}"));
+                    continue;
+                }
+            };
             let runtime = info.runtime();
-            if elsewhere.skips(&key, runtime) {
+            let stays = matches!(rehome, Rehome::Stay(_));
+            if stays && elsewhere.skips(&key, runtime) {
                 continue;
             }
-            if !force {
+            if stays && !force {
                 let needed = needs_rebuild(info.backend(), dir, &info.container, &sandbox);
                 if elsewhere.or_skip(&key, runtime, needed)? != Some(true) {
                     continue;
@@ -69,7 +80,18 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
                     continue;
                 }
             };
-            rebuild_instance(dir, &config, &sandbox, &key, &switch, reprobe, &mut state)?;
+            match agreed(&key, &state.instances[&key], &rehome) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!("skipping `{key}`: not moved, nothing was changed");
+                    continue;
+                }
+                Err(e) => {
+                    elsewhere.skip(&key, &format!("{e:#}"));
+                    continue;
+                }
+            }
+            rebuild_instance(dir, &config, &sandbox, &key, &switch, &rehome, reprobe, &mut state)?;
             rebuilt += 1;
         }
         elsewhere.finish()?;
@@ -92,12 +114,71 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
     }
     let sandbox = resolve(&config, info, &project, &key)?;
 
-    if !force && !retrying_failed && !needs_rebuild(info.backend(), dir, &info.container, &sandbox)? {
+    let rehome = rehome(dir, &config, &state, &project, &key, &sandbox)?;
+    let stays = matches!(rehome, Rehome::Stay(_));
+    if stays && !force && !retrying_failed && !needs_rebuild(info.backend(), dir, &info.container, &sandbox)? {
         println!("{}", crate::style::Style::stdout().dim(&format!("no drift for `{key}`; nothing to do (--force overrides)")));
         return Ok(());
     }
     let switch = checkout_switch(dir, &state, &key, &sandbox)?;
-    rebuild_instance(dir, &config, &sandbox, &key, &switch, reprobe, &mut state)
+    if !agreed(&key, info, &rehome)? {
+        eprintln!("`{key}` not moved, nothing was changed");
+        return Ok(());
+    }
+    rebuild_instance(dir, &config, &sandbox, &key, &switch, &rehome, reprobe, &mut state)
+}
+
+fn rehome(
+    dir: &Path,
+    config: &Config,
+    state: &State,
+    project: &str,
+    key: &str,
+    sandbox: &ResolvedSandbox,
+) -> Result<Rehome> {
+    let (info, props) = (&state.instances[key], &sandbox.properties);
+    let services = props.services.as_deref().unwrap_or_default();
+    let ports = || services::taken_ports(config, project, &info.instance_id, services);
+    let rehome = pin::rehome(key, info, project, props.runtime, default_runtime(), ports, pin::ask)?;
+    if let Rehome::Move { to, .. } = rehome {
+        let refused = || format!("cannot move `{key}` to {}, nothing was changed", of(to).name());
+        run::check_rebuild(of(to), dir, props).with_context(refused)?;
+        run::check_gpus(of(to), dir, config, props).with_context(refused)?;
+    }
+    Ok(rehome)
+}
+
+fn agreed(key: &str, info: &Instance, rehome: &Rehome) -> Result<bool> {
+    let yes = pin::consent(key, rehome, std::io::stdin().is_terminal(), super::confirm)?;
+    if yes && matches!(rehome, Rehome::Move { .. }) {
+        check_unchanged(key, info, State::load()?.instances.get(key))?;
+    }
+    Ok(yes)
+}
+
+fn check_unchanged(key: &str, before: &Instance, now: Option<&Instance>) -> Result<()> {
+    let same = |now: &Instance| {
+        now.container == before.container
+            && now.runtime == before.runtime
+            && now.volumes == before.volumes
+            && now.progress == before.progress
+    };
+    if !now.is_some_and(same) {
+        bail!("`{key}` changed since the move was decided, so it was left alone: run the rebuild again");
+    }
+    Ok(())
+}
+
+pub(crate) fn may_move(dir: &Path, name: Option<&str>) -> bool {
+    let (Ok(config), Ok(state), Ok(project)) = (Config::load(dir), State::load(), services::project_id(dir)) else {
+        return false;
+    };
+    let asked = name.and_then(|name| resolve_instance(&state, name).ok());
+    let wanted = |key: &String| name.is_none() || asked.as_ref() == Some(key);
+    !config.pinned_runtimes().is_empty()
+        && state.instances.iter().filter(|(key, i)| wanted(key) && i.in_project(&project)).any(|(_, i)| {
+            config.resolve_sandbox(&i.sandbox).is_ok_and(|s| pin::moves(i, s.properties.runtime, default_runtime()))
+        })
 }
 
 fn checkout_switch(dir: &Path, state: &State, key: &str, sandbox: &ResolvedSandbox) -> Result<Switch> {
@@ -119,39 +200,76 @@ fn needs_rebuild(rt: &dyn Backend, dir: &Path, container: &str, sandbox: &Resolv
     Ok(drift.is_some())
 }
 
+#[allow(clippy::too_many_arguments, reason = "what a rebuild decided before it removes anything")]
 fn rebuild_instance(
     dir: &Path,
     config: &Config,
     sandbox: &ResolvedSandbox,
     key: &str,
     switch: &Switch,
+    rehome: &Rehome,
     reprobe: bool,
     state: &mut State,
 ) -> Result<()> {
     let instance_id = state.instances.get(key).expect("key came from state").instance_id.clone();
     let log = crate::build_log::open(&instance_id);
     let _notes = run::notes::Capture::start();
-    log.outcome(recreate(dir, config, sandbox, key, switch, reprobe, state))
+    log.outcome(recreate(dir, config, sandbox, key, switch, rehome, reprobe, state))
 }
 
+#[allow(clippy::too_many_arguments, reason = "what a rebuild decided before it removes anything")]
 fn recreate(
     dir: &Path,
     config: &Config,
     sandbox: &ResolvedSandbox,
     key: &str,
     switch: &Switch,
+    rehome: &Rehome,
     reprobe: bool,
     state: &mut State,
 ) -> Result<()> {
     let info = state.instances.get(key).expect("key came from state");
     let instance_id = info.instance_id.clone();
-    let rt = info.backend();
-    run::check_rebuild(rt, dir, &sandbox.properties)?;
-    rt.list(false, NAME_PREFIX).with_context(|| format!("cannot reach {} to rebuild `{key}`", rt.name()))?;
-    let _ = rt.remove_force(&info.container);
-
+    let on = match rehome {
+        Rehome::Stay(on) | Rehome::Move { to: on, .. } => *on,
+    };
+    let rt = of(on);
+    if matches!(rehome, Rehome::Stay(_)) {
+        run::check_rebuild(rt, dir, &sandbox.properties)?;
+        rt.list(false, NAME_PREFIX).with_context(|| format!("cannot reach {} to rebuild `{key}`", rt.name()))?;
+    }
     let mut tracker = run::Tracker::new(&instance_id, Phase::Building);
-    tracker.start()?;
+    let progress = tracker.progress();
+    let runtime = if on == info.runtime() { info.runtime } else { Some(on) };
+    let start = || {
+        tracker.record(|i| {
+            i.runtime = runtime;
+            i.progress = Some(progress);
+        })
+    };
+    let mut moved_from = None;
+    run::cancel::check()?;
+    match rehome {
+        Rehome::Stay(_) => {
+            let _ = rt.remove_force(&info.container);
+            start()?;
+        }
+        Rehome::Move { from, to, .. } => {
+            let volumes = run::shared_volumes(dir, info, &sandbox.properties);
+            let globals = services::globals(config, sandbox.properties.services.as_deref().unwrap_or_default());
+            run::notes::line(pin::move_note(key, *from, *to, &volumes, &globals));
+            let project = services::project_id(dir)?;
+            let old = of(*from);
+            let remove = |part| match part {
+                pin::Part::Container => drop(old.remove_force(&info.container)),
+                pin::Part::ServicesAndNetwork => super::rm::remove_services(old, &project, &instance_id),
+            };
+            pin::leave(key, info, &project, *from, remove, || old.list(true, NAME_PREFIX), start)?;
+            moved_from = Some(*from);
+        }
+    }
+    state.instances.get_mut(key).expect("key came from state").runtime = runtime;
+
     let result = run::clone::apply(dir, state, key, switch, &tracker).and_then(|()| {
         let info = state.instances.get(key).expect("key came from state");
         let sandbox_name = info.sandbox.clone();
@@ -184,10 +302,12 @@ fn recreate(
     });
     if let Err(e) = result {
         debug_assert_eq!(tracker.on_failure(false, &e), run::OnFailure::KeepFailed);
+        let back = moved_from.map(|from| format!("; it is on {} now: {}", rt.name(), pin::back(from))).unwrap_or_default();
         if run::cancel::requested() {
             tracker.fail(&anyhow::anyhow!(run::cancel::CANCELLED));
-            bail!("rebuild of `{key}` {}; {}", run::cancel::CANCELLED, run::kept_hint(key));
+            bail!("rebuild of `{key}` {}; {}{back}", run::cancel::CANCELLED, run::kept_hint(key));
         }
+        let e = if back.is_empty() { e } else { anyhow::anyhow!("{e:#}{back}") };
         tracker.fail(&e);
         bail!("{e:#}; {}", run::kept_hint(key));
     }
@@ -291,13 +411,17 @@ mod tests {
     }
 
     #[test]
-    fn a_rebuild_keeps_the_recorded_runtime_and_a_new_instance_gets_the_default() {
+    fn a_move_is_dropped_when_the_instance_changed_while_the_question_was_open() {
         use crate::runtime::Runtime;
-        let recorded = Instance { runtime: Some(Runtime::Podman), ..instance("proj1234") };
-        for default in [Runtime::Docker, Runtime::Podman, Runtime::Apple] {
-            assert_eq!(run::recreated_on(Some(&recorded), default), Runtime::Podman);
-            assert_eq!(run::recreated_on(None, default), default);
-            assert_eq!(run::recreated_on(Some(&instance("proj1234")), default), default, "none recorded");
+        let before = instance("proj1234");
+        assert!(check_unchanged("web", &before, Some(&instance("proj1234"))).is_ok());
+        let moved = Instance { runtime: Some(Runtime::Podman), ..instance("proj1234") };
+        let building = Instance {
+            progress: Some(run::Tracker::new("web", Phase::Building).progress()),
+            ..instance("proj1234")
+        };
+        for now in [None, Some(&moved), Some(&building)] {
+            assert!(check_unchanged("web", &before, now).is_err());
         }
     }
 

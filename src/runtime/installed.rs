@@ -2,7 +2,7 @@
 //! on `PATH` (docs/architecture/daemon/host-poll.md, *A host with no
 //! runtime*). A host with none of those it uses is a driver: it drives other
 //! machines and runs nothing itself, so the daemon's poll asks no runtime,
-//! its snapshots carry no runtime error, its capacity says `runtime: false`
+//! its snapshots carry no runtime error, its capacity lists no runtime
 //! and it lists no signed copies as roots.
 //!
 //! A cheap check (no spawn), cached per runtime for [`INSTALL_TTL`], so one

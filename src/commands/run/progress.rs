@@ -44,11 +44,6 @@ impl Tracker {
         self.record(|i| i.progress = Some(progress))
     }
 
-    pub(crate) fn start(&self) -> Result<()> {
-        let progress = self.progress();
-        self.record(|i| i.progress = Some(progress))
-    }
-
     pub(crate) fn finish(&self) -> Result<()> {
         super::cancel::check()?;
         let notes = super::notes::collected();

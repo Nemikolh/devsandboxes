@@ -100,7 +100,10 @@ restarts, `rm` frees it). Steps:
 
 1. Load config (no sandboxes → offer an example config, on the verb client and never in
    the daemon: it writes into the user's dir), pick the sandbox
-   (prompt on a TTY), `resolve_sandbox`, warn on `ignored()` properties.
+   (prompt on a TTY), `resolve_sandbox`, refuse a pinned
+   [runtime](../runtimes.md#pinning) that can't be used here (`pin::check`),
+   warn on `ignored()` properties. Everything below is on that runtime, or
+   the default without a pin.
 2. Name and id. A container with that name but no state entry is refused,
    except a dispatcher's orphaned child with no worktree left
    (`orphan_check`), which is removed. The profile is chosen first
@@ -203,13 +206,15 @@ passed the `run` boundary's checks when first given and aren't re-checked.
 
 ## Isolation
 
-`isolation::isolation_decision` turns the sandbox's `isolation` into `run`
+`isolation::isolation_on` turns the sandbox's `isolation` into `run`
 flags, first thing in `materialize`, so a host that can't give the boundary
 refuses before `initializeCommand`, anything built or pulled. Unset: no
 flags, and `Backend::gvisor_support` isn't called. `"gvisor"`: the flags of
 `GvisorSupport::run_args` (`--runtime runsc`,
 [runtimes](../runtimes.md#gvisor)), or an error naming the key and the
-probe's reason, a failed probe included. It never runs with less
+probe's reason, a failed probe included, and `runtime = "docker"` when the
+sandbox landed on a runtime that never has gVisor while docker is installed
+(`isolation::docker_hint`). It never runs with less
 ([why](../decisions.md#isolation-is-a-requirement)). `"none"` and `"vm"`
 parse, and `resolve_sandbox` refuses them as not supported yet.
 
@@ -329,7 +334,8 @@ The dashboard's Detail panel shows them
 - `start <name>|--all`: refreshes the ssh-agent link, worktree locks (also for
   instances from before locking) and remote claims. If
   the config still resolves for this root: drift warning
-  ([rebuild and drift](rebuild-and-drift.md)), `start` the container, apply
+  ([rebuild and drift](rebuild-and-drift.md)), which names both runtimes
+  when the config now pins another (it starts where it is), `start` the container, apply
   the restart policy, ensure the helper (its broker file rewritten before
   its daemon starts), the exec cgroup check, reinstall the member CA when
   the one installed isn't current (`run::refresh_trust`), the

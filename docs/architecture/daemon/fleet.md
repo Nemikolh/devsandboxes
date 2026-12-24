@@ -1241,13 +1241,13 @@ a host asks its machines before it places.
   here, `member.toml`'s `[allow] gpus = true` or `trust = "full"`
   (`Member::lends_gpu`, read through `Shared::own` each time like the
   caps). A host with no runtime reports none and asks nothing.
-- **`runtime`**: a container runtime is installed
-  (`runtime::installed::installed`, `HostCapacity`'s injected
-  `InstalledFn`; [host-poll.md](host-poll.md#a-host-with-no-runtime)).
-  Without one the report is `runtime: false` with the caps and nothing
-  else (no `info` asked, `running` 0); placement never picks it. A report
-  without the field reads as `true` (serde default), as does
-  `Capacity::default`.
+- **`runtimes`**: the container runtimes installed, the default first and
+  marked (`capacity::host_runtimes` over `runtime::installed::installed_on`,
+  a cached `PATH` lookup, no spawn; `HostCapacity`'s injected `RuntimesFn`;
+  [host-poll.md](host-poll.md#a-host-with-no-runtime)). Listed is not up:
+  the `run` there finds out. None is a driver, which placement never picks.
+  Everything else in the report is the default runtime's: without that one
+  it is the caps and nothing else (no `info` asked, `running` 0).
 
 **Soft caps never refuse.** `capacity::over_caps` (pure) lists what
 exceeds one: memory in use (`mem_total - mem_available`) over `mem`,
@@ -1272,7 +1272,7 @@ over-cap note; `no runtime` for a driver).
 Where new work goes ([placement on
 request](decisions.md#placement-on-request)). `place::place` is pure over a `Spec` (the sandbox, its
 `config_hash` / `build_hash`, the repo, the requester, an optional pin,
-its GPU need)
+its GPU need, its `runtime`)
 and the `Candidate`s, each a `MachineRef` (this host or a machine name)
 with `reachable`, its `Capacity` (or none yet), `has_image` and
 `has_repo`. It answers a `Placement` (the machine, `warnings`, the
@@ -1283,13 +1283,16 @@ for the control plane's own runs and, through `fleet.place`, for its members'
 - **A pin wins** (`Spec::pinned`: `--machine m` or a qualified name).
   It is refused only when the machine isn't a candidate
   (`NoPlace::UnknownPin`), is unreachable (`NoPlace::PinUnreachable`) or
-  has no container runtime (`NoPlace::PinNoRuntime`), or, for a required
+  has no container runtime for the sandbox (`NoPlace::PinNoRuntime`, with
+  why), or, for a required
   GPU, gives none (`NoPlace::PinNoGpu`, with why); over a cap, it is
   used with a warning.
-- **New work never goes** to an unreachable machine, nor to one whose
-  capacity says `runtime: false` (a driver, skipped as `no container
-  runtime`, the requester's own host included; no report yet is taken to
-  have one). None left: `NoPlace::NoCandidate`, each skipped one with
+- **New work never goes** to an unreachable machine, nor to one without a
+  container runtime for it (`place::runtime_check` over its capacity's
+  `runtimes`, the requester's own host included; no report yet is taken to
+  have it): none at all (`no container runtime`, a driver), not the one the
+  sandbox pins (`no podman, which the sandbox's `runtime` asks for`), or,
+  unpinned, not its default. None left: `NoPlace::NoCandidate`, each skipped one with
   why.
 - **A GPU** (`Spec::gpu`, `placed::gpu_need`: required when the sandbox
   or one of its services requires one, else optional when any asks for
@@ -1329,7 +1332,8 @@ the control plane's view reports it, no image locality).
 `place::has_image` reads roots' `instances.snapshot` params: a sandbox
 row of the spec's name at its `config_hash` (and `build_hash`, when the
 spec has one) with a ready, non-drifted instance of that sandbox from
-the same root, since image tags are per config root. No snapshot says
+the same root, since image tags are per config root, on the runtime a new
+one would go on (the pin, else that host's default). No snapshot says
 which repos a host has, so `has_repo` is the caller's to fill. No
 caller fills either: `fleet::placed` builds every `Spec` with no `repo`
 and every `Candidate` with `has_repo` false, so `REPO` scores only in
@@ -1391,7 +1395,7 @@ destination the same way), so a placed run needs no ssh of its own. A
   each machine and `from_routed` for each routed one, with its fresh
   report. The `Spec` (`placed::spec`) takes the sandbox's
   `config_hash` / `build_hash` from the request root's snapshot when it
-  is watched, its GPU need from the config the tie check loaded
+  is watched, its GPU need and `runtime` from the config the tie check loaded
   (`code::ties_of`; none when it doesn't load), and the requester is
   this host.
 - **Decide** (`placed::decide`): this host wins (the `REQUESTER` bias
@@ -1504,7 +1508,7 @@ over its own paths (`daemon.rs` `placed_run`, `placed::by_control_plane`):
   while connected, else a route; dial and hello bounded by
   `CAPACITY_WAIT`, the answer by `placed::PLACE_WAIT`, 6 s), with
   `placed::PlaceParams`: the spec as `placed::spec` built it here
-  (`placed::PlaceSpec`: the sandbox, its hashes and its GPU need), this host's capacity now (`Shared::capacity`)
+  (`placed::PlaceSpec`: the sandbox, its hashes, its GPU need and its `runtime`), this host's capacity now (`Shared::capacity`)
   and `reachable`, the machines this host reaches
   (`placed::reachable_workers`): those with a connected link here and
   the routed ones a path reaches, the control plane among them.

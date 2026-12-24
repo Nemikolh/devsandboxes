@@ -17,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use crate::config::{
     sandbox_build_inputs, short_hash, substitute, Config, ContainerEnv, MountContext, ResolvedSandbox, CONFIG_FILE,
 };
-use crate::runtime::{backend, default_runtime, Backend, Runtime, NAME_PREFIX};
+use crate::runtime::{default_runtime, Backend, NAME_PREFIX};
 use crate::state::{Instance, Phase, State};
 
 use super::{container_drift, pick, services};
@@ -40,6 +40,7 @@ mod mounts;
 mod native;
 pub(crate) mod notes;
 mod origin;
+pub(crate) mod pin;
 pub(crate) mod profile;
 mod progress;
 pub(crate) mod remotes;
@@ -56,8 +57,8 @@ pub(crate) use clone::refresh as refresh_clone;
 pub(crate) use editor::write_vscode_name_config;
 pub(crate) use git::{check_repo, host_git, host_git_bare, host_git_new, read_origin};
 pub(crate) use origin::{fetch_trusted_origin, Fetched, Refs};
-pub(crate) use gpu::gpu_decision;
-pub(crate) use isolation::{check_rebuild, check_start, isolation_decision};
+pub(crate) use gpu::{check_gpus, gpu_decision};
+pub(crate) use isolation::{check_rebuild, check_start, isolation_on};
 pub(crate) use lifecycle::{exec_lifecycle, hook_steps, Hook};
 pub(crate) use ssh_agent::{
     ssh_agent_dir, ssh_agent_link_path, ssh_agent_refresh, SSH_AGENT_TARGET,
@@ -80,7 +81,7 @@ pub(crate) use binds::check_argv as check_bind_argv;
 pub(crate) use facts::{accounts, image_facts};
 pub(crate) use identity::{create_args, plan_for};
 pub(crate) use image::{feature_option_values, enabled_features, features_image};
-pub(crate) use mounts::{creatable_feature_source, guard_create, provision_bind_source};
+pub(crate) use mounts::{creatable_feature_source, guard_create, provision_bind_source, shared_volumes};
 
 pub const DEFAULT_WORKTREE_BRANCH: &str = "sandbox/${instance}";
 
@@ -136,7 +137,9 @@ pub fn run(
     let sandbox = config.resolve_sandbox(&sandbox_name)?;
     let props = &sandbox.properties;
     crate::worker_policy::enforce(dir, |p| p.check_config(dir, &config, &sandbox))?;
-    if !crate::runtime::installed::installed() {
+    if let Some(runtime) = props.runtime {
+        pin::check(&sandbox_name, runtime, pin::ask)?;
+    } else if !crate::runtime::installed::installed() {
         bail!(
             "this host has no container runtime ({}): it drives other machines \
              (`devsandbox run <machine>/{sandbox_name}`) but runs no sandbox itself",
@@ -208,8 +211,9 @@ pub fn run(
     }
     let instance_id = unique_instance_id(&state, &instance);
     let container_name = format!("{NAME_PREFIX}{instance_id}");
-    if backend().is_running(&container_name)?.is_some() {
-        let labeled = backend().label(&container_name, DISPATCHER_LABEL)?;
+    let rt = crate::runtime::of(pin::runtime_for(None, props.runtime, default_runtime()));
+    if rt.is_running(&container_name)?.is_some() {
+        let labeled = rt.label(&container_name, DISPATCHER_LABEL)?;
         let leftovers: Vec<PathBuf> = [
             config_dir.join(".worktrees").join(&instance_id),
             config_dir.join(".worktrees").join(format!("{instance_id}.folders")),
@@ -223,7 +227,7 @@ pub fn run(
              no longer in state, with no worktree left"
         ));
         let project = services::project_id(&config_dir)?;
-        super::rm::remove_container(backend(), &container_name, &project, &instance_id);
+        super::rm::remove_container(rt, &container_name, &project, &instance_id);
     }
 
     let var_ctx = MountContext {
@@ -243,7 +247,7 @@ pub fn run(
         instance_id: instance_id.clone(),
         project: project.clone(),
         container: container_name.clone(),
-        runtime: Some(backend().runtime()),
+        runtime: Some(rt.runtime()),
         folder: if use_worktree { planned_worktree.clone() } else { folder.clone() },
         base_folder: folder.clone(),
         checkout: checkout.clone(),
@@ -570,7 +574,7 @@ pub(crate) fn materialize(
         notes::warn(line);
     }
     let prior = state.instances.get(instance);
-    let rt = crate::runtime::of(recreated_on(prior, default_runtime()));
+    let rt = crate::runtime::of(pin::runtime_for(prior, props.runtime, default_runtime()));
     let dispatcher = extras
         .dispatcher
         .clone()
@@ -643,10 +647,10 @@ pub(crate) fn materialize(
 
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
 
-    let isolation_args = isolation_decision(props.isolation, || rt.gvisor_support())?;
+    let isolation_args = isolation_on(rt, props.isolation)?;
     let (gpu_args, warnings) = gpu_decision(
         props.host_requirements.as_ref().and_then(|h| h.gpu_need()),
-        || rt.gpu_support(),
+        || rt.gpu_support(None),
         policy.as_ref().is_none_or(|p| p.allow.gpus),
         None,
     )?;
@@ -1170,10 +1174,6 @@ pub(crate) fn materialize(
     Ok(())
 }
 
-pub(super) fn recreated_on(prior: Option<&Instance>, default: Runtime) -> Runtime {
-    prior.and_then(|i| i.runtime).unwrap_or(default)
-}
-
 pub(crate) fn kept_hint(instance: &str) -> String {
     format!(
         "instance `{instance}` kept as failed: `devsandbox rebuild {instance}` retries, \
@@ -1242,7 +1242,8 @@ pub(crate) fn warn_on_drift(rt: &dyn Backend, dir: &Path, container: &str, sandb
         let instance = container.strip_prefix(NAME_PREFIX).unwrap_or(container);
         notes::warn(format_args!(
             "`{container}` drifted since it was created: {drift}; \
-             run `devsandbox rebuild {instance}` to apply changes"
+             run `devsandbox rebuild {instance}` to apply changes{}",
+            pin::drift_note(sandbox.properties.runtime, rt.runtime())
         ));
     }
     Ok(())
@@ -1404,6 +1405,7 @@ image = "mcr.microsoft.com/devcontainers/base:ubuntu"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::backend;
 
     pub(super) fn instance(name: &str) -> Instance {
         Instance {

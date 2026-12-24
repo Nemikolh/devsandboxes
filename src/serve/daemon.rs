@@ -106,11 +106,21 @@ pub type HostAgent = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 pub type LocalCapacity = Arc<dyn Fn() -> super::capacity::Capacity + Send + Sync>;
 
 fn engine_info() -> super::capacity::EngineInfoFn {
-    Arc::new(|| crate::runtime::backend().engine_info())
+    Arc::new(|| crate::runtime::backend().engine_info(crate::runtime::INFO_TIMEOUT))
 }
 
 fn gpu_support() -> super::capacity::GpuSupportFn {
-    Arc::new(|| crate::runtime::backend().gpu_support())
+    Arc::new(|| crate::runtime::backend().gpu_support(Some(crate::runtime::INFO_TIMEOUT)))
+}
+
+fn runtimes() -> super::capacity::RuntimesFn {
+    Arc::new(|| super::capacity::host_runtimes(crate::runtime::default_runtime(), crate::runtime::installed::installed_on))
+}
+
+fn only_default(installed: &super::capacity::InstalledFn) -> super::capacity::RuntimesFn {
+    let installed = Arc::clone(installed);
+    let default = crate::runtime::default_runtime();
+    Arc::new(move || super::capacity::host_runtimes(default, |rt| rt == default && installed()))
 }
 
 impl Options {
@@ -244,7 +254,7 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
     shared.local_capacity = opts.local_capacity.clone();
     if let Some(installed) = &opts.runtime_installed {
         shared.installed = Arc::clone(installed);
-        shared.host_capacity = Arc::new(super::capacity::HostCapacity::new(engine_info(), gpu_support(), Arc::clone(installed)));
+        shared.host_capacity = Arc::new(super::capacity::HostCapacity::new(engine_info(), gpu_support(), only_default(installed)));
     }
     shared.peer_env = opts.peer_env.clone().unwrap_or_else(|| super::verbs_client::caller_env(std::env::vars_os()));
     match member {
@@ -886,7 +896,7 @@ impl Shared {
             host_capacity: Arc::new(super::capacity::HostCapacity::new(
                 engine_info(),
                 gpu_support(),
-                Arc::new(crate::runtime::installed::installed),
+                runtimes(),
             )),
             installed: Arc::new(crate::runtime::installed::installed),
             peer_env: BTreeMap::new(),
@@ -3386,7 +3396,7 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
     let say = |line: &str| {
         let _ = verbs::Peer::notify(&peer, "output", verbs::output_params(id, "stderr", &format!("{line}\n")));
     };
-    let (ties, gpu) = fleet::code::ties_of(&root, sandbox).unwrap_or_default();
+    let (ties, gpu, runtime) = fleet::code::ties_of(&root, sandbox).unwrap_or_default();
     if let Some(Placed::LocalWithNote(note)) = placed::tied(&ties) {
         log(&format!("{}: run: {note}", conn.label()));
         say(&note);
@@ -3394,7 +3404,8 @@ fn placed_run(id: Option<u64>, params: &Value, shared: &Shared, conn: &ConnState
     }
     let requested = str_of("profile");
     let locals: Vec<(PathBuf, Arc<Value>)> = shared.locals.lock().unwrap().iter().map(|(d, v)| (d.clone(), Arc::clone(v))).collect();
-    let spec = placed::spec(sandbox, gpu, locals.iter().find(|(d, _)| *d == root).map(|(_, v)| v.as_ref()));
+    let row = locals.iter().find(|(d, _)| *d == root).map(|(_, v)| v.as_ref());
+    let spec = fleet::place::Spec { runtime, ..placed::spec(sandbox, gpu, row) };
     let local_roots: Vec<Arc<Value>> = locals.into_iter().map(|(_, v)| v).collect();
     let ask = placed::Ask { branch: str_of("branch"), base: str_of("base") };
     let prepare = |worker: &str| {
@@ -4573,7 +4584,7 @@ pub(crate) mod tests {
         s.host_capacity = Arc::new(super::super::capacity::HostCapacity::new(
             Arc::new(|| anyhow::bail!("no info in a test")),
             Arc::new(|| anyhow::bail!("no info in a test")),
-            Arc::new(move || flag.load(Ordering::SeqCst)),
+            only_default(&(Arc::new(move || flag.load(Ordering::SeqCst)) as super::super::capacity::InstalledFn)),
         ));
         let shared = Arc::new(s);
         let mut c = subscribed(&shared, 1, json!(["instances"]));
@@ -4583,10 +4594,10 @@ pub(crate) mod tests {
         };
         assert_eq!(roots(&mut c), Vec::<PathBuf>::new(), "the copy isn't offered");
         assert!(copy.is_dir(), "still installed");
-        assert_eq!(ask(&mut c, "capacity.get", json!({})).0["result"]["runtime"], json!(false));
+        assert_eq!(ask(&mut c, "capacity.get", json!({})).0["result"]["runtimes"], json!([]));
         installed.store(true, Ordering::SeqCst);
         assert_eq!(roots(&mut c), [copy]);
-        assert_eq!(ask(&mut c, "capacity.get", json!({})).0["result"]["runtime"], json!(true));
+        assert_eq!(ask(&mut c, "capacity.get", json!({})).0["result"]["runtimes"][0]["default"], json!(true));
         let _ = std::fs::remove_dir_all(&store);
     }
 

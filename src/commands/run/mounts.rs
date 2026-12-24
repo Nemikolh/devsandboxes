@@ -70,6 +70,25 @@ pub(super) fn resolve_mounts(
     Ok(out)
 }
 
+pub(crate) fn shared_volumes(dir: &Path, info: &crate::state::Instance, props: &SandboxProperties) -> Vec<String> {
+    let config_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let shared_volumes = config_dir.join("shared-volumes");
+    let folder = info.checkout.as_deref().unwrap_or(&info.base_folder);
+    let ctx = MountContext {
+        config_dir: &config_dir.to_string_lossy(),
+        workspace_folder: &folder.to_string_lossy(),
+        workspace_folder_basename: &folder.file_name().unwrap_or_default().to_string_lossy(),
+        shared_volumes: &shared_volumes.to_string_lossy(),
+        instance: &info.instance_id,
+        container_env: None,
+    };
+    let features = super::enabled_features(props, |_, source| crate::features::resolve_cached(source, dir));
+    let features = features.iter().filter_map(|(_, f)| f.as_ref().ok()).flat_map(|f| &f.metadata.mounts);
+    let resolved = props.mounts.iter().flatten().chain(features).filter_map(|m| m.resolve(&ctx).ok());
+    let shared = resolved.filter(|m| m.kind == "volume" && !m.per_instance).filter_map(|m| m.source);
+    shared.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 #[derive(Default)]
 pub(super) struct ResolvedMounts {
     pub(super) args: Vec<String>,

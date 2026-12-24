@@ -14,10 +14,10 @@ limitation means editing this file in the same commit.
 
 - **runtimes**: a sandbox's boundary and engine. Built: `isolation =
   "gvisor"` on a sandbox or template (runsc on docker, refused where the
-  host can't). Next: a `runtime` key pinning a
-  sandbox to docker, podman or Apple `container` (an instance keeps the
-  runtime it was created on, but the daemon's capacity report only sees the
-  default one); then `isolation = "vm"`, a VM per sandbox.
+  host can't); `runtime` pins one to docker, podman or Apple `container`,
+  `rebuild` moves its instances there, and placement picks a host that has
+  it. Next: CI with two runtimes at once (a move between two real engines
+  was never run); then `isolation = "vm"`, a VM per sandbox.
   → [plan](plans/active/isolation.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -368,10 +368,27 @@ is frozen: no new work on it.
 - `gc` counts only running (or in-flight) instances as live, so it reaps a
   stopped instance's isolated services; the next `start` recreates them
   empty. → [services](architecture/instances/services.md); `services::gc`
-- `gc` looks at the default runtime and those the config root's instances
-  are recorded on. What is left on another once its last instance is gone (a
-  global service, its network) stays until `gc` runs with
-  `DEVSANDBOX_RUNTIME` naming it. `services::project_runtimes`
+- `gc` looks at the default runtime, those the config root's instances are
+  recorded on and those its sandboxes pin. What is left on another once its
+  last instance is gone or moved (a global service, its network) stays until
+  `gc` runs with `DEVSANDBOX_RUNTIME` naming it. `services::config_runtimes`
+- An instance using a global service with a fixed host port can't be moved to
+  another runtime while the old one's copy runs: the `rebuild` is refused,
+  and that service's instances must be stopped and `gc` run first, which
+  also removes the isolated services of every stopped instance.
+  `run::pin::rehome`
+- An instance's isolated services can't be moved with their data, only
+  dropped, and only from a terminal on its machine: a dashboard or
+  `rebuild` with `--detach` is refused. `run::pin::consent`
+- A `rebuild` that moves an instance leaves its images on the old runtime,
+  and any named volume several instances share.
+  → [moving](architecture/instances/rebuild-and-drift.md#moving-to-another-runtime);
+  `run::pin::rehome`
+- A host whose default runtime isn't installed counts as one without a
+  runtime for the dashboard's and CLI's hints and the daemon's lent roots,
+  though a sandbox pinned to an installed one runs there. A bare `run` of
+  one that a machine defines too goes to that machine; `@/<sandbox>` keeps it
+  here. `runtime::installed::installed`, `verbs_client::choose_sandbox`
 - With a global service on two runtimes, `logs`, `inspect` and the
   dashboard's Services tab show one container (a running one, the default
   runtime's first), and a `forwardPorts` entry on it forwards one per config
@@ -1147,7 +1164,7 @@ is frozen: no new work on it.
   create. `run::isolation::network_args`
 - gVisor: GPUs under it were never run (`hostRequirements.gpu` passes its
   flags all the same), nor were a bound host socket or a container runtime
-  inside the sandbox. `run::isolation::isolation_decision`
+  inside the sandbox. `run::isolation::isolation_on`
 - gVisor: `runsc`'s registration is checked at `run`, `rebuild` and
   `update`, not at `start`. One changed later to keep the root overlay
   drops the files outside mounts at the next stop.
@@ -1161,7 +1178,7 @@ is frozen: no new work on it.
   gVisor's `poll` never reports it. A shell's own prompt, `exit` and
   programs that just read are fine.
 - gVisor: `run --place` doesn't look at whether a machine has it; the run
-  is refused there. `run::isolation::isolation_decision`
+  is refused there. `run::isolation::isolation_on`
 - GPU count in the capacity report: unknown (`gpu.count` `null`) on any
   engine that isn't native Linux (a VM's or a remote engine's devices
   aren't seen here). `capacity::HostFacts::read`

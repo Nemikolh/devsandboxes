@@ -37,6 +37,7 @@ use self::repo::Repo;
 use super::transfer::{self, Header, Received, Receivers};
 use crate::serve::api::ApiError;
 use crate::config::{Build, Config, GpuNeed, MountContext, Placement, ResolvedSandbox};
+use crate::runtime::Runtime;
 use crate::worker_policy::{self, Allow, Policy, Refusal};
 
 pub const ROOT_TAR_KIND: &str = "root-tar";
@@ -319,11 +320,11 @@ pub fn repo_offer(host: &Path, at: &Path, branch: Option<&str>) -> Result<RepoOf
     Ok(RepoOffer { host: host.to_path_buf(), at: at.to_path_buf(), branch: current, wip: true, id })
 }
 
-pub fn ties_of(config_root: &Path, sandbox: &str) -> Result<(Vec<String>, Option<GpuNeed>)> {
+pub fn ties_of(config_root: &Path, sandbox: &str) -> Result<(Vec<String>, Option<GpuNeed>, Option<Runtime>)> {
     let root = config_root.canonicalize().with_context(|| format!("config root {} does not exist", config_root.display()))?;
     let config = Config::load(&root)?;
     let resolved = config.resolve_sandbox(sandbox)?;
-    Ok((ties(&root, &config, &resolved), super::placed::gpu_need(&config, &resolved)))
+    Ok((ties(&root, &config, &resolved), super::placed::gpu_need(&config, &resolved), resolved.properties.runtime))
 }
 
 pub fn ties(root: &Path, config: &Config, sandbox: &ResolvedSandbox) -> Vec<String> {
@@ -1126,7 +1127,9 @@ mod tests {
             Err(Unprepared::NotMovable(why)) => assert_eq!(why, "`initializeCommand`, privileged"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(ties_of(&cfg, "web").unwrap(), (vec!["`initializeCommand`".to_string(), "privileged".into()], None));
+        assert_eq!(ties_of(&cfg, "web").unwrap(), (vec!["`initializeCommand`".to_string(), "privileged".into()], None, None));
+        std::fs::write(cfg.join("devsandboxes.toml"), "[sandbox.web]\nfolder = \"../web\"\nimage = \"i\"\nruntime = \"podman\"\n").unwrap();
+        assert_eq!(ties_of(&cfg, "web").unwrap(), (vec![], None, Some(Runtime::Podman)), "not a tie: placement filters for it");
         assert!(ties_of(&cfg, "nope").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

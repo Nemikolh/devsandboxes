@@ -2,10 +2,13 @@
 //! service's (docs/architecture/instances/lifecycle.md, *GPUs*;
 //! docs/architecture/instances/services.md).
 
+use std::path::Path;
+
 use anyhow::{bail, Result};
 
-use crate::config::GpuNeed;
+use crate::config::{Config, GpuNeed, HostRequirements, SandboxProperties};
 use crate::runtime::gpu::GpuSupport;
+use crate::runtime::Backend;
 use crate::worker_policy::Refusal;
 
 const OPTIONAL_HINT: &str = "set `hostRequirements.gpu = \"optional\"` to run without one";
@@ -38,6 +41,31 @@ pub(crate) fn gpu_decision(
     }
 }
 
+pub(crate) fn check_gpus(rt: &dyn Backend, dir: &Path, config: &Config, props: &SandboxProperties) -> Result<()> {
+    let needing = required(config, props)?;
+    if needing.is_empty() {
+        return Ok(());
+    }
+    let allowed = crate::worker_policy::Policy::for_dir(dir)?.is_none_or(|p| p.allow.gpus);
+    needing.into_iter().try_for_each(|service| {
+        gpu_decision(Some(GpuNeed::Required), || rt.gpu_support(None), allowed, service).map(drop)
+    })
+}
+
+fn required<'a>(config: &Config, props: &'a SandboxProperties) -> Result<Vec<Option<&'a str>>> {
+    let requires = |h: &Option<HostRequirements>| h.as_ref().and_then(|h| h.gpu_need()) == Some(GpuNeed::Required);
+    let mut out: Vec<Option<&str>> = Vec::new();
+    if requires(&props.host_requirements) {
+        out.push(None);
+    }
+    for name in props.services.iter().flatten() {
+        if requires(&config.resolve_service(name)?.spec.host_requirements) {
+            out.push(Some(name));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +76,22 @@ mod tests {
 
     fn failed() -> Result<GpuSupport> {
         anyhow::bail!("docker info: connection refused")
+    }
+
+    #[test]
+    fn a_move_checks_the_required_gpus_of_the_sandbox_and_its_services() {
+        let needing = |sandbox: &str| {
+            let config = Config::parse(&format!(
+                "[services.gpu]\nimage = \"i\"\nhostRequirements.gpu = true\n[services.opt]\nimage = \"i\"\n\
+                 hostRequirements.gpu = \"optional\"\n[sandbox.s]\nimage = \"i\"\nfolder = \".\"\n{sandbox}\n"
+            ))
+            .unwrap();
+            let props = config.resolve_sandbox("s").unwrap().properties;
+            required(&config, &props).unwrap().into_iter().map(|s| s.map(str::to_string)).collect::<Vec<_>>()
+        };
+        assert!(needing("").is_empty());
+        assert!(needing("hostRequirements.gpu = \"optional\"\nservices = [\"opt\"]").is_empty(), "it runs without one");
+        assert_eq!(needing("hostRequirements.gpu = true\nservices = [\"opt\", \"gpu\"]"), [None, Some("gpu".to_string())]);
     }
 
     #[test]

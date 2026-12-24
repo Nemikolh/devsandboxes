@@ -167,6 +167,10 @@ fn clones_left<'a>(state: &State, clones: &'a [(PathBuf, PathBuf)]) -> Vec<&'a (
 
 pub(crate) fn remove_container(rt: &dyn Backend, container: &str, project: &str, instance_id: &str) {
     let _ = rt.remove_force(container);
+    remove_services(rt, project, instance_id);
+}
+
+pub(crate) fn remove_services(rt: &dyn Backend, project: &str, instance_id: &str) {
     if !project.is_empty() {
         for svc in super::stop::service_containers(rt, project, instance_id) {
             let _ = rt.remove_force(&svc);

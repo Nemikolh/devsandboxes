@@ -16,7 +16,7 @@
 //! expressions are left verbatim, and under a fleet root so is a worker env
 //! name `member.toml` doesn't allow.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
 use crate::runtime::identity::Identity;
+use crate::runtime::Runtime;
 
 pub const CONFIG_FILE: &str = "devsandboxes.toml";
 const CONFIG_FILES: [&str; 3] = [CONFIG_FILE, "devsandboxes.yaml", "devsandboxes.yml"];
@@ -262,10 +263,15 @@ pub struct SandboxProperties {
     pub privileged: Option<bool>,
     /// What must stand between the container and the host. A requirement: a
     /// host that can't give it refuses the `run`
-    /// (`commands::run::isolation_decision`), and so does `privileged`, the
+    /// (`commands::run::isolation_on`), and so does `privileged`, the
     /// sandbox's or a feature's. Unset: the runtime's ordinary container.
     /// Changes how the container is created, so it stays in `config_hash`.
     pub isolation: Option<Isolation>,
+    /// The container runtime an instance is created on; says nothing about
+    /// safety. Unset: `DEVSANDBOX_RUNTIME`, else the host's default. A host
+    /// without it refuses the `run`, and a `rebuild` moves the instance to it
+    /// (`commands::run::pin`). In `config_hash`, so changing it is drift.
+    pub runtime: Option<Runtime>,
     /// Ports the daemon forwards to the host while their owner runs
     /// (docs/architecture/daemon/forwards.md, _Configured forwards (`forwardPorts`)_). Host-side only, so
     /// excluded from `config_hash`.
@@ -1450,6 +1456,18 @@ impl Config {
                 bail!("sandbox `{name}`: profile `{p}` in `profiles` isn't declared (no [profiles.{p}])");
             }
         }
+        if let Some(runtime) = properties.runtime {
+            let key = format!("`runtime = \"{}\"`", runtime.key());
+            match (properties.isolation, crate::runtime::gvisor::never_on(runtime)) {
+                (Some(Isolation::None), _) => {
+                    bail!("sandbox `{name}`: `isolation = \"none\"` runs no container, so {key} can't go with it; drop one of the two")
+                }
+                (Some(Isolation::Gvisor), Some(why)) => {
+                    bail!("sandbox `{name}`: `isolation = \"gvisor\"` can't go with {key}: {why}")
+                }
+                _ => {}
+            }
+        }
         match properties.isolation {
             Some(other @ (Isolation::None | Isolation::Vm)) => bail!("sandbox `{name}`: {}", other.unsupported()),
             Some(Isolation::Gvisor) if properties.privileged == Some(true) => bail!(
@@ -1488,6 +1506,10 @@ impl Config {
             properties,
             config_hash,
         })
+    }
+
+    pub fn pinned_runtimes(&self) -> BTreeSet<Runtime> {
+        self.sandboxes.keys().filter_map(|name| self.resolve_sandbox(name).ok()?.properties.runtime).collect()
     }
 
     pub fn sandbox_table(&self, name: &str) -> Result<&Table> {
@@ -2062,6 +2084,48 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert!(e.contains("`privileged = true`") && e.contains(gvisor), "{e}");
         assert!(resolve(gvisor, "privileged = false").is_ok());
         assert!(resolve("", "privileged = true").is_ok());
+    }
+
+    #[test]
+    fn a_runtime_pin_is_inherited_is_drift_and_refuses_an_isolation_it_cant_give() {
+        let config = |template: &str, sandbox: &str| {
+            Config::parse(&format!(
+                "[template.t]\nimage = \"i\"\n{template}\n[sandbox.app]\nextends = \"t\"\nfolder = \".\"\n{sandbox}\n\
+                 [sandbox.other]\nimage = \"i\"\nfolder = \".\"\n"
+            ))
+            .unwrap()
+        };
+        let resolve = |template: &str, sandbox: &str| config(template, sandbox).resolve_sandbox("app");
+        let pin = |rt: Runtime| format!("runtime = \"{}\"", rt.key());
+        let plain = resolve("", "").unwrap();
+        assert_eq!(plain.properties.runtime, None);
+        assert_eq!(plain.config_hash, short_hash("folder = \".\"\nimage = \"i\"\n"), "no key, no change to the hash");
+        assert!(config("", "").pinned_runtimes().is_empty());
+        for rt in Runtime::ALL {
+            let pinned = resolve("", &pin(rt)).unwrap();
+            assert_eq!(pinned.properties.runtime, Some(rt));
+            assert_ne!(pinned.config_hash, plain.config_hash);
+            assert_eq!(pinned.config_hash, resolve(&pin(rt), "").unwrap().config_hash, "inherited");
+            assert!(pinned.properties.ignored().is_empty());
+            assert_eq!(config("", &pin(rt)).pinned_runtimes(), BTreeSet::from([rt]));
+        }
+        assert_eq!(resolve(&pin(Runtime::Podman), &pin(Runtime::Docker)).unwrap().properties.runtime, Some(Runtime::Docker));
+
+        let err = |template: &str, sandbox: &str| format!("{:#}", resolve(template, sandbox).unwrap_err());
+        for unknown in ["lxc", "container", "Docker"] {
+            let e = err("", &format!("runtime = \"{unknown}\""));
+            assert!(e.contains("sandbox `app`") && Runtime::ALL.iter().all(|rt| e.contains(&format!("`{}`", rt.key()))), "{e}");
+        }
+        let gvisor = "isolation = \"gvisor\"";
+        for rt in [Runtime::Podman, Runtime::Apple] {
+            let e = err(gvisor, &pin(rt));
+            assert!(e.contains(gvisor) && e.contains(&pin(rt)) && e.contains(&crate::runtime::gvisor::never_on(rt).unwrap()), "{e}");
+        }
+        assert!(resolve(gvisor, &pin(Runtime::Docker)).is_ok());
+        for rt in Runtime::ALL {
+            let e = err("isolation = \"none\"", &pin(rt));
+            assert!(e.contains("`isolation = \"none\"`") && e.contains(&pin(rt)), "{e}");
+        }
     }
 
     #[test]

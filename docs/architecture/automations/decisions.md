@@ -8,7 +8,7 @@ rejected.
 `autostart = true` starts every autostart sandbox's stopped instances (and
 creates one for a sandbox that has none) once per host boot. "Once" is keyed
 on the boot id (Linux `/proc/sys/kernel/random/boot_id`, macOS
-`kern.boottime`), recorded per config root in `state.toml`
+`kern.boottime`), recorded per config root and runtime in `state.toml`
 (`autostart_boot`), claimed under the state lock before acting. The pass runs
 at daemon start and after a user's `run`/`rebuild`/`start`, no other command.
 An instance the user stops after autostart stays stopped until the next boot.
@@ -23,6 +23,8 @@ policy where the backend has one.
   pass), or when the claim under the state lock fails (acting without the
   record would repeat on every invocation). Of two racing passes only one
   claims.
+- The record is per runtime because a pinned one that is down must not hold
+  back the sandboxes on the others.
 - Restart policy: `autostart = "runtime"` uses `unless-stopped` so a container
   the user stopped stays stopped across a runtime restart. `autostart` isn't
   hashed for drift, so a flip is applied in place on start rather than
@@ -34,7 +36,7 @@ policy where the backend has one.
   podman needs `podman-restart.service` devsandbox won't install, and a bare
   restart skips devsandbox's own start steps; a unit file or launch agent per
   sandbox: a sprawl of host state to install and clean up; a single
-  `last_autostart_boot`: autostart is a config property, so the record is per
+  `last_autostart_boot`: autostart is a config property, so the record is by
   project id; a lock-file lease for exclusion: the state lock and the daemon's
   single-bridge routing already serialize it.
 - Code: `commands::autostart::autostart`, `commands::autostart::due`,

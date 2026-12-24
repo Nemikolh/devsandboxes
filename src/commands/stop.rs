@@ -49,6 +49,12 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn own_service(row: &ContainerRow, project: &str, instance_id: &str) -> bool {
+    !project.is_empty()
+        && row.label("devsandbox.project") == Some(project)
+        && row.label("devsandbox.instance") == Some(instance_id)
+}
+
 pub(crate) fn service_containers(rt: &dyn Backend, project: &str, instance_id: &str) -> Vec<String> {
     service_containers_in(|| rt.list(true, NAME_PREFIX), project, instance_id)
 }
@@ -64,10 +70,7 @@ fn service_containers_in(
     match list() {
         Ok(rows) => rows
             .into_iter()
-            .filter(|r| {
-                r.label("devsandbox.project") == Some(project)
-                    && r.label("devsandbox.instance") == Some(instance_id)
-            })
+            .filter(|r| own_service(r, project, instance_id))
             .map(|r| r.name)
             .collect(),
         Err(_) => Vec::new(),

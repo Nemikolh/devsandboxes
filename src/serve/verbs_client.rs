@@ -182,6 +182,16 @@ pub(crate) fn run(dir: &Path, verb: CliVerb, fed: &Fed) -> Result<Done> {
         Prep::Exit(code) => return Ok(Done::Exit(code)),
         Prep::Old(why) => return in_process(&verb, fed, why),
     };
+    if !verb.detach()
+        && ui.tty
+        && let [Prepared { method: "rebuild", machine: None, params, .. }] = &list[..]
+        && params["root"].as_str().map(Path::new) == Some(root.as_path())
+        && crate::commands::rebuild::may_move(&root, params["instance"].as_str())
+    {
+        let why = "this rebuild moves an instance to another container runtime, which may need an answer here";
+        crate::note!("{why}; running in this terminal");
+        return Ok(Done::InProcess(why.into()));
+    }
     let mut code = 0;
     for prepared in list {
         if let Some(banner) = &prepared.banner {

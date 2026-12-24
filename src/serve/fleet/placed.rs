@@ -24,6 +24,7 @@ use super::placements::Ended;
 use crate::serve::machines::forward::Forwarded;
 use super::place::{self, Candidate, MachineRef, NoPlace, Placement, Spec};
 use crate::config::{Config, GpuNeed, ResolvedSandbox};
+use crate::runtime::Runtime;
 use crate::serve::api::RootCandidate;
 use crate::serve::capacity::Capacity;
 use crate::serve::snapshots::{Machine, Routed};
@@ -90,6 +91,7 @@ pub fn spec(sandbox: &str, gpu: Option<GpuNeed>, root: Option<&Value>) -> Spec {
         requester: MachineRef::Local,
         pinned: None,
         gpu,
+        runtime: None,
     }
 }
 
@@ -173,6 +175,7 @@ pub struct PlaceSpec {
     pub config_hash: Option<String>,
     pub build_hash: Option<String>,
     pub gpu: Option<GpuNeed>,
+    pub runtime: Option<Runtime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +192,7 @@ impl PlaceParams {
             config_hash: spec.config_hash.clone(),
             build_hash: spec.build_hash.clone(),
             gpu: spec.gpu,
+            runtime: spec.runtime,
         };
         PlaceParams { spec, capacity, reachable }
     }
@@ -233,6 +237,7 @@ pub fn for_member(
         requester: requester.clone(),
         pinned: None,
         gpu: ask.spec.gpu,
+        runtime: ask.spec.runtime,
     };
     let asker = match machines.iter().find(|m| m.name == from) {
         Some(m) => Candidate { reachable: true, capacity: Some(ask.capacity.clone()), ..Candidate::from_machine(&spec, m) },
@@ -413,7 +418,7 @@ mod tests {
 
     fn cap(avail: u64, running: usize, caps: Option<Caps>) -> Capacity {
         Capacity {
-            runtime: true,
+            runtimes: Capacity::default().runtimes,
             cpus: Some(8),
             mem_total: Some(32 * G),
             mem_available: Some(avail * G),
@@ -734,6 +739,24 @@ mod tests {
         assert_eq!(params["spec"]["gpu"], "required");
         crate::serve::dts::assert_matches("FleetPlaceSpec", &params["spec"]);
         assert_eq!(serde_json::to_value(PlaceParams::of(&spec("web", None, None), cap(4, 3, None), vec![])).unwrap()["spec"]["gpu"], Value::Null);
+    }
+
+    #[test]
+    fn the_control_plane_places_a_members_pinned_sandbox_where_its_runtime_is() {
+        use crate::serve::capacity::host_runtimes;
+        let with = |runtimes: &[Runtime]| Capacity { runtimes: host_runtimes(Runtime::Docker, |rt| runtimes.contains(&rt)), ..cap(4, 3, None) };
+        let pinned = Spec { runtime: Some(Runtime::Podman), ..spec("web", None, None) };
+        let machines = [worker("srv", MachineKind::default(), LinkState::Connected, None)];
+        let fresh = BTreeMap::from([("srv".to_string(), with(&[Runtime::Docker, Runtime::Podman]))]);
+        let ask = PlaceParams::of(&pinned, with(&[Runtime::Docker]), names(&["box", "srv"]));
+        let wire = serde_json::to_value(&ask).unwrap();
+        assert_eq!(wire["spec"]["runtime"], "podman");
+        crate::serve::dts::assert_matches("FleetPlaceSpec", &wire["spec"]);
+        let ask: PlaceParams = serde_json::from_value(wire).unwrap();
+        let a = for_member(&ask, "lap", "box", with(&[Runtime::Docker]), &[], &machines, &[], &fresh).unwrap();
+        assert_eq!((a.on, a.machine.as_str()), (PlaceOn::Machine, "srv"));
+        let e = for_member(&ask, "lap", "box", with(&[]), &[], &[], &[], &BTreeMap::new()).unwrap_err().to_string();
+        assert!(e.contains("lap: no podman, which the sandbox's `runtime` asks for") && e.contains("box: no container runtime"), "{e}");
     }
 
     #[test]

@@ -182,7 +182,7 @@ none is, a pass asks nothing of a runtime:
   the snapshot's `runtimes` are all `installed: false` and no `error` says
   anything about
   the runtime; a new watch's first push is that view too;
-- the capacity report says `runtime: false`
+- the capacity report has no engine facts and lists no default runtime
   ([fleet.md](fleet.md#capacity)).
 
 The absence, and a runtime appearing, are one `serve.log` line each.
@@ -372,7 +372,7 @@ for every config root recorded in `state.toml`; its notes go to
 `serve.log`, and it's an `autostart` holder while it runs (an idle exit
 killing it mid-`run` would leave a half-made instance), counted from
 before its thread starts (`Host::start`) so the first idle check sees
-it. The pass is once per boot per root (`State.autostart_boot`), so
+it. The pass is once per boot per root and runtime (`State.autostart_boot`), so
 `run`/`rebuild`/`start` calling it too is harmless. Detail: the
 automations docs.
 

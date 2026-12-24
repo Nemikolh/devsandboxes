@@ -29,14 +29,23 @@ changing it is never drift.
 `autostart(dir)` for one config root:
 
 1. No loadable config, no boot id, or no project id → silent no-op.
-2. `due`: skip unless `State.autostart_boot[project_id]` differs from the
-   current boot id.
-3. No sandbox with `autostart` on → return *without* recording, so adding
-   `autostart` later this boot still takes effect. Sandboxes that fail to
-   resolve are skipped (the command that uses them reports it).
-4. Runtime unreachable (`backend().list` fails: Docker Desktop not up, Apple
-   `container system start` not run) → warning, not recorded, retried on
-   the next trigger.
+2. `by_runtime`: the sandboxes with `autostart` on, under each runtime their
+   instances are recorded on; one with no instance goes under its `runtime`,
+   else the default. None → nothing recorded, so adding `autostart` later
+   this boot still takes effect. Sandboxes that fail to resolve are skipped
+   (the command that uses them reports it).
+
+Then `autostart_on` for each of those runtimes, over the instances on it, so
+that one that is down holds back only its own:
+
+3. `due`: skip unless `State.autostart_boot` differs from the current boot id
+   (`pass_key`: `<project id>@<runtime>`, the default runtime's too: a
+   process with another default must find the same claim, or it would start
+   what the user stopped).
+4. Runtime unreachable (its `list` fails: Docker Desktop not up, Apple
+   `container system start` not run) → warning, not recorded, retried on the
+   next trigger. One that isn't the default and isn't installed isn't waited
+   for: its sandboxes' `run` says so.
 5. Claim: under the state lock (`State::update`) re-check `due` and record
    the boot id. Of two racing passes only one acts. Recording comes
    *before* acting, so a start that keeps failing doesn't retrigger on every
@@ -44,8 +53,7 @@ changing it is never drift.
 6. `actions`, per autostart sandbox, over this project's instances only:
    - stopped → `Start` (`start::start_instance`: the full `start` path, into
      the instance's build log);
-   - running, or `Unknown` (inspect failed, or the instance is on another
-     runtime that isn't reachable: a warning, not retried this boot) →
+   - running, or `Unknown` (inspect failed: a warning, not retried this boot) →
      nothing;
    - container gone → `SkipMissing` note (`devsandbox run` recreates);
    - `progress` set (in flight or failed, see

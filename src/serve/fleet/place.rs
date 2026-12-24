@@ -6,8 +6,9 @@
 //! Soft caps never refuse: a machine over one scores below every machine that
 //! isn't, and when all are over the best is still used with an `over cap: …`
 //! warning. New work never goes to a machine that is unreachable or has no
-//! container runtime (a driver, its capacity's `runtime: false`); a pin is
-//! refused only then (or when the machine is unknown). A required GPU goes
+//! container runtime for it: none at all (a driver, its capacity's
+//! `runtimes` empty) or not the sandbox's `runtime` ([`runtime_check`]); a pin
+//! is refused only then (or when the machine is unknown). A required GPU goes
 //! only where one is usable and lent ([`gpu_check`]); an optional one scores
 //! [`GPU`] there. Image tags are per config root, so [`has_image`] only
 //! counts an instance from the same root.
@@ -18,7 +19,8 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::config::GpuNeed;
-use crate::serve::capacity::{Capacity, over_caps, over_note};
+use crate::runtime::Runtime;
+use crate::serve::capacity::{Capacity, HostRuntime, over_caps, over_note};
 use crate::serve::snapshots::{LinkState, Machine, Routed};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,6 +47,7 @@ pub struct Spec {
     pub requester: MachineRef,
     pub pinned: Option<MachineRef>,
     pub gpu: Option<GpuNeed>,
+    pub runtime: Option<Runtime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +99,8 @@ pub fn has_image<'a>(spec: &Spec, roots: impl IntoIterator<Item = &'a Value>) ->
     let Some(config_hash) = spec.config_hash.as_deref().filter(|h| !h.is_empty()) else { return false };
     let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     roots.into_iter().any(|snap| {
+        let default = || snap.get("runtimes")?.as_array()?.first()?.get("name")?.as_str();
+        let runtime = spec.runtime.map(Runtime::key).or_else(default);
         let rows = |k: &str| snap.get(k).and_then(Value::as_array).into_iter().flatten();
         rows("sandboxes").any(|s| {
             let matches = str_of(s, "name").as_deref() == Some(&spec.sandbox)
@@ -107,6 +112,7 @@ pub fn has_image<'a>(spec: &Spec, roots: impl IntoIterator<Item = &'a Value>) ->
                 && rows("instances").any(|i| {
                     str_of(i, "sandbox").as_deref() == Some(&spec.sandbox)
                         && str_of(i, "root") == root
+                        && runtime.is_none_or(|rt| i.get("runtime").is_none_or(|on| on == rt))
                         && i.get("drift").is_some_and(Value::is_null)
                         && i.get("phase").is_none_or(Value::is_null)
                 })
@@ -126,7 +132,7 @@ pub struct Placement {
 pub enum NoPlace {
     UnknownPin(MachineRef),
     PinUnreachable(MachineRef),
-    PinNoRuntime(MachineRef),
+    PinNoRuntime(MachineRef, &'static str),
     PinNoGpu(MachineRef, &'static str),
     NoCandidate(Vec<(MachineRef, &'static str)>),
 }
@@ -136,7 +142,7 @@ impl fmt::Display for NoPlace {
         match self {
             NoPlace::UnknownPin(m) => write!(f, "no machine `{m}`"),
             NoPlace::PinUnreachable(m) => write!(f, "{m} is unreachable"),
-            NoPlace::PinNoRuntime(m) => write!(f, "{m} has no container runtime"),
+            NoPlace::PinNoRuntime(m, why) => write!(f, "{m} has {why}"),
             NoPlace::PinNoGpu(m, why) => write!(f, "{m} can't take a required GPU ({why})"),
             NoPlace::NoCandidate(skipped) if skipped.is_empty() => f.write_str("no machine to place on"),
             NoPlace::NoCandidate(skipped) => {
@@ -166,8 +172,8 @@ pub fn place(spec: &Spec, candidates: &[Candidate]) -> Result<Placement, NoPlace
         if !c.reachable {
             return Err(NoPlace::PinUnreachable(pin.clone()));
         }
-        if !has_runtime(c) {
-            return Err(NoPlace::PinNoRuntime(pin.clone()));
+        if let Err(why) = runtime_check(spec, c) {
+            return Err(NoPlace::PinNoRuntime(pin.clone(), why));
         }
         if spec.gpu == Some(GpuNeed::Required)
             && let Err(why) = gpu_check(spec, c)
@@ -183,8 +189,8 @@ pub fn place(spec: &Spec, candidates: &[Candidate]) -> Result<Placement, NoPlace
             skipped.push((c.machine.clone(), "unreachable"));
             continue;
         }
-        if !has_runtime(c) {
-            skipped.push((c.machine.clone(), "no container runtime"));
+        if let Err(why) = runtime_check(spec, c) {
+            skipped.push((c.machine.clone(), why));
             continue;
         }
         if spec.gpu == Some(GpuNeed::Required)
@@ -206,8 +212,21 @@ pub fn place(spec: &Spec, candidates: &[Candidate]) -> Result<Placement, NoPlace
     best.ok_or(NoPlace::NoCandidate(skipped))
 }
 
-fn has_runtime(c: &Candidate) -> bool {
-    c.capacity.as_ref().is_none_or(|cap| cap.runtime)
+pub fn runtime_check(spec: &Spec, c: &Candidate) -> Result<(), &'static str> {
+    let Some(runtimes) = c.capacity.as_ref().map(|cap| &cap.runtimes) else { return Ok(()) };
+    if runtimes.is_empty() {
+        return Err("no container runtime");
+    }
+    let fits = |rt: &HostRuntime| spec.runtime.map_or(rt.default, |pin| rt.name == pin);
+    if runtimes.iter().any(fits) {
+        return Ok(());
+    }
+    Err(match spec.runtime {
+        Some(Runtime::Docker) => "no docker, which the sandbox's `runtime` asks for",
+        Some(Runtime::Podman) => "no podman, which the sandbox's `runtime` asks for",
+        Some(Runtime::Apple) => "no Apple `container`, which the sandbox's `runtime` asks for",
+        None => "no default container runtime",
+    })
 }
 
 pub fn gpu_check(spec: &Spec, c: &Candidate) -> Result<(), &'static str> {
@@ -320,6 +339,7 @@ mod tests {
             requester: MachineRef::Local,
             pinned: None,
             gpu: None,
+            runtime: None,
         }
     }
 
@@ -329,7 +349,7 @@ mod tests {
 
     fn cap(avail: u64, free_disk: u64, running: usize) -> Capacity {
         Capacity {
-            runtime: true,
+            runtimes: Capacity::default().runtimes,
             cpus: Some(8),
             mem_total: Some(32 * G),
             mem_available: Some(avail * G),
@@ -478,7 +498,7 @@ mod tests {
                 name: "a host without a runtime takes no new work, even as the requester with all the room",
                 spec: Spec { requester: m("laptop"), ..spec() },
                 candidates: vec![
-                    Candidate { has_image: true, ..cand(m("laptop"), Some(Capacity { runtime: false, ..cap(30, 490, 0) })) },
+                    Candidate { has_image: true, ..cand(m("laptop"), Some(Capacity { runtimes: vec![], ..cap(30, 490, 0) })) },
                     cand(m("juchu"), Some(cap(4, 40, 6))),
                 ],
                 want: Ok(m("juchu")),
@@ -487,15 +507,15 @@ mod tests {
             Case {
                 name: "only drivers: nothing takes new work",
                 spec: spec(),
-                candidates: vec![cand(MachineRef::Local, Some(Capacity { runtime: false, ..Capacity::default() })), Candidate { reachable: false, ..roomy() }],
+                candidates: vec![cand(MachineRef::Local, Some(Capacity { runtimes: vec![], ..Capacity::default() })), Candidate { reachable: false, ..roomy() }],
                 want: Err(NoPlace::NoCandidate(vec![(MachineRef::Local, "no container runtime"), (m("big"), "unreachable")])),
                 warnings: &[],
             },
             Case {
                 name: "a pin on a host without a runtime is refused",
                 spec: pinned(m("laptop")),
-                candidates: vec![local(), cand(m("laptop"), Some(Capacity { runtime: false, ..Capacity::default() }))],
-                want: Err(NoPlace::PinNoRuntime(m("laptop"))),
+                candidates: vec![local(), cand(m("laptop"), Some(Capacity { runtimes: vec![], ..Capacity::default() }))],
+                want: Err(NoPlace::PinNoRuntime(m("laptop"), "no container runtime")),
                 warnings: &[],
             },
             Case { name: "a pin on an unknown machine is refused", spec: pinned(m("nope")), candidates: vec![local()], want: Err(NoPlace::UnknownPin(m("nope"))), warnings: &[] },
@@ -633,6 +653,34 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_sandbox_goes_only_where_its_runtime_is() {
+        let with = |name: &str, default: Runtime, installed: &[Runtime], avail| {
+            let runtimes = crate::serve::capacity::host_runtimes(default, |rt| installed.contains(&rt));
+            cand(m(name), Some(Capacity { runtimes, ..cap(avail, 250, 0) }))
+        };
+        let (docker, podman) = (Runtime::Docker, Runtime::Podman);
+        let candidates = [
+            with("big", docker, &[docker], 30),
+            with("both", docker, &[docker, podman], 8),
+            with("lost", docker, &[podman], 28),
+        ];
+        let pinned = |rt| Spec { runtime: Some(rt), ..spec() };
+        let on = |spec: &Spec, candidates: &[Candidate]| place(spec, candidates).map(|p| p.machine);
+        assert_eq!(on(&spec(), &candidates), Ok(m("big")));
+        assert_eq!(on(&pinned(docker), &candidates), Ok(m("big")));
+        assert_eq!(on(&pinned(podman), &candidates), Ok(m("lost")), "its default isn't installed, the pin's is");
+        assert_eq!(on(&spec(), &candidates[2..]), Err(NoPlace::NoCandidate(vec![(m("lost"), "no default container runtime")])));
+
+        let why = "no podman, which the sandbox's `runtime` asks for";
+        assert_eq!(on(&pinned(podman), &candidates[..1]), Err(NoPlace::NoCandidate(vec![(m("big"), why)])));
+        let conflict = Spec { pinned: Some(m("big")), ..pinned(podman) };
+        let refused = on(&conflict, &candidates).unwrap_err();
+        assert_eq!(refused, NoPlace::PinNoRuntime(m("big"), why));
+        assert_eq!(refused.to_string(), format!("big has {why}"));
+        assert_eq!(on(&conflict, &[cand(m("big"), None)]), Ok(m("big")), "no report yet: its `run` decides");
+    }
+
+    #[test]
     fn reachable_while_the_link_is_up() {
         use LinkState::*;
         for (state, want) in [(Idle, false), (Connecting, false), (Connected, true), (Unreachable, false)] {
@@ -663,6 +711,11 @@ mod tests {
         assert!(!has_image(&spec(), [&root_snapshot(true, Value::Null)]), "drifted");
         assert!(!has_image(&spec(), [&root_snapshot(false, json!({"in_flight": {"step": "build"}}))]), "not ready");
         assert!(!has_image(&spec(), []));
+        let mut elsewhere = ok.clone();
+        elsewhere["runtimes"] = json!([{"name": "docker"}, {"name": "podman"}]);
+        elsewhere["instances"][0]["runtime"] = json!("podman");
+        assert!(!has_image(&spec(), [&elsewhere]), "a new one would go on docker, without that image");
+        assert!(has_image(&Spec { runtime: Some(Runtime::Podman), ..spec() }, [&elsewhere]));
         let mut moved = ok.clone();
         moved["instances"][0]["root"] = json!("/x");
         assert!(!has_image(&spec(), [&moved]));
@@ -707,7 +760,7 @@ mod tests {
     fn no_place_says_why() {
         assert_eq!(NoPlace::UnknownPin(m("x")).to_string(), "no machine `x`");
         assert_eq!(NoPlace::PinUnreachable(m("x")).to_string(), "x is unreachable");
-        assert_eq!(NoPlace::PinNoRuntime(m("x")).to_string(), "x has no container runtime");
+        assert_eq!(NoPlace::PinNoRuntime(m("x"), "no container runtime").to_string(), "x has no container runtime");
         assert_eq!(NoPlace::PinNoGpu(m("x"), "GPU not lent").to_string(), "x can't take a required GPU (GPU not lent)");
         assert_eq!(NoPlace::NoCandidate(vec![]).to_string(), "no machine to place on");
         assert_eq!(

@@ -19,6 +19,7 @@
 //! relabel, so a dir holding `:` or `,` (`-v`'s separators) is refused.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -52,6 +53,14 @@ impl Dockerlike {
             return Ok(None);
         }
         Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    }
+
+    fn info(&self, format: &str, within: Option<Duration>) -> Result<String> {
+        let args = ["info", "--format", format];
+        match within {
+            Some(limit) => super::output_within(self.command().args(args), limit),
+            None => self.output_quiet(&args),
+        }
     }
 
     fn inspected(&self, container: &str) -> Result<names::Inspected> {
@@ -313,35 +322,35 @@ impl Backend for Dockerlike {
         }
     }
 
-    fn engine_info(&self) -> Result<identity::EngineInfo> {
+    fn engine_info(&self, within: Duration) -> Result<identity::EngineInfo> {
         let linux = cfg!(target_os = "linux");
         let var = |key| std::env::var(key).ok().filter(|v| !v.is_empty());
         if self.name == "podman" {
-            let out = self.output_quiet(&["info", "--format", "json"])?;
+            let out = self.info("json", Some(within))?;
             identity::podman_engine_info(&out, var("CONTAINER_HOST").as_deref(), linux)
         } else {
-            let out = self.output_quiet(&["info", "--format", "{{json .}}"])?;
+            let out = self.info("{{json .}}", Some(within))?;
             identity::docker_engine_info(&out, var("DOCKER_HOST").as_deref(), linux)
         }
     }
 
-    fn gpu_support(&self) -> Result<gpu::GpuSupport> {
+    fn gpu_support(&self, within: Option<Duration>) -> Result<gpu::GpuSupport> {
         let linux = cfg!(target_os = "linux");
         let var = |key| std::env::var(key).ok().filter(|v| !v.is_empty());
         if self.name == "podman" {
-            let out = self.output_quiet(&["info", "--format", "json"])?;
+            let out = self.info("json", within)?;
             let native = identity::podman_engine_info(&out, var("CONTAINER_HOST").as_deref(), linux)?.native;
             Ok(gpu::podman(native, gpu::read_cdi_dir))
         } else {
-            let out = self.output_quiet(&["info", "--format", "{{json .}}"])?;
+            let out = self.info("{{json .}}", within)?;
             let native = identity::docker_engine_info(&out, var("DOCKER_HOST").as_deref(), linux)?.native;
             gpu::docker(&out, native, gpu::read_cdi_dir)
         }
     }
 
     fn gvisor_support(&self) -> Result<gvisor::GvisorSupport> {
-        if self.name == "podman" {
-            return Ok(gvisor::GvisorSupport::None(format!("gVisor on podman: {}", crate::NOT_SUPPORTED_YET)));
+        if let Some(why) = gvisor::never_on(self.runtime) {
+            return Ok(gvisor::GvisorSupport::None(why));
         }
         gvisor::docker(&self.output_quiet(&["info", "--format", "{{json .}}"])?)
     }

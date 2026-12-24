@@ -34,7 +34,8 @@ cargo build --release         # -> target/release/devsandbox
 Requires a container runtime on PATH and `git` (worktrees) and `curl` (fetching
 `features`). Select the runtime with `DEVSANDBOX_RUNTIME=docker|podman|container`;
 default is `container` on macOS, `docker` elsewhere. An unknown value warns and
-falls back to the default.
+falls back to the default. A sandbox's `runtime` key wins over both, and an
+existing instance stays on the runtime it was created on.
 
 `-C <dir>` (global flag) points any command at a different config root; default is
 the current directory.
@@ -224,7 +225,20 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
    changed `checkout` moves the instance's `folder` to its clone, or back to
    your checkout (the clone left, its path told); refused for a worktree
    instance, or when another instance binds the new base directly (`--all`
-   skips those with a note).
+   skips those with a note). A `runtime` naming another container runtime than
+   the instance's moves it there: the container, its isolated services (which
+   start empty on the new one) and network are removed from the old runtime
+   first. With isolated services it asks before deleting their data; off a
+   TTY (or with `-d`) it is refused, and `--force` is not a yes: tell the user
+   to run `devsandbox rebuild <name>` in a terminal. Refused with nothing
+   changed when either runtime doesn't answer, when the instance has named
+   volumes of its own (take the key back, or `rm` it, which deletes them, and
+   `run` again), when a service's fixed host port is held by a container that
+   stays (often a global service's copy on the old runtime), or when the new
+   runtime lacks a required GPU or isolation. `--all` skips those and exits
+   with an error. Shared volumes and global services stay on the old runtime,
+   not deleted. To move back, set `runtime` to the old one and rebuild:
+   removing the key moves nothing.
 
 9. **`rm <name> [--delete-branch | --keep-branch] [--force]`** — remove container, its
    worktree, isolated services, per-instance network, and the state entry.

@@ -337,9 +337,9 @@ export interface PlacementsFetched {
  * @experimental
  */
 export interface Capacity {
-  /** A container runtime is installed there; `false`: a driver, never placed on. */
-  runtime: boolean;
-  /** The engine host's cpus (a VM's, for a VM-backed engine). */
+  /** The container runtimes installed there, the default one first; empty: a driver, never placed on. */
+  runtimes: HostRuntime[];
+  /** The engine host's cpus (a VM's, for a VM-backed engine), of the default runtime. */
   cpus: number | null;
   mem_total: number | null;
   /** `MemAvailable` of `/proc/meminfo`. */
@@ -354,6 +354,13 @@ export interface Capacity {
   caps: Caps | null;
   /** A GPU the runtime can give a container; `null`: none usable, or unknown. */
   gpu: GpuReport | null;
+}
+
+/** A container runtime installed on a host, in its {@link Capacity}. @experimental */
+export interface HostRuntime {
+  name: Runtime;
+  /** Where a sandbox without a `runtime` goes; at most one is. */
+  default: boolean;
 }
 
 /**
@@ -1114,6 +1121,8 @@ export interface FleetPlaceSpec {
   build_hash: string | null;
   /** What the sandbox or one of its services needs of a GPU: `required` goes only where one is usable and lent (or on the member itself), `optional` prefers there; `null` none. */
   gpu: 'required' | 'optional' | null;
+  /** The sandbox's `runtime`: only a host that has it takes it; `null` none, each host's default. */
+  runtime: Runtime | null;
 }
 
 /** `fleet.place`'s params: a member's run, for the control plane to place. @experimental */

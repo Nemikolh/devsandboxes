@@ -44,7 +44,7 @@ them in its `devsandbox.updates` label
 For the config at `-C` (`update` → `images`), each sandbox's local
 features image (`run::features_image`) is inspected on the default runtime
 and on those the config's instances are recorded on
-(`services::project_runtimes`; one that is down has no image to offer),
+or pinned to (`services::config_runtimes`; one that is down has no image to offer),
 (`Backend::image_labels`) and its label checked like a feature's
 declaration (`updates::from_label`); a label that doesn't pass is a
 ``warning: sandbox `<name>`: …`` line and lists nothing. Among the images
@@ -74,7 +74,7 @@ every instance shares the dir), checks it lies under `shared-volumes/`
 worker policy's check (`run::guard_create`, `run::provision_bind_source`).
 
 `update_argv`: `run --rm --pull=never`, the sandbox's isolation flags
-(`run::isolation_decision`: a host without gVisor refuses the update of a
+(`run::isolation_on`: a host without gVisor refuses the update of a
 sandbox with `isolation = "gvisor"`), its identity plan
 (`run::plan_for` with that image's facts, never privileged, then
 `run::create_args`: the identity label, `--user`, `--userns`, the seccomp

@@ -1,8 +1,8 @@
 //! A host's capacity report (docs/architecture/daemon/fleet.md, *Capacity*):
 //! cpus and memory from the runtime's `info` (cached [`ENGINE_TTL`]: they
 //! rarely move), free memory and disk only for a native Linux engine, the
-//! running instance count and `member.toml`'s soft caps, and whether a GPU is
-//! usable and lent ([`GpuReport`]). The host poll (`host.rs`) builds one per
+//! running instance count and `member.toml`'s soft caps, the runtimes
+//! installed, and whether a GPU is usable and lent ([`GpuReport`]). The host poll (`host.rs`) builds one per
 //! watched tick and the snapshots carry it; on demand, `capacity.get` and a
 //! placed `run` build one through [`HostCapacity`], the same engine cache and
 //! running count the poll uses, watched or not.
@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::fleet::member::SoftCaps;
 use crate::runtime::gpu::GpuSupport;
 use crate::runtime::identity::EngineInfo;
+use crate::runtime::{default_runtime, Runtime};
 
 pub const ENGINE_TTL: Duration = Duration::from_secs(60);
 
@@ -53,12 +54,10 @@ impl Caps {
 /// One host's capacity, as a snapshot carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capacity {
-    /// A container runtime is installed there (`runtime::installed`);
-    /// `false` is a driver, which placement never picks. Absent reads as
-    /// installed.
-    #[serde(default = "installed")]
-    pub runtime: bool,
-    /// The engine host's (a VM's, for a VM-backed engine); `None` unknown.
+    /// The container runtimes installed there (`runtime::installed`), the
+    /// default one first; empty is a driver, which placement never picks.
+    pub runtimes: Vec<HostRuntime>,
+    /// The engine host's, of the default runtime (a VM's, for a VM-backed engine); `None` unknown.
     pub cpus: Option<u64>,
     /// Bytes, the engine host's.
     pub mem_total: Option<u64>,
@@ -79,6 +78,20 @@ pub struct Capacity {
     pub gpu: Option<GpuReport>,
 }
 
+/// One of [`Capacity::runtimes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRuntime {
+    pub name: Runtime,
+    /// Where a sandbox without a `runtime` goes; at most one is.
+    pub default: bool,
+}
+
+pub fn host_runtimes(default: Runtime, installed: impl Fn(Runtime) -> bool) -> Vec<HostRuntime> {
+    let others = Runtime::ALL.into_iter().filter(|rt| *rt != default);
+    let all = std::iter::once(default).chain(others);
+    all.filter(|rt| installed(*rt)).map(|name| HostRuntime { name, default: name == default }).collect()
+}
+
 /// The [`Capacity::gpu`] of a host whose runtime can give a container
 /// every NVIDIA GPU (`GpuSupport::Gpus` | `Cdi`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,14 +104,10 @@ pub struct GpuReport {
     pub lent: bool,
 }
 
-fn installed() -> bool {
-    true
-}
-
 impl Default for Capacity {
     fn default() -> Self {
         Capacity {
-            runtime: true,
+            runtimes: host_runtimes(default_runtime(), |rt| rt == default_runtime()),
             cpus: None,
             mem_total: None,
             mem_available: None,
@@ -144,7 +153,6 @@ impl Capacity {
     pub fn build(engine: Option<&EngineInfo>, host: HostFacts, gpu: Option<&GpuSupport>, running: usize, own: &Own) -> Capacity {
         let usable = matches!(gpu, Some(GpuSupport::Gpus | GpuSupport::Cdi));
         Capacity {
-            runtime: true,
             cpus: engine.and_then(|e| e.cpus),
             mem_total: engine.and_then(|e| e.mem_total),
             mem_available: host.mem_available,
@@ -153,6 +161,7 @@ impl Capacity {
             running,
             caps: Caps::of(&own.caps),
             gpu: usable.then_some(GpuReport { count: host.gpus.filter(|n| *n > 0), lent: own.lends_gpu }),
+            ..Capacity::default()
         }
     }
 
@@ -168,24 +177,26 @@ pub type GpuSupportFn = Arc<dyn Fn() -> Result<GpuSupport> + Send + Sync>;
 
 pub type InstalledFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
+pub type RuntimesFn = Arc<dyn Fn() -> Vec<HostRuntime> + Send + Sync>;
+
 pub struct HostCapacity {
     engine: Mutex<EngineCache>,
     gpu_cache: Mutex<EngineCache<GpuSupport>>,
     running: AtomicUsize,
     info: EngineInfoFn,
     gpu: GpuSupportFn,
-    installed: InstalledFn,
+    runtimes: RuntimesFn,
 }
 
 impl HostCapacity {
-    pub fn new(info: EngineInfoFn, gpu: GpuSupportFn, installed: InstalledFn) -> HostCapacity {
+    pub fn new(info: EngineInfoFn, gpu: GpuSupportFn, runtimes: RuntimesFn) -> HostCapacity {
         HostCapacity {
             engine: Mutex::default(),
             gpu_cache: Mutex::default(),
             running: AtomicUsize::new(0),
             info,
             gpu,
-            installed,
+            runtimes,
         }
     }
 
@@ -194,14 +205,15 @@ impl HostCapacity {
     }
 
     pub fn report(&self, own: &Own) -> Capacity {
-        if !(self.installed)() {
-            return Capacity { runtime: false, ..Capacity::build(None, HostFacts::default(), None, 0, own) };
+        let runtimes = (self.runtimes)();
+        if !runtimes.iter().any(|rt| rt.default) {
+            return Capacity { runtimes, ..Capacity::build(None, HostFacts::default(), None, 0, own) };
         }
         let now = Instant::now();
         let info = self.engine.lock().unwrap_or_else(|e| e.into_inner()).get(now, || (self.info)()).cloned();
         let gpu = self.gpu_cache.lock().unwrap_or_else(|e| e.into_inner()).get(now, || (self.gpu)()).cloned();
         let host = HostFacts::read(info.as_ref());
-        Capacity::build(info.as_ref(), host, gpu.as_ref(), self.running.load(Ordering::Acquire), own)
+        Capacity { runtimes, ..Capacity::build(info.as_ref(), host, gpu.as_ref(), self.running.load(Ordering::Acquire), own) }
     }
 }
 
@@ -326,7 +338,7 @@ pub fn over_note(c: &Capacity) -> Option<String> {
 
 pub fn summary(c: Option<&Capacity>) -> String {
     let Some(c) = c else { return "-".into() };
-    if !c.runtime {
+    if c.runtimes.is_empty() {
         return "no runtime".into();
     }
     let mut parts = Vec::new();
@@ -383,6 +395,28 @@ mod tests {
 
     const G: u64 = 1 << 30;
 
+    fn both() -> RuntimesFn {
+        Arc::new(|| host_runtimes(Runtime::Docker, |rt| rt != Runtime::Apple))
+    }
+
+    #[test]
+    fn the_runtimes_installed_are_listed_default_first() {
+        let on = |name, default| HostRuntime { name, default };
+        let (docker, podman) = (Runtime::Docker, Runtime::Podman);
+        assert_eq!(both()(), [on(docker, true), on(podman, false)]);
+        assert_eq!(host_runtimes(podman, |rt| rt != Runtime::Apple), [on(podman, true), on(docker, false)]);
+        assert_eq!(host_runtimes(docker, |rt| rt == podman), [on(podman, false)], "the default isn't installed");
+        assert!(host_runtimes(docker, |_| false).is_empty());
+
+        let never = || HostCapacity::new(Arc::new(|| panic!("info asked")), Arc::new(|| panic!("gpu asked")), Arc::new(|| host_runtimes(Runtime::Docker, |rt| rt == Runtime::Podman)));
+        let r = never().report(&Own::default());
+        assert_eq!((r.runtimes.as_slice(), r.cpus), ([on(podman, false)].as_slice(), None), "the engine facts are the default's");
+        assert_ne!(summary(Some(&r)), "no runtime");
+        let wire = serde_json::to_value(Capacity { runtimes: both()(), ..Capacity::default() }).unwrap();
+        assert_eq!(wire["runtimes"], serde_json::json!([{"name": "docker", "default": true}, {"name": "podman", "default": false}]));
+        assert_eq!(serde_json::from_value::<Capacity>(wire).unwrap().runtimes, both()());
+    }
+
     #[test]
     fn the_host_report_on_demand_caches_info_and_takes_the_polls_running_count() {
         let asked = Arc::new(AtomicUsize::new(0));
@@ -393,7 +427,7 @@ mod tests {
                 Ok(EngineInfo { cpus: Some(4), mem_total: Some(8 * G), root_dir: None, native: false })
             }),
             Arc::new(|| Ok(GpuSupport::None("none here".into()))),
-            Arc::new(|| true),
+            both(),
         );
         host.set_running(2);
         let capped = Own { caps: SoftCaps { cpus: Some(2), ..SoftCaps::default() }, ..Own::default() };
@@ -404,31 +438,24 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1, "cached");
         assert_eq!(r.clone().with_own(&capped), r.clone());
         assert_eq!(r.clone().with_own(&Own::default()), Capacity { caps: None, ..r });
-        let down = HostCapacity::new(Arc::new(|| bail!("no runtime")), Arc::new(|| bail!("no runtime")), Arc::new(|| true));
+        let down = HostCapacity::new(Arc::new(|| bail!("no runtime")), Arc::new(|| bail!("no runtime")), both());
         down.set_running(1);
-        assert_eq!(down.report(&Own::default()), Capacity { running: 1, ..Capacity::default() });
+        assert_eq!(down.report(&Own::default()), Capacity { running: 1, runtimes: both()(), ..Capacity::default() });
     }
 
     #[test]
     fn a_host_without_a_runtime_reports_none() {
-        let host = HostCapacity::new(Arc::new(|| panic!("info asked")), Arc::new(|| panic!("gpu asked")), Arc::new(|| false));
+        let host = HostCapacity::new(Arc::new(|| panic!("info asked")), Arc::new(|| panic!("gpu asked")), Arc::new(Vec::new));
         host.set_running(3);
         let capped = Own { caps: SoftCaps { instances: Some(2), ..SoftCaps::default() }, lends_gpu: true };
         let r = host.report(&capped);
-        assert!(!r.runtime);
+        assert!(r.runtimes.is_empty());
         assert_eq!(r.gpu, None);
         assert_eq!((r.cpus, r.mem_total, r.running), (None, None, 0));
         assert_eq!(r.caps.as_ref().and_then(|c| c.instances), Some(2));
         assert_eq!(summary(Some(&r)), "no runtime");
-        assert_eq!(serde_json::to_value(&r).unwrap()["runtime"], serde_json::json!(false));
-        let old: Capacity = serde_json::from_value(serde_json::json!({
-            "cpus": 4, "mem_total": null, "mem_available": null, "disk_free": null, "disk_total": null,
-            "running": 1, "caps": null,
-        }))
-        .unwrap();
-        assert!(old.runtime, "absent: installed");
-        assert_eq!(old.gpu, None, "absent: no GPU");
-        assert!(Capacity::default().runtime);
+        assert_eq!(serde_json::to_value(&r).unwrap()["runtimes"], serde_json::json!([]));
+        assert!(matches!(Capacity::default().runtimes[..], [HostRuntime { default: true, .. }]));
     }
 
     #[test]
@@ -493,7 +520,7 @@ mod tests {
         assert_eq!(
             c,
             Capacity {
-                runtime: true,
+                runtimes: Capacity::default().runtimes,
                 cpus: Some(8),
                 mem_total: Some(32 * G),
                 mem_available: Some(20 * G),
@@ -565,7 +592,7 @@ mod tests {
                 counted.fetch_add(1, Ordering::SeqCst);
                 Ok(GpuSupport::Gpus)
             }),
-            Arc::new(|| true),
+            both(),
         );
         assert_eq!(host.report(&lends).gpu, Some(GpuReport { count: None, lent: true }));
         assert_eq!(host.report(&Own::default()).gpu, Some(GpuReport { count: None, lent: false }));
@@ -583,6 +610,7 @@ mod tests {
         let v = serde_json::to_value(&c).unwrap();
         assert_matches("Capacity", &v);
         assert_matches("Caps", &v["caps"]);
+        assert_matches("HostRuntime", &v["runtimes"][0]);
         assert_matches("GpuReport", &v["gpu"]);
         assert_matches("Capacity", &serde_json::to_value(Capacity::default()).unwrap());
         assert!(v.get("lending").is_none());

@@ -10,7 +10,7 @@ Code: `src/commands/services.rs` (`project_id`, `network_name`,
 `ensure_services`, `ensure_service`, `service_image`, `build_args`,
 `service_run_args`, `prefer_same_host_ports`, `check_port_conflicts`,
 `port_taken_elsewhere`, `second_copy_note`, `ensure_network`,
-`service_refs`, `project_runtimes`, `Sweep`, `maybe_running`,
+`service_refs`, `project_runtimes`, `config_runtimes`, `Sweep`, `maybe_running`,
 `unused_services`, `unused_networks`, `gc`, `rebuild_plan`,
 `port_wanted_twice`, `rebuild`, `ls`),
 `src/commands/subnet.rs` (`host_nets`, `conflict`, `free_subnets`),
@@ -194,10 +194,13 @@ gVisor.
 ## gc
 
 `devsandbox gc [--force]`, per config root, on each of its runtimes
-(`project_runtimes`: the default and those its instances are recorded on).
+(`config_runtimes`: the default, those its instances are recorded on and the
+installed ones its sandboxes pin).
 It lists every runtime's containers first; one that can't be listed is
 skipped with a warning, nothing on it deleted, and `gc` exits with an error
-once the rest is done (`Sweep`). With a single runtime, its error ends `gc`
+once the rest is done (`Sweep`), unless the runtime is there only because a
+sandbox pins it: no instance is recorded on it, so the warning is enough.
+With a single runtime, its error ends `gc`
 before anything is deleted.
 
 A config that doesn't load, or a live instance of this project whose

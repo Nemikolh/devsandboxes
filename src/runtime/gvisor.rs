@@ -10,6 +10,8 @@
 
 use serde::Deserialize;
 
+use super::Runtime;
+
 pub const RUNTIME: &str = "runsc";
 
 const REGISTER: &str = "`sudo runsc install -- --overlay2=none`, then restart docker";
@@ -27,6 +29,14 @@ impl GvisorSupport {
             GvisorSupport::None(_) => &[],
         };
         args.iter().map(|a| a.to_string()).collect()
+    }
+}
+
+pub fn never_on(runtime: Runtime) -> Option<String> {
+    match runtime {
+        Runtime::Docker => None,
+        Runtime::Podman => Some(format!("gVisor on podman: {}", crate::NOT_SUPPORTED_YET)),
+        Runtime::Apple => Some("Apple `container` runs each container in a VM of its own, not under gVisor".into()),
     }
 }
 

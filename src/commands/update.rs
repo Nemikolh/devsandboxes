@@ -23,6 +23,7 @@ use crate::commands::run;
 use crate::commands::services;
 use crate::config::{Config, Mount, MountContext, MountObject};
 use crate::features;
+use crate::runtime::installed::installed_on;
 use crate::runtime::{default_runtime, of, Backend, Runtime};
 use crate::state::{Instance, State};
 use crate::updates::{self, Baked, Update};
@@ -30,11 +31,11 @@ use crate::updates::{self, Baked, Update};
 pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     updates::check_name(name)?;
     let project = services::project_id(dir)?;
-    let runtimes = supported(services::project_runtimes(&State::load()?, &project, default_runtime()));
+    let config = Config::load(dir)?;
+    let runtimes = supported(services::config_runtimes(&State::load()?, &project, &config, default_runtime(), installed_on));
     if runtimes.is_empty() {
         bail!("`devsandbox update` on Apple's container: {}", crate::NOT_SUPPORTED_YET);
     }
-    let config = Config::load(dir)?;
     let images = images(&runtimes, config.sandboxes.keys(), |rt, sandbox| facts(of(rt), &run::features_image(&project, sandbox)));
     for image in &images {
         if let Err(e) = &image.baked {
@@ -59,7 +60,7 @@ pub fn update(dir: &Path, name: &str, args: &[String]) -> Result<()> {
     eprintln!("update `{name}`: from `{image}` (sandbox `{}`{on})", sandbox.name);
 
     let props = &sandbox.properties;
-    let isolation_args = run::isolation_decision(props.isolation, || b.gvisor_support())?;
+    let isolation_args = run::isolation_on(b, props.isolation)?;
     let bind = host_dir(dir, baked)?;
     let facts = run::image_facts(b, &image, &isolation_args);
     let (plan, seccomp) = run::plan_for(b, &image, run::accounts(props, &facts), props, false, false, &isolation_args);

@@ -28,11 +28,14 @@ uses:
   may be on several runtimes: when its config root uses more than one,
   each is asked, and the answer is one it runs on, else one it exists on,
   the default first.
-- **What has no instance** uses `backend()`, the [default](#selection): a
-  new instance, capacity.
+- **What makes an instance** uses its sandbox's `runtime`, else the
+  [default](#selection) ([Pinning](#pinning)).
+- **What has neither** uses `backend()`, the default: the engine facts of
+  the capacity report.
 - **What acts on a config root** (`gc`, `service rebuild`, `update`) goes
   over the default and the runtimes its instances are recorded on
-  (`services::project_runtimes`). `gc` and `service rebuild` skip one that
+  (`services::project_runtimes`); `gc` and `update` add the installed ones
+  its sandboxes pin (`services::config_runtimes`). `gc` and `service rebuild` skip one that
   fails with a warning, do the others and exit with an error
   (`services::Sweep`); with a single runtime its error ends the command.
 - **What shows or watches every instance** (a snapshot, the daemon's poll,
@@ -94,6 +97,27 @@ subcommands through the runners (e.g. `services::build_args` builds the
 3. Elsewhere: `docker`.
 
 OrbStack and Docker Desktop are just the `docker` backend.
+
+## Pinning
+
+`runtime = "docker" | "podman" | "apple"` on a sandbox names the engine its
+instances are made on. It says nothing about safety
+([why](decisions.md#isolation-is-a-requirement)). `run::pin::runtime_for`
+orders what decides: the pin, else the runtime the instance is recorded on
+(`rebuild` only), else the default. So `DEVSANDBOX_RUNTIME` overrides
+neither a pin nor a record.
+
+- **At load**, `resolve_sandbox` refuses it with an `isolation` that engine
+  never gives: `"gvisor"` on podman or Apple `container`
+  (`gvisor::never_on`, the reason `gvisor_support` answers there too) and
+  `"none"` on any.
+- **At `run`**, `run::pin::check` refuses one that isn't on `PATH` or
+  doesn't list its containers within 10 s, before anything is made. There
+  is no fallback. A sandbox without a pin pays for none of this.
+- **At `rebuild`**, a pin naming another runtime than the instance's
+  [moves it](instances/rebuild-and-drift.md#moving-to-another-runtime).
+- **In a fleet**, [placement](daemon/fleet.md#placement) goes only to a
+  host whose capacity lists it.
 
 ## docker and podman (`Dockerlike`)
 
@@ -175,7 +199,13 @@ command. `devsbd daemon` sets the same umask itself at start
 killed, `truncated` set), stderr capped, and a wall-clock timeout (killed and
 reaped, whole process group on unix). For host calls whose output or duration
 a container controls: dispatcher run ops, `devsbd run ls` / `session ls`, the dispatch
-`devsandbox` subprocess. Silent, so safe under the TUI.
+`devsandbox` subprocess. Silent, so safe under the TUI. The
+daemon's poll asks docker's and podman's `info` through it too
+(`runtime::output_within`, `INFO_TIMEOUT`, 10 s) for the capacity report:
+once for `engine_info`, once for `gpu_support`, so a hung engine holds up
+the poll for up to twice that. `run`, `rebuild` and services pass
+`gpu_support` no limit: a slow answer must not turn an optional GPU into
+none.
 
 ## procs
 
@@ -353,12 +383,12 @@ take it as its value (`--debug-log --overlay2=none`).
 docker's `info` can exit 0 with the daemon down, listing `ServerErrors`:
 that is an error, not a missing `runsc`.
 
-podman answers `None` without running a command: `runsc exec` has no `--tty`
+podman answers `None` (`gvisor::never_on`) without running a command: `runsc exec` has no `--tty`
 flag, which podman passes, so no terminal opens. Apple `container` answers
 `None` too: it runs each container in a VM of its own, not under gVisor.
 
 A sandbox asks for it with `isolation = "gvisor"`.
-`commands::run::isolation_decision` turns that into the flags, or refuses
+`commands::run::isolation_on` turns that into the flags, or refuses
 ([lifecycle](instances/lifecycle.md#isolation)). With the flags, a run
 differs in four ways:
 

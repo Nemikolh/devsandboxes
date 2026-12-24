@@ -11,11 +11,13 @@
 //! ([`runtime_restarts`]) the in-container boot hook, not the host, owns
 //! `postStartCommand` on `start`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::{run, services, start};
 use crate::config::{Autostart, Config};
-use crate::runtime::{backend, default_runtime, Backend};
+use crate::runtime::installed::installed_on;
+use crate::runtime::{default_runtime, of, Backend, Runtime};
 use crate::state::State;
 
 pub fn autostart(dir: &Path) {
@@ -29,35 +31,32 @@ pub fn autostart(dir: &Path) {
             return;
         }
     };
-    if !due(state.autostart_boot.get(&project).map(String::as_str), &boot) {
-        return;
+    let default = default_runtime();
+    for (rt, sandboxes) in by_runtime(&config, &state, &project, default) {
+        autostart_on(rt, default, &sandboxes, dir, &state, &project, &boot);
     }
+}
 
-    let sandboxes: Vec<String> = config
-        .sandboxes
-        .keys()
-        .filter(|name| match config.resolve_sandbox(name) {
-            Ok(sandbox) => sandbox.properties.autostart.unwrap_or_default() != Autostart::Off,
-            Err(_) => false,
-        })
-        .cloned()
-        .collect();
-    if sandboxes.is_empty() {
+fn autostart_on(rt: Runtime, default: Runtime, sandboxes: &[String], dir: &Path, state: &State, project: &str, boot: &str) {
+    let pass = pass_key(project, rt);
+    if !due(state.autostart_boot.get(&pass).map(String::as_str), boot) {
         return;
     }
-    if let Err(e) = backend().list(false, crate::runtime::NAME_PREFIX) {
-        eprintln!(
-            "warning: autostart: {} is not reachable ({e:#}); retried on the next \
-             `run`/`start`/`rebuild` or daemon start",
-            runtime_label(backend().name())
-        );
-        return;
+    if rt == default || installed_on(rt) {
+        if let Err(e) = of(rt).list(false, crate::runtime::NAME_PREFIX) {
+            eprintln!(
+                "warning: autostart: {} is not reachable ({e:#}); retried on the next \
+                 `run`/`start`/`rebuild` or daemon start",
+                runtime_label(of(rt).name())
+            );
+            return;
+        }
     }
 
     let claimed = State::update(|fresh| {
-        let due = due(fresh.autostart_boot.get(&project).map(String::as_str), &boot);
+        let due = due(fresh.autostart_boot.get(&pass).map(String::as_str), boot);
         if due {
-            fresh.autostart_boot.insert(project.clone(), boot);
+            fresh.autostart_boot.insert(pass.clone(), boot.to_string());
         }
         Ok(due)
     });
@@ -73,6 +72,7 @@ pub fn autostart(dir: &Path) {
     let rows: Vec<Row> = state
         .instances
         .iter()
+        .filter(|(_, info)| info.runtime.unwrap_or(default) == rt)
         .map(|(key, info)| Row {
             key,
             sandbox: &info.sandbox,
@@ -81,8 +81,8 @@ pub fn autostart(dir: &Path) {
             not_ready: info.progress.is_some(),
         })
         .collect();
-    let mut elsewhere = super::Elsewhere::new(default_runtime());
-    let actions = actions(&project, &sandboxes, &rows, |key| {
+    let mut elsewhere = super::Elsewhere::new(rt);
+    let actions = actions(project, sandboxes, &rows, |key| {
         let info = &state.instances[key];
         if let Some(why) = elsewhere.why_down(info.runtime()) {
             crate::warning!("autostart: cannot inspect `{key}`: {why}");
@@ -158,6 +158,29 @@ enum Action {
 
 fn due(recorded: Option<&str>, boot: &str) -> bool {
     recorded != Some(boot)
+}
+
+fn by_runtime(config: &Config, state: &State, project: &str, default: Runtime) -> BTreeMap<Runtime, Vec<String>> {
+    let mut out: BTreeMap<Runtime, BTreeSet<String>> = BTreeMap::new();
+    for name in config.sandboxes.keys() {
+        let Ok(sandbox) = config.resolve_sandbox(name) else { continue };
+        if sandbox.properties.autostart.unwrap_or_default() == Autostart::Off {
+            continue;
+        }
+        let own = state.instances.values().filter(|i| i.sandbox == *name && i.project == project);
+        let mut on: BTreeSet<Runtime> = own.map(|i| i.runtime.unwrap_or(default)).collect();
+        if on.is_empty() {
+            on.insert(sandbox.properties.runtime.unwrap_or(default));
+        }
+        for rt in on {
+            out.entry(rt).or_default().insert(name.clone());
+        }
+    }
+    out.into_iter().map(|(rt, names)| (rt, names.into_iter().collect())).collect()
+}
+
+fn pass_key(project: &str, rt: Runtime) -> String {
+    format!("{project}@{}", rt.key())
 }
 
 fn actions(
@@ -304,6 +327,35 @@ mod tests {
 
     fn child<'a>(key: &'a str, sandbox: &'a str, project: &'a str) -> Row<'a> {
         Row { key, sandbox, project, child: true, not_ready: false }
+    }
+
+    #[test]
+    fn a_pass_per_runtime_so_one_down_holds_back_only_its_sandboxes() {
+        let config = Config::parse(
+            "[sandbox.off]\nimage = \"i\"\n[sandbox.plain]\nimage = \"i\"\nautostart = true\n\
+             [sandbox.pinned]\nimage = \"i\"\nautostart = true\nruntime = \"podman\"\n",
+        )
+        .unwrap();
+        let (docker, podman) = (Runtime::Docker, Runtime::Podman);
+        let mut state = State::default();
+        let runtimes = |state: &State, default| by_runtime(&config, state, "proj", default);
+        assert_eq!(runtimes(&state, docker), BTreeMap::from([(docker, names(&["plain"])), (podman, names(&["pinned"]))]));
+        assert_eq!(runtimes(&state, podman), BTreeMap::from([(podman, names(&["pinned", "plain"]))]));
+
+        let mut on = |name: &str, sandbox: &str, runtime: &str| {
+            let value = serde_json::json!({
+                "sandbox": sandbox, "project": "proj", "container": "c", "runtime": runtime, "folder": "/f",
+                "workspace": "/w", "created_unix": 0,
+            });
+            state.instances.insert(name.into(), serde_json::from_value(value).unwrap());
+        };
+        on("web", "pinned", "docker");
+        on("one", "plain", "docker");
+        on("two", "plain", "podman");
+        let got = runtimes(&state, docker);
+        assert_eq!(got, BTreeMap::from([(docker, names(&["pinned", "plain"])), (podman, names(&["plain"]))]), "where they are");
+
+        assert_eq!(pass_key("proj", docker), "proj@docker");
     }
 
     fn names(list: &[&str]) -> Vec<String> {

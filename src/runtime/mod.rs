@@ -33,6 +33,7 @@ pub use dockerlike::Dockerlike;
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
@@ -58,6 +59,10 @@ fn split_env(entries: Vec<String>) -> Vec<(String, String)> {
         .filter_map(|e| e.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
         .collect()
 }
+
+const INFO_CAP: usize = 4 * 1024 * 1024;
+
+pub const INFO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const RUNTIME_ENV: &str = "DEVSANDBOX_RUNTIME";
 
@@ -107,6 +112,16 @@ pub enum Runtime {
 }
 
 impl Runtime {
+    pub const ALL: [Runtime; 3] = [Runtime::Docker, Runtime::Podman, Runtime::Apple];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Runtime::Docker => "docker",
+            Runtime::Podman => "podman",
+            Runtime::Apple => "apple",
+        }
+    }
+
     fn parse(name: &str) -> Option<Runtime> {
         Some(match name {
             "docker" => Runtime::Docker,
@@ -339,9 +354,9 @@ pub trait Backend: Send + Sync {
 
     fn identity_fast_path(&self) -> Result<identity::FastPath>;
 
-    fn engine_info(&self) -> Result<identity::EngineInfo>;
+    fn engine_info(&self, within: Duration) -> Result<identity::EngineInfo>;
 
-    fn gpu_support(&self) -> Result<gpu::GpuSupport>;
+    fn gpu_support(&self, within: Option<Duration>) -> Result<gpu::GpuSupport>;
 
     fn gvisor_support(&self) -> Result<gvisor::GvisorSupport>;
 
@@ -424,6 +439,21 @@ pub(crate) fn without_self_ps(text: &str) -> String {
         .join("\n")
 }
 
+fn output_within(cmd: &mut Command, limit: Duration) -> Result<String> {
+    let bin = cmd.get_program().to_string_lossy().into_owned();
+    let first = cmd.get_args().next().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    let out = match bounded::run(cmd.stdin(std::process::Stdio::null()), INFO_CAP, limit) {
+        Ok(out) => out,
+        Err(bounded::Error::Io(e)) => bail!("failed to run {bin} (is it installed?): {e}"),
+        Err(e) => bail!("{bin} {first}: {e}"),
+    };
+    if !out.status.success() || out.truncated {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("{bin} {first}: {}", stderr.lines().next().unwrap_or("non-zero exit").trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 pub(crate) fn split_kv(pair: &str) -> (String, String) {
     match pair.split_once('=') {
         Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
@@ -488,9 +518,21 @@ mod tests {
             assert_eq!(rt.command().get_program(), bin);
             assert_eq!(rt.command().get_args().count(), 0);
             assert_eq!(Runtime::parse(rt.name()), Some(runtime), "`{RUNTIME_ENV}` takes the backend's name");
+            assert_eq!(Runtime::parse(runtime.key()), Some(runtime), "and the config key's value");
+            assert_eq!(serde_json::to_value(runtime).unwrap(), runtime.key());
         }
         assert_eq!(Runtime::parse("lxc"), None);
         assert_eq!(backend().runtime(), default_runtime());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_within_a_limit_answers_fails_or_is_given_up_on() {
+        let ask = |script: &str, limit| output_within(Command::new(SH).args(["-c", script]), limit);
+        assert_eq!(ask("echo ' 8 '", INFO_TIMEOUT).unwrap(), "8");
+        assert_eq!(ask("echo down >&2; exit 3", INFO_TIMEOUT).unwrap_err().to_string(), "/bin/sh -c: down");
+        let e = ask("sleep 30", Duration::from_millis(50)).unwrap_err().to_string();
+        assert!(e.contains("timed out"), "{e}");
     }
 
     #[test]

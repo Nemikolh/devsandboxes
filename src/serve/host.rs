@@ -579,7 +579,7 @@ mod tests {
                 }),
                 on_snapshot: Box::new(move |_, params| pushed.lock().unwrap().push(params)),
                 own: Box::new(Own::default),
-                capacity: Arc::new(HostCapacity::new(Arc::new(|| panic!("info asked")), Arc::new(|| panic!("gpu asked")), Arc::new(|| false))),
+                capacity: Arc::new(HostCapacity::new(Arc::new(|| panic!("info asked")), Arc::new(|| panic!("gpu asked")), Arc::new(Vec::new))),
                 engines: Arc::clone(&fakes) as Arc<dyn Engines>,
                 stream: Arc::new(|_| panic!("a stream started")),
                 state: Box::new(|| Ok(State::default())),
@@ -605,7 +605,7 @@ mod tests {
         assert!(pushed.len() >= 2, "{pushed:?}");
         for p in pushed.iter() {
             let runtime = &p["runtimes"][0];
-            assert_eq!((&runtime["installed"], &runtime["error"], &p["capacity"]["runtime"]), (&json!(false), &Value::Null, &json!(false)), "{p}");
+            assert_eq!((&runtime["installed"], &runtime["error"], &p["capacity"]["runtimes"]), (&json!(false), &Value::Null, &json!([])), "{p}");
         }
         assert!(!listed.load(Ordering::SeqCst), "nothing listed");
         assert!(fakes.asked.lock().unwrap().is_empty(), "nothing asked");

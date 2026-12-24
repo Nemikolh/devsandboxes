@@ -9,12 +9,13 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::config::{Isolation, SandboxProperties};
-use crate::runtime::gvisor::GvisorSupport;
-use crate::runtime::{every_network, Backend};
+use crate::runtime::gvisor::{never_on, GvisorSupport};
+use crate::runtime::installed::installed_on;
+use crate::runtime::{every_network, Backend, Runtime};
 
 use super::enabled_features;
 
-pub(crate) fn isolation_decision(
+fn isolation_decision(
     wanted: Option<Isolation>,
     support: impl FnOnce() -> Result<GvisorSupport>,
 ) -> Result<Vec<String>> {
@@ -29,6 +30,19 @@ pub(crate) fn isolation_decision(
         Err(e) => format!("cannot tell whether the runtime has gVisor: {e:#}"),
     };
     bail!("`isolation = \"gvisor\"` can't be had here: {why}")
+}
+
+pub(crate) fn isolation_on(rt: &dyn Backend, wanted: Option<Isolation>) -> Result<Vec<String>> {
+    isolation_decision(wanted, || rt.gvisor_support())
+        .map_err(|e| anyhow::anyhow!("{e:#}{}", docker_hint(wanted, rt.runtime(), || installed_on(Runtime::Docker))))
+}
+
+fn docker_hint(wanted: Option<Isolation>, on: Runtime, docker_installed: impl FnOnce() -> bool) -> &'static str {
+    if wanted == Some(Isolation::Gvisor) && never_on(on).is_some() && docker_installed() {
+        " (docker is installed here: `runtime = \"docker\"` on the sandbox runs it there)"
+    } else {
+        ""
+    }
 }
 
 pub(super) fn refuse_privileged(isolation_args: &[String], features: &[String]) -> Result<()> {
@@ -54,7 +68,7 @@ pub(crate) fn check_start(
 }
 
 pub(crate) fn check_rebuild(rt: &dyn Backend, dir: &Path, props: &SandboxProperties) -> Result<()> {
-    let isolation_args = isolation_decision(props.isolation, || rt.gvisor_support())?;
+    let isolation_args = isolation_on(rt, props.isolation)?;
     if isolation_args.is_empty() {
         return Ok(());
     }
@@ -116,6 +130,17 @@ mod tests {
         assert_eq!(e, "`isolation = \"gvisor\"` can't be had here: docker has no `runsc` runtime");
         let e = err(|| bail!("docker info: connection refused"));
         assert!(e.contains("`isolation = \"gvisor\"`") && e.contains("connection refused"), "{e}");
+    }
+
+    #[test]
+    fn a_refusal_points_at_docker_only_where_docker_would_help() {
+        let gvisor = Some(Isolation::Gvisor);
+        for rt in [Runtime::Podman, Runtime::Apple] {
+            assert!(docker_hint(gvisor, rt, || true).contains("`runtime = \"docker\"`"));
+            assert_eq!(docker_hint(gvisor, rt, || false), "");
+            assert_eq!(docker_hint(Some(Isolation::Vm), rt, || true), "");
+        }
+        assert_eq!(docker_hint(gvisor, Runtime::Docker, || true), "", "it is on docker already");
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::commands::Envelope;
 use crate::config::{build_inputs, short_hash, Build, Config, ResolvedService, ServiceScope};
 use crate::render::Cell;
 use crate::style::{Role, Style};
+use crate::runtime::installed::installed_on;
 use crate::runtime::{default_runtime, of, Backend, ContainerRef, ContainerRow, Runtime, ServiceEndpoint, NAME_PREFIX};
 use crate::state::{Instance, PhaseView, State};
 
@@ -243,7 +244,7 @@ fn ensure_service(
         None => {
             let (gpu_args, warnings) = super::run::gpu_decision(
                 service.spec.host_requirements.as_ref().and_then(|h| h.gpu_need()),
-                || rt.gpu_support(),
+                || rt.gpu_support(None),
                 policy.as_ref().is_none_or(|p| p.allow.gpus),
                 Some(&service.name),
             )?;
@@ -495,6 +496,42 @@ fn check_port_conflicts(rt: &dyn Backend, container: &str, ports: &[String]) -> 
     Ok(())
 }
 
+pub(crate) fn globals(config: &Config, names: &[String]) -> Vec<String> {
+    let global = |name: &&String| config.resolve_service(name).is_ok_and(|s| s.spec.scope == ServiceScope::Global);
+    names.iter().filter(global).cloned().collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct TakenPort {
+    pub(crate) service: String,
+    pub(crate) container: String,
+    pub(crate) port: String,
+}
+
+pub(crate) fn taken_ports(config: &Config, project: &str, instance_id: &str, names: &[String]) -> Result<Vec<TakenPort>> {
+    taken_ports_in(config, project, instance_id, names, host_port_free)
+}
+
+fn taken_ports_in(
+    config: &Config,
+    project: &str,
+    instance_id: &str,
+    names: &[String],
+    free: impl Fn(&BarePort) -> bool,
+) -> Result<Vec<TakenPort>> {
+    let mut taken = Vec::new();
+    for name in names {
+        let service = config.resolve_service(name)?;
+        let container = match service.spec.scope {
+            ServiceScope::Global => service_container(project, name),
+            ServiceScope::Isolated => isolated_service_container(project, instance_id, name),
+        };
+        let ports = service.spec.ports.iter().filter_map(|p| BarePort::host_side(p)).filter(|p| !free(p));
+        taken.extend(ports.map(|p| TakenPort { service: name.clone(), container: container.clone(), port: p.port.to_string() }));
+    }
+    Ok(taken)
+}
+
 fn port_taken_elsewhere<'a>(
     rt: Runtime,
     container: &str,
@@ -579,14 +616,33 @@ pub(crate) fn project_runtimes(state: &State, project: &str, default: Runtime) -
     std::iter::once(default).chain(recorded).collect()
 }
 
+pub(crate) fn config_runtimes(
+    state: &State,
+    project: &str,
+    config: &Config,
+    default: Runtime,
+    installed: impl Fn(Runtime) -> bool,
+) -> Vec<Runtime> {
+    let mut runtimes = project_runtimes(state, project, default);
+    let pinned = config.pinned_runtimes().into_iter().filter(|rt| !runtimes.contains(rt) && installed(*rt));
+    runtimes.extend(pinned.collect::<Vec<_>>());
+    runtimes
+}
+
 struct Sweep {
     runtimes: Vec<Runtime>,
     skipped: BTreeSet<Runtime>,
+    optional: BTreeSet<Runtime>,
 }
 
 impl Sweep {
     fn over(runtimes: Vec<Runtime>) -> Sweep {
-        Sweep { runtimes, skipped: BTreeSet::new() }
+        Sweep { runtimes, skipped: BTreeSet::new(), optional: BTreeSet::new() }
+    }
+
+    fn needing(mut self, needed: &[Runtime]) -> Sweep {
+        self.optional = self.runtimes.iter().copied().filter(|rt| !needed.contains(rt)).collect();
+        self
     }
 
     fn each<T>(&mut self, mut f: impl FnMut(Runtime) -> Result<T>) -> Result<Vec<(Runtime, T)>> {
@@ -609,10 +665,10 @@ impl Sweep {
     }
 
     fn finish(self) -> Result<()> {
-        if self.skipped.is_empty() {
+        let names: Vec<&str> = self.skipped.difference(&self.optional).map(|rt| of(*rt).name()).collect();
+        if names.is_empty() {
             return Ok(());
         }
-        let names: Vec<&str> = self.skipped.iter().map(|rt| of(*rt).name()).collect();
         bail!("skipped {}: see the warnings above", names.join(" and "))
     }
 }
@@ -713,7 +769,9 @@ pub fn gc(dir: &Path, force: bool) -> Result<()> {
     let project = project_id(dir)?;
     let config = gc_config(dir)?;
 
-    let mut sweep = Sweep::over(project_runtimes(&State::load()?, &project, default_runtime()));
+    let state = State::load()?;
+    let recorded = project_runtimes(&state, &project, default_runtime());
+    let mut sweep = Sweep::over(config_runtimes(&state, &project, &config, default_runtime(), installed_on)).needing(&recorded);
     let listed: BTreeMap<_, _> = sweep.each(|rt| of(rt).list(true, NAME_PREFIX))?.into_iter().collect();
     let state = State::load()?;
     let running = maybe_running(&state, &sweep.runtimes, &listed, ask_running);
@@ -1821,6 +1879,27 @@ image = "node"
         assert_eq!(alone.each(down(D)).unwrap_err().to_string(), "no socket", "as it always failed");
         assert_eq!(alone.on(D), "");
         assert!(Sweep::over(vec![D, P]).finish().is_ok());
+
+        let mut only_pinned = Sweep::over(vec![D, P]).needing(&[P]);
+        assert_eq!(only_pinned.each(down(D)).unwrap(), [(P, P)]);
+        assert!(only_pinned.finish().is_ok(), "nothing recorded there: a warning is enough");
+        let mut recorded = Sweep::over(vec![D, P]).needing(&[D, P]);
+        recorded.each(down(D)).unwrap();
+        assert!(recorded.finish().is_err());
+    }
+
+    #[test]
+    fn the_taken_host_ports_of_a_sandboxes_services() {
+        let config = Config::parse(
+            "[services.db]\nscope = \"global\"\nimage = \"i\"\nports = [\"5432:5432\", \"6000:6000\", \"7000\"]\n\
+             [services.own]\nscope = \"isolated\"\nimage = \"i\"\nports = [\"127.0.0.1:5432:5432\"]\n",
+        )
+        .unwrap();
+        let names = ["db".to_string(), "own".to_string()];
+        let taken = taken_ports_in(&config, "proj", "web", &names, |p| p.port != 5432).unwrap();
+        let port = |service: &str, container: String| TakenPort { service: service.into(), container, port: "5432".into() };
+        assert_eq!(taken, [port("db", service_container("proj", "db")), port("own", isolated_service_container("proj", "web", "own"))]);
+        assert!(taken_ports_in(&config, "proj", "web", &["gone".to_string()], |_| true).is_err());
     }
 
     #[test]
@@ -1831,6 +1910,18 @@ image = "node"
         assert_eq!(project_runtimes(&state, "proj", P), [P, D]);
         assert_eq!(project_runtimes(&state, "proj", Runtime::Apple), [Runtime::Apple, D, P]);
         assert_eq!(project_runtimes(&State::default(), "proj", D), [D]);
+    }
+
+    #[test]
+    fn a_configs_runtimes_add_the_installed_ones_its_sandboxes_ask_for() {
+        let config = |pin: &str| Config::parse(&format!("[sandbox.a]\nimage = \"i\"\nfolder = \".\"\n{pin}")).unwrap();
+        let pinned = config("runtime = \"podman\"");
+        let state = State::default();
+        assert_eq!(config_runtimes(&state, "proj", &pinned, D, |rt| rt == P), [D, P]);
+        assert_eq!(config_runtimes(&state, "proj", &pinned, D, |_| false), [D], "never made anything here");
+        assert_eq!(config_runtimes(&state, "proj", &pinned, P, |_| panic!("asked")), [P]);
+        assert_eq!(config_runtimes(&placed(&[("app-1", P)]), "proj", &pinned, D, |_| panic!("asked")), [D, P]);
+        assert_eq!(config_runtimes(&state, "proj", &config(""), D, |_| panic!("asked")), [D]);
     }
 
     #[test]
