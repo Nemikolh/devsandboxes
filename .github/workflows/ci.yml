@@ -117,6 +117,39 @@ jobs:
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
 
+  gvisor-podman-rounds:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
+      - run: scripts/build-devsbd.sh
+      - name: Start a systemd user manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          dir="/run/user/$(id -u)"
+          for _ in $(seq 100); do [ -S "$dir/bus" ] && break; sleep 0.1; done
+          echo "XDG_RUNTIME_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Podman
+        run: |
+          podman version
+          podman info --format '{{.Host.Security.Rootless}} {{.Host.IDMappings.UIDMap}}'
+      - name: Install gVisor, again, remove and install
+        run: |
+          cargo run --bin devsandbox -- install gvisor --runtime podman --yes
+          cargo run --bin devsandbox -- install gvisor --runtime podman --yes | grep "already set up"
+          cargo run --bin devsandbox -- install gvisor --runtime podman --remove --yes
+          cargo run --bin devsandbox -- install gvisor --runtime podman --yes
+        env:
+          DEVSANDBOX_RUNTIME: podman
+          DEVSANDBOX_DEVSBD_REQUIRED: "1"
+      - run: cargo test --bin devsandbox --no-run
+        env: {DEVSANDBOX_RUNTIME: podman, DEVSANDBOX_DEVSBD_REQUIRED: "1"}
+      - run: for i in 1 2 3 4 5; do echo "round $i"; cargo test --bin devsandbox gvisor; done
+        env: {DEVSANDBOX_RUNTIME: podman, DEVSANDBOX_DEVSBD_REQUIRED: "1"}
+
   service-manager-macos:
     runs-on: macos-latest
     steps:
