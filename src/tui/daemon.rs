@@ -1301,7 +1301,14 @@ mod tests {
             inbox::ops::apply(&via_ops, std::slice::from_ref(op), "tui").unwrap();
         }
         let strip = |path: &std::path::Path| -> String {
-            let i = inbox::ops::load(path).unwrap();
+            let mut i = inbox::ops::load(path).unwrap();
+            for item in i.threads.iter_mut().flat_map(|t| &mut t.feed) {
+                if let inbox::ItemKind::Message { form: Some(form), .. } = &mut item.kind
+                    && let inbox::FormState::Submitted { at, .. } = &mut form.state
+                {
+                    *at = 0;
+                }
+            }
             let events = inbox::ops::events(path, "d-id").unwrap();
             let t: Vec<_> = i.threads.iter().map(|t| (t.id, t.kind, t.state, t.unread, t.feed.iter().map(|f| f.kind.clone()).collect::<Vec<_>>())).collect();
             let e: Vec<_> = events.into_iter().map(|(_, e)| (e.kind.as_str().to_string(), e.action, e.text, e.message, e.form, e.answers)).collect();
