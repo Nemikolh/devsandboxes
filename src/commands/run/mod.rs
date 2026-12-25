@@ -2142,7 +2142,8 @@ mod tests {
             let info = state.instances.get(&name).expect("instance recorded");
             assert!(info.devsbd_arch.is_some(), "{:?}", info.devsbd_error);
             let probes: Vec<&String> = state.identity_probes.keys().collect();
-            assert!(probes.iter().all(|k| k.ends_with(" --runtime runsc")) && !probes.is_empty(), "{probes:?}");
+            let isolated = format!(" {}", crate::test_support::gvisor_args().join(" "));
+            assert!(probes.iter().all(|k| k.ends_with(&isolated)) && !probes.is_empty(), "{probes:?}");
 
             let touch = ["sh".to_string(), "-c".into(), "touch owned-by-me".into()];
             let argv = crate::commands::exec::exec_argv_with(info, false, false, &touch, false);

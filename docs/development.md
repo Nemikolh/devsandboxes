@@ -174,9 +174,10 @@ Tests that need a container runtime or the embedded helper
 it is missing, and fail when the `CI` variable is set. They run against
 the runtime `DEVSANDBOX_RUNTIME` selects (`docker`, `podman`, or
 `container` for Apple container). Those marked `docker_test(gvisor)` also
-need gVisor registered with docker, and pass as not applicable under
-another runtime: `scripts/install-runsc.sh` installs the release CI tests
-against (x86_64 Linux; it uses `sudo` and restarts docker). Those marked
+need gVisor on that runtime, and pass as not applicable under Apple
+container: `cargo run -- install gvisor --runtime <docker|podman>` sets up
+the release CI tests against
+([Installing gVisor](architecture/runtimes.md#installing-gvisor)). Those marked
 `docker_test(two_runtimes)` (`tests/two_runtimes.rs`) drive the built binary
 with docker and podman side by side, whatever `DEVSANDBOX_RUNTIME` says:
 they need both to answer. On CI they apply to the `test-podman` job only,
@@ -194,7 +195,9 @@ cited in code and every relative link in the docs.
 requests:
 
 - `test` builds the helper, the page and the sidecar (*Building*),
-  installs gVisor (`scripts/install-runsc.sh`), then runs `cargo test --workspace` with `DEVSANDBOX_DEVSBD_REQUIRED=1`,
+  installs gVisor for docker with the binary it built (`devsandbox install
+  gvisor`, run a second time, removed and installed again, so the verb is
+  tested on a real engine), then runs `cargo test --workspace` with `DEVSANDBOX_DEVSBD_REQUIRED=1`,
   `DEVSANDBOX_WEB_REQUIRED=1` and `DEVSANDBOX_DEVSBTS_REQUIRED=1`: the
   helper-gated tests (*Checks*) have a helper to install, and the binary
   under test embeds the page and the sidecar.
@@ -213,7 +216,8 @@ requests:
 - `test-podman` runs the same Rust suite, without the page or the
   sidecar, under rootless podman as the runner user
   (`DEVSANDBOX_RUNTIME=podman`), the runtime mode `test` can't reach;
-  docker-only tests pass as not applicable. The runner's own docker is up
+  docker-only tests pass as not applicable. It installs gVisor for podman
+  the way `test` does for docker. The runner's own docker is up
   too, so this is the job that runs `tests/two_runtimes.rs`. Rootless podman's systemd cgroup manager needs a user
   session, as on a desktop (without one it half falls back to
   cgroupfs), so linger starts one here too. The job is pinned to

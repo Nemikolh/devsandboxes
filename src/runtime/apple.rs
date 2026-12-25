@@ -347,6 +347,11 @@ impl Backend for AppleContainer {
         Ok(false)
     }
 
+    #[cfg(unix)]
+    fn gvisor_containers(&self) -> Result<Vec<(String, bool)>> {
+        Ok(Vec::new())
+    }
+
     fn identity_canary(
         &self,
         _image: &str,

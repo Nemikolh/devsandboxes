@@ -108,7 +108,7 @@ orders what decides: the pin, else the runtime the instance is recorded on
 neither a pin nor a record.
 
 - **At load**, `resolve_sandbox` refuses it with an `isolation` that engine
-  never gives: `"gvisor"` on podman or Apple `container`
+  never gives: `"gvisor"` on Apple `container`
   (`gvisor::never_on`, the reason `gvisor_support` answers there too) and
   `"none"` on any.
 - **At `run`**, `run::pin::check` refuses one that isn't on `PATH` or
@@ -297,7 +297,7 @@ the machine that asked (a machine probes for itself, with its own
 `~/.docker/config.json`), else `docker:context=default`;
 `podman:host=<CONTAINER_HOST>`, else
 `podman:connection=<CONTAINER_CONNECTION>`, else `podman:default`. A
-sandbox under gVisor adds ` --runtime runsc`: its answer is kept apart. A
+sandbox under gVisor adds its `--runtime` flag (` --runtime runsc`): its answer is kept apart. A
 changed key is a fresh probe. A change behind the same key (a reinstalled
 engine, podman's default connection switched) needs `--reprobe`.
 
@@ -368,8 +368,11 @@ here, as a `runtime::gvisor::GvisorSupport`, whose `run_args` are the flags:
 - `Runsc`: `--runtime runsc`. docker only, when its `info` lists a runtime
   named `runsc` under `Runtimes` whose `runtimeArgs` turn the root overlay
   off (`gvisor::docker`).
-- `None(reason)`: anything else. On docker the reason names the command that
-  registers `runsc` correctly.
+- `Podman`: `--runtime devsandbox-gvisor`. Rootless podman on this host
+  only, when `podman info --runtime devsandbox-gvisor` answers with an OCI
+  runtime of that name whose version is `runsc`'s (`gvisor::podman`).
+- `None(reason)`: anything else. The reason names `devsandbox install
+  gvisor` where that would fix it.
 
 The overlay flag is `--overlay2=none`. By default runsc puts the container's
 root filesystem under an overlay and drops it when the container stops. A
@@ -384,9 +387,16 @@ take it as its value (`--debug-log --overlay2=none`).
 docker's `info` can exit 0 with the daemon down, listing `ServerErrors`:
 that is an error, not a missing `runsc`.
 
-podman answers `None` (`gvisor::never_on`) without running a command: `runsc exec` has no `--tty`
-flag, which podman passes, so no terminal opens. Apple `container` answers
-`None` too: it runs each container in a VM of its own, not under gVisor.
+When podman's probe fails, a plain `podman info` tells why: if that fails
+too podman is down, an error; a podman that is a remote client (it has no
+`--runtime` flag) or that runs as root is `None`, with that as the reason;
+else the runtime isn't registered. Apple `container` always answers `None`
+(`gvisor::never_on`): it runs each container in a VM of its own, not under
+gVisor.
+
+Whether an existing container runs under gVisor (`Backend::under_gvisor`) is
+read from its `inspect`: `HostConfig.Runtime` on docker, `OCIRuntime` on
+podman, whose `HostConfig.Runtime` is always `oci`.
 
 A sandbox asks for it with `isolation = "gvisor"`.
 `commands::run::isolation_on` turns that into the flags, or refuses
@@ -399,16 +409,66 @@ differs in four ways:
   (`claims::probe_bundle`) and `devsandbox update`'s container.
 - **Networks** are all passed at `run`, as repeated `--network`
   (`run::isolation::network_args`): gVisor never sees one connected later.
-- **Names**: docker answers DNS on its own networks at `127.0.0.11`, which
+- **Names**, on docker: docker answers DNS on its own networks at `127.0.0.11`, which
   gVisor's network stack doesn't reach, so neither service nor outside
   names resolve there. `Dockerlike::wire_service_dns` writes both files
   instead ([services](instances/services.md#under-gvisor)). A sandbox
   without services is on docker's default network, where docker puts real
-  nameservers in `/etc/resolv.conf`, and needs nothing.
+  nameservers in `/etc/resolv.conf`, and needs nothing. podman's DNS is at
+  its network's gateway, an ordinary address, so a sandbox there is wired
+  [as without gVisor](instances/services.md#on-podman).
 - **`privileged`** is refused, the sandbox's or a feature's.
 
 Outside the boundary, on the engine's ordinary runtime: image builds,
 feature installs (they are builds), and the sandbox's services.
+
+### Installing gVisor
+
+`devsandbox install gvisor` (`src/commands/install.rs`) sets up one engine:
+`--runtime`, else the default one. Linux on x86_64 or aarch64 only. It asks
+before it changes anything; without a terminal it needs `--yes`, else it
+says what it would do and fails. When the engine already has the pinned
+version it says so and exits 0, and another version of ours is replaced,
+naming the containers still running on the old one.
+[Why a pinned release, and why a wrapper](decisions.md#gvisor-is-installed-pinned).
+
+**The release** (`install/archive.rs`) is one version, with the archive's
+sha512 per architecture in the source. `curl` downloads it to a private
+directory, the hash is checked over the bytes in memory, and those same bytes
+are decompressed and unpacked in-process. Only `runsc` and the programs of
+`gvisor-bin/` come out: `runsc` starts its sandbox through them and looks
+for them next to itself.
+
+**podman** (`install/podman.rs`), as the user:
+
+- `<data dir>/gvisor/` holds `runsc`, `gvisor-bin/` and the wrapper
+  `devsandbox-gvisor`, which drops `--tty` from its arguments and runs
+  `runsc --overlay2=none --network=sandbox --ignore-cgroups`.
+- `containers/containers.conf.d/devsandbox.conf`, in `$XDG_CONFIG_HOME` or
+  `~/.config`, registers the wrapper under `[engine.runtimes]`. No other
+  file of podman's is touched.
+- `gvisor_support` then has to see it. With `CONTAINERS_CONF` set podman
+  reads that file only, so this is refused up front.
+
+A remote podman and a rootful one are refused.
+
+**docker** (`install/docker.rs`) needs root, for one script. It is printed in
+full before the question, then run with `sudo` (directly when already root).
+The script copies the programs into a new directory under
+`/usr/local/lib/devsandbox/gvisor`, checks the copies with `sha256sum`
+against hashes computed while unpacking, renames them into place, runs
+`runsc install -- --overlay2=none` (which edits `/etc/docker/daemon.json`)
+and reloads docker, which leaves running containers alone. The command then
+waits for docker's `info` to list it. A `runsc` registered from elsewhere is
+left alone when sandboxes can use it, and replaced, which the question says,
+when it drops files. Rootless docker, Docker Desktop and a daemon elsewhere
+are refused.
+
+**`--remove`** is refused while a container of that engine, running or not,
+uses the runtime, and names them. On podman it deletes the drop-in and the
+directory. On docker it runs `runsc uninstall`, reloads and deletes the
+directory, and only when the registration points there; it is refused when
+`runsc` is docker's default runtime.
 
 ## Adding a runtime
 

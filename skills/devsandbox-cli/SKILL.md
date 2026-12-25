@@ -430,6 +430,13 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
      stopped one is started there first unless `--no-start`, and its endpoint is
      checked only when each stream opens. The global `--machine` is
      refused. Needs `devsandbox serve` (started if needed).
+   - **`install gvisor [--runtime docker|podman] [--remove] [--yes]`**: sets
+     up gVisor for `isolation = "gvisor"` (Linux; docker or rootless podman).
+     It changes the host, with `sudo` and a docker reload on docker: when a
+     `run` refuses for want of it, tell the user to run it in a terminal
+     rather than passing `--yes` yourself. Off a terminal and without
+     `--yes` it only says what it would do, and fails. `--remove` is
+     refused while a container uses it.
    - **`serve [--keep-alive]`**, **`serve install|uninstall`**, **`api
      --stdio`** — the host daemon in the foreground, from login, and its API
      relayed over stdin/stdout (plumbing).

@@ -344,7 +344,7 @@ pub enum Checkout {
 pub enum Isolation {
     /// No container at all. Not built: refused at resolve.
     None,
-    /// A userspace kernel per container (gVisor's `runsc`), on docker.
+    /// A userspace kernel per container (gVisor's `runsc`), on docker or rootless podman.
     Gvisor,
     /// A VM per sandbox. Not built: refused at resolve.
     Vm,
@@ -2117,11 +2117,10 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
             assert!(e.contains("sandbox `app`") && Runtime::ALL.iter().all(|rt| e.contains(&format!("`{}`", rt.key()))), "{e}");
         }
         let gvisor = "isolation = \"gvisor\"";
-        for rt in [Runtime::Podman, Runtime::Apple] {
-            let e = err(gvisor, &pin(rt));
-            assert!(e.contains(gvisor) && e.contains(&pin(rt)) && e.contains(&crate::runtime::gvisor::never_on(rt).unwrap()), "{e}");
-        }
-        assert!(resolve(gvisor, &pin(Runtime::Docker)).is_ok());
+        let (apple, never) = (pin(Runtime::Apple), crate::runtime::gvisor::never_on(Runtime::Apple).unwrap());
+        let e = err(gvisor, &apple);
+        assert!(e.contains(gvisor) && e.contains(&apple) && e.contains(&never), "{e}");
+        assert!(resolve(gvisor, &pin(Runtime::Docker)).is_ok() && resolve(gvisor, &pin(Runtime::Podman)).is_ok());
         for rt in Runtime::ALL {
             let e = err("isolation = \"none\"", &pin(rt));
             assert!(e.contains("`isolation = \"none\"`") && e.contains(&pin(rt)), "{e}");

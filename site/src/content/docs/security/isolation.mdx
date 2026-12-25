@@ -18,14 +18,20 @@ If the host can't provide it, `run` refuses and says why. The sandbox never runs
 
 ## Set up gVisor
 
-It works with docker on Linux. [Install gVisor](https://gvisor.dev/docs/user_guide/install/), then register it with docker:
+It works with docker and rootless podman, on Linux (x86_64 and aarch64):
 
 ```bash
-sudo runsc install -- --overlay2=none
-sudo systemctl restart docker   # stops your running containers
+devsandbox install gvisor
 ```
 
-`--overlay2=none` matters: without it, gVisor drops everything a sandbox wrote outside its mounts when it stops, so devsandbox refuses to use it.
+It downloads the gVisor release this devsandbox is tested with, checks its hash and registers it with the runtime your sandboxes use. Pick another with `--runtime docker` or `--runtime podman`.
+
+- **docker** needs root. It shows you the script it will run with `sudo` before it asks, and reloads docker, which leaves your containers running.
+- **podman** needs no root: it adds files to your own data and config directories only.
+
+Run it again after updating devsandbox to get a newer gVisor, then stop and start your sandboxes. `devsandbox install gvisor --remove` takes it away, once no container uses it.
+
+If you registered `runsc` with docker yourself, devsandbox uses it as long as it has `--overlay2=none`. Without that flag gVisor drops everything a sandbox wrote outside its mounts when it stops, so `install` offers to replace it.
 
 Check it from a sandbox:
 
@@ -34,9 +40,9 @@ devsandbox run untrusted
 devsandbox exec untrusted cat /proc/version   # 4.19.0-gvisor
 ```
 
-If docker isn't the runtime your host uses by default, add `runtime = "docker"` to the sandbox. That key only picks where it runs; `isolation` is what sets the boundary.
+If you set it up for another runtime than your host's default, name it on the sandbox, such as `runtime = "podman"`. That key only picks where it runs; `isolation` is what sets the boundary.
 
-Podman isn't supported yet, and Apple `container` is refused: it already runs each container in its own VM, which isn't gVisor. macOS and rootless docker are untested.
+Apple `container` is refused: it already runs each container in its own VM, which isn't gVisor. `install` also refuses rootful podman, rootless docker, Docker Desktop and engines on another host.
 
 ## Turn it on for an existing sandbox
 
@@ -46,7 +52,7 @@ Add `isolation` to its config, then `devsandbox rebuild` it. Until you do, a run
 
 gVisor covers the sandbox's container. It doesn't cover:
 
-- Image builds and feature installs, which run on docker's usual runtime.
+- Image builds and feature installs, which run on the engine's usual runtime.
 - The sandbox's [services](/docs/services-and-caches).
 - What you share with the sandbox: it can still change the files in its folder and mounts, use the network, and use the [credentials](/docs/security/agent-secrets) you allow it.
 
@@ -56,4 +62,5 @@ gVisor covers the sandbox's container. It doesn't cover:
 
 - Starting a process is slower, about 7 times in our test. File work took a little longer and plain computation the same. Expect it in builds and test suites that start many small programs.
 - When docker restarts a sandbox with services on its own, after a reboot for example, names don't resolve in it until you run `devsandbox start`.
+- On podman, memory and CPU limits aren't enforced, and connections to a port published with `-p` in `runArgs` are reset. Use `forwardPorts` or `devsandbox port` instead.
 - GPUs are untested.

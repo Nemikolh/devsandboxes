@@ -13,8 +13,8 @@ limitation means editing this file in the same commit.
 ## In progress
 
 - **runtimes**: a sandbox's boundary and engine. Built: `isolation =
-  "gvisor"` on a sandbox or template (runsc on docker, refused where the
-  host can't); `runtime` pins one to docker, podman or Apple `container`,
+  "gvisor"` on a sandbox or template (on docker and rootless podman, set up by
+  `devsandbox install gvisor`, refused where the host can't); `runtime` pins one to docker, podman or Apple `container`,
   `rebuild` moves its instances there, and placement picks a host that has
   it. `tests/two_runtimes.rs` runs docker and podman side by side. Next:
   `isolation = "vm"`, a VM per sandbox.
@@ -1145,13 +1145,19 @@ is frozen: no new work on it.
   required GPU given, refused and an optional one warned without the
   spec); docker's `--gpus` path, podman and placement on a GPU worker
   have never run on a GPU host (no GPU CI). `run::gpu::gpu_decision`
-- gVisor on podman: refused. `runsc exec` has no `--tty` flag, which podman
-  passes, so no terminal opens. → [runtimes](architecture/runtimes.md#gvisor);
-  `Dockerlike::gvisor_support`
+- gVisor on podman: memory and CPU limits aren't enforced, since a rootless
+  `runsc` runs with `--ignore-cgroups`.
+  → [decisions](architecture/decisions.md#gvisor-is-installed-pinned);
+  `commands::install::podman`
+- gVisor on podman: connections to a port published with `-p` (`runArgs`) are
+  reset. `forwardPorts` and `devsandbox port` go through the helper and work.
+- `devsandbox install gvisor`: rootful podman, a remote engine and rootless
+  docker are refused. aarch64 and podman versions other than 4.9 are
+  untested. `commands::install`
 - gVisor covers the sandbox's container only: image builds, feature
   installs and its services run on the engine's ordinary runtime.
   → [runtimes](architecture/runtimes.md#gvisor)
-- gVisor with services: a container docker restarts by itself (`autostart =
+- gVisor with services, on docker: a container docker restarts by itself (`autostart =
   "runtime"`, a reboot, a daemon restart) resolves neither service nor
   outside names until `devsandbox start`, since docker writes `/etc/hosts`
   and `/etc/resolv.conf` afresh; so does one started while its config
@@ -1165,7 +1171,7 @@ is frozen: no new work on it.
 - gVisor: GPUs under it were never run (`hostRequirements.gpu` passes its
   flags all the same), nor were a bound host socket or a container runtime
   inside the sandbox. `run::isolation::isolation_on`
-- gVisor: `runsc`'s registration is checked at `run`, `rebuild` and
+- gVisor: `runsc`'s registration on docker is checked at `run`, `rebuild` and
   `update`, not at `start`. One changed later to keep the root overlay
   drops the files outside mounts at the next stop.
   `runtime::gvisor::docker`

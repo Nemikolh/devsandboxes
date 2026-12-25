@@ -105,11 +105,37 @@ the fix. Mechanism: [lifecycle](instances/lifecycle.md#isolation).
   Apple `container`'s VM as gVisor (the config names a specific boundary);
   accepting any runtime registered with docker by name (an unknown one may
   isolate less, or lose files at a stop).
-- Why a refusal off docker names `runtime = "docker"` instead of switching to
-  it: the engine is the user's choice, and the instance's volumes and
+- Why a refusal on Apple `container` names `runtime = "docker"` instead of
+  switching to it: the engine is the user's choice, and the instance's volumes and
   services live there.
 - Code: `config::Isolation`, `commands::run::isolation::isolation_on`,
   `runtime::Backend::gvisor_support`
+
+## gVisor is installed pinned
+
+`devsandbox install gvisor` installs one gVisor release, named in the
+source with its hash, and registers it with docker or rootless podman.
+Mechanism: [runtimes](runtimes.md#installing-gvisor).
+
+- Why pinned: a sandbox's boundary is the version the tests ran against, and
+  a hash in the source means a changed download is refused. Updating it is a
+  devsandbox release.
+- Why a wrapper on podman: podman passes `--tty` to the runtime's `exec`,
+  which `runsc` doesn't know, so no terminal opens. The wrapper drops it. It
+  also holds the flags, so podman's config has one path in it.
+- Why `--ignore-cgroups` there: a rootless `runsc` can't make its cgroup,
+  and nothing starts without the flag. The price is that memory and CPU
+  limits aren't enforced on those sandboxes.
+- Why rootless podman only: it is the one CI tests. A rootful one would need a root-owned install, as docker does.
+- Why the copies are checked again as root on docker: the unpacked files
+  belong to the user until then, and any program of theirs could change one
+  between the check and the copy.
+- Why the root script is shown whole: it is the only thing devsandbox runs
+  as root on the host.
+- Rejected: `runsc` alone, without its `gvisor-bin/` (no sandbox starts);
+  the distribution's package or the latest release (another version on each
+  host); replacing a working `runsc` that isn't ours.
+- Code: `commands::install`
 
 ## An instance keeps its runtime
 

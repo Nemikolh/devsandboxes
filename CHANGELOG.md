@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Sandboxes under gVisor.** `isolation = "gvisor"` on a sandbox or template runs its container under [gVisor](https://gvisor.dev), a kernel of its own in userspace instead of the host's, for code you trust less than your own. Docker only: install gVisor, run `sudo runsc install -- --overlay2=none` and restart docker. A host that can't give it refuses the `run` and says why, never running with less, and `privileged`, a feature's included, is refused with it. Services are reached by name as usual. Image builds, feature installs and the sandbox's services stay on docker's ordinary runtime, outside gVisor.
+- **Sandboxes under gVisor.** `isolation = "gvisor"` on a sandbox or template runs its container under [gVisor](https://gvisor.dev), a kernel of its own in userspace instead of the host's, for code you trust less than your own. On docker and rootless podman, on Linux: `devsandbox install gvisor` downloads a pinned gVisor, checks it and registers it (`--runtime docker|podman` picks the engine, `--remove` undoes it). Docker needs `sudo`, for a script it shows first; podman needs no root. A host that can't give it refuses the `run` and says why, never running with less, and `privileged`, a feature's included, is refused with it. Services are reached by name as usual. Image builds, feature installs and the sandbox's services stay on the engine's ordinary runtime, outside gVisor.
 
   ```toml
   [sandbox.untrusted]

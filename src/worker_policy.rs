@@ -423,7 +423,7 @@ impl Policy {
                 }
                 "--runtime" => {
                     let v = value()?;
-                    if v != crate::runtime::gvisor::RUNTIME {
+                    if !crate::runtime::gvisor::is_runtime(&v) {
                         return Err(Refusal::always(format!("`--runtime {v}`")));
                     }
                 }
@@ -808,6 +808,7 @@ mod tests {
             vec!["--security-opt".into(), seccomp.clone()],
             argv(&["--runtime", "runsc", "--network", "devsandbox-net-abc", "--network", "devsandbox-net-abc-x"]),
             argv(&["--runtime=runsc"]),
+            argv(&["--runtime", "devsandbox-gvisor"]),
             vec!["--init".into(), "--restart".into(), "unless-stopped".into(), "-e".into(), "A=--privileged".into()],
             vec!["--user".into(), "root".into(), "-p".into(), "127.0.0.1::5432".into(), "--network-alias".into(), "db".into()],
             vec!["-p".into(), "127.0.0.1:5432:5432".into(), "--publish=[::1]:8080:80".into()],
@@ -925,6 +926,8 @@ mod tests {
             &["--runtime", "runc"],
             &["--runtime=runc"],
             &["--runtime", "runsc-debug"],
+            &["--runtime", "devsandbox-gvisor-2"],
+            &["--runtime", "/tmp/devsandbox-gvisor"],
             &["--runtime="],
             &["--runtime", "runsc", "--runtime", "runc"],
             &["--security-opt", "seccomp=unconfined"],

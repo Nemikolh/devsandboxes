@@ -739,7 +739,7 @@ mod tests {
 
     #[test_utils::docker_test(gvisor, helper)]
     fn forwards_into_a_gvisor_container_with_docker() -> Result<(), &'static str> {
-        forwards_into_a_container(&crate::runtime::gvisor::GvisorSupport::Runsc.run_args())
+        forwards_into_a_container(&crate::test_support::gvisor_args())
     }
 
     fn forwards_into_a_container(run_args: &[String]) -> Result<(), &'static str> {

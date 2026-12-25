@@ -344,6 +344,11 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Install what a sandbox's `isolation` needs on this host
+    Install {
+        #[command(subcommand)]
+        cmd: InstallCommand,
+    },
     /// Run a command in a sandbox instance (a login shell when none is given)
     ///
     /// With a TTY, on an instance with the devsbd helper, the command runs in
@@ -715,6 +720,34 @@ enum AccessCommand {
         folder: PathBuf,
         /// `owner/repo`, or its GitHub URL
         repo: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum InstallCommand {
+    /// Download gVisor and register it, so sandboxes with `isolation =
+    /// "gvisor"` run here
+    ///
+    /// Linux only, x86_64 and aarch64. For rootless podman it writes files of
+    /// yours only. For docker it runs one script with sudo, shown before it
+    /// asks, and reloads docker, which leaves running containers alone.
+    /// Running it again updates it to the version this devsandbox pins, or
+    /// does nothing.
+    ///
+    ///     devsandbox install gvisor
+    ///     devsandbox install gvisor --runtime podman
+    ///     devsandbox install gvisor --remove
+    Gvisor {
+        /// The runtime to set it up for; default: the one sandboxes use here
+        /// (`DEVSANDBOX_RUNTIME`, else docker)
+        #[arg(long, value_name = "docker|podman", value_parser = runtime::Runtime::from_key)]
+        runtime: Option<runtime::Runtime>,
+        /// Take away what this installed; refused while a container uses it
+        #[arg(long)]
+        remove: bool,
+        /// Do it without asking
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -1416,6 +1449,17 @@ fn dispatch(
             }
         }
         Command::Update { name, args } => commands::update::update(dir, &name, &args),
+        Command::Install { cmd: InstallCommand::Gvisor { runtime, remove, yes } } => {
+            #[cfg(unix)]
+            {
+                commands::install::gvisor(runtime, remove, yes)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (runtime, remove, yes);
+                anyhow::bail!("gVisor runs on Linux only")
+            }
+        }
         Command::Exec { interactive, tty, attach, sessions, end, session, service, reserve_255, name, command } => {
             use commands::exec::Exec;
             let what = match (&attach, sessions, &end, &service) {
@@ -1708,6 +1752,23 @@ mod tests {
             parse(&["pending", "--json"]).unwrap().command,
             Some(Command::Access { cmd: AccessCommand::Pending { json: true } })
         ));
+    }
+
+    #[test]
+    fn install_gvisor_parses() {
+        use super::InstallCommand;
+        use crate::runtime::Runtime;
+        let parse = |args: &[&str]| match Cli::try_parse_from(["devsandbox", "install"].iter().chain(args))?.command {
+            Some(Command::Install { cmd: InstallCommand::Gvisor { runtime, remove, yes } }) => Ok((runtime, remove, yes)),
+            _ => panic!("not install"),
+        };
+        assert_eq!(parse(&["gvisor"]).unwrap(), (None, false, false));
+        assert_eq!(parse(&["gvisor", "--runtime", "podman", "-y"]).unwrap(), (Some(Runtime::Podman), false, true));
+        assert_eq!(parse(&["gvisor", "--runtime=apple", "--remove", "--yes"]).unwrap(), (Some(Runtime::Apple), true, true));
+        for bad in [&["gvisor", "--runtime", "lxc"][..], &[], &["kata"]] {
+            let parsed: Result<_, clap::Error> = parse(bad);
+            assert!(parsed.is_err(), "{bad:?}");
+        }
     }
 
     #[cfg(unix)]

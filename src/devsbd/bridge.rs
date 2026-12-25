@@ -2378,7 +2378,7 @@ pub(crate) mod tests {
 
     #[test_utils::docker_test(gvisor, helper)]
     fn relays_host_agent_into_a_gvisor_container_with_docker() -> Result<(), &'static str> {
-        relays_host_agent_into_container(&crate::runtime::gvisor::GvisorSupport::Runsc.run_args())
+        relays_host_agent_into_container(&crate::test_support::gvisor_args())
     }
 
     fn relays_host_agent_into_container(run_args: &[String]) -> Result<(), &'static str> {

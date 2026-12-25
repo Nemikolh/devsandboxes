@@ -64,7 +64,8 @@ impl Dockerlike {
     }
 
     fn inspected(&self, container: &str) -> Result<names::Inspected> {
-        names::Inspected::parse(&self.output_quiet(&["inspect", "--format", names::INSPECT_FORMAT, container])?)
+        let format = if self.name == "podman" { names::PODMAN_INSPECT_FORMAT } else { names::INSPECT_FORMAT };
+        names::Inspected::parse(&self.output_quiet(&["inspect", "--format", format, container])?)
     }
 
     fn write_hosts_ahead_of_dns(&self, container: &str, endpoints: &[ServiceEndpoint]) -> Result<()> {
@@ -367,14 +368,30 @@ impl Backend for Dockerlike {
     }
 
     fn gvisor_support(&self) -> Result<gvisor::GvisorSupport> {
-        if let Some(why) = gvisor::never_on(self.runtime) {
-            return Ok(gvisor::GvisorSupport::None(why));
+        if self.name == "podman" {
+            let under_gvisor = self.output_quiet(&["info", "--runtime", gvisor::PODMAN_RUNTIME, "--format", "json"]);
+            return gvisor::podman(under_gvisor, || self.output_quiet(&["info", "--format", "json"]));
         }
         gvisor::docker(&self.output_quiet(&["info", "--format", "{{json .}}"])?)
     }
 
     fn under_gvisor(&self, container: &str) -> Result<bool> {
-        Ok(self.name == "docker" && self.inspected(container)?.under_gvisor())
+        Ok(self.inspected(container)?.under_gvisor())
+    }
+
+    #[cfg(unix)]
+    fn gvisor_containers(&self) -> Result<Vec<(String, bool)>> {
+        let ids = self.output_quiet(&["ps", "--all", "--quiet", "--no-trunc"])?;
+        let ids: Vec<&str> = ids.split_whitespace().collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (field, runtime) =
+            if self.name == "podman" { (".OCIRuntime", gvisor::PODMAN_RUNTIME) } else { (".HostConfig.Runtime", gvisor::RUNTIME) };
+        let format = format!("{{{{{field}}}}} {{{{.State.Running}}}} {{{{.Name}}}}");
+        let mut args = vec!["container", "inspect", "--format", format.as_str()];
+        args.extend(ids);
+        Ok(containers_on(runtime, &self.output_quiet(&args)?))
     }
 
     fn identity_canary(
@@ -397,6 +414,16 @@ impl Backend for Dockerlike {
         }
         Ok(Canary { as_root: owner(&dir.join("0"))?, as_1000: owner(&dir.join(identity::ASSUMED.uid.to_string()))? })
     }
+}
+
+#[cfg(unix)]
+fn containers_on(runtime: &str, lines: &str) -> Vec<(String, bool)> {
+    let container = |line: &str| {
+        let mut words = line.split_whitespace();
+        let (on, running, name) = (words.next()?, words.next()?, words.next()?);
+        (on == runtime).then(|| (name.trim_start_matches('/').to_string(), running == "true"))
+    };
+    lines.lines().filter_map(container).collect()
 }
 
 fn parse_network_subnets(json: &str) -> Result<Vec<String>> {
@@ -773,6 +800,14 @@ mod tests {
                 "-c", "cat /etc/resolv.conf",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn containers_under_gvisor_are_told_from_the_others() {
+        let docker = "runsc true /devsandbox-a\nrunc true /b\n\nrunsc false /c\n";
+        assert_eq!(containers_on("runsc", docker), [("devsandbox-a".to_string(), true), ("c".to_string(), false)]);
+        assert_eq!(containers_on("devsandbox-gvisor", "devsandbox-gvisor false p\nrunsc true theirs\ncrun true q"), [("p".to_string(), false)]);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use std::fmt::Display;
 use std::fs::File;
 use std::process::Command;
 
-use crate::runtime::gvisor::GvisorSupport;
+use crate::runtime::gvisor::{GvisorSupport, never_on};
 
 mod portable;
 
@@ -46,8 +46,8 @@ impl Need {
             }
             Need::DockerOnly => None,
             Need::Gvisor => match crate::runtime::backend().gvisor_support() {
-                Ok(GvisorSupport::Runsc) => None,
                 Ok(GvisorSupport::None(why)) => Some(why),
+                Ok(_) => None,
                 Err(e) => Some(format!("{e:#}")),
             },
             Need::Helper => {
@@ -59,9 +59,13 @@ impl Need {
 }
 
 pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Result<(), E>) {
-    let runtime = crate::runtime::backend().name();
-    if needs.iter().any(|n| matches!(n, Need::DockerOnly | Need::Gvisor)) && runtime != "docker" {
+    let backend = crate::runtime::backend();
+    let runtime = backend.name();
+    if needs.iter().any(|n| matches!(n, Need::DockerOnly)) && runtime != "docker" {
         return eprintln!("{test}: docker only, not applicable under {runtime}");
+    }
+    if needs.iter().any(|n| matches!(n, Need::Gvisor)) && let Some(why) = never_on(backend.runtime()) {
+        return eprintln!("{test}: not applicable under {runtime}: {why}");
     }
     if let Some(why) = needs.iter().find_map(Need::missing) {
         return skip(test, &why);
@@ -69,6 +73,10 @@ pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Resu
     if let Err(why) = body() {
         skip(test, &why.to_string());
     }
+}
+
+pub fn gvisor_args() -> Vec<String> {
+    crate::runtime::backend().gvisor_support().unwrap().run_args()
 }
 
 pub fn runtime_cmd() -> Command {

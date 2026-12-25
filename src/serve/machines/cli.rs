@@ -69,6 +69,7 @@ pub(crate) fn machine_use(command: Option<&Command>) -> MachineUse {
         Command::Fetch { .. } => MachineUse::Refused("fetch"),
         Command::Endpoint { .. } => MachineUse::Refused("endpoint"),
         Command::Update { .. } => MachineUse::Refused("update"),
+        Command::Install { .. } => MachineUse::Refused("install"),
         Command::Port { .. } if port_nameless(command) => MachineUse::Port,
         Command::Port { .. } => MachineUse::Named,
         Command::Serve { .. } => MachineUse::Refused("serve"),

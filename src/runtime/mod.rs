@@ -122,6 +122,10 @@ impl Runtime {
         }
     }
 
+    pub fn from_key(name: &str) -> Result<Runtime, String> {
+        Runtime::ALL.into_iter().find(|rt| rt.key() == name).ok_or_else(|| "expected `docker` or `podman`".into())
+    }
+
     fn parse(name: &str) -> Option<Runtime> {
         Some(match name {
             "docker" => Runtime::Docker,
@@ -363,6 +367,9 @@ pub trait Backend: Send + Sync {
     fn gvisor_support(&self) -> Result<gvisor::GvisorSupport>;
 
     fn under_gvisor(&self, container: &str) -> Result<bool>;
+
+    #[cfg(unix)]
+    fn gvisor_containers(&self) -> Result<Vec<(String, bool)>>;
 
     fn identity_canary(
         &self,

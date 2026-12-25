@@ -13,8 +13,8 @@ use syn::{Ident, ItemFn, ReturnType, parse_macro_input, punctuated::Punctuated, 
 /// `DEVSANDBOX_RUNTIME` selects, docker by default). `#[docker_test(helper)]`
 /// also needs the embedded devsbd helper for the host arch;
 /// `#[docker_test(docker_only)]` is out of scope (passes with a note) under
-/// any other runtime. `#[docker_test(gvisor)]` is docker only the same way,
-/// and needs docker to have gVisor registered as a sandbox needs it.
+/// any other runtime. `#[docker_test(gvisor)]` needs the runtime to have
+/// gVisor as a sandbox needs it, and passes under one that never can.
 /// `#[docker_test(two_runtimes)]` needs docker and podman at once, whichever
 /// is the default, and is for `tests/two_runtimes.rs` (its `test_support`
 /// holds that need, and which CI job it applies to).

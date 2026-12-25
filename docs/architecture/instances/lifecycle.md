@@ -210,7 +210,8 @@ passed the `run` boundary's checks when first given and aren't re-checked.
 flags, first thing in `materialize`, so a host that can't give the boundary
 refuses before `initializeCommand`, anything built or pulled. Unset: no
 flags, and `Backend::gvisor_support` isn't called. `"gvisor"`: the flags of
-`GvisorSupport::run_args` (`--runtime runsc`,
+`GvisorSupport::run_args` (`--runtime runsc` on docker, `--runtime
+devsandbox-gvisor` on podman,
 [runtimes](../runtimes.md#gvisor)), or an error naming the key and the
 probe's reason, a failed probe included, and `runtime = "docker"` when the
 sandbox landed on a runtime that never has gVisor while docker is installed

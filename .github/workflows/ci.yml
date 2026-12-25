@@ -35,7 +35,16 @@ jobs:
           dir="/run/user/$(id -u)"
           for _ in $(seq 100); do [ -S "$dir/systemd/private" ] && break; sleep 0.1; done
           echo "XDG_RUNTIME_DIR=$dir" >> "$GITHUB_ENV"
-      - run: scripts/install-runsc.sh
+      - name: Install gVisor, again, remove and install
+        run: |
+          cargo run --bin devsandbox -- install gvisor --runtime docker --yes
+          cargo run --bin devsandbox -- install gvisor --runtime docker --yes | grep "already set up"
+          cargo run --bin devsandbox -- install gvisor --runtime docker --remove --yes
+          cargo run --bin devsandbox -- install gvisor --runtime docker --yes
+        env:
+          DEVSANDBOX_DEVSBD_REQUIRED: "1"
+          DEVSANDBOX_WEB_REQUIRED: "1"
+          DEVSANDBOX_DEVSBTS_REQUIRED: "1"
       - run: cargo test --workspace
         env:
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
@@ -93,6 +102,15 @@ jobs:
         run: |
           podman version
           podman info --format '{{.Host.Security.Rootless}} {{.Host.IDMappings.UIDMap}}'
+      - name: Install gVisor, again, remove and install
+        run: |
+          cargo run --bin devsandbox -- install gvisor --runtime podman --yes
+          cargo run --bin devsandbox -- install gvisor --runtime podman --yes | grep "already set up"
+          cargo run --bin devsandbox -- install gvisor --runtime podman --remove --yes
+          cargo run --bin devsandbox -- install gvisor --runtime podman --yes
+        env:
+          DEVSANDBOX_RUNTIME: podman
+          DEVSANDBOX_DEVSBD_REQUIRED: "1"
       - run: cargo test --workspace
         env:
           DEVSANDBOX_RUNTIME: podman

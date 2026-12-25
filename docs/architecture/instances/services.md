@@ -166,7 +166,8 @@ restart it does by itself leaves the names to the DNS until `start`.
 
 ### Under gVisor
 
-A sandbox with `isolation = "gvisor"` can't reach docker's DNS on its
+On podman a sandbox under gVisor is wired [as any other](#on-podman). On
+docker, one with `isolation = "gvisor"` can't reach docker's DNS on its
 services' networks ([why](../runtimes.md#gvisor)).
 `Dockerlike::wire_service_dns` is called where it is for every runtime
 (after `run`, on every `start`, on `service rebuild`) and reads from the

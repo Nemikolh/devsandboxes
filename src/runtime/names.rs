@@ -23,6 +23,11 @@ pub const INSPECT_FORMAT: &str = concat!(
     r#""Networks":{{json .NetworkSettings.Networks}}}"#,
 );
 
+pub const PODMAN_INSPECT_FORMAT: &str = concat!(
+    r#"{"Image":{{json .Image}},"Runtime":{{json .OCIRuntime}},"#,
+    r#""Networks":{{json .NetworkSettings.Networks}}}"#,
+);
+
 #[derive(Debug, Deserialize)]
 pub struct Inspected {
     #[serde(rename = "Image")]
@@ -45,7 +50,7 @@ impl Inspected {
     }
 
     pub fn under_gvisor(&self) -> bool {
-        self.runtime.as_deref() == Some(super::gvisor::RUNTIME)
+        self.runtime.as_deref().is_some_and(super::gvisor::is_runtime)
     }
 
     fn shared_with<'a>(&'a self, other: &'a Inspected) -> impl Iterator<Item = &'a Endpoint> {
@@ -234,6 +239,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!((sandbox.image.as_str(), sandbox.under_gvisor()), ("sha256:ab", true));
+        let on_podman = Inspected::parse(r#"{"Image":"ab","Runtime":"devsandbox-gvisor","Networks":{}}"#).unwrap();
+        assert!(on_podman.under_gvisor());
         let service = |networks: &str| {
             Inspected::parse(&format!(r#"{{"Image":"sha256:cd","Runtime":"runc","Networks":{networks}}}"#)).unwrap()
         };

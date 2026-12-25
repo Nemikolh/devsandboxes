@@ -1320,7 +1320,7 @@ mod tests {
 
     #[test_utils::docker_test(gvisor, helper)]
     fn a_session_client_outlives_its_callers_hang_up_under_gvisor_with_docker() -> Result<(), &'static str> {
-        let run_args = crate::runtime::gvisor::GvisorSupport::Runsc.run_args();
+        let run_args = crate::test_support::gvisor_args();
         a_session_client_outlives_its_callers_hang_up("client-gvisor", &run_args, "bye\n")
     }
 

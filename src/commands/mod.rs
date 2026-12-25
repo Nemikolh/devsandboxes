@@ -34,6 +34,8 @@ pub mod guard;
 pub mod inbox;
 pub mod inspect;
 #[cfg(unix)]
+pub mod install;
+#[cfg(unix)]
 pub mod login;
 pub mod logs;
 pub mod ls;

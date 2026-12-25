@@ -119,6 +119,8 @@ mod tests {
     fn gvisor_gives_the_runtimes_flags() {
         let args = isolation_decision(Some(Isolation::Gvisor), || Ok(GvisorSupport::Runsc)).unwrap();
         assert_eq!(args, ["--runtime", "runsc"]);
+        let args = isolation_decision(Some(Isolation::Gvisor), || Ok(GvisorSupport::Podman)).unwrap();
+        assert_eq!(args, ["--runtime", "devsandbox-gvisor"]);
     }
 
     #[test]
@@ -135,12 +137,12 @@ mod tests {
     #[test]
     fn a_refusal_points_at_docker_only_where_docker_would_help() {
         let gvisor = Some(Isolation::Gvisor);
-        for rt in [Runtime::Podman, Runtime::Apple] {
-            assert!(docker_hint(gvisor, rt, || true).contains("`runtime = \"docker\"`"));
-            assert_eq!(docker_hint(gvisor, rt, || false), "");
-            assert_eq!(docker_hint(Some(Isolation::Vm), rt, || true), "");
+        assert!(docker_hint(gvisor, Runtime::Apple, || true).contains("`runtime = \"docker\"`"));
+        assert_eq!(docker_hint(gvisor, Runtime::Apple, || false), "");
+        assert_eq!(docker_hint(Some(Isolation::Vm), Runtime::Apple, || true), "");
+        for can_have_it in [Runtime::Docker, Runtime::Podman] {
+            assert_eq!(docker_hint(gvisor, can_have_it, || true), "", "{can_have_it:?}: its own reason names the install");
         }
-        assert_eq!(docker_hint(gvisor, Runtime::Docker, || true), "", "it is on docker already");
     }
 
     #[test]
