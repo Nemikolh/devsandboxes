@@ -13,11 +13,11 @@
 //! `CI` env var, which runners set by themselves): a skip there would hide
 //! the only end-to-end coverage, and no workflow edit can make it a no-op.
 //!
-//! [`share_runtime_dirs`] links a child's own `XDG_*` dirs, and the user
-//! bus when present (podman's systemd cgroup manager talks to it), to the
-//! runtime's state: rootless podman keeps its storage and pause process
-//! there, and a fresh pair is an empty store owned by subuids the test's
-//! cleanup can't delete. Removing the child's dirs removes only the links.
+//! [`share_runtime_dirs`] links a child's own `XDG_*` dirs, and the user bus
+//! (for podman's systemd cgroup manager), to the runtime's state: a fresh pair
+//! is an empty podman store owned by subuids no cleanup can delete. A child
+//! with services keeps podman's own `XDG_RUNTIME_DIR`: its bridge networks
+//! don't work through links.
 
 use std::fmt::Display;
 use std::fs::File;

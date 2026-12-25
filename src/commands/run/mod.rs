@@ -1793,6 +1793,14 @@ mod tests {
         isolated_with(child, &[])
     }
 
+    #[cfg(unix)]
+    fn isolated_with_service_networks(child: &str) -> Result<(), String> {
+        match std::env::var("XDG_RUNTIME_DIR") {
+            Ok(users_own) if backend().name() == "podman" => isolated_with(child, &[("XDG_RUNTIME_DIR", &users_own)]),
+            _ => isolated(child),
+        }
+    }
+
     fn isolated_with(child: &str, env: &[(&str, &str)]) -> Result<(), String> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2101,7 +2109,7 @@ mod tests {
     #[cfg(unix)]
     #[test_utils::docker_test(gvisor, helper)]
     fn a_gvisor_sandbox_writes_as_you_and_keeps_its_files_across_a_stop_with_docker() -> Result<(), String> {
-        isolated("gvisor_child")
+        isolated_with_service_networks("gvisor_child")
     }
 
     #[cfg(unix)]
@@ -2169,7 +2177,7 @@ mod tests {
     fn a_gvisor_sandbox_reaches_services_and_the_outside_by_name_with_docker() -> Result<(), String> {
         use std::net::ToSocketAddrs;
         ("github.com", 443).to_socket_addrs().map_err(|e| format!("this host can't resolve github.com: {e}"))?;
-        isolated("gvisor_services_child")
+        isolated_with_service_networks("gvisor_services_child")
     }
 
     #[cfg(unix)]
