@@ -694,6 +694,20 @@ warn about a drifted service. Mechanism:
   a drifted service (no command silently replaces a service).
 - Code: `commands::services::rebuild`, `runtime::Backend::wire_service_dns`
 
+## Service names on podman
+
+On podman a service's address is written into the sandbox's `/etc/hosts`,
+ahead of the DNS that also knows its name.
+
+- Why: aardvark-dns can stop answering when a container comes or goes on the
+  network, and a sandbox then loses a database that is up.
+- Rejected: waiting between containers, which doesn't prevent it; signalling
+  aardvark-dns to reload, a process devsandbox doesn't own and can't reach
+  on a remote engine; failing `run` when the file can't be written, since
+  the DNS usually answers.
+- Code: `runtime::names::hosts_script_of_reachable`,
+  `Dockerlike::wire_service_dns`
+
 ## Native features
 
 Features are fetched with `curl` + `tar` (OCI refs or local folders),

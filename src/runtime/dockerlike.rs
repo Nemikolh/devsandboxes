@@ -66,6 +66,18 @@ impl Dockerlike {
     fn inspected(&self, container: &str) -> Result<names::Inspected> {
         names::Inspected::parse(&self.output_quiet(&["inspect", "--format", names::INSPECT_FORMAT, container])?)
     }
+
+    fn write_hosts_ahead_of_dns(&self, container: &str, endpoints: &[ServiceEndpoint]) -> Result<()> {
+        let sandbox = self.inspected(container)?;
+        let mut services = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            services.push((endpoint.alias.as_str(), self.inspected(&endpoint.container)?));
+        }
+        let script = super::fixed_path(&names::hosts_script_of_reachable(&sandbox, &services)?);
+        self.output_quiet(&["exec", "-u", "root", container, super::SH, "-c", &script])
+            .context("cannot write their addresses into its /etc/hosts")?;
+        Ok(())
+    }
 }
 
 impl Backend for Dockerlike {
@@ -191,7 +203,13 @@ impl Backend for Dockerlike {
     }
 
     fn wire_service_dns(&self, container: &str, endpoints: &[ServiceEndpoint]) -> Result<()> {
-        if endpoints.is_empty() || self.name == "podman" {
+        if endpoints.is_empty() {
+            return Ok(());
+        }
+        if self.name == "podman" {
+            if let Err(e) = self.write_hosts_ahead_of_dns(container, endpoints) {
+                crate::warning!("`{container}` finds its services through podman's DNS only: {e:#}");
+            }
             return Ok(());
         }
         let sandbox = self.inspected(container)?;
@@ -759,8 +777,13 @@ mod tests {
 
     #[test]
     fn nothing_to_wire_runs_nothing() {
-        let endpoint = ServiceEndpoint { alias: "db".into(), container: "no-such-container".into() };
         assert!(Dockerlike::DOCKER.wire_service_dns("no-such-container", &[]).is_ok());
+        assert!(Dockerlike::PODMAN.wire_service_dns("no-such-container", &[]).is_ok());
+    }
+
+    #[test]
+    fn podman_failing_to_write_hosts_fails_nothing_since_its_dns_still_answers() {
+        let endpoint = ServiceEndpoint { alias: "db".into(), container: "no-such-container".into() };
         assert!(Dockerlike::PODMAN.wire_service_dns("no-such-container", &[endpoint]).is_ok());
     }
 

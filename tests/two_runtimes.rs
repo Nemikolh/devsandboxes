@@ -13,10 +13,6 @@
 //! instance state is the test's own (`XDG_DATA_HOME`, podman's store linked
 //! into it), but `XDG_RUNTIME_DIR` stays the user's: rootless podman hides
 //! the rest of `/run` from its bridge networks, so links into it break them.
-//!
-//! On podman a service is reached at the address registered under its name,
-//! not by the name: aardvark-dns 1.4 stops answering at random once a
-//! container comes or goes (docs/status.md).
 #![cfg(unix)]
 
 use std::cell::OnceCell;
@@ -239,8 +235,7 @@ impl Host {
 
     #[track_caller]
     fn answers(&self, engine: &str, short: &str, service: &str) {
-        let at = if engine == PODMAN { self.registered_address(service) } else { service.to_string() };
-        let ask = format!("nc -w 5 {at} 8080 </dev/null");
+        let ask = format!("nc -w 5 {service} 8080 </dev/null");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let ran = self.devsandbox(&["exec", &self.name(short), "sh", "-c", &ask]);
@@ -265,6 +260,13 @@ impl Host {
         let on = networks.as_object().into_iter().flat_map(|n| n.values()).find(named);
         let address = on.and_then(|n| n["IPAddress"].as_str()).filter(|ip| !ip.is_empty());
         address.unwrap_or_else(|| panic!("`{service}` has no address under its name: {networks:#}")).to_string()
+    }
+
+    #[track_caller]
+    fn addresses_in_hosts(&self, short: &str, service: &str) -> Vec<String> {
+        let hosts = self.engine(PODMAN, &["exec", &self.container(short), "cat", "/etc/hosts"]).ok();
+        let named = |line: &&str| line.split_whitespace().skip(1).any(|name| name == service);
+        hosts.lines().filter(named).filter_map(|line| line.split_whitespace().next()).map(String::from).collect()
     }
 
     fn left(&self) -> Vec<String> {
@@ -408,6 +410,14 @@ fn a_global_service_has_a_copy_per_engine_kept_while_used_there() -> Result<(), 
         host.devsandbox(&["service", "rebuild", "shared"]).ok();
         assert!(copy_id(DOCKER) != old.0 && copy_id(PODMAN) != old.1, "both copies are recreated");
         host.answers(DOCKER, "d", "shared");
+        host.answers(PODMAN, "p", "shared");
+        assert_eq!(host.addresses_in_hosts("p", "shared"), [host.registered_address("shared")], "podman's DNS isn't needed");
+
+        host.engine(PODMAN, &["restart", "-t", "0", &host.container("p")]).ok();
+        assert_eq!(host.addresses_in_hosts("p", "shared"), [""; 0], "podman's own restart leaves the name to its DNS");
+        host.stop_now(PODMAN, &copy);
+        host.devsandbox(&["start", &host.name("p")]).ok();
+        assert_eq!(host.addresses_in_hosts("p", "shared"), [host.registered_address("shared")], "back at its new address");
         host.answers(PODMAN, "p", "shared");
 
         host.stop_now(DOCKER, &host.container("d"));

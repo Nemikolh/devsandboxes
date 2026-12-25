@@ -128,8 +128,9 @@ podman's arrays/maps.
 
 - Networks: the first one at `run` (`--network`), the rest via
   `network connect`; all of them at `run` under [gVisor](#gvisor).
-- Services are reached by `--network-alias`; `wire_service_dns` only acts
-  on a docker container running under [gVisor](#gvisor).
+- Services are reached by `--network-alias`. `wire_service_dns` adds to that
+  on podman ([services](instances/services.md#on-podman)) and for a docker
+  container running under [gVisor](#gvisor).
 - `proc_list` prefers `exec ps -eo pid,ppid,args` (container-namespace pids,
   signalable); images without `ps` fall back to `top`, whose host pids are
   shown but flagged not signalable (`ProcList::container_pids`).

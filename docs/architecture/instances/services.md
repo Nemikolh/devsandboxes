@@ -139,7 +139,8 @@ A sandbox reaches a service as `<name>:<port>`.
 
 - docker/podman: the service runs with `--network-alias <name>`
   (`service_alias_args`); the sandbox joins its first network at `run` and
-  the rest via `network connect`.
+  the rest via `network connect`. On podman, `wire_service_dns` also writes
+  the addresses into `/etc/hosts` ([below](#on-podman)).
 - Apple `container`: all networks at `run`; `wire_service_dns` writes each
   service's IPv4 into the sandbox's `/etc/hosts`, after `run`, on every
   `start` and on `service rebuild`.
@@ -148,6 +149,20 @@ A sandbox reaches a service as `<name>:<port>`.
   ([below](#under-gvisor)).
 
 See [runtimes](../runtimes.md).
+
+### On podman
+
+podman's DNS (aardvark-dns) answers the aliases, but can stop answering when
+a container starts or stops on the network. `/etc/hosts` is read before it,
+so `Dockerlike::wire_service_dns` puts each service's IPv4 there, on a
+network the sandbox is on too, in one root exec
+(`names::hosts_script_of_reachable`), at the points it is called for every
+runtime (after `run`, on every `start`, on `service rebuild`).
+
+The DNS stays the fallback, so nothing here fails the command: a service
+without an address (it exited) has its old line removed, and any error is a
+warning. podman writes `/etc/hosts` afresh at each container start, so a
+restart it does by itself leaves the names to the DNS until `start`.
 
 ### Under gVisor
 

@@ -24,6 +24,7 @@
 - `service rebuild` does one runtime at a time, so a failure on one leaves the others with their service. It refuses, before removing anything, a fixed host port that containers on two runtimes would publish.
 - `rm` stops before removing anything when the instance's runtime doesn't answer, instead of forgetting the instance and leaving its container behind. `rm --force` still does that, with a warning. Uncommitted changes are reported first, as `--force` discards them too.
 - On Linux, desktop popups still waiting for an answer come back when the session bus drops while another popup is being closed. They used to stay away until the next popup.
+- On podman, a sandbox keeps finding its services by name when podman's DNS stops answering: `run`, `start` and `service rebuild` write their addresses into its `/etc/hosts`.
 
 ## 0.14.0
 

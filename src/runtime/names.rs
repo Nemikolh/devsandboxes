@@ -1,8 +1,9 @@
 //! How a container finds its services, and the outside, where the runtime's
-//! own DNS doesn't reach it: Apple `container`, which has none, and docker
-//! under gVisor, whose network stack never sees docker's resolver at
-//! 127.0.0.11 (docs/architecture/instances/services.md, *Reaching a
-//! service*). Pure: the backends inspect, exec and decide when.
+//! own DNS doesn't reach it or can't be counted on: Apple `container`, which
+//! has none, docker under gVisor, whose network stack never sees docker's
+//! resolver at 127.0.0.11, and podman, whose DNS can stop answering
+//! (docs/architecture/instances/services.md, *Reaching a service*). Pure:
+//! the backends inspect, exec and decide when.
 //!
 //! `/etc/hosts` and `/etc/resolv.conf` may be mounts, so both are rewritten
 //! in place, never renamed over. Hosts entries are spliced into a root shell
@@ -83,6 +84,20 @@ pub fn hosts_script(entries: &[(String, String)]) -> String {
     script
 }
 
+pub fn hosts_script_of_reachable(sandbox: &Inspected, services: &[(&str, Inspected)]) -> Result<String> {
+    let (mut entries, mut without_address) = (Vec::new(), String::new());
+    for (alias, service) in services {
+        match service.ipv4_shared_with(sandbox) {
+            Some(ip) => entries.push(hosts_entry(ip, alias)?),
+            None if plain_token(alias) => without_address.push_str(&format!(
+                "t=$(grep -v '[[:space:]]{alias}$' $h || [ $? -eq 1 ]); printf '%s\\n' \"$t\" > $h; "
+            )),
+            None => bail!("cannot take service `{alias}` out of /etc/hosts"),
+        }
+    }
+    Ok(hosts_script(&entries) + &without_address)
+}
+
 pub fn resolv_conf(given: &str) -> Result<String> {
     let mut out = String::new();
     let (mut nameservers, mut loopback) = (0, None);
@@ -147,6 +162,28 @@ mod tests {
         let text = std::fs::read_to_string(&hosts).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(text, "127.0.0.1 localhost\n10.0.0.9 mydb\n10.0.0.3 db\n10.0.1.2 cache\n");
+    }
+
+    #[test]
+    fn a_service_without_an_address_loses_its_old_line_and_the_others_get_theirs() {
+        let on = |networks: &str| Inspected::parse(&format!(r#"{{"Image":"sha256:ab","Networks":{networks}}}"#)).unwrap();
+        let sandbox = on(r#"{"own":{"IPAddress":"10.1.0.3"}}"#);
+        let services =
+            [("db", on(r#"{"own":{"IPAddress":"10.1.0.7"}}"#)), ("stopped", on(r#"{"own":{"IPAddress":""}}"#)), ("late", on("{}"))];
+        let dir = std::env::temp_dir().join(format!("devsandbox-hosts-reachable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n10.1.0.2 db\n10.1.0.4 stopped\n10.1.0.5 unstopped\n").unwrap();
+        let script = hosts_script_of_reachable(&sandbox, &services).unwrap();
+        let script = script.replace("h=/etc/hosts", &format!("h='{}'", hosts.display()));
+        let done = std::process::Command::new(crate::runtime::SH).args(["-c", &script]).status().unwrap();
+        let text = std::fs::read_to_string(&hosts).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(done.success());
+        assert_eq!(text, "127.0.0.1 localhost\n10.1.0.5 unstopped\n10.1.0.7 db\n");
+        for alias in ["$(id)", "a b"] {
+            assert!(hosts_script_of_reachable(&sandbox, &[(alias, on("{}"))]).is_err(), "{alias}");
+        }
     }
 
     #[test]

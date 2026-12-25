@@ -1187,13 +1187,19 @@ is frozen: no new work on it.
   the runtime's umask, 0 under rootless docker, so files they create are
   world-writable. → [decisions](architecture/decisions.md#exec-umask);
   `runtime::EXEC_UMASK`
-- Podman: a sandbox can stop resolving names (its services', and any other
-  while it is on their network) after a container starts or stops on that
-  network, until the next one does. aardvark-dns 1.4.0 (podman 4.9, Ubuntu
-  24.04) sometimes stops answering when it reloads; seen with podman alone,
-  where a pause between the two didn't help. No other version was tried.
-  Writing the addresses into `/etc/hosts`, as under gVisor, would keep
-  services reachable: `Dockerlike::wire_service_dns`
+- Podman: a sandbox on its services' network can stop resolving outside
+  names after a container starts or stops on that network, until the next
+  one does. aardvark-dns 1.4.0 (podman 4.9, Ubuntu 24.04) sometimes stops
+  answering when it reloads; seen with podman alone, where a pause between
+  the two didn't help. No other version was tried. Service names are in
+  `/etc/hosts` and keep working, except after podman restarts the sandbox
+  by itself, when they are left to that DNS until `devsandbox start`.
+  → [services](architecture/instances/services.md#on-podman)
+- Podman: a stopped global service that another instance's `run` or `start`
+  brings back at another address stays unreachable by name from the
+  sandboxes already running, until their `devsandbox start` or a
+  `service rebuild`: their `/etc/hosts` still names the old one.
+  `Dockerlike::wire_service_dns`
 - Podman: `autostart = "runtime"` restarts at boot only with
   `podman-restart.service`, which devsandbox never installs.
   → [runtimes](architecture/runtimes.md); `autostart::restart_decision`
