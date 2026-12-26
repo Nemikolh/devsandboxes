@@ -66,6 +66,9 @@ What gives a sandbox its VM depends on the host, so the config only says
 
 - Kata and krun as providers of `vm` (proposed), or VirtualBox and Lima
   only, or a value each?
+- A guest that runs macOS instead of Linux, for Xcode behind a real
+  boundary? Lima has them as experimental since 2.1, on Apple silicon only.
+  A Linux host has no such need: its guests already run what it runs.
 - Per sandbox only, or per instance (a dispatcher's children stricter
   than the dispatcher)?
 - Does an isolated sandbox also mean default-deny egress

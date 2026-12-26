@@ -260,8 +260,8 @@ is frozen: no new work on it.
   Remote-SSH into the container through the helper; nothing depends on
   it. → `machines::cli::route`, `not_yet_code`
 - **instances**: host sandboxes: an instance with no container, for work
-  that must run on the Mac itself, keeping worktrees, terminals and
-  brokered logins. → [explore](plans/explore/host-sandboxes.md)
+  that must run on the host itself, keeping worktrees, terminals and
+  brokered logins, optionally under Seatbelt or bubblewrap. → [explore](plans/explore/host-sandboxes.md)
 - **agents**: a Claude Code plugin under which every shell command and
   file edit Claude Code makes happens in an instance, with tools that set
   sandboxes up. → [explore](plans/explore/claude-code-plugin.md)
