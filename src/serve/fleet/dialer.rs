@@ -1509,7 +1509,7 @@ pub(crate) mod tests {
         l.call("instances.watch", json!({"dir": l_root, "machines": true})).unwrap();
         let seen = snapshot_where(&mut l, "x's rows through box", |p| !tagged(p, "x").is_empty() && !tagged(p, "box").is_empty());
         assert_eq!(tagged(&seen, "x"), ["x-1"]);
-        assert_eq!(tagged(&seen, "box"), ["web-1"]);
+        assert!(tagged(&seen, "box").iter().all(|n| n == "web-1"), "one per root of box that has answered: {seen}");
         let x = named(&seen["machines"], "x").unwrap();
         assert_eq!((&x["via"], &x["target"], &x["state"]), (&json!("box"), &Value::Null, &json!("unreachable")));
         assert_eq!(named(&seen["machines"], "box").unwrap()["via"], Value::Null);
