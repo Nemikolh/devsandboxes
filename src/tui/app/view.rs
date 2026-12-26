@@ -9,11 +9,13 @@ use ratatui::text::Line;
 
 use crate::build_log::Tail;
 use crate::commands::vscode::Goto;
+use crate::commands::NO_LOGS;
 use crate::config::SandboxText;
 use crate::daemon_config::WebReaches;
 use crate::serve::api::WebReachChoice;
 use crate::runtime::Runtime;
 use crate::snapshot::PhaseRow;
+use crate::state::on_this_host;
 use crate::tui::data::{ContainerStatus, InstanceRow, Node};
 use crate::tui::settings::{SETTINGS, Settings};
 use crate::tui::prompt::PromptAction;
@@ -958,7 +960,10 @@ impl App {
         let Some(row) = snapshot.instances.get(i) else {
             return;
         };
-        let container = qualify(row.machine.as_deref(), &row.container);
+        let Some(container) = row.container.as_deref().map(|c| qualify(row.machine.as_deref(), c)) else {
+            self.status = Some(format!("logs: {}", on_this_host(&instance_key(row), NO_LOGS)));
+            return;
+        };
         self.open_logs_for(&container);
     }
 
@@ -1089,13 +1094,13 @@ enum Target<'a> {
 }
 
 fn inspect_target(instances: &[InstanceRow], target: Target) -> Option<String> {
-    let container = |r: &InstanceRow| qualify(r.machine.as_deref(), &r.container);
+    let container = |r: &InstanceRow| Some(qualify(r.machine.as_deref(), r.container.as_deref()?));
     match target {
-        Target::Instance(i) => instances.get(i).map(container),
+        Target::Instance(i) => instances.get(i).and_then(container),
         Target::Sandbox(key) => instances
             .iter()
             .find(|r| qualify(r.machine.as_deref(), &r.sandbox) == key && matches!(r.status, ContainerStatus::Running(_)))
-            .map(container),
+            .and_then(container),
     }
 }
 
@@ -1842,8 +1847,8 @@ mod tests {
         let mk = |name: &str, sandbox: &str, status: ContainerStatus| InstanceRow {
             name: name.into(),
             sandbox: sandbox.into(),
-            container: format!("devsandbox-{name}"),
-            runtime: crate::runtime::default_runtime(),
+            container: Some(format!("devsandbox-{name}")),
+            runtime: Some(crate::runtime::default_runtime()),
             status,
             uptime_secs: 0,
             cpu: None,

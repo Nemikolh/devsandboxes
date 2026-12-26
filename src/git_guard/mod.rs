@@ -158,7 +158,7 @@ fn binders_from(
     binds_of: impl Fn(&Instance) -> Vec<(PathBuf, bool)>,
 ) -> Binders {
     let state = state.ok()?;
-    let recorded: BTreeSet<Runtime> = state.instances.values().map(Instance::runtime).collect();
+    let recorded: BTreeSet<Runtime> = state.instances.values().filter_map(Instance::runtime).collect();
     let running: BTreeMap<Runtime, Vec<String>> = recorded
         .into_iter()
         .filter_map(|rt| {
@@ -166,7 +166,7 @@ fn binders_from(
             Some((rt, rows.into_iter().filter(|r| r.is_running()).map(|r| r.name).collect()))
         })
         .collect();
-    let is_running = |i: &Instance| running.get(&i.runtime()).is_none_or(|r| r.contains(&i.container));
+    let is_running = |i: &Instance| i.container_ref().is_some_and(|c| running.get(&c.runtime).is_none_or(|r| r.contains(&c.name)));
     Some(binding(acting, &state, is_running, binds_of))
 }
 

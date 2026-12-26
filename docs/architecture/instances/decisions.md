@@ -399,6 +399,46 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
   `broker::github::fetch_network`, `git_guard::hooks::Sandbox`,
   `git_guard::watch_pass`, `git_guard::Held`, `serve::guard::Watcher`
 
+## No container
+
+`isolation = "none"` makes an instance that is a folder on this host. Its
+processes run as the user, with all the user can reach: it is no boundary,
+and its status reads `host` so that nothing suggests one. Mechanism:
+[lifecycle](lifecycle.md#on-the-host).
+
+- **A key on an ordinary `[sandbox.*]`.** Names, worktrees, profiles, `rm`
+  and the rows are the same thing for both. Rejected: a table of its own,
+  which would repeat all of it.
+- **The sandbox itself says it.** From `extends` it is refused, and so is
+  every property that needs a container, inherited ones included. Why: a
+  template is shared, and one line there would move every sandbox under it
+  onto the host; an image or a mount that is silently ignored reads as if it
+  applied. `SandboxProperties::needing_a_container` destructures every
+  field, so a new one has to be sorted.
+- **Never a fallback.** A host with no runtime refuses a sandbox without the
+  key: a sandbox written for a container trusts it to be there.
+- **Not a `Backend`.** The trait is container-shaped (images, networks,
+  labels), and its callers splice `exec` argvs. The record's `container` is
+  a name or `false`, and what reaches a runtime goes through
+  `Instance::container_ref` or `Instance::contained`, so code that forgets
+  the case doesn't compile, and a verb with nothing to do there says so.
+  Rejected: a backend answering "not applicable"; an empty container name,
+  which docker would be asked about.
+- **Only this host's user, from this host, starts or enters one.** Its own
+  command line and dashboard do; a dispatcher's child, placed work, a fleet
+  member (whatever its trust), a client of the API, the web page and a
+  paired device are refused, with no allowance. Why: a shell in it is a
+  shell on the host, and those were trusted with containers. The default is
+  to refuse: the daemon passes `run --no-host` for every caller it doesn't
+  know as this user's own `cli` or `tui`.
+- **What that check is worth**: the client's name is its own word, so it
+  separates honest callers. A process of this user that lies about it could
+  as well run `devsandbox` itself; one of another user can't connect as this
+  one, and a peer is told by its link, never by a name.
+- Code: `config::ResolvedSandbox::on_host`, `state::Container`,
+  `commands::run::host`, `serve::daemon::own_command_line`,
+  `serve::fleet::lent::refuse_on_host`
+
 ## One working tree per instance
 
 A `run` on a folder another instance mounts directly, and every dispatcher

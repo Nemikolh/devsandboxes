@@ -18,9 +18,11 @@ code never spells a binary name (outside docker-gated tests).
 `runtime::of` gives each `Runtime`'s backend, a static. Which one a call
 uses:
 
-- **What acts on an instance** asks the instance: `Instance::backend`, the
-  runtime its container was created on (`Instance::runtime`,
-  [decision](decisions.md#an-instance-keeps-its-runtime)). Its services,
+- **What acts on an instance** asks the instance: `ContainerRef::backend`
+  of its `Instance::container_ref`, the runtime its container was created on
+  (`Instance::runtime`,
+  [decision](decisions.md#an-instance-keeps-its-runtime)); an instance
+  [on the host](instances/lifecycle.md#on-the-host) has none. Its services,
   global ones included, and their networks are there too. A function that takes a
   container takes its backend beside it, or both as a `ContainerRef`; one
   given only a container's name (the API's `containers.logs`) looks its

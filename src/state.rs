@@ -16,10 +16,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::{Backend, ContainerRef, Runtime};
+use crate::runtime::{ContainerRef, Runtime};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Running {
@@ -30,11 +30,11 @@ pub struct Running {
 
 impl Running {
     pub fn has(&self, info: &Instance) -> bool {
-        self.up.contains(&info.container_ref())
+        info.container_ref().is_some_and(|c| self.up.contains(&c))
     }
 
     pub fn may_have(&self, info: &Instance) -> bool {
-        !self.listed.contains(&info.runtime()) || self.has(info)
+        info.runtime().is_some_and(|rt| !self.listed.contains(&rt)) || self.has(info)
     }
 }
 
@@ -47,6 +47,66 @@ impl Running {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "ContainerToml", try_from = "ContainerToml")]
+pub enum Container {
+    Named(String),
+    OnHost,
+}
+
+impl Container {
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Container::Named(name) => Some(name),
+            Container::OnHost => None,
+        }
+    }
+
+    pub fn is(&self, name: &str) -> bool {
+        self.name() == Some(name)
+    }
+}
+
+impl From<String> for Container {
+    fn from(name: String) -> Self {
+        Container::Named(name)
+    }
+}
+
+impl From<&str> for Container {
+    fn from(name: &str) -> Self {
+        Container::Named(name.into())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ContainerToml {
+    Name(String),
+    Has(bool),
+}
+
+impl From<Container> for ContainerToml {
+    fn from(c: Container) -> Self {
+        match c {
+            Container::Named(name) => ContainerToml::Name(name),
+            Container::OnHost => ContainerToml::Has(false),
+        }
+    }
+}
+
+impl TryFrom<ContainerToml> for Container {
+    type Error = String;
+
+    fn try_from(t: ContainerToml) -> Result<Self, String> {
+        match t {
+            ContainerToml::Name(name) => Ok(Container::Named(name)),
+            ContainerToml::Has(false) => Ok(Container::OnHost),
+            ContainerToml::Has(true) => Err("`container` is a name, or `false` for an instance without one".into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub sandbox: String,
@@ -54,7 +114,7 @@ pub struct Instance {
     pub instance_id: String,
     #[serde(default)]
     pub project: String,
-    pub container: String,
+    pub container: Container,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Runtime>,
     pub folder: PathBuf,
@@ -254,6 +314,12 @@ pub struct FolderMount {
     pub worktree: Option<PathBuf>,
 }
 
+pub const NOT_FROM_ELSEWHERE: &str = "only its own user can start or enter it, from this host's command line or dashboard";
+
+pub fn on_this_host(key: &str, why: &str) -> String {
+    format!("`{key}` runs on this host, without a container: {why}")
+}
+
 fn yes() -> bool {
     true
 }
@@ -263,16 +329,23 @@ fn is_true(b: &bool) -> bool {
 }
 
 impl Instance {
-    pub fn runtime(&self) -> Runtime {
-        self.runtime.unwrap_or_else(crate::runtime::default_runtime)
+    pub fn on_host(&self) -> bool {
+        self.container == Container::OnHost
     }
 
-    pub fn backend(&self) -> &'static dyn Backend {
-        crate::runtime::of(self.runtime())
+    pub fn runtime(&self) -> Option<Runtime> {
+        self.container.name().map(|_| self.runtime.unwrap_or_else(crate::runtime::default_runtime))
     }
 
-    pub fn container_ref(&self) -> ContainerRef {
-        ContainerRef::new(self.runtime(), &self.container)
+    pub fn container_ref(&self) -> Option<ContainerRef> {
+        Some(ContainerRef::new(self.runtime()?, self.container.name()?))
+    }
+
+    pub fn contained(&self, key: &str, why: &str) -> Result<ContainerRef> {
+        match self.container_ref() {
+            Some(container) => Ok(container),
+            None => bail!("{}", on_this_host(key, why)),
+        }
     }
 
     pub fn in_project(&self, project: &str) -> bool {
@@ -461,14 +534,32 @@ mod tests {
         for (runtime, bin) in [("docker", "docker"), ("podman", "podman"), ("apple", "container")] {
             let line = format!("runtime = \"{runtime}\"");
             let instance: Instance = toml::from_str(&entry(&line)).unwrap();
-            assert_eq!((instance.backend().runtime(), instance.backend().name()), (instance.runtime(), bin));
-            assert_eq!(instance.container_ref(), ContainerRef::new(instance.runtime(), "devsandbox-web"));
+            let on = instance.container_ref().unwrap();
+            assert_eq!((on.backend().runtime(), on.backend().name()), (instance.runtime().unwrap(), bin));
+            assert_eq!(on, ContainerRef::new(on.runtime, "devsandbox-web"));
             assert!(toml::to_string(&instance).unwrap().contains(&line));
         }
         let old: Instance = toml::from_str(&entry("")).unwrap();
-        assert_eq!(old.runtime(), crate::runtime::default_runtime());
+        assert_eq!(old.runtime(), Some(crate::runtime::default_runtime()));
         assert!(!toml::to_string(&old).unwrap().contains("runtime = "), "a rewrite never pins it to the writer's default");
         assert!(toml::from_str::<Instance>(&entry("runtime = \"lxc\"")).is_err());
+    }
+
+    #[test]
+    fn an_instance_on_the_host_is_recorded_without_a_container_or_a_runtime() {
+        let entry = |container: &str| format!("sandbox = \"web\"\n{container}\nfolder = \"/w\"\nworkspace = \"/w\"\ncreated_unix = 1\n");
+        let on_host: Instance = toml::from_str(&entry("container = false")).unwrap();
+        assert!(on_host.on_host());
+        assert_eq!((on_host.runtime(), on_host.container_ref()), (None, None));
+        let why = on_host.contained("web-1", "nothing to stop").unwrap_err().to_string();
+        assert_eq!(why, "`web-1` runs on this host, without a container: nothing to stop");
+        let written = toml::to_string(&on_host).unwrap();
+        assert!(written.contains("container = false\n") && !written.contains("runtime"), "{written}");
+        assert!(toml::from_str::<Instance>(&written).unwrap().on_host());
+        assert!(!toml::from_str::<Instance>(&entry("container = \"c\"")).unwrap().on_host());
+        for bad in ["container = true", "container = 1", ""] {
+            assert!(toml::from_str::<Instance>(&entry(bad)).is_err(), "never taken for one on the host: {bad:?}");
+        }
     }
 
     #[test]

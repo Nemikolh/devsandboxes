@@ -26,7 +26,7 @@ use anyhow::Result;
 use crate::config::{parse_shorthand, SandboxProperties};
 use crate::credentials::claim::Claim;
 use crate::credentials::instance::{self, Intercept, InstanceClaim, Mount, NATIVE_WIRING, Selected};
-use crate::runtime::Backend;
+use crate::runtime::{Backend, ContainerRef};
 use crate::state::Instance;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -310,17 +310,17 @@ pub(super) fn reinstall_running(except: &str, pem: &str) {
         if key == except || intercept.installed.as_deref() == Some(fingerprint.as_str()) {
             continue;
         }
-        if info.backend().is_running(&info.container).ok().flatten() == Some(true) {
-            reinstall(key, info, intercept, pem, &fingerprint);
+        let Some(container) = info.container_ref() else { continue };
+        if container.backend().is_running(&container.name).ok().flatten() == Some(true) {
+            reinstall(key, &container, intercept, pem, &fingerprint);
         }
     }
 }
 
 #[cfg(unix)]
-fn reinstall(key: &str, info: &Instance, intercept: &Intercept, pem: &str, fingerprint: &str) {
-    let container = &info.container;
-    if let Err(e) = install_in(info.backend(), container, &intercept.bundle, pem) {
-        super::notes::noted!("{}", install_warning(container, &intercept.bound_hosts(), &e));
+fn reinstall(key: &str, container: &ContainerRef, intercept: &Intercept, pem: &str, fingerprint: &str) {
+    if let Err(e) = install_in(container.backend(), &container.name, &intercept.bundle, pem) {
+        super::notes::noted!("{}", install_warning(&container.name, &intercept.bound_hosts(), &e));
         return;
     }
     let saved = crate::state::State::update(|state| {
@@ -330,17 +330,17 @@ fn reinstall(key: &str, info: &Instance, intercept: &Intercept, pem: &str, finge
         Ok(())
     });
     if let Err(e) = saved {
-        super::notes::noted!("note: couldn't record the member CA installed in `{container}`: {e:#}");
+        super::notes::noted!("note: couldn't record the member CA installed in `{}`: {e:#}", container.name);
     }
 }
 
 #[cfg(unix)]
 pub(crate) fn refresh_trust(key: &str, info: &Instance) {
-    let Some(intercept) = &info.intercept else { return };
+    let (Some(intercept), Some(container)) = (&info.intercept, info.container_ref()) else { return };
     let Some(cert) = member_cert(&intercept.bound_hosts()) else { return };
     let fingerprint = crate::credentials::trust::fingerprint(&cert.pem);
     if intercept.installed.as_deref() != Some(fingerprint.as_str()) {
-        reinstall(key, info, intercept, &cert.pem, &fingerprint);
+        reinstall(key, &container, intercept, &cert.pem, &fingerprint);
     }
     if cert.grew {
         reinstall_running(key, &cert.pem);
@@ -472,8 +472,9 @@ pub(crate) fn git_check(info: &Instance, no_signing_key: bool) -> Vec<String> {
     let Some(cmd) = git_check_command(info, no_signing_key).filter(|_| info.devsbd_arch.is_some()) else {
         return Vec::new();
     };
-    let argv = crate::commands::exec::exec_argv_with(info, false, false, &cmd, false);
-    let out = info.backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
+    let Some(container) = info.container_ref() else { return Vec::new() };
+    let argv = crate::commands::exec::exec_argv_with(&container.name, info, false, false, &cmd, false);
+    let out = container.backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap_or_default();
     out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
 }
 

@@ -942,7 +942,7 @@ pub(crate) mod tests {
             std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".in").collect();
         assert_eq!(roots.len(), 1, "{roots:?}");
         let remote = fleet_root.join("roots").join(&roots[0]).join("cfg");
-        assert_eq!(without_placement(&out).0, format!("lap --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
+        assert_eq!(without_placement(&out).0, format!("lap --in-process -C {} run --branch=feature --no-host -- web\nFROM x\nfeature\n", remote.display()));
         assert_eq!(git(&remote.join("../web"), &["symbolic-ref", "--short", "HEAD"]), "feature");
         drop(k);
         pair.finish();
@@ -1147,7 +1147,7 @@ pub(crate) mod tests {
         assert_eq!((&r.result.as_ref().unwrap()["machine"], &r.result.as_ref().unwrap()["instance"]), (&json!("lap"), &json!("web-2")), "{r:?}");
         let (line, id) = without_placement(&out);
         let (line, pending) = worker_saw(&line);
-        assert!(line.starts_with("lap --in-process -C ") && line.ends_with(" run --name=web-2 --profile=personal -- web"), "{line}");
+        assert!(line.starts_with("lap --in-process -C ") && line.ends_with(" run --name=web-2 --profile=personal --no-host -- web"), "{line}");
         assert_eq!(pending.len(), 1, "the entry, written before the worker ran: {pending:?}");
         let p = &pending[0];
         assert_eq!((p.id.as_str(), p.machine.as_str(), p.instance.as_str(), p.profile.as_deref()), (id.as_str(), "lap", "", Some("personal")));
@@ -1165,7 +1165,7 @@ pub(crate) mod tests {
         assert_eq!(r.error.as_ref().map(|e| e.code.as_str()), Some("failed"), "{r:?} {err}");
         let (line, failed_id) = without_placement(&out);
         let (line, seen) = worker_saw(&line);
-        assert!(line.ends_with(" run --name=fail --profile=personal -- web"), "the placer's last --profile, its own choice: {line}");
+        assert!(line.ends_with(" run --name=fail --profile=personal --no-host -- web"), "the placer's last --profile, its own choice: {line}");
         assert_eq!(seen.iter().map(|e| (e.id.as_str(), e.instance.as_str())).collect::<Vec<_>>(), [(id.as_str(), "web-2"), (failed_id.as_str(), "")]);
         assert_eq!(placements::load(&k_placements).unwrap(), settled, "a failed run's entry dropped");
         assert!(!err.contains("recorded `"), "recorded once: {err}");
@@ -1278,7 +1278,7 @@ pub(crate) mod tests {
         assert!(r.error.is_none(), "{r:?} {err}");
         assert_eq!(r.result.as_ref().unwrap().get("machine"), None, "{r:?}");
         let signed = "note: signed config `cfg` v1\n";
-        assert_eq!((out, err.as_str()), (format!("local --in-process -C {} run --branch=feature -- web\n", cfg.display()), signed));
+        assert_eq!((out, err.as_str()), (format!("local --in-process -C {} run --branch=feature --no-host -- web\n", cfg.display()), signed));
         assert!(!fleet_root.join("roots").exists() || std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().all(|e| e.file_name() == ".in"));
         let (r, out, err) = verb(&mut l, "run", json!({"root": cfg, "env": {"PATH": path}, "sandbox": "web", "branch": "feature", "place": true}));
         assert!(r.error.is_none(), "{r:?} {err}");
@@ -1288,7 +1288,7 @@ pub(crate) mod tests {
             std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".in").collect();
         assert_eq!(roots.len(), 1, "{roots:?}");
         let remote = fleet_root.join("roots").join(&roots[0]).join("cfg");
-        assert_eq!(without_placement(&out).0, format!("box --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
+        assert_eq!(without_placement(&out).0, format!("box --in-process -C {} run --branch=feature --no-host -- web\nFROM x\nfeature\n", remote.display()));
         assert_eq!(git(&remote.join("../web"), &["symbolic-ref", "--short", "HEAD"]), "feature");
         drop(l);
         pair.finish();
@@ -1318,7 +1318,7 @@ pub(crate) mod tests {
         assert!(r.error.is_none(), "{r:?} {err}");
         assert_eq!(r.result.as_ref().unwrap().get("machine"), None, "{r:?}");
         assert!(err.starts_with("note: the control plane `box` is unreachable (") && err.contains("): running here\n"), "{err}");
-        assert_eq!(out, format!("local --in-process -C {} run -- web\n", cfg.display()));
+        assert_eq!(out, format!("local --in-process -C {} run --no-host -- web\n", cfg.display()));
         pair.finish();
         let _ = std::fs::remove_dir_all(&l_verbs);
     }
@@ -2206,7 +2206,7 @@ pub(crate) mod tests {
             std::fs::read_dir(fleet_root.join("roots")).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != ".in").collect();
         assert_eq!(roots.len(), 1, "{roots:?}");
         let remote = fleet_root.join("roots").join(&roots[0]).join("cfg");
-        assert_eq!(without_placement(&out).0, format!("b --in-process -C {} run --branch=feature -- web\nFROM x\nfeature\n", remote.display()));
+        assert_eq!(without_placement(&out).0, format!("b --in-process -C {} run --branch=feature --no-host -- web\nFROM x\nfeature\n", remote.display()));
         assert_eq!(git(&remote.join("../web"), &["symbolic-ref", "--short", "HEAD"]), "feature");
         assert!(!err.contains("has no copy"), "{err}");
         let caches: Vec<_> = std::fs::read_dir(control_plane_root.join("repos")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "git")).collect();

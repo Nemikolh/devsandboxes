@@ -222,6 +222,9 @@ impl Policy {
         let mut out = Vec::new();
         let props = &sandbox.properties;
         let a = &self.allow;
+        if sandbox.on_host() {
+            out.push(Refusal::always("`isolation = \"none\"` (it runs straight on this host)"));
+        }
         let flags = [
             (props.initialize_command.is_some(), a.initialize_command, "`initializeCommand`", "initialize-command"),
             (props.dispatcher.is_some(), a.dispatcher, "`dispatcher`", "dispatcher"),
@@ -1003,6 +1006,12 @@ mod tests {
             let (config, s) = sandbox(extra);
             p.check_config(&cfg, &config, &s)
         };
+        let everything = Allow { initialize_command: true, privileged: true, runtime_socket: true, ..Allow::default() };
+        let config = Config::parse("[sandbox.s]\nfolder = \"repo\"\nisolation = \"none\"\n").unwrap();
+        let on_host = config.resolve_sandbox("s").unwrap();
+        let e = policy(&data, &root, everything).check_config(&cfg, &config, &on_host).unwrap_err();
+        assert_eq!(e.allow, None, "{e}");
+        assert!(e.to_string().contains("`isolation = \"none\"`"), "{e}");
         for fine in [
             "",
             "services = [\"i\"]",

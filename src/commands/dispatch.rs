@@ -24,12 +24,12 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::commands::run::{instance_at, parse_worktree_list};
-use crate::config::{Config, Dispatcher, SandboxProperties};
+use crate::config::{Config, Dispatcher, Isolation, SandboxProperties};
 use crate::devsbd::control::{self, Op, Request, Response, Status};
 use crate::devsbd::rpc::{self, Obj, Record};
 use crate::inbox::{ops as inbox_ops, store, Event};
-use crate::runtime::{backend, bounded};
-use crate::state::{Instance, PhaseView, State};
+use crate::runtime::{backend, bounded, ContainerRef};
+use crate::state::{Instance, PhaseView, State, NOT_FROM_ELSEWHERE};
 
 pub use crate::devsbd::control::{valid_key, MAX_KEY};
 
@@ -270,6 +270,11 @@ pub(crate) fn handle_with(
                 Ok(target) if target.properties.dispatcher.is_some() => {
                     return denied(format!(
                         "sandbox `{sandbox}` declares `dispatcher`; children can't be dispatchers"
+                    ));
+                }
+                Ok(target) if target.properties.isolation == Some(Isolation::None) => {
+                    return denied(format!(
+                        "sandbox `{sandbox}` says `isolation = \"none\"`; a dispatcher can't start what runs without a container"
                     ));
                 }
                 Ok(target) => target,
@@ -1119,11 +1124,16 @@ impl Subprocess {
     }
 }
 
+fn own_container(child: &Instance) -> Result<ContainerRef, String> {
+    child.contained(&child.instance_id, NOT_FROM_ELSEWHERE).map_err(|e| e.to_string())
+}
+
 const TAIL_LINES: usize = 5;
 
 impl Executor for Subprocess {
     fn is_running(&self, child: &Instance) -> Result<Option<bool>, String> {
-        child.backend().is_running(&child.container).map_err(|e| format!("{e:#}"))
+        let container = own_container(child)?;
+        container.backend().is_running(&container.name).map_err(|e| format!("{e:#}"))
     }
 
     fn devsandbox(&mut self, config_dir: &Path, args: &[String]) -> Result<(), String> {
@@ -1179,8 +1189,9 @@ impl Executor for Subprocess {
     }
 
     fn exec_in(&mut self, child: &Instance, command: &[String]) -> Result<ExecOutput, String> {
-        let args = crate::commands::exec::exec_argv(child, false, false, command);
-        let rt = child.backend();
+        let container = own_container(child)?;
+        let args = crate::commands::exec::exec_argv(&container.name, child, false, false, command);
+        let rt = container.backend();
         let cap = control::MAX_RESPONSE;
         let out = bounded::run(rt.command().args(&args).stdin(Stdio::null()), cap, exec_timeout(command))
             .map_err(|e| match e {
@@ -1200,8 +1211,10 @@ impl Executor for Subprocess {
     fn offers(&mut self, child: &Instance, method: &str) -> bool {
         #[cfg(unix)]
         {
-            crate::serve::helper::shared()
-                .is_some_and(|c| c.offers(&child.container_ref(), method, &self.caller).unwrap_or(false))
+            let container = child.container_ref();
+            container
+                .zip(crate::serve::helper::shared())
+                .is_some_and(|(on, c)| c.offers(&on, method, &self.caller).unwrap_or(false))
         }
         #[cfg(not(unix))]
         {
@@ -1223,7 +1236,7 @@ impl Executor for Subprocess {
             use std::sync::{mpsc, Arc};
             let client = crate::serve::helper::shared().ok_or("no host daemon to call the child's helper")?;
             let mut call = client
-                .call(&child.container_ref(), method, params, Obj::new(), &self.caller, &|| false)
+                .call(&own_container(child)?, method, params, Obj::new(), &self.caller, &|| false)
                 .map_err(|e| format!("`{method}` in the child: {e}"))?;
             let (done, disarmed) = mpsc::channel::<()>();
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -1377,7 +1390,7 @@ folder = "."
             sandbox: sandbox.into(),
             instance_id: id.into(),
             project: "proj".into(),
-            container: format!("devsandbox-{id}"),
+            container: format!("devsandbox-{id}").into(),
             runtime: None,
             folder: format!("/w/{id}").into(),
             base_folder: "/w".into(),
@@ -1465,9 +1478,13 @@ folder = "."
         }
     }
 
+    fn name_of(child: &Instance) -> &str {
+        child.container.name().unwrap()
+    }
+
     impl Executor for Fake {
         fn is_running(&self, child: &Instance) -> Result<Option<bool>, String> {
-            Ok(self.running.get(&child.container).copied())
+            Ok(self.running.get(name_of(child)).copied())
         }
         fn devsandbox(&mut self, config_dir: &Path, args: &[String]) -> Result<(), String> {
             assert_eq!(config_dir, Path::new("/cfg"));
@@ -1475,14 +1492,14 @@ folder = "."
             if self.fail { Err("boom".into()) } else { Ok(()) }
         }
         fn exec_in(&mut self, child: &Instance, command: &[String]) -> Result<ExecOutput, String> {
-            self.execs.push((child.container.clone(), command.to_vec()));
+            self.execs.push((name_of(child).to_string(), command.to_vec()));
             if self.fail { Err("no docker".into()) } else { Ok(self.helper.clone()) }
         }
         fn offers(&mut self, _: &Instance, method: &str) -> bool {
             self.rpc.contains(method)
         }
         fn helper_call(&mut self, child: &Instance, method: &str, params: Obj, _: Duration) -> Result<Vec<Record>, String> {
-            self.rpc_calls.push((child.container.clone(), method.to_string(), params));
+            self.rpc_calls.push((name_of(child).to_string(), method.to_string(), params));
             if self.fail { Err("`run.ls` in the child: ended: bridge gone".into()) } else { Ok(self.rpc_reply.clone()) }
         }
         fn host_agent(&self) -> bool {
@@ -2088,7 +2105,7 @@ folder = "."
             let arch = crate::devsbd::install(backend(), &name, None).unwrap();
             let mut s = state();
             let child = s.instances.get_mut("web-one").unwrap();
-            child.container = name.clone();
+            child.container = name.clone().into();
             child.workspace = "/tmp".into();
             child.devsbd_arch = Some(arch);
             let config = Config::parse(CONFIG).unwrap();

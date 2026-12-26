@@ -515,6 +515,7 @@ fn handle_notify(mut conn: UnixStream, to: &Services) {
 fn spawn_managed(
     key: &str,
     info: &Instance,
+    container: &ContainerRef,
     with_agent: bool,
     sink: Option<&Sink>,
     broker: Option<&Arc<dyn Broker>>,
@@ -531,10 +532,10 @@ fn spawn_managed(
     });
     if with_agent {
         let gate = Gate::for_instance(info, refusal_report(key, &info.instance_id, sink, log)).map(Arc::new);
-        spawn_observed(&info.container_ref(), hash, Some(host_agent), gate, notify, Some(observe))
+        spawn_observed(container, hash, Some(host_agent), gate, notify, Some(observe))
     } else {
         let none: Option<fn() -> Option<PathBuf>> = None;
-        spawn_observed(&info.container_ref(), hash, none, None, notify, Some(observe))
+        spawn_observed(container, hash, none, None, notify, Some(observe))
     }
 }
 
@@ -564,7 +565,7 @@ pub(crate) fn spawn_brokered(key: &str, info: &Instance, broker: Arc<dyn Broker>
     let services =
         Services { broker: Some(broker), ..Services::new(key.to_string(), info.instance_id.clone(), sink, control) };
     let none: Option<fn() -> Option<PathBuf>> = None;
-    spawn_with(&info.container_ref(), hash, none, Some(services))
+    spawn_with(&info.container_ref()?, hash, none, Some(services))
 }
 
 
@@ -1049,7 +1050,7 @@ pub struct Bridges {
 }
 
 fn heal_now(tried: &mut std::collections::HashSet<ContainerRef>, info: &Instance, in_flight: bool) -> bool {
-    info.devsbd_arch.is_none() && !in_flight && tried.insert(info.container_ref())
+    info.devsbd_arch.is_none() && !in_flight && info.container_ref().is_some_and(|c| tried.insert(c))
 }
 
 fn in_flight(info: &Instance) -> bool {
@@ -1083,7 +1084,7 @@ impl Bridges {
         };
         let mut keep = Vec::new();
         for (key, info) in on_running(&state, running) {
-            let container = info.container_ref();
+            let Some(container) = info.container_ref() else { continue };
             if !running.answering.contains(&container.runtime) {
                 keep.extend(self.live.contains_key(&container).then_some(container));
                 continue;
@@ -1093,14 +1094,14 @@ impl Bridges {
             let info = match just_healed.then(|| crate::devsbd::ensure_recorded_or_reason(key, info, true)) {
                 Some(Ok(arch)) => {
                     if let Some(log) = self.log {
-                        log(&format!("helper {}: installed (its record had none)", info.container));
+                        log(&format!("helper {}: installed (its record had none)", container));
                     }
                     installed = Instance { devsbd_arch: Some(arch), devsbd_error: None, ..info.clone() };
                     &installed
                 }
                 Some(Err(why)) => {
                     if let Some(log) = self.log {
-                        log(&format!("helper {}: unavailable: {why}", info.container));
+                        log(&format!("helper {}: unavailable: {why}", container));
                     }
                     info
                 }
@@ -1130,13 +1131,13 @@ impl Bridges {
                 let observe = self.observe(&container);
                 let (sink, broker, asks) = (self.sink.as_ref(), self.broker.as_ref(), self.asks.as_ref());
                 let on_placer = self.wait_on_placer.as_ref();
-                match spawn_managed(key, info, with_agent, sink, broker, asks, on_placer, self.log, observe) {
+                match spawn_managed(key, info, &container, with_agent, sink, broker, asks, on_placer, self.log, observe) {
                     Some(b) => {
                         self.live.insert(container, (b, Instant::now(), with_agent));
                     }
                     None => {
                         let failed =
-                            BridgeStatus::Failed(format!("cannot run `{} exec` for the bridge", info.backend().name()));
+                            BridgeStatus::Failed(format!("cannot run `{} exec` for the bridge", container.backend().name()));
                         self.log_status(&container, &failed);
                         self.board.set(&container, failed);
                     }

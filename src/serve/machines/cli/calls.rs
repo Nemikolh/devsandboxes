@@ -111,18 +111,18 @@ fn allowed_of(row: &InstanceRow, sandboxes: &[SandboxRow]) -> Result<Vec<String>
     }
 }
 
-fn container_of(row: Option<&InstanceRow>, name: &str) -> String {
+fn container_of(row: Option<&InstanceRow>, m: &str, name: &str) -> Result<String> {
     match row {
-        Some(row) => row.container.clone(),
-        None if name.starts_with(crate::runtime::NAME_PREFIX) => name.to_string(),
-        None => format!("{}{name}", crate::runtime::NAME_PREFIX),
+        Some(row) => row.container.clone().with_context(|| format!("`{m}/{name}` runs on its host, without a container")),
+        None if name.starts_with(crate::runtime::NAME_PREFIX) => Ok(name.to_string()),
+        None => Ok(format!("{}{name}", crate::runtime::NAME_PREFIX)),
     }
 }
 
 pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, tty: bool, style: Style, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     match u {
         Use::Logs { lines } => {
-            let container = container_of(row_of(call, m, root, name)?.as_ref(), name);
+            let container = container_of(row_of(call, m, root, name)?.as_ref(), m, name)?;
             let logs: ContainerLogs = call_on(call, m, "containers.logs", json!({ "container": container, "lines": lines }))?;
             writeln!(out, "{}", crate::commands::logs::render_logs(&logs.text))?;
         }
@@ -143,7 +143,7 @@ pub(crate) fn named(call: &mut Call, u: &Use, m: &str, name: &str, root: &Path, 
             }
         }
         Use::Inspect { json } => {
-            let container = container_of(row_of(call, m, root, name)?.as_ref(), name);
+            let container = container_of(row_of(call, m, root, name)?.as_ref(), m, name)?;
             let doc: Value = call_on(call, m, "containers.inspect", json!({ "container": container }))?;
             writeln!(out, "{}", crate::commands::inspect::render(style, &doc.to_string(), *json))?;
         }

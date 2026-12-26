@@ -402,7 +402,10 @@ those instances are recorded on: `[{"name": "docker", "installed": true,
 `apple`. They are asked in parallel. One that is down, slow or not
 installed has an `error` (in the snapshot's `error` too), and its
 containers are `unknown`, or in a watched root's pushes their last known
-status, never `missing`. Each instance row says its `runtime`, and a
+status, never `missing`. An instance made with `isolation = "none"` has no
+container: its `container` and `runtime` are `null` and its status `host`,
+or `missing` when its folder is gone; what needs a container answers an
+error for it. Each other instance row says its `runtime`, and a
 service's `containers` are `[name, status, runtime]`: an isolated one has
 one per instance using it, a global one, one per runtime those are on (the
 default's when none uses it), all of the same name.
@@ -768,7 +771,8 @@ Params: `{"root": "/abs/path/to/config-root"}`. Result: the config's
 sandboxes, sorted by name: `[{"name": "web", "root": "/abs/…"}, …]`
 (objects, so fields can be added; `root` is the canonical root). A root
 without a config file has none: `[]`. `"machines": true` adds every
-machine's (*Machines*, *Federated calls*).
+machine's (*Machines*, *Federated calls*). `"on_host": true` marks one that
+says `isolation = "none"`.
 
 Errors: `invalid` (missing or relative `root`, or a config that doesn't
 load: the message says why), `not-found` (no such directory).

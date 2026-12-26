@@ -314,7 +314,8 @@ pub fn ensure_recorded(key: &str, info: &Instance, quiet: bool) -> Option<Arch> 
 
 pub fn ensure_recorded_or_reason(key: &str, info: &Instance, quiet: bool) -> Result<Arch, String> {
     let broker = crate::credentials::instance::broker_spec(&info.claims, info.intercept.as_ref());
-    let result = ensure_with_broker(info.backend(), &info.container, info.devsbd_arch, broker.as_ref());
+    let container = info.contained(key, "it needs no helper").map_err(|e| e.to_string())?;
+    let result = ensure_with_broker(container.backend(), &container.name, info.devsbd_arch, broker.as_ref());
     let (arch, error) = match &result {
         Ok(arch) => (Some(*arch), None),
         Err(note) => (None, Some(note.clone())),

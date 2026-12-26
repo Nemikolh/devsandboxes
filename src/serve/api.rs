@@ -116,7 +116,8 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         }
         "instances.procs" => instances_procs(parse(params)?, &host_state(ctx)?, fetch_procs),
         "instances.signal" => instances_signal(parse(params)?, &host_state(ctx)?, |i, pid, n| {
-            i.backend().signal_proc(&i.container, pid, n)
+            let container = i.contained(&i.instance_id, NO_PROCS)?;
+            container.backend().signal_proc(&container.name, pid, n)
         }),
         "instances.rename" => instances_rename(parse(params)?, &host_state(ctx)?),
         "instances.setProfile" => instances_set_profile(parse(params)?, &host_state(ctx)?),
@@ -313,11 +314,15 @@ pub struct SandboxEntry {
     /// canonical root), absent in `roots.list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<PathBuf>,
+    /// It says `isolation = "none"`: a host without a container runtime runs
+    /// it too, for its own user. Absent when it doesn't, and in `roots.list`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_host: bool,
 }
 
 impl SandboxEntry {
     pub(crate) fn named(name: String) -> Self {
-        Self { name, machine: None, root: None }
+        Self { name, machine: None, root: None, on_host: false }
     }
 }
 
@@ -728,10 +733,11 @@ fn session_container(state: &Path, root: &Path, name: &str) -> Result<ContainerR
     let Some((key, instance)) = found else {
         return Err(ApiError::not_found(format!("no instance `{name}` in {}", root.display())));
     };
+    let container = instance.contained(key, "it has no sessions").map_err(|e| ApiError::unsupported(e.to_string()))?;
     if instance.devsbd_arch.is_none() {
         return Err(ApiError::unsupported(format!("`{key}` has no devsbd helper, so no sessions")));
     }
-    Ok(instance.container_ref())
+    Ok(container)
 }
 
 fn sessions_list(p: SessionsParams, state: &Path, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
@@ -783,8 +789,12 @@ fn sandboxes_list(p: SandboxesParams) -> Answer {
         None => Vec::new(),
         Some(config) => config
             .sandboxes
-            .into_keys()
-            .map(|name| SandboxEntry { root: Some(root.clone()), ..SandboxEntry::named(name) })
+            .into_iter()
+            .map(|(name, table)| SandboxEntry {
+                root: Some(root.clone()),
+                on_host: crate::config::says_on_host(&table),
+                ..SandboxEntry::named(name)
+            })
             .collect(),
     };
     serde_json::to_value(rows).map_err(|e| ApiError::internal(e.into()))
@@ -946,8 +956,11 @@ fn instances_procs(
     serde_json::to_value(answer).map_err(|e| ApiError::internal(e.into()))
 }
 
+const NO_PROCS: &str = "its processes are this host's, and aren't listed apart";
+
 fn fetch_procs(instance: &crate::state::Instance) -> Result<ProcsListing, String> {
-    procs_in(instance.backend(), &instance.container)
+    let container = instance.contained(&instance.instance_id, NO_PROCS).map_err(|e| e.to_string())?;
+    procs_in(container.backend(), &container.name)
 }
 
 fn procs_in(rt: &dyn crate::runtime::Backend, container: &str) -> Result<ProcsListing, String> {
@@ -2309,7 +2322,7 @@ mod tests {
         let sent = std::cell::RefCell::new(Vec::new());
         let signal = |params: Value| {
             instances_signal(parse(params)?, &state, |i, pid, n| {
-                sent.borrow_mut().push((i.container.clone(), pid.to_string(), n));
+                sent.borrow_mut().push((i.container.name().unwrap().to_string(), pid.to_string(), n));
                 Ok(())
             })
         };
@@ -2393,7 +2406,7 @@ mod tests {
         assert_eq!(rename(json!({"instance": "web", "newName": " web-x "})).unwrap(), json!({"instance": "web-x"}));
         let s = crate::state::State::load_at(&state).unwrap();
         assert!(!s.instances.contains_key("web"));
-        assert_eq!(s.instances["web-x"].container, "devsandbox-web", "only the key moves");
+        assert_eq!(s.instances["web-x"].container.name(), Some("devsandbox-web"), "only the key moves");
         let taken = rename(json!({"instance": "web-x", "newName": "api"})).unwrap_err();
         assert_eq!((taken.code, taken.message.as_str()), ("invalid", "an instance named `api` already exists"));
         for new in ["", "a b", "web-x"] {
@@ -2460,9 +2473,9 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let list = |root: &Path| run(&store_path("sandboxes-x"), "sandboxes.list", json!({"root": root}));
         assert_eq!(list(&root).unwrap(), json!([]), "no config: none");
-        std::fs::write(root.join(crate::config::CONFIG_FILE), "[sandbox.web]\nimage = \"alpine\"\n[sandbox.api]\nimage = \"alpine\"\n").unwrap();
+        std::fs::write(root.join(crate::config::CONFIG_FILE), "[sandbox.web]\nimage = \"alpine\"\n[sandbox.api]\nisolation = \"none\"\n").unwrap();
         let canon = std::fs::canonicalize(&root).unwrap();
-        assert_eq!(list(&root).unwrap(), json!([{"name": "api", "root": canon}, {"name": "web", "root": canon}]));
+        assert_eq!(list(&root).unwrap(), json!([{"name": "api", "root": canon, "on_host": true}, {"name": "web", "root": canon}]));
         std::fs::write(root.join(crate::config::CONFIG_FILE), "[sandbox.web\n").unwrap();
         let bad = list(&root).unwrap_err();
         assert!(bad.code == "invalid" && bad.message.contains("devsandboxes.toml"), "{bad:?}");
@@ -2575,7 +2588,7 @@ mod tests {
     #[test]
     fn instances_procs_answers_every_instance_failures_included() {
         let state = state_file("procs", &[instance("web", "web", ""), instance("off", "web", "")].concat());
-        let fetch = |i: &crate::state::Instance| match i.container.as_str() {
+        let fetch = |i: &crate::state::Instance| match i.container.name().unwrap() {
             "devsandbox-web" => Ok(listing("1")),
             _ => Err("not running".to_string()),
         };
@@ -2858,7 +2871,7 @@ mod tests {
         assert_matches("ResolvedInstance", &v(&found(None, None)));
         assert_matches("InstanceCancelled", &v(&Cancelled { ok: true, pid: 1 }));
         assert_matches("SandboxEntry", &v(&SandboxEntry::named("web".into())));
-        let listed = SandboxEntry { name: "web".into(), machine: Some("m".into()), root: Some("/cfg".into()) };
+        let listed = SandboxEntry { name: "web".into(), machine: Some("m".into()), root: Some("/cfg".into()), on_host: true };
         assert_matches("SandboxEntry", &v(&listed));
         let list = InstancesList { snapshot: empty_snapshot(), thread_children: Default::default() };
         assert_matches("InstancesList", &v(&list));

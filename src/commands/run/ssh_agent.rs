@@ -104,7 +104,8 @@ pub(super) fn mount_refusal(git_hosts: &[String]) -> Option<String> {
 }
 
 pub(crate) fn ssh_agent_refresh(info: &Instance) {
-    if !cfg!(unix) || info.ssh_auth_sock.is_none() || host_magic_socket(info.backend()) {
+    let magic = info.container_ref().is_none_or(|c| host_magic_socket(c.backend()));
+    if !cfg!(unix) || info.ssh_auth_sock.is_none() || magic {
         return;
     }
     let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") else {

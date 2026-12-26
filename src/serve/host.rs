@@ -92,7 +92,7 @@ fn signal(shared: &Shared, set: impl FnOnce(&mut Signal)) {
 
 impl super::api::Bridging for Waker {
     fn container(&self, instance: &str) -> anyhow::Result<Option<ContainerRef>> {
-        Ok(State::load()?.instances.get(instance).map(|i| i.container_ref()))
+        State::load()?.instances.get(instance).map(|i| i.contained(instance, "it has no bridge")).transpose()
     }
 
     fn report_agent(&self, path: PathBuf) {

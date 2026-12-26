@@ -140,7 +140,7 @@ pub fn record(entry: &Entry) -> Instance {
         sandbox: entry.sandbox.clone(),
         instance_id: entry.id.clone(),
         project: String::new(),
-        container: String::new(),
+        container: String::new().into(),
         runtime: None,
         folder: entry.root.clone(),
         base_folder: entry.root.clone(),

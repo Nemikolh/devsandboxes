@@ -72,7 +72,7 @@ fn autostart_on(rt: Runtime, default: Runtime, sandboxes: &[String], dir: &Path,
     let rows: Vec<Row> = state
         .instances
         .iter()
-        .filter(|(_, info)| info.runtime.unwrap_or(default) == rt)
+        .filter(|(_, info)| !info.on_host() && info.runtime.unwrap_or(default) == rt)
         .map(|(key, info)| Row {
             key,
             sandbox: &info.sandbox,
@@ -83,12 +83,12 @@ fn autostart_on(rt: Runtime, default: Runtime, sandboxes: &[String], dir: &Path,
         .collect();
     let mut elsewhere = super::Elsewhere::new(rt);
     let actions = actions(project, sandboxes, &rows, |key| {
-        let info = &state.instances[key];
-        if let Some(why) = elsewhere.why_down(info.runtime()) {
+        let container = state.instances[key].container_ref().expect("the rows leave out what has no container");
+        if let Some(why) = elsewhere.why_down(container.runtime) {
             crate::warning!("autostart: cannot inspect `{key}`: {why}");
             return Liveness::Unknown;
         }
-        match info.backend().is_running(&info.container) {
+        match container.backend().is_running(&container.name) {
             Ok(Some(true)) => Liveness::Running,
             Ok(Some(false)) => Liveness::Stopped,
             Ok(None) => Liveness::Missing,

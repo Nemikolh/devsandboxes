@@ -16,11 +16,13 @@ export declare const SCHEMA: 1;
  * Container liveness; `text` is the runtime's raw status (e.g. "Up 3 minutes").
  * `unknown`: its runtime wasn't asked (`instances.list` with `depth: 'disk'`), or has never answered since it's
  * been asked ({@link RuntimeRow.error} says why); one that answered before keeps its last statuses.
+ * `host`: made with `isolation = "none"`, straight on its host without a container; `missing` when its folder is gone.
  */
 export type ContainerStatus =
   | { state: 'running'; text: string }
   | { state: 'exited'; text: string }
   | { state: 'missing' }
+  | { state: 'host' }
   | { state: 'unknown' };
 
 /**
@@ -59,9 +61,10 @@ export interface Drift {
 export interface InstanceRow {
   name: string;
   sandbox: string;
-  container: string;
-  /** The runtime `container` is on. */
-  runtime: Runtime;
+  /** `null` when it runs on the host, without one. */
+  container: string | null;
+  /** The runtime `container` is on, `null` without one. */
+  runtime: Runtime | null;
   status: ContainerStatus;
   uptime_secs: number;
   cpu: string | null;
@@ -102,7 +105,7 @@ export interface InstanceRow {
 /** One `[sandbox.*]` from devsandboxes.toml (`ls()`, `ps().sandboxes`). */
 export interface SandboxRow {
   name: string;
-  /** `image X`, `dockerfile Y`, or `?` when the sandbox failed to resolve. */
+  /** `image X`, `dockerfile Y`, `this host, no container`, or `?` when the sandbox failed to resolve. */
   source: string;
   folder: string | null;
   services: string[];
@@ -392,8 +395,9 @@ export interface RunRecord {
   /** Persistent id; differs from `name` after a rename. */
   instance_id: string;
   sandbox: string;
-  container: string;
-  /** Workspace folder inside the container. */
+  /** `null` when it runs on the host, without one. */
+  container: string | null;
+  /** Workspace folder inside the container; the host folder without one. */
   workspace: string;
   /** Host folder mounted as the workspace (the worktree for a worktree instance). */
   folder: string;
@@ -1011,6 +1015,8 @@ export interface SandboxEntry {
   machine?: string;
   /** The config root defining it: always in `sandboxes.list`, absent in `roots.list`. */
   root?: string;
+  /** It says `isolation = "none"`: a host without a container runtime runs it too, for its own user. Absent when it doesn't, and in `roots.list`. */
+  on_host?: boolean;
 }
 
 /** One `roots.list` entry: a config root this host knows of. @experimental */

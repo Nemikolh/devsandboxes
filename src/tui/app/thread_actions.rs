@@ -17,9 +17,11 @@
 //! the host user's, so a removed owner doesn't stop it.
 
 use crate::commands::vscode::Goto;
+use crate::commands::NO_LOGS;
 use crate::inbox::thread::HostVerb;
 use crate::inbox::{GuardAnswer, Kind, Op, State, Thread};
 use crate::snapshot::{ContainerStatus, PhaseRow};
+use crate::state::on_this_host;
 use crate::tui::prompt::PromptAction;
 
 use super::{App, PortRequest};
@@ -310,7 +312,8 @@ impl App {
             .and_then(|s| s.instances.iter().find(|r| r.name == name))
             .map(|r| r.container.clone());
         match container {
-            Some(container) => self.open_logs_for(&container),
+            Some(Some(container)) => self.open_logs_for(&container),
+            Some(None) => self.status = Some(format!("logs: {}", on_this_host(name, NO_LOGS))),
             None => self.status = Some(format!("logs: `{name}` not in the snapshot")),
         }
     }

@@ -33,7 +33,8 @@ cargo build --release         # -> target/release/devsandbox
 
 Requires a container runtime on PATH and `git` (worktrees) and `curl` (fetching
 `features`). Select the runtime with `DEVSANDBOX_RUNTIME=docker|podman|container`;
-default is `container` on macOS, `docker` elsewhere. An unknown value warns and
+default is `container` on macOS, `docker` elsewhere (a sandbox with
+`isolation = "none"` needs none). An unknown value warns and
 falls back to the default. A sandbox's `runtime` key wins over both, and an
 existing instance stays on the runtime it was created on.
 
@@ -101,6 +102,15 @@ Omitting `<name>` on `exec`, `stop`, `start`, `rebuild`, `rm`, `rename` and `por
 name). Off a TTY it is a missing-argument usage error (exit 2), like any required argument: **always pass
 `<name>` from scripts**. `port <port>` alone forwards that port from a picked instance.
 
+An instance whose sandbox says `isolation = "none"` has no container: it is a
+folder on the host, its status reads `host`, and `exec` runs there as the
+host user, with no boundary. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
+`ps` and `logs --build` work on it, `code` opens its folder, and `stop`,
+`start`, `rebuild`, `logs`, `inspect` and `port` are refused (`--all` skips
+it). It only works from that host's own command line or dashboard, not over
+the fleet. To apply a config change, or after a failed lifecycle command,
+`rm` it and `run` again.
+
 1. **`exec [-i] [-t] <name> [cmd…]`** — run a command inside the instance. Runs in
    the workspace dir and honors the recorded `remoteEnv` / `remoteUser`. Exits
    with the command's own status. This is the agent's main way to do work inside a
@@ -125,7 +135,8 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
    detached, else the one running); `--end ID` ends one (SIGHUP, SIGKILL
    after 2 s); `--session ID` runs in session ID, attaching if it is live.
    `--service NAME` opens a terminal in the instance's service container
-   instead (needs a TTY, never a session).
+   instead (needs a TTY, never a session). None of these exist with
+   `isolation = "none"`.
 
 2. **`run [sandbox] [--name <n>] [--branch <b>] [--base <ref>] [--profile <p>] [-d]`** — create/start an instance in the **background**.
    Prints the instance name on stdout, but child output (image builds,
@@ -133,7 +144,8 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
    it with its own lines. **`--json`** sends all of
    that to stderr and prints only
    `{"schema":1,"data":{"name","instance_id","sandbox","container","workspace","folder","base_folder","worktree","branch"}}`
-   (`worktree`/`branch` are `null` without a worktree) — prefer it when scripting.
+   (`worktree`/`branch` are `null` without a worktree, `container` with
+   `isolation = "none"`) — prefer it when scripting.
    On a non-TTY the sandbox arg is **required** (a usage error listing the
    available names, exit 2). On a TTY without it, `run` asks the sandbox,
    then where to run it when more than one place can (this host, each

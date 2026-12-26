@@ -36,7 +36,7 @@ pub const STATS_INTERVAL: Duration = Duration::from_secs(7);
 
 pub type Join = Arc<dyn Fn(&Path, &RuntimeView) -> InstancesList + Send + Sync>;
 
-type Usage = BTreeMap<(Runtime, String), (Option<String>, Option<String>)>;
+type Usage = BTreeMap<(Option<Runtime>, Option<String>), (Option<String>, Option<String>)>;
 
 #[derive(Default)]
 pub struct Snapshots {
@@ -552,7 +552,7 @@ pub fn carry_remote_status(prev: &Value, next: &mut Value) {
 
 fn carry_over(snapshot: &mut Snapshot, view: &RuntimeView, prev: &Usage) {
     for row in &mut snapshot.instances {
-        if view.sampled(row.runtime) || !matches!(row.status, ContainerStatus::Running(_)) {
+        if row.runtime.is_some_and(|rt| view.sampled(rt)) || !matches!(row.status, ContainerStatus::Running(_)) {
             continue;
         }
         if let Some((cpu, mem)) = prev.get(&(row.runtime, row.container.clone())) {
@@ -630,7 +630,7 @@ pub(crate) mod tests {
     #[test]
     fn cpu_mem_carry_over_only_for_the_runtime_not_sampled() {
         let other = if default_runtime() == Runtime::Podman { Runtime::Docker } else { Runtime::Podman };
-        let on = |cpu: Option<&str>| vec![row("a", true, cpu), InstanceRow { runtime: other, ..row("a", true, cpu.map(|_| "9%")) }];
+        let on = |cpu: Option<&str>| vec![row("a", true, cpu), InstanceRow { runtime: Some(other), ..row("a", true, cpu.map(|_| "9%")) }];
         let prev = usage(&snapshot(on(Some("1%")), true));
         let mut next = snapshot(on(None), true);
         carry_over(&mut next, &view(Depth::Full), &prev);

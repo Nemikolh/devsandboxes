@@ -358,8 +358,8 @@ mod tests {
         let mk = |name: &str, status: ContainerStatus| InstanceRow {
             name: name.into(),
             sandbox: "s".into(),
-            container: format!("devsandbox-{name}"),
-            runtime: crate::runtime::default_runtime(),
+            container: Some(format!("devsandbox-{name}")),
+            runtime: Some(crate::runtime::default_runtime()),
             status,
             uptime_secs: 0,
             cpu: None,
@@ -511,8 +511,8 @@ mod tests {
         let row = InstanceRow {
             name: "up".into(),
             sandbox: "s".into(),
-            container: "devsandbox-up".into(),
-            runtime: crate::runtime::default_runtime(),
+            container: Some("devsandbox-up".into()),
+            runtime: Some(crate::runtime::default_runtime()),
             status: ContainerStatus::Running("Up".into()),
             uptime_secs: 0,
             cpu: None,

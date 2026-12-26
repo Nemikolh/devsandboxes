@@ -144,7 +144,7 @@ pub fn parse_header(rec: Record) -> Result<Header, Record> {
     Ok(Header { root, instance, mode: Mode::Session { id, create } })
 }
 
-pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach) -> Result<(&'a str, &'a Instance), Record> {
+pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach) -> Result<(&'a str, &'a Instance, ContainerRef), Record> {
     let root = lent::confine_path(reach, &h.root, true).map_err(|e| match e.code {
         "invalid" => bad(e.message),
         code => Record::error(code, e.message),
@@ -157,7 +157,8 @@ pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach) -> Result<(&'a str,
     let Some((name, instance)) = found else {
         return Err(Record::error(code::NOT_FOUND, format!("no instance `{}` in {}", h.instance, root.display())));
     };
-    Ok((name.as_str(), instance))
+    let container = instance.contained(name, crate::state::NOT_FROM_ELSEWHERE).map_err(|e| Record::error(code::DENIED, e.to_string()))?;
+    Ok((name.as_str(), instance, container))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +226,7 @@ pub fn attach_params(id: &str, create: Option<&[String]>, instance: &Instance, h
 }
 
 pub enum Target<'a> {
-    Instance { instance: &'a Instance, interactive: bool, tty: bool, argv: &'a [String], host_agent: bool },
+    Instance { container: &'a ContainerRef, instance: &'a Instance, interactive: bool, tty: bool, argv: &'a [String], host_agent: bool },
     Service { container: &'a ContainerRef, argv: &'a [String] },
 }
 
@@ -233,15 +234,14 @@ pub type ExecCommand = fn(&Target) -> Vec<String>;
 
 pub fn runtime_exec(t: &Target) -> Vec<String> {
     let rt = match t {
-        Target::Instance { instance, .. } => instance.backend(),
-        Target::Service { container, .. } => container.backend(),
+        Target::Instance { container, .. } | Target::Service { container, .. } => container.backend(),
     };
     let (program, leading) = rt.engine();
     let mut argv = vec![program];
     argv.extend(leading);
     match t {
-        Target::Instance { instance, interactive, tty, argv: command, host_agent } => {
-            argv.extend(exec_argv_with(instance, *interactive, *tty, command, *host_agent));
+        Target::Instance { container, instance, interactive, tty, argv: command, host_agent } => {
+            argv.extend(exec_argv_with(&container.name, instance, *interactive, *tty, command, *host_agent));
         }
         Target::Service { container, argv: command } => {
             argv.extend(["exec", "-i", "-t", &container.name].map(String::from));
@@ -380,9 +380,9 @@ fn start(
     if let Some(w) = warning {
         log(&format!("fleet: a PTY stream from {}: {w}", peer.name));
     }
-    let (name, instance) = gate(&h, &state, &reach)?;
+    let (name, instance, container) = gate(&h, &state, &reach)?;
     let id = instance.instance_id.clone();
-    start_in(&h, &state, name, instance, link, helper, host_agent, exec, caller).map(|s| (s, id))
+    start_in(&h, &state, name, instance, &container, link, helper, host_agent, exec, caller).map(|s| (s, id))
 }
 
 #[allow(clippy::too_many_arguments, reason = "the header, the resolved instance and the hooks to start its session")]
@@ -391,6 +391,7 @@ fn start_in(
     state: &State,
     name: &str,
     instance: &Instance,
+    container: &ContainerRef,
     link: &Stream,
     helper: &HelperClient,
     host_agent: fn() -> bool,
@@ -404,7 +405,7 @@ fn start_in(
     };
     let (id, create) = match &h.mode {
         Mode::Pipe { argv, interactive } => {
-            let target = Target::Instance { instance, interactive: *interactive, tty: false, argv, host_agent: host_agent() };
+            let target = Target::Instance { container, instance, interactive: *interactive, tty: false, argv, host_agent: host_agent() };
             let argv = exec(&target);
             let (program, args) = argv.split_first().ok_or_else(|| Record::error(code::FAILED, "an empty exec"))?;
             let mut command = std::process::Command::new(program);
@@ -424,19 +425,19 @@ fn start_in(
         }
         Mode::Session { id, create } => (id, create),
     };
-    let offers = instance.devsbd_arch.is_some().then(|| helper.offers(&instance.container_ref(), METHOD, caller));
+    let offers = instance.devsbd_arch.is_some().then(|| helper.offers(container, METHOD, caller));
     let (argv, note, end): (_, _, EndOf) = match decide(create.is_some(), offers, name)? {
         Terminal::Attach => (None, None, tty_exit_record),
         Terminal::Client => (Some(client_command(id, create.as_deref())), None, client_exit_record),
         Terminal::Tty => (Some(or_shell(create.as_deref().unwrap_or_default())), Some(TTY_NOTE.to_string()), tty_exit_record),
     };
     if let Some(argv) = argv {
-        let target = Target::Instance { instance, interactive: true, tty: true, argv: &argv, host_agent: host_agent() };
+        let target = Target::Instance { container, instance, interactive: true, tty: true, argv: &argv, host_agent: host_agent() };
         return tty(exec(&target), note, end);
     }
     let params = attach_params(id, create.as_deref(), instance, host_agent());
     let abandoned = || crate::serve::daemon::hung_up(link, Duration::ZERO);
-    let (call, input) = helper.call_with_input(&instance.container_ref(), METHOD, params, Obj::new(), caller, &abandoned).map_err(|e| match e {
+    let (call, input) = helper.call_with_input(container, METHOD, params, Obj::new(), caller, &abandoned).map_err(|e| match e {
         CallError::NoBridge(_) | CallError::Unsupported(_) => refusal(e, name),
         CallError::Abandoned => Record::error(code::FAILED, "the caller hung up while the attach queued"),
         CallError::Io(e) => Record::error(code::LOST, format!("cannot reach `{name}`'s helper: {e}")),
@@ -829,8 +830,8 @@ mod tests {
         let full = Reach { trust: crate::worker_policy::Trust::Full, ..reach(&[]) };
         assert_eq!(gate(&h(&mine, "own"), &state, &full).unwrap().0, "own", "`full`: any root");
         let r = reach(&[]);
-        let (name, i) = gate(&h(&cfg, "web-1"), &state, &r).unwrap();
-        assert_eq!((name, i.container.as_str()), ("web-1", "devsandbox-web-1"));
+        let (name, _, c) = gate(&h(&cfg, "web-1"), &state, &r).unwrap();
+        assert_eq!((name, c.name.as_str()), ("web-1", "devsandbox-web-1"));
         assert_eq!(gate(&h(&cfg, "id-web-1"), &state, &r).unwrap().0, "web-1", "by id");
         assert_eq!(gate(&h(&root, "web-1"), &state, &r).unwrap().0, "web-1", "the fleet root holds it too");
         assert_eq!(code_of(gate(&h(&cfg, "web"), &state, &r)), code::NOT_FOUND, "exact names only");
@@ -886,6 +887,24 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_opens_no_terminal_on_this_host_whatever_the_trust() {
+        let b = scratch("gate-host");
+        let root = b.join("fleet/control_plane");
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let mut state = state_with(&b, &root);
+        state.instances.get_mut("web-1").unwrap().container = crate::state::Container::OnHost;
+        for trust in [crate::worker_policy::Trust::Worker, crate::worker_policy::Trust::Full] {
+            let reach = Reach { trust, fleet_root: Some(root.clone()), own: Default::default() };
+            for mode in [session(None), session(Some(vec![]))] {
+                let h = Header { root: cfg.clone(), instance: "web-1".into(), mode };
+                assert_eq!(code_of(gate(&h, &state, &reach)), code::DENIED);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
     fn the_exec_argv_is_a_local_execs() {
         let b = scratch("argv");
         let root = b.join("fleet/control_plane");
@@ -894,20 +913,21 @@ mod tests {
         let on_podman = ContainerRef::new(crate::runtime::Runtime::Podman, "devsandbox-svc-p-db");
         let argv = vec!["ls".to_string()];
         let inst = &state.instances["web-1"];
-        let tty = runtime_exec(&Target::Instance { instance: inst, interactive: true, tty: true, argv: &argv, host_agent: false });
-        assert_eq!(tty[0], inst.backend().engine().0);
-        assert_eq!(tty[1..], exec_argv_with(inst, true, true, &argv, false));
+        let on = inst.container_ref().unwrap();
+        let tty = runtime_exec(&Target::Instance { container: &on, instance: inst, interactive: true, tty: true, argv: &argv, host_agent: false });
+        assert_eq!(tty[0], on.backend().engine().0);
+        assert_eq!(tty[1..], exec_argv_with(&on.name, inst, true, true, &argv, false));
         let svc = runtime_exec(&Target::Service { container: &on_podman, argv: &argv });
         assert_eq!(svc, ["podman", "exec", "-i", "-t", "devsandbox-svc-p-db", "ls"], "on the service's own runtime");
         assert_eq!(or_shell(&[]), SHELL_FALLBACK_CMD);
 
         let client = |create: Option<&[String]>| {
-            runtime_exec(&Target::Instance { instance: inst, interactive: true, tty: true, argv: &client_command(SESSION, create), host_agent: false })
+            runtime_exec(&Target::Instance { container: &on, instance: inst, interactive: true, tty: true, argv: &client_command(SESSION, create), host_agent: false })
         };
         let shell: Vec<String> = SHELL_FALLBACK_CMD.iter().map(|s| s.to_string()).collect();
-        assert_eq!(client(Some(&[]))[1..], exec_argv_with(inst, true, true, &session_new_command(SESSION, &shell), false), "the login shell");
-        assert_eq!(client(Some(&argv))[1..], exec_argv_with(inst, true, true, &session_new_command(SESSION, &argv), false));
-        assert_eq!(client(None)[1..], exec_argv_with(inst, true, true, &session_attach_command(SESSION), false), "attach only");
+        assert_eq!(client(Some(&[]))[1..], exec_argv_with(&on.name, inst, true, true, &session_new_command(SESSION, &shell), false), "the login shell");
+        assert_eq!(client(Some(&argv))[1..], exec_argv_with(&on.name, inst, true, true, &session_new_command(SESSION, &argv), false));
+        assert_eq!(client(None)[1..], exec_argv_with(&on.name, inst, true, true, &session_attach_command(SESSION), false), "attach only");
         let _ = std::fs::remove_dir_all(&b);
     }
 
@@ -1347,10 +1367,11 @@ mod tests {
             std::fs::write(base.join("state.toml"), text).unwrap();
             let state = State::load_at(&base.join("state.toml")).unwrap();
             let inst = state.instances["c"].clone();
+            let on = inst.container_ref().unwrap();
             const ID: &str = "1700000000-c11e";
             let open = |create: Option<&[String]>| {
                 let argv = client_command(ID, create);
-                let argv = runtime_exec(&Target::Instance { instance: &inst, interactive: true, tty: true, argv: &argv, host_agent: false });
+                let argv = runtime_exec(&Target::Instance { container: &on, instance: &inst, interactive: true, tty: true, argv: &argv, host_agent: false });
                 let tty = spawn_tty(argv).unwrap();
                 let (control_plane, ours) = UnixStream::pair().unwrap();
                 let t = std::thread::spawn(move || run_tty(&ours, tty, None, client_exit_record));

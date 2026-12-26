@@ -25,7 +25,7 @@ use super::resolve_instance;
 use crate::devsbd::control::valid_run_id;
 use crate::runtime::procs::{parse_session, Session};
 use crate::runtime::ContainerRef;
-use crate::state::{Instance, State};
+use crate::state::{on_this_host, Instance, State};
 
 pub const SHELL_FALLBACK_CMD: [&str; 3] = [
     "sh",
@@ -53,13 +53,19 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
     let state = State::load()?;
     let key = resolve_instance(&state, name)?;
     let instance = state.instances.get(&key).expect("key came from state");
+    let container = match (instance.container_ref(), &what) {
+        (Some(container), _) => container,
+        (None, Exec::Run { command, session: None, .. }) => return super::run::host::exec(&key, instance, command),
+        (None, Exec::Service { .. }) => bail!("{}", on_this_host(&key, "it has no services")),
+        (None, _) => bail!("{}", on_this_host(&key, "it has no sessions to keep, list or attach to")),
+    };
     if let Some(why) = super::no_container_yet(&key, instance.phase_view().as_ref()) {
         bail!("{why}");
     }
     let stdin_tty = std::io::stdin().is_terminal();
     let terminal = stdin_tty && std::io::stdout().is_terminal();
     let helper = instance.devsbd_arch.is_some();
-    let rt = instance.backend();
+    let rt = container.backend();
 
     match what {
         Exec::Service { service, command } => {
@@ -78,7 +84,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
             if !helper {
                 bail!("`{key}` has no devsbd helper, so no sessions");
             }
-            let listing = rt.output(&refs(&session_argv(instance, &["ls"])))?;
+            let listing = rt.output(&refs(&session_argv(&container.name, instance, &["ls"])))?;
             if listing.is_empty() {
                 eprintln!("{}", crate::style::Style::stderr().dim(&format!("no sessions in `{key}`")));
             } else {
@@ -91,7 +97,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
             if !helper {
                 bail!("`{key}` has no devsbd helper, so no sessions");
             }
-            let argv = session_argv(instance, &["rm", id]);
+            let argv = session_argv(&container.name, instance, &["rm", id]);
             let out = rt
                 .command()
                 .args(&argv)
@@ -109,12 +115,12 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
             let id = match id {
                 Some(id) => checked_session_id(id)?.to_string(),
                 None => {
-                    let listing = rt.output(&refs(&session_argv(instance, &["ls"])))?;
+                    let listing = rt.output(&refs(&session_argv(&container.name, instance, &["ls"])))?;
                     choose_session(&key, &listing, stdin_tty, &mut |prompt, options| super::pick(prompt, options))?
                 }
             };
             let (interactive, tty) = shell_flags(false, false, stdin_tty);
-            run_in(&key, instance, interactive, tty, &session_attach_command(&id))
+            run_in(&key, instance, &container, interactive, tty, &session_attach_command(&id))
         }
         Exec::Run { interactive, tty, command, session } => {
             if let Some(id) = session {
@@ -131,7 +137,7 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
             };
             let wrapped = session_for(helper, tty, session, || mint_session_id(Instance::now()))
                 .map(|id| session_new_command(&id, command));
-            run_in(&key, instance, interactive, tty, wrapped.as_deref().unwrap_or(command))
+            run_in(&key, instance, &container, interactive, tty, wrapped.as_deref().unwrap_or(command))
         }
     }
 }
@@ -159,17 +165,17 @@ fn refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
-fn run_in(key: &str, instance: &Instance, interactive: bool, tty: bool, command: &[String]) -> Result<i32> {
+fn run_in(key: &str, instance: &Instance, container: &ContainerRef, interactive: bool, tty: bool, command: &[String]) -> Result<i32> {
     let host_agent = crate::devsbd::relay_mode(instance) && has_host_agent();
     #[cfg(unix)]
     let relay = host_agent.then(|| AgentRelay::start(key));
     #[cfg(unix)]
     let _attach = tty.then(|| crate::serve::client::attach_hold(&instance.instance_id, None)).flatten();
-    let args = exec_argv_with(instance, interactive, tty, command, host_agent);
-    let code = instance.backend().run_inherit(&refs(&args))?;
+    let args = exec_argv_with(&container.name, instance, interactive, tty, command, host_agent);
+    let code = container.backend().run_inherit(&refs(&args))?;
     #[cfg(unix)]
     if let Some(relay) = relay {
-        relay.finish(&instance.container);
+        relay.finish(&container.name);
     }
     Ok(code)
 }
@@ -267,10 +273,10 @@ pub(crate) fn session_attach_command(id: &str) -> Vec<String> {
     [crate::devsbd::BIN, "session", "attach", id].iter().map(|s| s.to_string()).collect()
 }
 
-fn session_argv(instance: &Instance, args: &[&str]) -> Vec<String> {
+fn session_argv(container: &str, instance: &Instance, args: &[&str]) -> Vec<String> {
     let command: Vec<String> =
         [crate::devsbd::BIN, "session"].iter().chain(args).map(|s| s.to_string()).collect();
-    exec_argv_with(instance, false, false, &command, false)
+    exec_argv_with(container, instance, false, false, &command, false)
 }
 
 pub(crate) const NO_SESSION_EXIT: i32 = 250;
@@ -341,13 +347,14 @@ pub(crate) fn choose_session(
 }
 
 pub fn exec_argv(
+    container: &str,
     instance: &Instance,
     interactive: bool,
     tty: bool,
     command: &[String],
 ) -> Vec<String> {
     let host_agent = crate::devsbd::relay_mode(instance) && has_host_agent();
-    exec_argv_with(instance, interactive, tty, command, host_agent)
+    exec_argv_with(container, instance, interactive, tty, command, host_agent)
 }
 
 #[cfg(unix)]
@@ -384,6 +391,7 @@ pub(crate) fn exec_context(instance: &Instance, host_agent: bool) -> ExecContext
 }
 
 pub(crate) fn exec_argv_with(
+    container: &str,
     instance: &Instance,
     interactive: bool,
     tty: bool,
@@ -407,7 +415,7 @@ pub(crate) fn exec_argv_with(
         args.push("-e".into());
         args.push(format!("{key}={value}"));
     }
-    args.push(instance.container.clone());
+    args.push(container.to_string());
     args.extend(crate::runtime::EXEC_UMASK.map(String::from));
     args.extend(command.iter().cloned());
     args
@@ -487,7 +495,7 @@ mod tests {
     fn argv_minimal() {
         let inst = instance();
         assert_eq!(
-            exec_argv_with(&inst, false, false, &["ls".into()], false),
+            exec_argv_with("devsandbox-repo-abc1", &inst, false, false, &["ls".into()], false),
             vec![
                 "exec",
                 "-w",
@@ -509,7 +517,7 @@ mod tests {
         inst.remote_env.insert("FOO".into(), "bar".into());
         inst.remote_env.insert("BAZ".into(), "qux".into());
         assert_eq!(
-            unwrapped(exec_argv_with(&inst, true, true, &["bash".into(), "-l".into()], false)),
+            unwrapped(exec_argv_with("devsandbox-repo-abc1", &inst, true, true, &["bash".into(), "-l".into()], false)),
             vec![
                 "exec",
                 "-i",
@@ -537,7 +545,7 @@ mod tests {
         inst.extra_env.insert("FOO".into(), "extra".into());
         inst.extra_env.insert("PR".into(), "42".into());
         assert_eq!(
-            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], false)),
+            unwrapped(exec_argv_with("devsandbox-repo-abc1", &inst, false, false, &["ls".into()], false)),
             vec![
                 "exec",
                 "-w",
@@ -560,7 +568,7 @@ mod tests {
         inst.remote_env.insert("FOO".into(), "bar".into());
         inst.ssh_auth_sock = Some("/run/devsandbox/ssh-agent.sock".into());
         assert_eq!(
-            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], false)),
+            unwrapped(exec_argv_with("devsandbox-repo-abc1", &inst, false, false, &["ls".into()], false)),
             vec![
                 "exec",
                 "-w",
@@ -581,7 +589,7 @@ mod tests {
         let mut inst = instance();
         inst.devsbd_arch = Some(crate::devsbd::Arch::X86_64);
         assert_eq!(
-            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], true)),
+            unwrapped(exec_argv_with("devsandbox-repo-abc1", &inst, false, false, &["ls".into()], true)),
             vec![
                 "exec",
                 "-w",
@@ -593,7 +601,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            unwrapped(exec_argv_with(&inst, false, false, &["ls".into()], false)),
+            unwrapped(exec_argv_with("devsandbox-repo-abc1", &inst, false, false, &["ls".into()], false)),
             vec!["exec", "-w", "/workspaces/repository-1", "devsandbox-repo-abc1", "ls"]
         );
     }
@@ -631,7 +639,7 @@ mod tests {
         let (i, t) = shell_flags(false, false, true);
         let shell: Vec<String> = SHELL_FALLBACK_CMD.iter().map(|s| s.to_string()).collect();
         let id = session_for(true, t, None, || ID.to_string()).unwrap();
-        let argv = unwrapped(exec_argv_with(&inst, i, t, &session_new_command(&id, &shell), false));
+        let argv = unwrapped(exec_argv_with("devsandbox-repo-abc1", &inst, i, t, &session_new_command(&id, &shell), false));
         let mut want: Vec<String> = [
             "exec", "-i", "-t", "-w", "/workspaces/repository-1", "-u", "vscode", "-e", "FOO=bar",
             "devsandbox-repo-abc1", crate::devsbd::BIN, "session", "new", "--id", ID, "--",
@@ -643,8 +651,8 @@ mod tests {
         assert_eq!(argv, want);
         assert_eq!(session_attach_command(ID), [crate::devsbd::BIN, "session", "attach", ID]);
         let plain = ["exec", "-w", "/workspaces/repository-1", "-u", "vscode", "-e", "FOO=bar", "devsandbox-repo-abc1", crate::devsbd::BIN, "session"];
-        assert_eq!(unwrapped(session_argv(&inst, &["ls"])), [&plain[..], &["ls"][..]].concat());
-        assert_eq!(unwrapped(session_argv(&inst, &["rm", ID])), [&plain[..], &["rm", ID][..]].concat());
+        assert_eq!(unwrapped(session_argv("devsandbox-repo-abc1", &inst, &["ls"])), [&plain[..], &["ls"][..]].concat());
+        assert_eq!(unwrapped(session_argv("devsandbox-repo-abc1", &inst, &["rm", ID])), [&plain[..], &["rm", ID][..]].concat());
     }
 
     #[test]

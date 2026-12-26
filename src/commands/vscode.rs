@@ -278,6 +278,10 @@ pub fn launch(
     goto: Option<&Goto>,
     allow_credential_leak: bool,
 ) -> Result<String> {
+    let Some(container) = info.container_ref() else {
+        spawn_code(std::process::Command::new("code").args(host_args(&info.workspace, goto)))?;
+        return Ok(format!("opening VS Code → {instance}"));
+    };
     let leaks = credential_leak(instance, &info.claims).is_some();
     let safety = if leaks { ext_hosts_safety() } else { Safety::Safe };
     if let Some(message) = leak_refusal(instance, &info.claims, allow_credential_leak, safety) {
@@ -291,7 +295,7 @@ pub fn launch(
         sb.properties.vscode_extensions().map(<[String]>::to_vec).unwrap_or_default()
     });
     let _ = super::run::write_vscode_name_config(
-        &info.container,
+        &container.name,
         extensions.as_deref(),
         info.remote_user.as_deref(),
         &crate::credentials::instance::ports(&info.claims, info.intercept.as_ref()).collect::<Vec<_>>(),
@@ -301,37 +305,47 @@ pub fn launch(
         Some(file) => ("--file-uri", file.as_str()),
         None => ("--folder-uri", info.workspace.as_str()),
     };
-    let (authority, hint) = if info.backend().name() == "container" {
-        let image = apple_image_reference(info.backend(), &info.container).unwrap_or_default();
-        let payload = serde_json::json!({ "id": info.container, "image": image }).to_string();
+    let (authority, hint) = if container.backend().name() == "container" {
+        let image = apple_image_reference(container.backend(), &container.name).unwrap_or_default();
+        let payload = serde_json::json!({ "id": container.name, "image": image }).to_string();
         (
             format!("apple-container+{}", hex_encode(&payload)),
             " (needs dev.containers.experimentalAppleContainerSupport=true)",
         )
     } else {
-        (format!("attached-container+{}", hex_encode(&info.container)), "")
+        (format!("attached-container+{}", hex_encode(&container.name)), "")
     };
     let uri = format!("vscode-remote://{authority}/{path}");
     let mut code = std::process::Command::new("code");
     if leaks {
         code.envs(leak_overrides());
     }
-    code.args([flag, &uri])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("code: failed to launch (`code` on PATH?)")?;
+    spawn_code(code.args([flag, &uri]))?;
     #[cfg(unix)]
     drop(crate::serve::client::attach_hold(&info.instance_id, None));
     let Some(goto) = goto else {
         return Ok(format!("opening VS Code → {instance}{hint}"));
     };
     let outcome = match info.devsbd_arch {
-        Some(_) => goto_in(info.backend(), &info.container, &info.workspace, goto),
+        Some(_) => goto_in(container.backend(), &container.name, &info.workspace, goto),
         None => GotoOutcome::NoHelper,
     };
     Ok(goto_status(goto, &outcome, hint))
+}
+
+fn spawn_code(code: &mut std::process::Command) -> Result<()> {
+    code.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("code: failed to launch (`code` on PATH?)")?;
+    Ok(())
+}
+
+fn host_args(folder: &str, goto: Option<&Goto>) -> Vec<String> {
+    let mut args = vec![folder.to_string()];
+    args.extend(goto.iter().flat_map(|g| ["--goto".to_string(), g.arg_in(folder)]));
+    args
 }
 
 fn apple_image_reference(rt: &dyn Backend, container: &str) -> Option<String> {

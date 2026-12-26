@@ -13,6 +13,14 @@
   isolation = "gvisor"
   ```
 
+- **A sandbox can run without a container.** `isolation = "none"` on a sandbox runs its instances straight on your host, as your user, for work a container can't do: Xcode, a GPU through Metal, KVM. **It protects nothing**: what runs there can read and change all you can. Each instance still gets its own worktree and branch, its lifecycle commands, `containerEnv` and `remoteEnv`, and a row whose status reads `host`; `exec` runs in its folder, and `rm` removes it. No container runtime is needed. The sandbox must say it itself, not a template, and can't set anything that needs a container, such as `image`, `mounts` or `services`. Only you can start or enter one, from that host's command line or dashboard: a dispatcher, the fleet, the web page and other clients of the API are refused. Not on Windows yet.
+
+  ```toml
+  [sandbox.ios]
+  folder = "../my-app"
+  isolation = "none"
+  ```
+
 - **A sandbox can pick its container runtime.** `runtime = "docker"`, `"podman"` or `"apple"` on a sandbox or template creates its instances there, whatever the host's default or `DEVSANDBOX_RUNTIME` says. A host where that runtime isn't installed or doesn't answer refuses the `run` before making anything, and `run --place` only picks a machine that has it. Changing the key is drift, and `devsandbox rebuild` moves the instance: its container and its own services are removed from the old runtime, then made on the new one, where the services start empty. It asks in a terminal before deleting those services' data, and is refused without one. An instance with named volumes of its own isn't moved, as they can't follow, nor is one whose service needs a fixed host port that a container staying behind holds. In a host's capacity report, `runtimes` lists what is installed, in place of `runtime`.
 
 ### Fixed

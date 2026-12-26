@@ -147,6 +147,10 @@ fn fits(row: &InstanceRow, want: Want) -> bool {
     let in_flight = matches!(row.phase, Some(PhaseRow::InFlight { .. }));
     let running = matches!(row.status, ContainerStatus::Running(_) | ContainerStatus::Unknown);
     let stopped = !matches!(row.status, ContainerStatus::Running(_));
+    if row.on_host() {
+        let entered_from_here = want == Want::Live && row.machine.is_none();
+        return want == Want::Any || entered_from_here;
+    }
     match want {
         Want::Any => true,
         Want::Running => running && !in_flight,
@@ -208,8 +212,8 @@ mod tests {
         InstanceRow {
             name: name.into(),
             sandbox: "web".into(),
-            container: format!("devsandbox-{name}"),
-            runtime: crate::runtime::default_runtime(),
+            container: Some(format!("devsandbox-{name}")),
+            runtime: Some(crate::runtime::default_runtime()),
             status,
             uptime_secs: 0,
             cpu: None,
@@ -276,6 +280,18 @@ mod tests {
         let io = Io { rows: &mut rows_of, pick: &mut pick, line: &mut line };
         let out = fill_with(command(args), machine.map(str::to_string), tty, io);
         Run { out, asked: asked.into_inner(), lines: lines.into_inner(), listed: listed.into_inner() }
+    }
+
+    #[test]
+    fn an_instance_on_the_host_is_offered_to_what_can_act_on_it() {
+        let host = |name: &str, machine| InstanceRow { container: None, runtime: None, ..row(name, machine, ContainerStatus::Host) };
+        let rows = || vec![host("here", None), host("there", Some("a")), up("web", None), down("old", None)];
+        let offered = |verb: &str| run(&[verb], None, true, rows(), Some(0), None).asked[0].1.clone();
+        assert_eq!(offered("exec"), ["@/here", "@/web"]);
+        assert_eq!(offered("rm"), ["@/here", "@/old", "@/web", "a/there"]);
+        assert_eq!(offered("stop"), ["@/web"]);
+        assert_eq!(offered("start"), ["@/old"]);
+        assert_eq!(offered("rebuild"), ["@/old", "@/web"]);
     }
 
     fn err(r: Run) -> anyhow::Error {

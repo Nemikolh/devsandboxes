@@ -272,8 +272,8 @@ mod tests {
         InstanceRow {
             name: name.into(),
             sandbox: "s".into(),
-            container: format!("devsandbox-{name}"),
-            runtime: crate::runtime::default_runtime(),
+            container: Some(format!("devsandbox-{name}")),
+            runtime: Some(crate::runtime::default_runtime()),
             status,
             uptime_secs: 0,
             cpu: None,

@@ -223,7 +223,9 @@ requests:
   cgroupfs), so linger starts one here too. The job is pinned to
   `ubuntu-24.04`: `ubuntu-latest` moves to 26.04 and a newer podman.
 - `service-manager-macos` runs `tests/service_manager.rs` (`serve
-  install`) under a real launchd, as `test` does under systemd.
+  install`) under a real launchd, as `test` does under systemd, and
+  `tests/host_instance.rs` (`isolation = "none"`, which needs no container
+  runtime) on macOS. The two Linux suites run the latter too.
 - `build-windows` builds `devsandbox` on Windows: a release ships a
   Windows binary and most of the code is `cfg(unix)`, so a wrong gate
   shows here rather than when a release tag builds.

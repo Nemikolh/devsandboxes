@@ -44,6 +44,8 @@ pub enum Planned {
     Inject { service_container: ContainerRef },
 }
 
+const OWN_PORTS: &str = "what it listens on is on this host already, so there is nothing to forward";
+
 pub fn plan(
     config: &Config,
     state: &State,
@@ -59,10 +61,11 @@ pub fn plan(
                 .instances
                 .get(key)
                 .ok_or_else(|| format!("no sandbox instance `{key}`"))?;
+            let container = info.contained(key, OWN_PORTS).map_err(|e| e.to_string())?;
             if !running.contains(key) {
                 return Err(format!("instance `{key}` is not running (devsandbox start {key})"));
             }
-            Ok(vec![Planned::Instance { key: key.to_string(), container: info.container_ref() }])
+            Ok(vec![Planned::Instance { key: key.to_string(), container }])
         }
         Some(service) => {
             let scope = config
@@ -162,10 +165,11 @@ fn global_runtime(
     default: Runtime,
 ) -> Runtime {
     let uses = |i: &Instance| i.in_project(project) && references(config, &i.sandbox, service);
-    if let Some(named) = key.and_then(|key| state.instances.get(key)).filter(|i| uses(i)) {
-        return named.runtime();
+    if let Some(named) = key.and_then(|key| state.instances.get(key)).filter(|i| uses(i)).and_then(Instance::runtime) {
+        return named;
     }
-    let users: Vec<(&String, Runtime)> = state.instances.iter().filter(|(_, i)| uses(i)).map(|(k, i)| (k, i.runtime())).collect();
+    let users: Vec<(&String, Runtime)> =
+        state.instances.iter().filter(|(_, i)| uses(i)).filter_map(|(k, i)| Some((k, i.runtime()?))).collect();
     let pick = |up: bool| {
         users.iter().filter(|(k, _)| !up || running.contains(*k)).map(|(_, rt)| *rt).min_by_key(|rt| *rt != default)
     };
@@ -173,8 +177,9 @@ fn global_runtime(
 }
 
 fn service_container_ref(scope: ServiceScope, state: &State, project: &str, key: &str, service: &str) -> ContainerRef {
-    let (runtime, id) =
-        state.instances.get(key).map_or_else(|| (default_runtime(), key), |i| (i.runtime(), i.instance_id.as_str()));
+    let recorded = state.instances.get(key);
+    let runtime = recorded.and_then(Instance::runtime).unwrap_or_else(default_runtime);
+    let id = recorded.map_or(key, |i| i.instance_id.as_str());
     match scope {
         ServiceScope::Isolated => ContainerRef::new(runtime, services::isolated_service_container(project, id, service)),
         ServiceScope::Global => global_service_ref(runtime, project, service),
@@ -196,7 +201,7 @@ fn via_instance(
     }
     Some(Planned::ViaInstance {
         key: key.to_string(),
-        container: info.container_ref(),
+        container: info.container_ref()?,
         alias: service.to_string(),
         service_container: service_container_ref(scope, state, project, key, service),
     })
@@ -213,13 +218,12 @@ fn first_referencing(
 ) -> Option<Planned> {
     state.instances.iter().find_map(|(key, info)| {
         let uses = info.in_project(project) && references(config, &info.sandbox, service);
-        (uses && info.runtime() == runtime && running.contains(key)).then(|| {
-            Planned::ViaInstance {
-                key: key.clone(),
-                container: info.container_ref(),
-                alias: service.to_string(),
-                service_container: service_container_ref(scope, state, project, key, service),
-            }
+        let container = info.container_ref().filter(|c| uses && c.runtime == runtime && running.contains(key))?;
+        Some(Planned::ViaInstance {
+            key: key.clone(),
+            container,
+            alias: service.to_string(),
+            service_container: service_container_ref(scope, state, project, key, service),
         })
     })
 }
@@ -292,7 +296,7 @@ pub fn resolver_in(
         let running: BTreeSet<String> = state
             .instances
             .iter()
-            .filter(|(_, i)| services::container_running(i.backend(), &i.container))
+            .filter(|(_, i)| i.container_ref().is_some_and(|c| services::container_running(c.backend(), &c.name)))
             .map(|(key, _)| key.clone())
             .collect();
 
@@ -693,7 +697,7 @@ image = "node"
             sandbox: sandbox.into(),
             instance_id: id.into(),
             project: String::new(),
-            container: format!("devsandbox-{id}"),
+            container: format!("devsandbox-{id}").into(),
             runtime: Some(other_than_default()),
             folder: Default::default(),
             base_folder: Default::default(),

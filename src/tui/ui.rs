@@ -2215,6 +2215,7 @@ fn status_style(status: &ContainerStatus) -> Style {
     match status {
         ContainerStatus::Running(_) => Style::default().fg(Color::Green),
         ContainerStatus::Exited(_) => Style::default().fg(Color::Red),
+        ContainerStatus::Host => Style::default().fg(Color::Yellow),
         ContainerStatus::Missing | ContainerStatus::Unknown => {
             Style::default().add_modifier(Modifier::DIM)
         }
@@ -2323,7 +2324,7 @@ fn instance_detail(
         )));
     }
     let mut pairs = vec![
-        kv("container", &r.container),
+        kv("container", r.container.as_deref().unwrap_or("none: runs on the host, with no boundary")),
         kv("workspace", &r.workspace),
         kv("remoteUser", r.remote_user.as_deref().unwrap_or("-")),
         kv("remoteEnv", &r.remote_env_len.to_string()),
@@ -3309,8 +3310,8 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
             .map(|(name, status, phase)| InstanceRow {
                 name: name.into(),
                 sandbox: "s".into(),
-                container: format!("devsandbox-{name}"),
-                runtime: crate::runtime::default_runtime(),
+                container: Some(format!("devsandbox-{name}")),
+                runtime: Some(crate::runtime::default_runtime()),
                 status,
                 uptime_secs: 0,
                 cpu: None,

@@ -266,6 +266,7 @@ pub struct VerbRequest {
     pub verb: Verb,
     pub detach: bool,
     pub tty: Option<TtySize>,
+    pub host_allowed: bool,
 }
 
 pub fn parse(method: &str, params: Value) -> Result<VerbRequest, ApiError> {
@@ -329,7 +330,7 @@ pub fn parse(method: &str, params: Value) -> Result<VerbRequest, ApiError> {
             return Err(ApiError::invalid(format!("bad `env` entry `{key}`")));
         }
     }
-    Ok(VerbRequest { root, env, verb, detach, tty })
+    Ok(VerbRequest { root, env, verb, detach, tty, host_allowed: false })
 }
 
 fn target(instance: Option<String>, all: bool) -> Result<Target, ApiError> {
@@ -364,6 +365,9 @@ pub fn argv(req: &VerbRequest) -> Vec<String> {
             }
             if *ask {
                 args.push("--fail-on-ask".into());
+            }
+            if !req.host_allowed {
+                args.push("--no-host".into());
             }
             Some(sandbox)
         }
@@ -977,7 +981,7 @@ pub(crate) mod tests {
     }
 
     fn req(verb: Verb, detach: bool) -> VerbRequest {
-        VerbRequest { root: "/cfg".into(), env: env_with_path_for_sh(), verb, detach, tty: None }
+        VerbRequest { root: "/cfg".into(), env: env_with_path_for_sh(), verb, detach, tty: None, host_allowed: true }
     }
 
     fn one(name: &str) -> Target {
@@ -990,7 +994,9 @@ pub(crate) mod tests {
         let lead = ["--in-process", "-C", "/cfg"];
         let with = |rest: &[&str]| s(&[&lead[..], rest].concat());
         let run = Verb::Run { sandbox: "web".into(), name: None, branch: None, base: None, profile: None, placement: None, json: false, reprobe: false, ask: false };
-        assert_eq!(argv(&req(run, false)), with(&["run", "--", "web"]));
+        assert_eq!(argv(&req(run.clone(), false)), with(&["run", "--", "web"]));
+        let untrusted = VerbRequest { host_allowed: false, ..req(run, false) };
+        assert_eq!(argv(&untrusted), with(&["run", "--no-host", "--", "web"]));
         let run = Verb::Run {
             sandbox: "-web".into(),
             name: Some("w2".into()),
@@ -1060,8 +1066,8 @@ pub(crate) mod tests {
             ask: true,
         };
         match parse(run) {
-            Command::Run { sandbox, name, branch, base, profile, placement, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
-                assert!(fail_on_ask);
+            Command::Run { sandbox, name, branch, base, profile, placement, env, dispatcher, json, reprobe, detach, place, fail_on_ask, no_host } => {
+                assert!(fail_on_ask && !no_host);
                 assert_eq!(sandbox.as_deref(), Some("-web"));
                 assert_eq!((profile.as_deref(), placement.as_deref()), (Some("work"), Some("P-0123456789AB")));
                 assert_eq!((name.as_deref(), branch.as_deref(), base.as_deref()), (Some("w2"), Some("-b"), Some("origin/main")));

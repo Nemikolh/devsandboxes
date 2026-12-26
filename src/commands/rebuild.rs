@@ -29,6 +29,8 @@ use crate::config::{sandbox_build_inputs, Checkout, Config, ResolvedSandbox};
 use crate::runtime::{default_runtime, of, Backend, NAME_PREFIX};
 use crate::state::{Instance, Phase, PhaseView, State};
 
+const NOTHING_BUILT: &str = "nothing of it is built; `devsandbox rm` it and `devsandbox run` again to apply a changed config";
+
 pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe: bool) -> Result<()> {
     #[cfg(unix)]
     crate::serve::fleet::mesh::check_root(dir)?;
@@ -44,6 +46,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
         for key in keys {
             run::cancel::check()?;
             let info = state.instances.get(&key).expect("key came from state");
+            let Some(container) = info.container_ref() else { continue };
             if let Some(why) = super::not_ready(&key, info.phase_view().as_ref()) {
                 eprintln!("skipping: {why}");
                 continue;
@@ -62,13 +65,13 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
                     continue;
                 }
             };
-            let runtime = info.runtime();
+            let runtime = container.runtime;
             let stays = matches!(rehome, Rehome::Stay(_));
             if stays && elsewhere.skips(&key, runtime) {
                 continue;
             }
             if stays && !force {
-                let needed = needs_rebuild(info.backend(), dir, &info.container, &sandbox);
+                let needed = needs_rebuild(container.backend(), dir, &container.name, &sandbox);
                 if elsewhere.or_skip(&key, runtime, needed)? != Some(true) {
                     continue;
                 }
@@ -104,6 +107,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
     let name = name.expect("commands::target fills a name without --all");
     let key = resolve_instance(&state, &name)?;
     let info = state.instances.get(&key).expect("key came from state");
+    let container = info.contained(&key, NOTHING_BUILT)?;
     let view = info.phase_view();
     if let Some(why) = super::in_flight(&key, info.progress.as_ref(), view.as_ref()) {
         bail!("{why}");
@@ -116,7 +120,7 @@ pub fn rebuild(dir: &Path, name: Option<String>, all: bool, force: bool, reprobe
 
     let rehome = rehome(dir, &config, &state, &project, &key, &sandbox)?;
     let stays = matches!(rehome, Rehome::Stay(_));
-    if stays && !force && !retrying_failed && !needs_rebuild(info.backend(), dir, &info.container, &sandbox)? {
+    if stays && !force && !retrying_failed && !needs_rebuild(container.backend(), dir, &container.name, &sandbox)? {
         println!("{}", crate::style::Style::stdout().dim(&format!("no drift for `{key}`; nothing to do (--force overrides)")));
         return Ok(());
     }
@@ -229,6 +233,7 @@ fn recreate(
     state: &mut State,
 ) -> Result<()> {
     let info = state.instances.get(key).expect("key came from state");
+    let container = info.contained(key, NOTHING_BUILT)?;
     let instance_id = info.instance_id.clone();
     let on = match rehome {
         Rehome::Stay(on) | Rehome::Move { to: on, .. } => *on,
@@ -240,7 +245,7 @@ fn recreate(
     }
     let mut tracker = run::Tracker::new(&instance_id, Phase::Building);
     let progress = tracker.progress();
-    let runtime = if on == info.runtime() { info.runtime } else { Some(on) };
+    let runtime = if on == container.runtime { info.runtime } else { Some(on) };
     let start = || {
         tracker.record(|i| {
             i.runtime = runtime;
@@ -251,7 +256,7 @@ fn recreate(
     run::cancel::check()?;
     match rehome {
         Rehome::Stay(_) => {
-            let _ = rt.remove_force(&info.container);
+            let _ = rt.remove_force(&container.name);
             start()?;
         }
         Rehome::Move { from, to, .. } => {
@@ -261,7 +266,7 @@ fn recreate(
             let project = services::project_id(dir)?;
             let old = of(*from);
             let remove = |part| match part {
-                pin::Part::Container => drop(old.remove_force(&info.container)),
+                pin::Part::Container => drop(old.remove_force(&container.name)),
                 pin::Part::ServicesAndNetwork => super::rm::remove_services(old, &project, &instance_id),
             };
             pin::leave(key, info, &project, *from, remove, || old.list(true, NAME_PREFIX), start)?;

@@ -60,7 +60,8 @@ the caller's change, so a long `run` never drops what another command
 recorded meanwhile.
 
 `Instance` holds: `sandbox`, `instance_id`, `project` (config-root id),
-`config_dir`, `container`, `runtime` (the one it was created on:
+`config_dir`, `container` (its name, or `false` [on the host](#on-the-host)),
+`runtime` (the one it was created on:
 [runtimes](../runtimes.md#backend)), `folder` (mounted tree) / `base_folder` /
 `worktree` / `branch` / `branch_created`, `folders` (extra roots as
 mounted), `workspace`, `workspace_file`, `remote_env`, `remote_user` and
@@ -216,8 +217,9 @@ devsandbox-gvisor` on podman,
 probe's reason, a failed probe included, and `runtime = "docker"` when the
 sandbox landed on a runtime that never has gVisor while docker is installed
 (`isolation::docker_hint`). It never runs with less
-([why](../decisions.md#isolation-is-a-requirement)). `"none"` and `"vm"`
-parse, and `resolve_sandbox` refuses them as not supported yet.
+([why](../decisions.md#isolation-is-a-requirement)). `"none"`
+is an instance [on the host](#on-the-host); `"vm"` parses, and
+`resolve_sandbox` refuses it as not supported yet.
 
 `privileged` can't go with it. `resolve_sandbox` refuses the sandbox's own;
 a feature's is only known once the features are resolved, so
@@ -230,6 +232,68 @@ A `rebuild` checks both before it removes the old container
 again, but it refuses a container created without the isolation its config
 asks for, naming `rebuild` (`isolation::check_start`): the drift warning
 other keys get would let it run with less.
+
+## On the host
+
+`isolation = "none"`: the instance is a folder on this host, with no
+container and no runtime ([why](decisions.md#no-container)). Its record says
+`container = false` (`state::Container::OnHost`), so `Instance::runtime` and
+`Instance::container_ref` are `None`, and `Instance::contained` is the error
+of a verb that needs a container: `` `x` runs on this host, without a
+container: … ``.
+
+**Config.** `resolve_sandbox` wants the key on the `[sandbox.*]` itself and
+refuses, by name, what needs a container
+(`SandboxProperties::needing_a_container`). What stays: the folder, worktree
+and `checkout` keys, `profiles`, `placement`, `containerEnv`, `remoteEnv`
+and the lifecycle commands.
+
+**`run`** takes the same steps as for a container up to the working tree,
+but asks no runtime, so it works where none is installed.
+`run::host::check_asked_here` first refuses a run that this host's user
+didn't type here (`--dispatcher`, `--placement`, `--no-host`, `--place`) and
+any on Windows. Then `run::host::materialize`: `initializeCommand` in the
+config dir, the shared files and worktree includes, the worktree's lock, the
+env, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand` and
+`postStartCommand` in the instance's folder, as the user, with no stdin. A
+failure keeps or rolls back the instance as [below](#phases-and-failure);
+`rm` and a new `run` retry it, as there is nothing to rebuild.
+`postAttachCommand` never runs.
+
+**Env.** `containerEnv` and `remoteEnv` are resolved at `run` and recorded
+in `remote_env` (`run::host::resolve_env`), set over the env the command
+starts with. This host's env stands where the image's would:
+`${containerEnv:X}` reads it at `run`. `${containerWorkspaceFolder}` is the
+instance's folder.
+
+**`exec`** (`run::host::exec`) is a child process in that folder with the
+caller's stdio and env, plus the recorded one. Without a command it is
+`$SHELL -l`, else `/bin/sh -l`. The exit code is the program's, 128 plus the
+signal that ended it, 127 when it isn't found and 126 when it can't run.
+Ctrl-C goes to the program, not to `devsandbox`. `-i` and `-t` change
+nothing. `--session`, `--attach`, `--sessions`, `--end` and `--service` are
+refused.
+
+**Other verbs.** `rm` asks its questions about the worktree and branch and
+contacts no runtime; a folder that isn't a worktree stays. `rename`, `done`,
+`profile` and `logs --build` work on the record. `code` opens the folder
+in VS Code, with nothing attached. `stop`, `start`, `rebuild`, `logs`,
+`inspect` and `port` are refused, and `--all` passes over it without a word.
+
+**Status**: `host`, or `missing` when its folder is gone. It has no drift.
+
+**Who may**: this host's user, from its command line or dashboard. The
+refusals, each on its own:
+
+| from | refused in |
+|---|---|
+| a dispatcher | `commands::dispatch::handle_with`, `run::host::check_asked_here` |
+| placed work, `run --place` | `worker_policy::Policy::config_refusals`, `run::host::check_asked_here` |
+| a fleet member or linked machine: a `run` | `serve::daemon::own_command_line`, as `--no-host` |
+| the same: any call naming the instance | `serve::fleet::lent::refuse_on_host` |
+| the same: a terminal, an `exec` | `serve::fleet::pty::gate` |
+| a client of the API: a `run` | `serve::daemon::own_command_line` |
+| the web page, a paired device | `web_server::status::terminal_ready`, `web_server::status::actions` |
 
 ## GPUs
 

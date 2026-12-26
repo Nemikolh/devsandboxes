@@ -49,7 +49,7 @@ pub(crate) enum Rehome {
 }
 
 pub(crate) fn moves(info: &Instance, pin: Option<Runtime>, default: Runtime) -> bool {
-    runtime_for(Some(info), pin, default) != info.runtime.unwrap_or(default)
+    !info.on_host() && runtime_for(Some(info), pin, default) != info.runtime.unwrap_or(default)
 }
 
 pub(crate) fn rehome(
@@ -61,6 +61,7 @@ pub(crate) fn rehome(
     ports: impl FnOnce() -> Result<Vec<TakenPort>>,
     ask: impl FnOnce(&[Runtime]) -> Vec<(Runtime, Listing)>,
 ) -> Result<Rehome> {
+    let container = info.contained(key, "it has no runtime to move from")?.name;
     let from = info.runtime.unwrap_or(default);
     let to = runtime_for(Some(info), pin, default);
     if from == to {
@@ -83,14 +84,14 @@ pub(crate) fn rehome(
         })?);
     }
     let [there, here] = &listed[..] else { bail!("{refused}: {old} and {new} did not both answer") };
-    if holds(here, &info.container) {
-        if info.runtime.is_none() && !holds(there, &info.container) {
+    if holds(here, &container) {
+        if info.runtime.is_none() && !holds(there, &container) {
             return Ok(Rehome::Stay(to));
         }
         bail!(
             "{refused}: {new} already has a container `{}`; remove it there if it isn't the same one, or take the \
              sandbox's {} back",
-            info.container,
+            container,
             key_of(to)
         );
     }
@@ -103,7 +104,7 @@ pub(crate) fn rehome(
             info.sandbox
         );
     }
-    let goes = |r: &ContainerRow| r.name == info.container || own_service(r, project, &info.instance_id);
+    let goes = |r: &ContainerRow| r.name == container || own_service(r, project, &info.instance_id);
     for wanted in ports()? {
         if here.iter().any(|r| r.name == wanted.container && r.is_running()) {
             continue;
@@ -187,12 +188,13 @@ pub(crate) fn leave(
     list: impl Fn() -> Listing,
     record: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let container = info.contained(key, "it has no runtime to leave")?.name;
     let old = of(from).name();
     let retry = format!("`{key}` is still recorded on {old}; `devsandbox rebuild {key}` retries the move");
     let listed = || list().with_context(|| format!("cannot tell what {old} removed of `{key}`; {retry}"));
     remove(Part::Container);
-    if holds(&listed()?, &info.container) {
-        bail!("{old} did not remove {}; {retry}", info.container);
+    if holds(&listed()?, &container) {
+        bail!("{old} did not remove {container}; {retry}");
     }
     remove(Part::ServicesAndNetwork);
     let rows = listed()?;

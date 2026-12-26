@@ -2994,6 +2994,9 @@ any dispatch. Under either trust `member.*`, `membership.*`, `graph.*`,
 settings, membership log, link graph, links, placements, brokered
 credentials with their permission requests, and its web dashboard's
 server, devices and pairing requests are its local clients' only.
+A call naming an instance [on the host](../instances/lifecycle.md#on-the-host)
+is `denied` as well (`lent::refuse_on_host`; `not-found` when the peer
+doesn't reach its root), and a peer's `run` can't make one.
 A peer's `run` with `place` is `denied` too (`lent::admit_placed`): only
 this member's own user places, so a peer never makes this host the home
 of a placement, whose credentials would be this host's. A peer's `run`
@@ -3984,12 +3987,16 @@ to `Shared::serve_channel` (`dialer::Open`, `link.attach {channel:
 
 What a config under a fleet root may ask of the host beyond containers
 that see only what was lent (`src/worker_policy.rs`). Denied by default;
-every item has an allowance in `member.toml`'s `[allow]`, set on this
+every item but `isolation = "none"`, always refused
+([why](../instances/decisions.md#no-container)), has an allowance in
+`member.toml`'s `[allow]`, set on this
 host only (`devsandbox machine allow`, `member.set {allow}`, or by hand;
 `machine add` on another host calls this host's `member.set {allow}` over
 its ssh session, a local client here,
 [machines.md](machines.md#devsandbox-machine-addlssetupgradeunlinkrmcontrol-planependingapprovedenykeytrustrootsallow)),
-and none of it applies under `trust = "full"` ([Trust](#trust)).
+and none of it applies under `trust = "full"` ([Trust](#trust)), where a
+`run` with `placement` still refuses `isolation = "none"`
+(`run::host::check_asked_here`).
 
 - **Under the policy by path.** A config dir whose canonical path is
   under `<data>/devsandbox/fleet/` (`fleet_root_of`: symlinks count where

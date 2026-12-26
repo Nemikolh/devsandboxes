@@ -19,6 +19,11 @@ limitation means editing this file in the same commit.
   it. `tests/two_runtimes.rs` runs docker and podman side by side. Next:
   `isolation = "vm"`, a VM per sandbox.
   → [plan](plans/active/isolation.md)
+- **instances** (host): sandboxes without a container, for work that must
+  run on the host itself. Built: `isolation = "none"` on a sandbox, with its
+  worktree, record, row, lifecycle commands, `rm` and a plain `exec`, for
+  this host's user only. Next: devsandbox's logins in that `exec`, by env.
+  → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
@@ -259,9 +264,6 @@ is frozen: no new work on it.
   Remote-SSH to the machine plus attach through its docker context, or
   Remote-SSH into the container through the helper; nothing depends on
   it. → `machines::cli::route`, `not_yet_code`
-- **instances**: host sandboxes: an instance with no container, for work
-  that must run on the host itself, keeping worktrees, terminals and
-  brokered logins, optionally under Seatbelt or bubblewrap. → [explore](plans/explore/host-sandboxes.md)
 - **agents**: a Claude Code plugin under which every shell command and
   file edit Claude Code makes happens in an instance, with tools that set
   sandboxes up. → [explore](plans/explore/claude-code-plugin.md)
@@ -1157,6 +1159,11 @@ is frozen: no new work on it.
 - gVisor covers the sandbox's container only: image builds, feature
   installs and its services run on the engine's ordinary runtime.
   → [runtimes](architecture/runtimes.md#gvisor)
+- `isolation = "none"`: nothing tracks what its lifecycle commands or
+  `exec` leave running in the background, and `rm` doesn't end it.
+  `run::host::exec`
+- `isolation = "none"` on Windows: refused at `run`.
+  `run::host::check_asked_here`
 - gVisor with services, on docker: a container docker restarts by itself (`autostart =
   "runtime"`, a reboot, a daemon restart) resolves neither service nor
   outside names until `devsandbox start`, since docker writes `/etc/hosts`

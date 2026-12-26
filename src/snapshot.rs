@@ -31,8 +31,8 @@ use crate::runtime::{default_runtime, of, Backend, ContainerRow, Runtime, StatsR
 use crate::state::{Instance, PhaseView, State};
 
 /// Container liveness. Internally tagged: JSON consumers switch on `state`
-/// and read the runtime's raw `Status` text from `text` (absent for `missing`
-/// and `unknown`).
+/// and read the runtime's raw `Status` text from `text` (absent for `missing`,
+/// `host` and `unknown`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "text", rename_all = "lowercase")]
 pub enum ContainerStatus {
@@ -40,8 +40,12 @@ pub enum ContainerStatus {
     Running(String),
     /// Stopped; carries the raw `Status` text.
     Exited(String),
-    /// No container by that name in the runtime's listing.
+    /// No container by that name in the runtime's listing, or, for an
+    /// instance on the host, no folder.
     Missing,
+    /// Made with `isolation = "none"`: straight on its host, with no container
+    /// and nothing of its own to start or stop.
+    Host,
     /// Its runtime wasn't asked ([`Depth::Disk`]), or has never answered
     /// ([`RuntimeRow::error`] says why).
     Unknown,
@@ -53,6 +57,7 @@ impl ContainerStatus {
             ContainerStatus::Running(_) => "running",
             ContainerStatus::Exited(_) => "exited",
             ContainerStatus::Missing => "missing",
+            ContainerStatus::Host => "host",
             ContainerStatus::Unknown => "…",
         }
     }
@@ -141,9 +146,10 @@ impl std::fmt::Display for Drift {
 pub struct InstanceRow {
     pub name: String,
     pub sandbox: String,
-    pub container: String,
-    /// The runtime `container` is on.
-    pub runtime: Runtime,
+    /// `null` when it runs on the host, without one.
+    pub container: Option<String>,
+    /// The runtime `container` is on, `null` without one.
+    pub runtime: Option<Runtime>,
     pub status: ContainerStatus,
     pub uptime_secs: u64,
     pub cpu: Option<String>,
@@ -202,6 +208,10 @@ pub struct InstanceRow {
 }
 
 impl InstanceRow {
+    pub fn on_host(&self) -> bool {
+        self.container.is_none()
+    }
+
     pub fn status_label(&self) -> &str {
         match &self.phase {
             Some(phase) => phase.label(),
@@ -216,7 +226,8 @@ impl InstanceRow {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SandboxRow {
     pub name: String,
-    /// `image X` / `dockerfile Y`, or `?` when the sandbox failed to resolve.
+    /// `image X` / `dockerfile Y`, `this host, no container`, or `?` when the
+    /// sandbox failed to resolve.
     pub source: String,
     pub folder: Option<String>,
     pub services: Vec<String>,
@@ -751,7 +762,7 @@ impl Engines for HostEngines {
 }
 
 pub fn runtimes_in_use(default: Runtime, state: &State) -> Vec<Runtime> {
-    let recorded: BTreeSet<Runtime> = state.instances.values().map(Instance::runtime).filter(|rt| *rt != default).collect();
+    let recorded: BTreeSet<Runtime> = state.instances.values().filter_map(Instance::runtime).filter(|rt| *rt != default).collect();
     std::iter::once(default).chain(recorded).collect()
 }
 
@@ -935,11 +946,13 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
                 .instances
                 .iter()
                 .filter(|(_, inst)| inst.in_project(&project))
-                .map(|(name, inst)| ServiceUser {
-                    instance: name.clone(),
-                    id: inst.instance_id.clone(),
-                    runtime: inst.runtime(),
-                    services: resolved.get(&inst.sandbox).map(|f| f.services.clone()).unwrap_or_default(),
+                .filter_map(|(name, inst)| {
+                    Some(ServiceUser {
+                        instance: name.clone(),
+                        id: inst.instance_id.clone(),
+                        runtime: inst.runtime()?,
+                        services: resolved.get(&inst.sandbox).map(|f| f.services.clone()).unwrap_or_default(),
+                    })
                 })
                 .collect();
             let (rows, mut svc_errors) = service_rows(dir, &project, cfg, &users, view);
@@ -1012,20 +1025,26 @@ fn instance_row(
     resolved: &BTreeMap<String, SandboxFacts>,
     now_unix: u64,
 ) -> InstanceRow {
-    let runtime = inst.runtime();
-    let (cpu, mem) = view.usage(runtime, &inst.container).unzip();
+    let container = inst.container_ref();
+    let (cpu, mem) = container.as_ref().and_then(|c| view.usage(c.runtime, &c.name)).unzip();
+    let status = match &container {
+        Some(c) => view.status(c.runtime, &c.name),
+        None if inst.folder.is_dir() => ContainerStatus::Host,
+        None => ContainerStatus::Missing,
+    };
+    let listed = container.as_ref().and_then(|c| view.container(c.runtime, &c.name));
     let facts = resolved.get(&inst.sandbox);
     let (services, drift) = match facts {
-        Some(f) => (f.services.clone(), listed_drift(view.container(runtime, &inst.container), &f.config_hash, &f.build)),
+        Some(f) => (f.services.clone(), listed_drift(listed, &f.config_hash, &f.build)),
         None => (Vec::new(), None),
     };
     let profile_disallowed = profile_disallowed(inst.profile.as_deref(), facts.map(|f| f.profiles.as_slice()));
     InstanceRow {
         name: name.to_string(),
         sandbox: inst.sandbox.clone(),
-        container: inst.container.clone(),
-        runtime,
-        status: view.status(runtime, &inst.container),
+        container: container.as_ref().map(|c| c.name.clone()),
+        runtime: container.as_ref().map(|c| c.runtime),
+        status,
         uptime_secs: now_unix.saturating_sub(inst.created_unix),
         cpu,
         mem,
@@ -1170,6 +1189,30 @@ mod tests {
     }
 
     #[test]
+    fn an_instance_on_the_host_reads_as_its_folder_and_asks_no_runtime() {
+        let dir = std::env::temp_dir().join(format!("dsv-snap-host-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state: State = toml::from_str(&format!(
+            "[instance.a]\nsandbox = \"web\"\ncontainer = false\nfolder = {:?}\nworkspace = \"/w\"\ncreated_unix = 0\n",
+            dir.to_str().unwrap()
+        ))
+        .unwrap();
+        let here = default_runtime();
+        assert_eq!(runtimes_in_use(here, &state), [here], "the default one only, for the header");
+        let resolved = BTreeMap::from([("web".to_string(), facts(&[], &[]))]);
+        let row = |view: &RuntimeView| instance_row("a", &state.instances["a"], None, view, &resolved, 0);
+        for view in [listing(&[ps_labeled("devsandbox-a", "other", "")]), RuntimeView::disk()] {
+            let row = row(&view);
+            assert_eq!((row.container.as_deref(), row.runtime, &row.status), (None, None, &ContainerStatus::Host));
+            assert!(row.on_host() && row.drift.is_none() && row.cpu.is_none());
+            assert_eq!(serde_json::to_value(&row.status).unwrap(), serde_json::json!({"state": "host"}));
+            assert_eq!(row.status_label(), "host");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(row(&RuntimeView::disk()).status, ContainerStatus::Missing);
+    }
+
+    #[test]
     fn a_container_name_on_two_runtimes_reads_as_its_own() {
         let (here, other) = (default_runtime(), other_runtime());
         let state: State = toml::from_str(&format!(
@@ -1193,8 +1236,8 @@ mod tests {
         let resolved = BTreeMap::from([("web".to_string(), facts(&[], &[]))]);
         let row = |name: &str| instance_row(name, &state.instances[name], None, &view, &resolved, 0);
         let (a, b) = (row("a"), row("b"));
-        assert_eq!((a.runtime, a.status, a.cpu.as_deref()), (here, ContainerStatus::Running("Up 1s".into()), Some("1%")));
-        assert_eq!((b.runtime, b.status, b.cpu.as_deref()), (other, ContainerStatus::Exited("Exited (1)".into()), Some("9%")));
+        assert_eq!((a.runtime, a.status, a.cpu.as_deref()), (Some(here), ContainerStatus::Running("Up 1s".into()), Some("1%")));
+        assert_eq!((b.runtime, b.status, b.cpu.as_deref()), (Some(other), ContainerStatus::Exited("Exited (1)".into()), Some("9%")));
 
         let inputs = [
             ServiceInput { name: "db".into(), resolved: Some(resolved_isolated()) },

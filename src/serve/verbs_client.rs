@@ -730,7 +730,7 @@ fn choose_sandbox(rows: Vec<SandboxEntry>, wanted: Option<(Where, String)>, runs
         if runs_here || rows.iter().all(|r| r.machine.is_none()) {
             return rows;
         }
-        rows.into_iter().filter(|r| r.machine.is_some()).collect()
+        rows.into_iter().filter(|r| r.machine.is_some() || r.on_host).collect()
     };
     let Some((wherever, name)) = wanted else {
         let rows = drop_local(rows);
@@ -1569,7 +1569,7 @@ mod tests {
     }
 
     fn row(name: &str, machine: Option<&str>, root: &str) -> SandboxEntry {
-        SandboxEntry { name: name.into(), machine: machine.map(Into::into), root: Some(root.into()) }
+        SandboxEntry { name: name.into(), machine: machine.map(Into::into), root: Some(root.into()), on_host: false }
     }
 
     #[test]
@@ -1610,6 +1610,10 @@ mod tests {
         assert_eq!(pick(Where::Any, "zzz"), SandboxChoice::Here { sandbox: "zzz".into(), matched: false });
         let SandboxChoice::Ask { available, .. } = choose_sandbox(rows(), None, false) else { panic!() };
         assert_eq!(available, ["a/web", "a/db"]);
+        let mut one_on_host = rows();
+        one_on_host[0].on_host = true;
+        let SandboxChoice::Ask { available, .. } = choose_sandbox(one_on_host, None, false) else { panic!() };
+        assert_eq!(available, ["api", "a/web", "a/db"], "it needs no runtime");
         let local_only = vec![row("api", None, "/cfg")];
         let SandboxChoice::Ask { available, .. } = choose_sandbox(local_only, None, false) else { panic!() };
         assert_eq!(available, ["api"]);

@@ -4,7 +4,9 @@
 //! `run`/`rebuild` is materializing (`busy`): anything else would race it.
 
 use crate::commands::vscode::Goto;
+use crate::commands::NOTHING_RUNS;
 use crate::snapshot::{InstanceRow, PhaseRow};
+use crate::state::on_this_host;
 use crate::tui::data::ContainerStatus;
 use crate::tui::prompt::PromptAction;
 use crate::tui::remote::{self, instance_key};
@@ -184,6 +186,14 @@ impl App {
             self.status = Some(why);
             return;
         }
+        if row.on_host() {
+            self.status = Some(match (&row.phase, &row.status) {
+                (Some(_), _) => format!("{name} failed: remove it (d), then run it again"),
+                (None, ContainerStatus::Missing) => format!("{name}: its folder is gone; remove it (d)"),
+                (None, _) => on_this_host(&name, NOTHING_RUNS),
+            });
+            return;
+        }
         if let Some(PhaseRow::Failed { .. }) = row.phase {
             self.pending_action = Some(PromptAction::Rebuild { instance: name, force: false });
             return;
@@ -203,6 +213,7 @@ impl App {
                 self.starting.insert(name.clone());
                 self.pending_action = Some(PromptAction::Start { instance: name });
             }
+            ContainerStatus::Host => {}
             ContainerStatus::Unknown => {
                 self.status = Some(format!("{name}: status not known (still loading, or its runtime isn't answering)"));
             }
@@ -225,6 +236,7 @@ impl App {
         let row = self.selected_instance_index().and_then(|i| self.snapshot.as_ref()?.instances.get(i));
         match row {
             Some(InstanceRow { phase: Some(PhaseRow::InFlight { .. }), .. }) => "wait",
+            Some(row) if row.on_host() => "on the host",
             Some(InstanceRow { phase: Some(PhaseRow::Failed { .. }), .. }) => "rebuild",
             Some(row) if matches!(row.status, ContainerStatus::Exited(_) | ContainerStatus::Missing) => "start",
             _ => "stop",
@@ -749,6 +761,36 @@ mod tests {
         app.tab = Tab::Services;
         app.on_key(key(KeyCode::Char('s')));
         assert_eq!(app.take_pending_action(), None);
+    }
+
+    #[test]
+    fn s_and_l_on_an_instance_on_the_host_say_why_not() {
+        let on_host = |status, phase| {
+            let mut snap = snapshot_with_status(1, status);
+            let row = &mut snap.instances[0];
+            (row.container, row.runtime, row.phase) = (None, None, phase);
+            let mut app = new_app();
+            app.set_snapshot(snap);
+            app.on_key(key(KeyCode::Down));
+            app
+        };
+        for (status, phase, said) in [
+            (ContainerStatus::Host, None, "`inst0` runs on this host, without a container"),
+            (ContainerStatus::Missing, None, "inst0: its folder is gone"),
+            (ContainerStatus::Host, Some(failed("postCreateCommand")), "inst0 failed: remove it (d)"),
+        ] {
+            let mut app = on_host(status, phase);
+            assert_eq!(app.stop_start_hint(), "on the host");
+            app.on_key(key(KeyCode::Char('s')));
+            assert_eq!(app.take_pending_action(), None);
+            assert!(app.status.as_deref().unwrap().starts_with(said), "{:?}", app.status);
+        }
+        let mut app = on_host(ContainerStatus::Host, None);
+        app.open_logs();
+        assert!(app.status.as_deref().unwrap().starts_with("logs: `inst0` runs on this host"), "{:?}", app.status);
+        assert!(matches!(app.modal, Modal::None));
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(app.take_pending_action(), Some(PromptAction::Rm { instance: "inst0".into(), force: false, delete_branch: None }));
     }
 
     #[test]

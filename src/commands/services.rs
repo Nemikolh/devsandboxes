@@ -576,7 +576,7 @@ fn service_refs(config: &Config, state: &State, project: &str, running: &Running
             match config.resolve_service(service).map(|s| s.spec.scope) {
                 Ok(ServiceScope::Global) if !instance.in_project(project) => {}
                 Ok(ServiceScope::Global) => {
-                    let users = on.iter().map(|rt| ContainerRef::new(*rt, &instance.container));
+                    let users = on.iter().filter_map(|rt| Some(ContainerRef::new(*rt, instance.container.name()?)));
                     refs.global.entry(service.clone()).or_default().extend(users);
                 }
                 Ok(ServiceScope::Isolated) => {
@@ -612,7 +612,7 @@ impl ServiceRefs {
 
 pub(crate) fn project_runtimes(state: &State, project: &str, default: Runtime) -> Vec<Runtime> {
     let recorded: BTreeSet<Runtime> =
-        state.instances.values().filter(|i| i.project == project).map(Instance::runtime).filter(|rt| *rt != default).collect();
+        state.instances.values().filter(|i| i.project == project).filter_map(Instance::runtime).filter(|rt| *rt != default).collect();
     std::iter::once(default).chain(recorded).collect()
 }
 
@@ -676,11 +676,18 @@ impl Sweep {
 type Running = BTreeMap<String, BTreeSet<Runtime>>;
 
 fn may_be_on(i: &Instance, swept: &[Runtime]) -> Vec<Runtime> {
+    if i.on_host() {
+        return Vec::new();
+    }
     i.runtime.map_or_else(|| swept.to_vec(), |rt| vec![rt])
 }
 
 fn holds(rows: &[ContainerRow], container: &str) -> bool {
     rows.iter().any(|r| r.name == container)
+}
+
+fn holds_own(rows: &[ContainerRow], i: &Instance) -> bool {
+    i.container.name().is_some_and(|c| holds(rows, c))
 }
 
 fn maybe_running(
@@ -690,12 +697,13 @@ fn maybe_running(
     is_running: impl Fn(Runtime, &str) -> Option<bool>,
 ) -> Running {
     let on = |i: &Instance| -> BTreeSet<Runtime> {
+        let running = |rt: &Runtime| i.container.name().and_then(|c| is_running(*rt, c));
         let in_flight = matches!(i.phase_view(), Some(PhaseView::InFlight(_)));
         let maybe = |rt: &Runtime| match listed.get(rt) {
             _ if in_flight => true,
             None => true,
-            Some(rows) if holds(rows, &i.container) => is_running(*rt, &i.container) != Some(false),
-            Some(_made_since_the_listing) => is_running(*rt, &i.container) == Some(true),
+            Some(rows) if holds_own(rows, i) => running(rt) != Some(false),
+            Some(_made_since_the_listing) => running(rt) == Some(true),
         };
         may_be_on(i, swept).into_iter().filter(maybe).collect()
     };
@@ -853,7 +861,7 @@ fn rebuild_plan<'a>(
             if !here || !referenced || !i.in_project(project) || !refs.live_instances.contains(&i.instance_id) {
                 return None;
             }
-            let being_made = matches!(i.phase_view(), Some(PhaseView::InFlight(_))) && !holds(rows, &i.container);
+            let being_made = matches!(i.phase_view(), Some(PhaseView::InFlight(_))) && !holds_own(rows, i);
             let copy = service_container_of(project, i, service);
             (!being_made || copies.contains(&copy.as_str())).then_some(User { key, has_container: !being_made })
         };
@@ -867,10 +875,10 @@ fn rebuild_plan<'a>(
     if global && sweep.skipped.is_empty() && !plan.iter().any(|step| step.shared) {
         let default = sweep.runtimes[0];
         let recorded = |i: &Instance| {
-            let there = |rt: &Runtime| listed.get(rt).is_some_and(|rows| holds(rows, &i.container));
+            let there = |rt: &Runtime| listed.get(rt).is_some_and(|rows| holds_own(rows, i));
             may_be_on(i, &sweep.runtimes).into_iter().find(there).or(i.runtime).unwrap_or(default)
         };
-        let users = state.instances.values().filter(|i| i.in_project(project) && super::port::references(config, &i.sandbox, name));
+        let users = state.instances.values().filter(|i| !i.on_host() && i.in_project(project) && super::port::references(config, &i.sandbox, name));
         let mut homes: BTreeSet<Runtime> = users.map(recorded).filter(|rt| listed.contains_key(rt)).collect();
         if homes.is_empty() {
             homes.insert(default);
@@ -963,7 +971,7 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
                     println!("{}", Style::stdout().ok(&format!("recreated {copy}{on}")));
                     return Ok(());
                 }
-                let container = &inst.container;
+                let Some(container) = inst.container.name() else { return Ok(()) };
                 rt.wire_service_dns(container, &endpoints)
                     .with_context(|| format!("rewiring service `{name}` into `{key}` failed"))?;
                 println!("{}", Style::stdout().ok(&format!("recreated {container} (wired into {key})")));
@@ -1003,13 +1011,14 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
         .instances
         .iter()
         .filter(|(_, inst)| inst.in_project(&project) && config.sandboxes.contains_key(&inst.sandbox))
-        .map(|(name, inst)| {
+        .filter_map(|(name, inst)| {
+            let runtime = inst.runtime()?;
             let services = config
                 .resolve_sandbox(&inst.sandbox)
                 .ok()
                 .and_then(|sb| sb.properties.services.clone())
                 .unwrap_or_default();
-            crate::snapshot::ServiceUser { instance: name.clone(), id: inst.instance_id.clone(), runtime: inst.runtime(), services }
+            Some(crate::snapshot::ServiceUser { instance: name.clone(), id: inst.instance_id.clone(), runtime, services })
         })
         .collect();
 
@@ -1531,7 +1540,7 @@ ports = ["5432:5432"]
             sandbox: sandbox.into(),
             instance_id: id.into(),
             project: String::new(),
-            container: format!("devsandbox-{id}"),
+            container: format!("devsandbox-{id}").into(),
             runtime: None,
             folder: Default::default(),
             base_folder: Default::default(),
@@ -1624,7 +1633,7 @@ image = "node"
         state.instances.retain(|key, _| on.iter().any(|(k, _)| k == key));
         for (key, runtime) in on {
             let i = state.instances.get_mut(*key).unwrap();
-            (i.project, i.runtime, i.container) = ("proj".into(), Some(*runtime), format!("{NAME_PREFIX}{key}"));
+            (i.project, i.runtime, i.container) = ("proj".into(), Some(*runtime), format!("{NAME_PREFIX}{key}").into());
         }
         state
     }

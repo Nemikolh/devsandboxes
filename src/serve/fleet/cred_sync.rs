@@ -387,7 +387,7 @@ fn end(io: &Io, key: &str, inst: &Instance, answered: Option<(&WireRequest, &Wir
             return Ok(None);
         };
         i.resend = None;
-        Ok(answered.map(|(wire, answer)| (i.container_ref(), wiring::apply(&mut i.claims, wire, answer, &owner))))
+        Ok(answered.and_then(|(wire, answer)| Some((i.container_ref()?, wiring::apply(&mut i.claims, wire, answer, &owner)))))
     });
     match saved {
         Ok(Some((container, files))) if !files.is_empty() => match (io.write)(&container, &files) {

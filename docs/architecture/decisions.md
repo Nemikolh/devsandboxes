@@ -108,6 +108,9 @@ the fix. Mechanism: [lifecycle](instances/lifecycle.md#isolation).
 - Why a refusal on Apple `container` names `runtime = "docker"` instead of
   switching to it: the engine is the user's choice, and the instance's volumes and
   services live there.
+- `"none"` states the absence of a container, and is as exact: only the key
+  gives it, never a missing runtime
+  ([why](instances/decisions.md#no-container)).
 - Code: `config::Isolation`, `commands::run::isolation::isolation_on`,
   `runtime::Backend::gvisor_support`
 
@@ -179,7 +182,7 @@ then it moves the instance. Mechanism: [runtimes](runtimes.md#pinning),
   on every installed engine (slow, and two may hold the same name); moving
   an instance to the new default on `rebuild` (its volumes would stay
   behind).
-- Code: `state::Instance::runtime`, `state::Instance::backend`,
+- Code: `state::Instance::runtime`, `state::Instance::container_ref`,
   `runtime::of`, `commands::run::pin`
 
 ## A silent runtime doesn't make its instances gone

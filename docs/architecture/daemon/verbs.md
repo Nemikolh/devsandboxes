@@ -23,6 +23,10 @@ starting with `-` a value) and spawns this binary, re-resolved per spawn
 (`exe::devsandbox`) so verbs run an upgraded binary
 ([why a subprocess](decisions.md#verbs-as-subprocesses)). `--in-process` makes the child take `main`'s local arms and
 never lazy-start a daemon (`client::set_in_process`) or route to a machine.
+A `run` gets `--no-host`, which refuses a sandbox with `isolation = "none"`
+([who may](../instances/lifecycle.md#on-the-host)), unless the connection is
+this user's own command line or dashboard
+(`daemon::own_command_line`) and the run doesn't ask for `place`.
 
 The child gets:
 

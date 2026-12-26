@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { row } from './fixtures.ts';
-import { actions, status } from './status.ts';
+import { actions, status, terminalReady } from './status.ts';
 
 describe('status and actions', () => {
   it('offers what each container state can take', () => {
@@ -11,6 +11,15 @@ describe('status and actions', () => {
     expect([status(missing).label, actions(missing)]).toEqual(['no container', ['rebuild']]);
     const unknown = row('a', { status: { state: 'unknown' } });
     expect([status(unknown).label, actions(unknown)]).toEqual(['checking', []]);
+  });
+
+  it('offers nothing on an instance that runs on the host', () => {
+    const host = row('a', { container: null, runtime: null, status: { state: 'host' } });
+    expect([status(host).label, actions(host), terminalReady(host)]).toEqual(['host', [], false]);
+    const gone = row('a', { container: null, runtime: null, status: { state: 'missing' } });
+    expect([status(gone).label, actions(gone)]).toEqual(['folder gone', []]);
+    const failed = row('a', { container: null, runtime: null, phase: { state: 'failed', step: 'x', error: 'y' } });
+    expect(actions(failed)).toEqual([]);
   });
 
   it('lets a phase win over the container status', () => {

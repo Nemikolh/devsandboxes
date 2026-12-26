@@ -121,7 +121,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - run: cargo test --test service_manager
+      - run: cargo test --test service_manager --test host_instance
         env:
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
 

@@ -84,7 +84,7 @@ mod tests {
                 sandbox: "web".into(),
                 instance_id: name.into(),
                 project: "abc12345".into(),
-                container: format!("devsandbox-{name}"),
+                container: format!("devsandbox-{name}").into(),
                 runtime: None,
                 folder: "/home/u/web".into(),
                 base_folder: "/home/u/web".into(),
@@ -134,7 +134,7 @@ mod tests {
         insert(&mut state, "old");
         assert_eq!(rename_in_state(&mut state, "old", " new ").unwrap(), "new");
         assert!(!state.instances.contains_key("old"));
-        assert_eq!(state.instances["new"].container, "devsandbox-old");
+        assert_eq!(state.instances["new"].container.name(), Some("devsandbox-old"));
         assert_eq!(state.instances["new"].instance_id, "old");
     }
 

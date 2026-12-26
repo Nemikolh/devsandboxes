@@ -111,11 +111,13 @@ pub(crate) fn rollback(instance_id: &str, branch_start: Option<&str>) {
         return;
     };
     let warn = |what: &str, e: anyhow::Error| crate::warning!("rollback: {what}: {e:#}");
-    crate::commands::rm::remove_container(info.backend(), &info.container, &info.project, &info.instance_id);
-    crate::git_guard::guard_instance(&key, &info);
-    for volume in &info.volumes {
-        if let Err(e) = info.backend().remove_volume(volume) {
-            warn(&format!("volume `{volume}`"), e);
+    if let Some(container) = info.container_ref() {
+        crate::commands::rm::remove_container(container.backend(), &container.name, &info.project, &info.instance_id);
+        crate::git_guard::guard_instance(&key, &info);
+        for volume in &info.volumes {
+            if let Err(e) = container.backend().remove_volume(volume) {
+                warn(&format!("volume `{volume}`"), e);
+            }
         }
     }
     crate::commands::rm::remove_bind_dirs(&info.bind_dirs, info.config_dir.as_deref(), &info.instance_id, |_| {});

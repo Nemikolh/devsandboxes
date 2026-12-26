@@ -732,13 +732,13 @@ mod tests {
             assert_eq!(info.checkout.as_deref(), Some(repo.as_path()));
             assert_eq!(info.workspace, "/workspaces/repo");
             let out = crate::test_support::runtime_cmd()
-                .args(["inspect", "-f", "{{range .Mounts}}{{.Source}}={{.Destination}}\n{{end}}", &info.container])
+                .args(["inspect", "-f", "{{range .Mounts}}{{.Source}}={{.Destination}}\n{{end}}", info.container.name().unwrap()])
                 .output()
                 .unwrap();
             let mounts = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(mounts.lines().any(|m| m == format!("{}=/workspaces/repo", clone.display())), "{mounts}");
             assert!(!mounts.lines().any(|m| m.starts_with(&repo.display().to_string())), "the checkout is never bound: {mounts}");
-            assert!(backend().is_running(&info.container).unwrap().is_some());
+            assert!(backend().is_running(info.container.name().unwrap()).unwrap().is_some());
 
             std::fs::write(clone.join("work"), "x\n").unwrap();
             git(&repo, &["commit", "-q", "--allow-empty", "-m", "newer"]);
@@ -754,7 +754,7 @@ mod tests {
                 assert_eq!((info.base_folder.as_path(), info.folder.as_path()), (clone.as_path(), wt.as_path()), "{name}");
                 assert!(wt.starts_with(cfg.join(".worktrees")) && !wt.join("work").exists(), "{name}: a tree of its own");
                 let out = crate::test_support::runtime_cmd()
-                    .args(["inspect", "-f", "{{range .Mounts}}{{.Source}}={{.Destination}}\n{{end}}", &info.container])
+                    .args(["inspect", "-f", "{{range .Mounts}}{{.Source}}={{.Destination}}\n{{end}}", info.container.name().unwrap()])
                     .output()
                     .unwrap();
                 let mounts = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -832,7 +832,7 @@ mod tests {
             run(&sandbox, &one);
             run(&sandbox, &two);
             let state = State::load().unwrap();
-            let container = state.instances[&one].container.clone();
+            let container = state.instances[&one].container.name().unwrap().to_string();
             assert_eq!(state.instances[&one].folder, repo);
             assert!(state.instances[&two].worktree.is_some());
             git(&repo, &["config", "core.fsmonitor", "/bin/true"]);
@@ -845,13 +845,13 @@ mod tests {
 
             let err = format!("{:#}", rebuild(&two).unwrap_err());
             assert!(err.contains("worktree of") && err.contains(&format!("`devsandbox rm {two}`")), "{err}");
-            assert!(crate::runtime::backend().is_running(&State::load().unwrap().instances[&two].container).unwrap().is_some(), "a refusal leaves the container");
+            assert!(crate::runtime::backend().is_running(State::load().unwrap().instances[&two].container.name().unwrap()).unwrap().is_some(), "a refusal leaves the container");
 
             rebuild(&one).unwrap();
             assert!(!git(&repo, &["config", "--list", "--local"]).contains("fsmonitor"), "the checkout is guarded before the seed");
             let info = &State::load().unwrap().instances[&one];
             assert_eq!((info.folder.as_path(), info.base_folder.as_path(), info.checkout.as_deref()), (clone.as_path(), clone.as_path(), Some(repo.as_path())));
-            let m = mounts(&info.container);
+            let m = mounts(info.container.name().unwrap());
             assert!(m.lines().any(|l| l == format!("{}=/workspaces/repo", clone.display())), "{m}");
             assert!(!m.lines().any(|l| l.starts_with(&repo.display().to_string())), "the checkout is no longer bound: {m}");
             assert!(crate::git_guard::held(&clone.join(".git").canonicalize().unwrap()).clone);
@@ -870,7 +870,7 @@ mod tests {
             assert!(lines.iter().any(|l| l.contains("stays until you delete it") && l.contains(&clone.display().to_string())), "{lines:?}");
             let info = &State::load().unwrap().instances[&one];
             assert_eq!((info.folder.as_path(), info.base_folder.as_path(), info.checkout.as_deref()), (repo.as_path(), repo.as_path(), None));
-            let m = mounts(&info.container);
+            let m = mounts(info.container.name().unwrap());
             assert!(m.lines().any(|l| l == format!("{}=/workspaces/repo", repo.display())), "{m}");
             assert!(clone.join("work").exists(), "the clone stays");
         });

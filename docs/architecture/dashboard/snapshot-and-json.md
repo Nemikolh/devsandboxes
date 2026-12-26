@@ -22,7 +22,9 @@ state and `Snapshot.error` says why.
 
 - `InstanceRow`: name, sandbox, container, `status`
   (`ContainerStatus`: `running`/`exited` with the runtime's text,
-  `missing`, `unknown` while its runtime wasn't asked or has never
+  `missing`, `host` for an instance
+  [without a container](../instances/lifecycle.md#on-the-host), whose row
+  has `container` and `runtime` `null`, `unknown` while its runtime wasn't asked or has never
   answered), `runtime` (the one its container is on), uptime, cpu/mem as
   the runtime's preformatted strings, folders, services, `drift`
   (`Drift`: `kind` `config`/`build`/`both` and the build `parts` that

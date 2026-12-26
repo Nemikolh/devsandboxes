@@ -261,8 +261,9 @@ pub struct SandboxProperties {
     /// `privileged` (as the official CLI does), so `false` cannot veto a
     /// feature that needs it.
     pub privileged: Option<bool>,
-    /// What must stand between the container and the host. A requirement: a
-    /// host that can't give it refuses the `run`
+    /// What must stand between the container and the host, or that there is no
+    /// container (`"none"`). A requirement: a host that can't give it refuses
+    /// the `run`
     /// (`commands::run::isolation_on`), and so does `privileged`, the
     /// sandbox's or a feature's. Unset: the runtime's ordinary container.
     /// Changes how the container is created, so it stays in `config_hash`.
@@ -342,7 +343,8 @@ pub enum Checkout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Isolation {
-    /// No container at all. Not built: refused at resolve.
+    /// No container at all: straight on the host, as its user. No boundary, so
+    /// it is only taken from the sandbox itself, never from what it extends.
     None,
     /// A userspace kernel per container (gVisor's `runsc`), on docker or rootless podman.
     Gvisor,
@@ -742,6 +744,113 @@ impl SandboxProperties {
 
     pub fn userns(&self) -> bool {
         self.userns != Some(false)
+    }
+
+    fn needing_a_container(&self) -> Vec<&'static str> {
+        let SandboxProperties {
+            folder: _,
+            worktree_branch: _,
+            worktree_base: _,
+            worktree_include: _,
+            worktree_link: _,
+            placement: _,
+            profiles: _,
+            checkout: _,
+            container_env: _,
+            remote_env: _,
+            initialize_command: _,
+            on_create_command: _,
+            update_content_command: _,
+            post_create_command: _,
+            post_start_command: _,
+            post_attach_command: _,
+            isolation: _,
+            runtime: _,
+            name: _,
+            services,
+            caches,
+            persist_shell_history,
+            shell_rc,
+            folders,
+            autostart,
+            dispatcher,
+            inbox,
+            access,
+            ssh_keys,
+            git_guard,
+            image,
+            build,
+            workspace_folder,
+            customizations,
+            features,
+            privileged,
+            forward_ports,
+            mounts,
+            container_user,
+            remote_user,
+            identity,
+            update_remote_user_uid,
+            userns,
+            init,
+            app_port,
+            ports_attributes,
+            other_ports_attributes,
+            run_args,
+            workspace_mount,
+            override_feature_install_order,
+            user_env_probe,
+            override_command,
+            shutdown_action,
+            cap_add,
+            security_opt,
+            host_requirements,
+            wait_for,
+            secrets,
+        } = self;
+        [
+            ("image", image.is_some()),
+            ("build", build.is_some()),
+            ("features", features.is_some()),
+            ("mounts", mounts.is_some()),
+            ("caches", caches.is_some()),
+            ("services", services.is_some()),
+            ("folders", folders.is_some()),
+            ("workspaceFolder", workspace_folder.is_some()),
+            ("forwardPorts", forward_ports.is_some()),
+            ("persist-shell-history", persist_shell_history.is_some()),
+            ("shell-rc", shell_rc.is_some()),
+            ("autostart", autostart.is_some()),
+            ("dispatcher", dispatcher.is_some()),
+            ("inbox", inbox.is_some()),
+            ("access", access.is_some()),
+            ("ssh-keys", ssh_keys.is_some()),
+            ("git-guard", git_guard.is_some()),
+            ("customizations", customizations.is_some()),
+            ("privileged", privileged.is_some()),
+            ("containerUser", container_user.is_some()),
+            ("remoteUser", remote_user.is_some()),
+            ("identity", identity.is_some()),
+            ("updateRemoteUserUID", update_remote_user_uid.is_some()),
+            ("userns", userns.is_some()),
+            ("init", init.is_some()),
+            ("appPort", app_port.is_some()),
+            ("portsAttributes", ports_attributes.is_some()),
+            ("otherPortsAttributes", other_ports_attributes.is_some()),
+            ("runArgs", run_args.is_some()),
+            ("workspaceMount", workspace_mount.is_some()),
+            ("overrideFeatureInstallOrder", override_feature_install_order.is_some()),
+            ("userEnvProbe", user_env_probe.is_some()),
+            ("overrideCommand", override_command.is_some()),
+            ("shutdownAction", shutdown_action.is_some()),
+            ("capAdd", cap_add.is_some()),
+            ("securityOpt", security_opt.is_some()),
+            ("hostRequirements", host_requirements.is_some()),
+            ("waitFor", wait_for.is_some()),
+            ("secrets", secrets.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
     }
 
     pub fn ignored(&self) -> Vec<String> {
@@ -1261,12 +1370,23 @@ pub struct ResolvedSandbox {
     pub config_hash: String,
 }
 
+pub fn says_on_host(sandbox: &toml::Table) -> bool {
+    sandbox.get("isolation").and_then(Value::as_str) == Some(Isolation::None.as_str())
+}
+
 impl ResolvedSandbox {
     pub fn folder(&self) -> Option<&str> {
         self.properties.folder.as_deref()
     }
 
+    pub fn on_host(&self) -> bool {
+        self.properties.isolation == Some(Isolation::None)
+    }
+
     pub fn source(&self) -> String {
+        if self.on_host() {
+            return "this host, no container".into();
+        }
         if let Some(image) = &self.properties.image {
             return format!("image {image}");
         }
@@ -1469,7 +1589,24 @@ impl Config {
             }
         }
         match properties.isolation {
-            Some(other @ (Isolation::None | Isolation::Vm)) => bail!("sandbox `{name}`: {}", other.unsupported()),
+            Some(Isolation::None) => {
+                let own = |key: &str| sandbox.get(key).is_some();
+                if !says_on_host(sandbox) {
+                    bail!(
+                        "sandbox `{name}`: `isolation = \"none\"` comes from what it extends, and it takes the \
+                         container away: write it on `[sandbox.{name}]` itself"
+                    );
+                }
+                let refused: Vec<String> = properties
+                    .needing_a_container()
+                    .into_iter()
+                    .map(|key| if own(key) { format!("`{key}`") } else { format!("`{key}` (from what it extends)") })
+                    .collect();
+                if !refused.is_empty() {
+                    bail!("sandbox `{name}`: `isolation = \"none\"` runs no container, so {} can't go with it", refused.join(", "));
+                }
+            }
+            Some(Isolation::Vm) => bail!("sandbox `{name}`: {}", Isolation::Vm.unsupported()),
             Some(Isolation::Gvisor) if properties.privileged == Some(true) => bail!(
                 "sandbox `{name}`: `privileged = true` can't go with `isolation = \"gvisor\"`: a privileged container \
                  is given the host's devices; drop one of the two"
@@ -2074,16 +2211,63 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert_eq!(inherited.config_hash, resolve("", gvisor).unwrap().config_hash);
 
         let err = |template: &str, sandbox: &str| format!("{:#}", resolve(template, sandbox).unwrap_err());
-        for other in ["none", "vm"] {
-            let e = err("", &format!("isolation = \"{other}\""));
-            assert!(e.contains(&format!("sandbox `app`: `isolation = \"{other}\"`")) && e.contains(crate::NOT_SUPPORTED_YET), "{e}");
-        }
+        let e = err("", "isolation = \"vm\"");
+        assert!(e.contains("sandbox `app`: `isolation = \"vm\"`") && e.contains(crate::NOT_SUPPORTED_YET), "{e}");
         assert!(resolve("", "isolation = \"GVisor\"").is_err());
         assert!(resolve("", "isolation = true").is_err());
         let e = err(gvisor, "privileged = true");
         assert!(e.contains("`privileged = true`") && e.contains(gvisor), "{e}");
         assert!(resolve(gvisor, "privileged = false").is_ok());
         assert!(resolve("", "privileged = true").is_ok());
+    }
+
+    #[test]
+    fn a_sandbox_on_the_host_takes_no_key_that_needs_a_container() {
+        let resolve = |template: &str, sandbox: &str| {
+            Config::parse(&format!("[profiles.work]\n[template.t]\n{template}\n[sandbox.app]\nfolder = \".\"\n{sandbox}\n"))
+                .unwrap()
+                .resolve_sandbox("app")
+        };
+        const NONE: &str = "isolation = \"none\"";
+        const HERE: &str = "extends = \"t\"\nisolation = \"none\"";
+        let fine = "worktree-branch = \"b\"\nworktree-base = \"main\"\nworktree-include = [\".env\"]\nprofiles = [\"work\"]\n\
+                    containerEnv = { A = \"1\" }\nremoteEnv = { B = \"2\" }\ninitializeCommand = \"true\"\nonCreateCommand = \"true\"\n\
+                    updateContentCommand = \"true\"\npostCreateCommand = \"true\"\npostStartCommand = \"true\"";
+        let got = resolve(fine, HERE).unwrap();
+        assert!(got.on_host() && got.source() == "this host, no container");
+
+        let err = |template: &str, sandbox: &str| format!("{:#}", resolve(template, sandbox).unwrap_err());
+        for (key, line) in [
+            ("image", "image = \"i\""),
+            ("build", "build.dockerfile = \"Dockerfile\""),
+            ("features", "features = { \"ghcr.io/a/b:1\" = {} }"),
+            ("mounts", "mounts = [\"source=v,target=/v,type=volume\"]"),
+            ("runArgs", "runArgs = [\"--init\"]"),
+            ("forwardPorts", "forwardPorts = [3000]"),
+            ("remoteUser", "remoteUser = \"dev\""),
+            ("containerUser", "containerUser = \"dev\""),
+            ("privileged", "privileged = false"),
+            ("autostart", "autostart = true"),
+            ("inbox", "inbox = true"),
+            ("workspaceFolder", "workspaceFolder = \"/w\""),
+            ("userns", "userns = true"),
+        ] {
+            let e = err("", &format!("{NONE}\n{line}"));
+            assert!(e.contains(&format!("`{key}` can't go with it")), "{key}: {e}");
+            let e = err(line, HERE);
+            assert!(e.contains(&format!("`{key}` (from what it extends) can't go with it")), "{key}: {e}");
+        }
+        let e = err("", &format!("{NONE}\nruntime = \"docker\""));
+        assert!(e.contains("`runtime = \"docker\"` can't go with it"), "{e}");
+    }
+
+    #[test]
+    fn only_the_sandbox_itself_takes_its_container_away() {
+        let config = "[template.t]\nisolation = \"none\"\n[sandbox.app]\nextends = \"t\"\nfolder = \".\"\n";
+        let e = format!("{:#}", Config::parse(config).unwrap().resolve_sandbox("app").unwrap_err());
+        assert!(e.contains("write it on `[sandbox.app]` itself"), "{e}");
+        let over = config.replace("folder", "isolation = \"gvisor\"\nimage = \"i\"\nfolder");
+        assert!(!Config::parse(&over).unwrap().resolve_sandbox("app").unwrap().on_host());
     }
 
     #[test]

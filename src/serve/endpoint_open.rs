@@ -109,11 +109,13 @@ pub fn target(state: &State, instance: &str, name: &str, start: bool, host_agent
     let Some((key, recorded)) = found.filter(|(key, _)| admits(key)) else {
         return Err(ApiError::not_found(format!("no instance `{instance}`")));
     };
+    let container =
+        recorded.contained(key, "it has no endpoints").map_err(|e| ApiError::unsupported(e.to_string()))?;
     let endpoint = crate::endpoints::find(&recorded.endpoints, key, name).map_err(ApiError::no_endpoint)?;
     let exec = crate::commands::exec::exec_context(recorded, host_agent);
     Ok(Target {
         instance: key.clone(),
-        container: recorded.container_ref(),
+        container,
         endpoint: endpoint.clone(),
         workspace: exec.cwd.to_string(),
         user: exec.user.map(str::to_string),

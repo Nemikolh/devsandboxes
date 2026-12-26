@@ -169,6 +169,10 @@ enum Command {
         /// so the client asks on its own TTY and resends
         #[arg(long, hide = true)]
         fail_on_ask: bool,
+        /// Refuse a sandbox with `isolation = "none"`: the daemon's `run` for
+        /// a caller that isn't this host's own command line or dashboard
+        #[arg(long, hide = true)]
+        no_host: bool,
     },
     /// Recreate an instance's container from the current config (keeps the
     /// worktree, branch, and per-instance state); no-op when there is no drift
@@ -1314,7 +1318,7 @@ fn dispatch(
     match command {
         Command::Ls { json } => commands::ls::ls(dir, json),
         Command::Ps { all, json } => commands::ps::ps(dir, all, json),
-        Command::Run { sandbox, name, branch, base, profile, placement, env, dispatcher, json, reprobe, detach, place, fail_on_ask } => {
+        Command::Run { sandbox, name, branch, base, profile, placement, env, dispatcher, json, reprobe, detach, place, fail_on_ask, no_host } => {
             if detach {
                 return Err(detach_refused());
             }
@@ -1328,7 +1332,7 @@ fn dispatch(
                 (false, true) => commands::run::Unapproved::Ask,
                 (false, false) => commands::run::Unapproved::Refuse,
             };
-            let extras = commands::run::RunExtras { reprobe, env, dispatcher, profile, placement, unapproved };
+            let extras = commands::run::RunExtras { reprobe, env, dispatcher, profile, placement, unapproved, no_host: no_host || place };
             let result = commands::run::run(dir, sandbox, name, branch, base, extras);
             if let (None, Ok(Some(key))) = (&json_out, &result) {
                 println!("{key}");

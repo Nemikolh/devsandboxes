@@ -20,7 +20,7 @@ use anyhow::{bail, Context, Result};
 
 use super::{confirm, resolve_instance};
 use crate::commands::run::{fetch_trusted_origin, host_git, unlock_worktree, Fetched, Refs};
-use crate::runtime::{Backend, NAME_PREFIX};
+use crate::runtime::{Backend, ContainerRef, NAME_PREFIX};
 use crate::state::{FolderMount, Instance, Phase, PhaseView, State};
 
 pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: bool) -> Result<()> {
@@ -33,8 +33,7 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         bail!("{why}");
     }
     let instance_id = info.instance_id.clone();
-    let container = info.container.clone();
-    let rt = info.backend();
+    let container = info.container_ref();
     let worktree = info.worktree.clone();
     let recorded = recorded_branch(info.branch.clone(), info.branch_created, &info.instance_id);
     let base_folder = info.base_folder.clone();
@@ -57,9 +56,15 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         }
         check_folder_worktrees(&folders)
     };
-    let reach = || rt.list(false, NAME_PREFIX).map(drop);
-    if let Some(left) = preflight(&key, rt.name(), force, never_had_a_container(info), check_worktrees, reach)? {
-        crate::warning!("{left}");
+    match container.as_ref().map(ContainerRef::backend) {
+        Some(rt) => {
+            let reach = || rt.list(false, NAME_PREFIX).map(drop);
+            if let Some(left) = preflight(&key, rt.name(), force, never_had_a_container(info), check_worktrees, reach)? {
+                crate::warning!("{left}");
+            }
+        }
+        None if !force => check_worktrees()?,
+        None => {}
     }
 
     let plan = worktree.as_deref().and_then(|wt| branch_plan(&base_folder, wt, recorded));
@@ -73,14 +78,16 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         check_ask(action, plan, fail_on_ask)?;
     }
 
-    remove_container(rt, &container, &project, &instance_id);
-    crate::git_guard::guard_instance(&key, info);
-
-    for volume in &volumes {
-        match rt.remove_volume(volume) {
-            Ok(true) => println!("{}", crate::style::Style::stdout().ok(&format!("removed volume {volume}"))),
-            Ok(false) => {}
-            Err(e) => crate::warning!("cannot remove volume `{volume}`: {e:#}"),
+    if let Some(container) = &container {
+        let rt = container.backend();
+        remove_container(rt, &container.name, &project, &instance_id);
+        crate::git_guard::guard_instance(&key, info);
+        for volume in &volumes {
+            match rt.remove_volume(volume) {
+                Ok(true) => println!("{}", crate::style::Style::stdout().ok(&format!("removed volume {volume}"))),
+                Ok(false) => {}
+                Err(e) => crate::warning!("cannot remove volume `{volume}`: {e:#}"),
+            }
         }
     }
     remove_bind_dirs(&bind_dirs, config_dir.as_deref(), &instance_id, |m| println!("{}", crate::style::Style::stdout().ok(&m)));

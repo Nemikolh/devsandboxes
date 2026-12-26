@@ -18,6 +18,10 @@ fn phase(row: &Value) -> Option<(&str, &Value)> {
     Some((phase["state"].as_str().unwrap_or(""), phase))
 }
 
+fn on_host(row: &Value) -> bool {
+    row["container"].is_null()
+}
+
 fn state(row: &Value) -> &str {
     row["status"]["state"].as_str().unwrap_or("unknown")
 }
@@ -34,6 +38,8 @@ pub fn status(row: &Value) -> Status {
         _ => {}
     }
     match state(row) {
+        "host" => of("host", "ok", Some("on this host, without a container".into())),
+        "missing" if on_host(row) => of("folder gone", "bad", None),
         "running" => of("running", "ok", text(&row["status"]["text"])),
         "exited" => of("stopped", "off", text(&row["status"]["text"])),
         "missing" => of("no container", "bad", None),
@@ -42,10 +48,13 @@ pub fn status(row: &Value) -> Status {
 }
 
 pub fn terminal_ready(row: &Value) -> bool {
-    phase(row).is_none() && state(row) == "running"
+    !on_host(row) && phase(row).is_none() && state(row) == "running"
 }
 
 pub fn actions(row: &Value) -> &'static [&'static str] {
+    if on_host(row) {
+        return &[];
+    }
     match phase(row) {
         Some(("in-flight", _)) => return &[],
         Some(("failed", _)) => return &["rebuild"],
@@ -95,6 +104,20 @@ mod tests {
         let unknown = row("a", json!({"status": {"state": "unknown"}}));
         assert_eq!(label_and_actions(&unknown), ("checking".into(), &[][..]));
         assert_eq!(status(&row("a", json!({}))).detail.as_deref(), Some("Up 2 minutes"));
+    }
+
+    #[test]
+    fn an_instance_on_the_host_offers_nothing_whatever_its_state() {
+        for (label, extra) in [
+            ("host", json!({"container": null, "status": {"state": "host"}})),
+            ("folder gone", json!({"container": null, "status": {"state": "missing"}})),
+            ("failed", json!({"container": null, "status": {"state": "host"}, "phase": {"state": "failed", "step": "x", "error": "y"}})),
+            ("running", json!({"container": null})),
+        ] {
+            let row = row("a", extra);
+            assert_eq!(label_and_actions(&row), (label.into(), &[][..]));
+            assert!(!terminal_ready(&row), "{label}");
+        }
     }
 
     #[test]

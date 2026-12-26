@@ -17,7 +17,7 @@ pub fn inspect(name: &str, json: bool) -> Result<()> {
     let container = resolve_container(&state, name)?;
     let rt = container.backend();
     let raw = rt.inspect_json(&container.name)?;
-    if let Some(info) = state.instances.values().find(|i| i.container == container.name) {
+    if let Some(info) = state.instances.values().find(|i| i.container.is(&container.name)) {
         eprintln!("{}", browser_line(info));
         if info.profile.is_some() {
             let allowed = crate::snapshot::allowed_now(&mut Default::default(), info);

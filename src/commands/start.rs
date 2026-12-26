@@ -29,15 +29,16 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
         let mut started = 0;
         let mut elsewhere = super::Elsewhere::new(default_runtime());
         for (key, info) in &state.instances {
+            let Some(container) = info.container_ref() else { continue };
             if let Some(why) = super::not_ready(key, info.phase_view().as_ref()) {
                 eprintln!("skipping: {why}");
                 continue;
             }
-            if elsewhere.skips(key, info.runtime()) {
+            if elsewhere.skips(key, container.runtime) {
                 continue;
             }
-            let running = info.backend().is_running(&info.container);
-            if elsewhere.or_skip(key, info.runtime(), running)?.flatten() == Some(false) {
+            let running = container.backend().is_running(&container.name);
+            if elsewhere.or_skip(key, container.runtime, running)?.flatten() == Some(false) {
                 start_one(dir, key, info)?;
                 started += 1;
             }
@@ -52,10 +53,11 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
     let name = name.expect("commands::target fills a name without --all");
     let key = resolve_instance(&state, &name)?;
     let info = state.instances.get(&key).expect("key came from state");
+    let container = info.contained(&key, super::NOTHING_RUNS)?;
     if let Some(why) = super::not_ready(&key, info.phase_view().as_ref()) {
         bail!("{why}");
     }
-    if info.backend().is_running(&info.container)?.is_none() {
+    if container.backend().is_running(&container.name)?.is_none() {
         bail!("`{key}` has no container (see `devsandbox ps -a`); `devsandbox run` recreates it");
     }
     start_one(dir, &key, info)
@@ -85,22 +87,23 @@ fn start_one(dir: &Path, key: &str, info: &Instance) -> Result<()> {
 }
 
 fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
-    let rt = info.backend();
+    let container = info.contained(key, super::NOTHING_RUNS)?;
+    let (rt, container) = (container.backend(), container.name.as_str());
     run::ssh_agent_refresh(info);
     run::lock_instance_worktrees(info);
     run::remotes::refresh(key);
     crate::git_guard::guard_instance(key, info);
     match resolved_sandbox(dir, info) {
         Some((config, sandbox)) => {
-            run::check_start(sandbox.properties.isolation, || rt.under_gvisor(&info.container), key)?;
-            run::warn_on_drift(rt, dir, &info.container, &sandbox)?;
+            run::check_start(sandbox.properties.isolation, || rt.under_gvisor(container), key)?;
+            run::warn_on_drift(rt, dir, container, &sandbox)?;
             let project = services::project_id(dir)?;
             let service_names = sandbox.properties.services.clone().unwrap_or_default();
-            rt.run_checked(&["start", &info.container])?;
-            autostart::apply_restart_policy(rt, &info.container, key, sandbox.properties.autostart);
+            rt.run_checked(&["start", container])?;
+            autostart::apply_restart_policy(rt, container, key, sandbox.properties.autostart);
             let established_arch = crate::devsbd::ensure_recorded(key, info, false);
             if established_arch.is_some() {
-                run::cgroup::warn_if_outside(rt, &info.container);
+                run::cgroup::warn_if_outside(rt, container);
             }
             #[cfg(unix)]
             run::refresh_trust(key, info);
@@ -108,7 +111,7 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             run::claims::warn_replaced_on_start(key, info, &sandbox.properties);
             let (_, endpoints) =
                 services::ensure_services(rt, &config, dir, &project, &info.instance_id, &service_names)?;
-            rt.wire_service_dns(&info.container, &endpoints)?;
+            rt.wire_service_dns(container, &endpoints)?;
             let mut with_arch = info.clone();
             with_arch.devsbd_arch = established_arch;
             warn_git(&with_arch, !run::signs_git(&sandbox.properties));
@@ -133,11 +136,11 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
                 info.remote_user.as_deref(),
                 ssh_auth_sock,
             );
-            crate::devsbd::sync_boot(rt, &info.container, boot.as_ref(), false);
+            crate::devsbd::sync_boot(rt, container, boot.as_ref(), false);
             let runtime = autostart::runtime_restarts(props.autostart, rt.supports_restart_policy());
             let on_host = !steps.is_empty() && {
                 let hooked = runtime
-                    && rt.label(&info.container, run::BOOT_HOOK_LABEL)?.is_some();
+                    && rt.label(container, run::BOOT_HOOK_LABEL)?.is_some();
                 match post_start_runner(runtime, hooked) {
                     PostStart::Hook => false,
                     PostStart::HostPredatesHook => {
@@ -153,11 +156,11 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             if on_host {
                 #[cfg(unix)]
                 let _agent_relay = (crate::devsbd::relay_mode(&with_arch) && host_agent)
-                    .then(|| crate::commands::exec::AgentRelay::ready(key, &info.container));
+                    .then(|| crate::commands::exec::AgentRelay::ready(key, container));
                 for step in &steps {
                     run::exec_lifecycle(
                         rt,
-                        &info.container,
+                        container,
                         &info.workspace,
                         Some(&exec_env),
                         info.remote_user.as_deref(),
@@ -170,10 +173,10 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
         }
         None => {
             let services = stop::service_containers(rt, &info.project, &info.instance_id);
-            start_containers(rt, &info.container, &services);
+            start_containers(rt, container, &services);
             let established_arch = crate::devsbd::ensure_recorded(key, info, false);
             if established_arch.is_some() {
-                run::cgroup::warn_if_outside(rt, &info.container);
+                run::cgroup::warn_if_outside(rt, container);
             }
             #[cfg(unix)]
             run::refresh_trust(key, info);

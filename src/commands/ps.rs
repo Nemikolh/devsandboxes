@@ -214,7 +214,7 @@ pub(crate) fn render(style: Style, mut snapshot: Snapshot, machines: &[Value], a
 }
 
 pub(crate) fn rows(mut rows: Vec<InstanceRow>, all: bool) -> Vec<InstanceRow> {
-    rows.retain(|r| all || matches!(r.status, ContainerStatus::Running(_)) || matches!(r.phase, Some(PhaseRow::InFlight { .. })));
+    rows.retain(|r| all || matches!(r.status, ContainerStatus::Running(_) | ContainerStatus::Host) || matches!(r.phase, Some(PhaseRow::InFlight { .. })));
     rows.sort_by(|a, b| (&a.machine, &a.name).cmp(&(&b.machine, &b.name)));
     rows
 }
@@ -252,7 +252,7 @@ fn table_of(style: Style, rows: &[InstanceRow], machines: bool) -> String {
                 });
             }
             if runtimes {
-                row.push(of(r.runtime).name().into());
+                row.push(r.runtime.map_or_else(dash, |rt| of(rt).name().into()));
             }
             if machines {
                 row.push(r.machine.as_deref().unwrap_or(LOCAL_MACHINE).into());
@@ -268,7 +268,7 @@ fn status_role(r: &InstanceRow) -> Role {
         (Some(PhaseRow::Failed { .. }), _) => Role::Danger,
         (Some(PhaseRow::InFlight { .. }), _) => Role::Note,
         (None, ContainerStatus::Running(_)) => Role::Ok,
-        (None, ContainerStatus::Missing) => Role::Warn,
+        (None, ContainerStatus::Missing | ContainerStatus::Host) => Role::Warn,
         (None, ContainerStatus::Exited(_) | ContainerStatus::Unknown) => Role::Dim,
     }
 }
@@ -284,8 +284,8 @@ mod tests {
         InstanceRow {
             name: name.into(),
             sandbox: "web".into(),
-            container: format!("devsandbox-{name}"),
-            runtime: default_runtime(),
+            container: Some(format!("devsandbox-{name}")),
+            runtime: Some(default_runtime()),
             status,
             uptime_secs: 2 * 3600 + 5 * 60,
             cpu: None,
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_runtime_column_shows_when_the_rows_are_on_several() {
-        let on = |name: &str, runtime| InstanceRow { runtime, ..up(name) };
+        let on = |name: &str, runtime| InstanceRow { runtime: Some(runtime), ..up(name) };
         let table = |rows| render(Style::plain(), snapshot(rows), &[], false, false).unwrap();
         assert_eq!(
             table(vec![on("a", Runtime::Docker), on("b", Runtime::Podman)]),

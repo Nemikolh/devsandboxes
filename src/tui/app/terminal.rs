@@ -10,6 +10,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::Block;
 
 use crate::runtime::NAME_PREFIX;
+use crate::state::{on_this_host, NOT_FROM_ELSEWHERE};
 use crate::tui::data::{ContainerStatus, InstanceRow, Node};
 use crate::tui::kitty;
 use crate::tui::remote::{self, instance_key, qualify, service_key};
@@ -403,7 +404,9 @@ impl App {
         let Some(Node::Instance(i)) = self.selected_node() else { return };
         let Some(row) = self.snapshot.as_ref().and_then(|s| s.instances.get(i)) else { return };
         let key = instance_key(row);
-        if let Err(msg) = instance_term_target(row, "attach") {
+        if row.on_host() {
+            self.status = Some(format!("attach: {}", on_this_host(&key, "it has no sessions")));
+        } else if let Err(msg) = instance_term_target(row, "attach") {
             self.status = Some(msg);
         } else if remote::unreachable(&self.machines, row.machine.as_deref()) {
             self.status = Some(format!("attach: `{key}`'s machine is unreachable"));
@@ -582,10 +585,17 @@ fn body_cell(body: Rect, ev: &MouseEvent) -> (u16, u16) {
 
 fn instance_term_target(row: &InstanceRow, what: &str) -> Result<(String, String, bool), String> {
     let key = instance_key(row);
+    if row.on_host() {
+        return match (&row.machine, &row.status) {
+            (Some(_), _) => Err(format!("{what}: {}", on_this_host(&key, NOT_FROM_ELSEWHERE))),
+            (None, ContainerStatus::Missing) => Err(format!("{what}: `{key}`'s folder is gone")),
+            (None, _) => Ok((key.clone(), format!("host:{key}"), true)),
+        };
+    }
     if !matches!(row.status, ContainerStatus::Running(_)) {
         return Err(format!("{what}: `{key}` is not running"));
     }
-    Ok((key, qualify(row.machine.as_deref(), &row.container), true))
+    Ok((key, qualify(row.machine.as_deref(), row.container.as_deref().unwrap_or_default()), true))
 }
 
 #[cfg(test)]
@@ -1178,6 +1188,18 @@ mod tests {
 
     fn cli() -> ExecCli {
         ExecCli { exe: Some("/opt/bin/devsandbox".into()), root: "/home/u/cfg".into() }
+    }
+
+    #[test]
+    fn a_terminal_on_the_host_opens_here_and_never_from_another_machine() {
+        let mut row = snapshot_with_status(1, ContainerStatus::Host).instances.remove(0);
+        (row.container, row.runtime) = (None, None);
+        assert_eq!(instance_term_target(&row, "terminal"), Ok(("inst0".into(), "host:inst0".into(), true)));
+        let gone = InstanceRow { status: ContainerStatus::Missing, ..row.clone() };
+        assert!(instance_term_target(&gone, "terminal").unwrap_err().contains("folder is gone"));
+        let there = InstanceRow { machine: Some("a".into()), ..row };
+        let why = instance_term_target(&there, "terminal").unwrap_err();
+        assert!(why.contains("only its own user can start or enter it"), "{why}");
     }
 
     #[test]

@@ -87,6 +87,10 @@ impl<T: serde::Serialize> Envelope<T> {
     }
 }
 
+pub(crate) const NO_LOGS: &str = "there is no container to look at, and no output of one";
+
+pub(crate) const NOTHING_RUNS: &str = "nothing of it runs on its own, so there is nothing to start or stop";
+
 pub(crate) fn not_ready(key: &str, view: Option<&PhaseView>) -> Option<String> {
     match view? {
         PhaseView::InFlight(label) => Some(format!("`{key}` is still {}", doing(label))),
@@ -219,7 +223,7 @@ pub(crate) fn resolve_container(state: &State, name: &str) -> Result<ContainerRe
     let instance_err = match resolve_instance(state, name) {
         Ok(key) => {
             let info = state.instances.get(&key).expect("key came from state");
-            return Ok(info.container_ref());
+            return info.contained(&key, NO_LOGS);
         }
         Err(e) => e,
     };
@@ -326,12 +330,12 @@ fn container_runtime(
         !i.project.is_empty()
             && container.starts_with(&services::isolated_service_container(&i.project, &i.instance_id, ""))
     };
-    let own = state.instances.values().find(|i| i.container == container);
+    let own = state.instances.values().find(|i| i.container.is(container));
     let owner = own.or_else(|| {
         state.instances.values().filter(|i| own_service(i)).max_by_key(|i| i.instance_id.len())
     });
-    if let Some(owner) = owner {
-        return owner.runtime();
+    if let Some(runtime) = owner.and_then(Instance::runtime) {
+        return runtime;
     }
     let project = |i: &&Instance| !i.project.is_empty() && container.starts_with(&services::service_container(&i.project, ""));
     let Some(shared_by) = state.instances.values().find(project) else { return default };
@@ -576,7 +580,7 @@ mod tests {
         let mut s = state();
         for (key, id, runtime) in [("web-aaaa", "web", default_runtime()), ("web-bbbb", "web-b", other)] {
             let i = s.instances.get_mut(key).unwrap();
-            (i.instance_id, i.container, i.runtime) = (id.into(), format!("{NAME_PREFIX}{id}"), Some(runtime));
+            (i.instance_id, i.container, i.runtime) = (id.into(), format!("{NAME_PREFIX}{id}").into(), Some(runtime));
         }
         let on = |container: &str| container_runtime(&s, container, default_runtime(), |_| Vec::new());
         assert_eq!(on("devsandbox-web"), default_runtime());

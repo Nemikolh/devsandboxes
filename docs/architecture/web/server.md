@@ -470,6 +470,7 @@ event streams read:
 - **Verbs.** `POST /api/actions {verb, instance}`: `verb` one of
   `start`, `stop`, `rebuild` and a non-empty `instance` (400
   otherwise), a row with a root (404), a verb `status::actions` offers
+  (none for an instance without a container)
   for its state (409 `can't <verb> \`<name>\` while it's <label>`), no
   job running on it (`Busy`, 409); 202 `{job}`. `Jobs` runs each on its
   own connection (`Daemon::run_verb`, the client's `call_streaming`)

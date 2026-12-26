@@ -19,18 +19,21 @@ export function status(row: InstanceRow): Status {
       return { label: 'running', tone: 'ok', detail: row.status.text };
     case 'exited':
       return { label: 'stopped', tone: 'off', detail: row.status.text };
+    case 'host':
+      return { label: 'host', tone: 'ok', detail: 'on this host, without a container' };
     case 'missing':
-      return { label: 'no container', tone: 'bad', detail: null };
+      return { label: row.container === null ? 'folder gone' : 'no container', tone: 'bad', detail: null };
     case 'unknown':
       return { label: 'checking', tone: 'unknown', detail: null };
   }
 }
 
 export function terminalReady(row: InstanceRow): boolean {
-  return row.phase === undefined && row.status.state === 'running';
+  return row.container !== null && row.phase === undefined && row.status.state === 'running';
 }
 
 export function actions(row: InstanceRow): Verb[] {
+  if (row.container === null) return [];
   if (row.phase?.state === 'in-flight') return [];
   if (row.phase?.state === 'failed') return ['rebuild'];
   switch (row.status.state) {
@@ -40,6 +43,7 @@ export function actions(row: InstanceRow): Verb[] {
       return ['start', 'rebuild'];
     case 'missing':
       return ['rebuild'];
+    case 'host':
     case 'unknown':
       return [];
   }

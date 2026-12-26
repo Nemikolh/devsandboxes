@@ -18,7 +18,7 @@ use crate::config::{
     sandbox_build_inputs, short_hash, substitute, Config, ContainerEnv, MountContext, ResolvedSandbox, CONFIG_FILE,
 };
 use crate::runtime::{default_runtime, Backend, NAME_PREFIX};
-use crate::state::{Instance, Phase, State};
+use crate::state::{Container, Instance, Phase, State};
 
 use super::{container_drift, pick, services};
 
@@ -32,6 +32,7 @@ mod facts;
 mod folders;
 pub(crate) mod git;
 mod gpu;
+pub(crate) mod host;
 mod identity;
 mod image;
 mod isolation;
@@ -93,6 +94,7 @@ pub struct RunExtras {
     pub profile: Option<String>,
     pub placement: Option<String>,
     pub unapproved: Unapproved,
+    pub no_host: bool,
 }
 
 pub fn run(
@@ -137,7 +139,9 @@ pub fn run(
     let sandbox = config.resolve_sandbox(&sandbox_name)?;
     let props = &sandbox.properties;
     crate::worker_policy::enforce(dir, |p| p.check_config(dir, &config, &sandbox))?;
-    if let Some(runtime) = props.runtime {
+    if sandbox.on_host() {
+        host::check_asked_here(&sandbox_name, &extras)?;
+    } else if let Some(runtime) = props.runtime {
         pin::check(&sandbox_name, runtime, pin::ask)?;
     } else if !crate::runtime::installed::installed() {
         bail!(
@@ -211,8 +215,10 @@ pub fn run(
     }
     let instance_id = unique_instance_id(&state, &instance);
     let container_name = format!("{NAME_PREFIX}{instance_id}");
-    let rt = crate::runtime::of(pin::runtime_for(None, props.runtime, default_runtime()));
-    if rt.is_running(&container_name)?.is_some() {
+    let rt = (!sandbox.on_host()).then(|| crate::runtime::of(pin::runtime_for(None, props.runtime, default_runtime())));
+    if let Some(rt) = rt
+        && rt.is_running(&container_name)?.is_some()
+    {
         let labeled = rt.label(&container_name, DISPATCHER_LABEL)?;
         let leftovers: Vec<PathBuf> = [
             config_dir.join(".worktrees").join(&instance_id),
@@ -246,8 +252,8 @@ pub fn run(
         sandbox: sandbox_name.clone(),
         instance_id: instance_id.clone(),
         project: project.clone(),
-        container: container_name.clone(),
-        runtime: Some(rt.runtime()),
+        container: rt.map_or(Container::OnHost, |_| Container::Named(container_name)),
+        runtime: rt.map(|rt| rt.runtime()),
         folder: if use_worktree { planned_worktree.clone() } else { folder.clone() },
         base_folder: folder.clone(),
         checkout: checkout.clone(),
@@ -336,6 +342,17 @@ pub fn run(
             i.branch = branch.clone();
             i.branch_created = branch_created;
         })?;
+        if sandbox.on_host() {
+            let made = host::Made {
+                dir,
+                instance: &instance,
+                folder: &folder,
+                source: &source,
+                worktree: worktree.as_deref(),
+                checkout: checkout.as_deref(),
+            };
+            return host::materialize(&made, props, &var_ctx, &mut tracker);
+        }
         materialize(
             dir,
             &config,
@@ -365,6 +382,7 @@ pub fn run(
         }
         match outcome {
             OnFailure::RollBack => e,
+            OnFailure::KeepFailed if sandbox.on_host() => anyhow::anyhow!("{e:#}; {}", host::kept_hint(&instance)),
             OnFailure::KeepFailed => anyhow::anyhow!("{e:#}; {}", kept_hint(&instance)),
         }
     });
@@ -482,8 +500,9 @@ pub struct RunRecord {
     /// Persistent id (`Instance::instance_id`).
     pub instance_id: String,
     pub sandbox: String,
-    pub container: String,
-    /// Workspace folder inside the container.
+    /// `null` for `isolation = "none"`: it runs on the host, without one.
+    pub container: Option<String>,
+    /// Workspace folder inside the container (`folder` when there is none).
     pub workspace: String,
     /// Host folder mounted as the workspace (the worktree for a worktree instance).
     pub folder: String,
@@ -502,7 +521,7 @@ impl RunRecord {
             name: name.to_string(),
             instance_id: info.instance_id.clone(),
             sandbox: info.sandbox.clone(),
-            container: info.container.clone(),
+            container: info.container.name().map(str::to_string),
             workspace: info.workspace.clone(),
             folder: path(&info.folder),
             base_folder: path(&info.base_folder),
@@ -1055,7 +1074,7 @@ pub(crate) fn materialize(
         sandbox: sandbox_name.to_string(),
         instance_id: instance_id.to_string(),
         project,
-        container: container.clone(),
+        container: container.as_str().into(),
         runtime: Some(rt.runtime()),
         folder: source.to_path_buf(),
         base_folder: folder.to_path_buf(),
@@ -1412,7 +1431,7 @@ mod tests {
             sandbox: "repo".into(),
             instance_id: name.into(),
             project: "proj1234".into(),
-            container: format!("{NAME_PREFIX}{name}"),
+            container: format!("{NAME_PREFIX}{name}").into(),
             runtime: None,
             folder: "/tmp/repo".into(),
             base_folder: "/tmp/repo".into(),
@@ -2067,7 +2086,7 @@ mod tests {
             let plan = crate::runtime::identity::Plan::parse_label(&label).expect("parsable label");
             assert_eq!(info.remote_user, plan.exec_user, "{label}");
             let touch = ["sh".to_string(), "-c".into(), "touch owned-by-me".into()];
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &touch, false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &touch, false);
             backend().run_checked(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             use std::os::unix::fs::MetadataExt;
             let owner = std::fs::metadata(repo.join("owned-by-me")).unwrap().uid();
@@ -2075,7 +2094,7 @@ mod tests {
 
             assert!(info.browser_sandbox.is_some(), "the helper ran the check");
             let env_cmd = ["env".to_string()];
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &env_cmd, false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &env_cmd, false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let env: BTreeMap<&str, &str> = out.lines().filter_map(|l| l.split_once('=')).collect();
             assert_eq!(env.get("CHROMIUM_FLAGS"), Some(&"--mine"), "{out}");
@@ -2099,7 +2118,7 @@ mod tests {
                     "{out}"
                 );
                 let which = ["sh".to_string(), "-c".into(), "command -v chromium".into()];
-                let argv = crate::commands::exec::exec_argv_with(info, false, false, &which, false);
+                let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &which, false);
                 let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
                 assert_eq!(out.trim(), "/run/devsandbox/bin/chromium");
             }
@@ -2154,7 +2173,7 @@ mod tests {
             assert!(probes.iter().all(|k| k.ends_with(&isolated)) && !probes.is_empty(), "{probes:?}");
 
             let touch = ["sh".to_string(), "-c".into(), "touch owned-by-me".into()];
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &touch, false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &touch, false);
             backend().run_checked(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             use std::os::unix::fs::MetadataExt;
             let owner = std::fs::metadata(repo.join("owned-by-me")).unwrap().uid();
@@ -2276,7 +2295,7 @@ mod tests {
             let info = state.instances.get(&name).expect("instance recorded");
             assert_eq!(info.remote_env.get("WHERE").map(String::as_str), Some("/srv/dev/.cfg"));
             let probe = ["sh".to_string(), "-c".into(), "echo \"$CFG|$WHERE\"; grep -c ' /srv/dev/.cfg ' /proc/mounts".into()];
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &probe, false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &probe, false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             assert_eq!(out.lines().collect::<Vec<_>>(), ["/srv/dev/.cfg|/srv/dev/.cfg", "1"], "{out}");
             let id = backend().image_id(&image).unwrap().expect("image id");
@@ -2382,7 +2401,7 @@ mod tests {
                  cat \"$HOME/.sentryclirc\"; echo; \
                  printf 'own:'; cat \"$HOME/.config/sentry/token\"; stat -c '%U %a' \"$HOME/.config/sentry/token\""
             );
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), probe], false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), probe], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let lines: Vec<&str> = out.lines().collect();
             assert_eq!(lines[0], format!("{}|http://127.0.0.1:{port}", claim.phantom), "{out}");
@@ -2479,7 +2498,7 @@ mod tests {
             let (refresh, id) = (minted(crate::credentials::instance::REFRESH_TOKEN), minted(crate::credentials::instance::ID_TOKEN));
             let probe = "f=\"$HOME/.codex/auth.json\"; for i in $(seq 100); do [ -s \"$f\" ] && break; sleep 0.1; done; \
                          echo \"$(id -un) $(stat -c '%U %a' \"$f\")\"; cat \"$f\"";
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), probe.into()], false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), probe.into()], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let (stat, text) = out.split_once('\n').unwrap_or_else(|| panic!("{out}"));
             let owner = &claim.files.iter().find(|f| f.path == "/home/dev/.codex/auth.json").expect("auth.json recorded").owner;
@@ -2712,7 +2731,7 @@ mod tests {
                  sentry issue list beta-corp/p 2>&1; echo other-issues=$?; \
                  echo '<orgs>'; sentry org list --json 2>/dev/null; echo '</orgs>'";
             let argv =
-                crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
+                crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script.into()], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let lines: Vec<&str> = out.lines().collect();
             assert!(lines.contains(&"issues=0"), "{out}");
@@ -2885,7 +2904,7 @@ mod tests {
                  echo \"unbound=$(curl -s -o /dev/null -w '%{http_connect}' https://nohost.invalid/)\"";
             let curl = || {
                 let argv =
-                    crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
+                    crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script.into()], false);
                 backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap()
             };
             let out = curl();
@@ -2934,7 +2953,7 @@ mod tests {
                 reissued.lines().nth(1).unwrap(),
                 pem.lines().nth(1).unwrap()
             );
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), check], false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), check], false);
             let counts = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             assert_eq!(counts, "new=1 old=0");
             assert!(curl().lines().any(|l| l == "curl=mock-ok"), "after the reissue");
@@ -3041,7 +3060,7 @@ mod tests {
                 echo "stale=$(curl -sS -X POST https://mcp.linear.app/mcp -H 'content-type: application/json' -H 'Authorization: Bearer sandbox-stale-token' -d "$init" -w ' %{http_code}' 2>&1)";
                 echo "token=$(curl -sS -X POST https://mcp.linear.app/token -d 'grant_type=authorization_code&code=c' -w ' %{http_code}' 2>&1)";
                 echo "metadata=$(curl -sS https://mcp.linear.app/.well-known/oauth-protected-resource/mcp -w ' %{http_code}' 2>&1)""#;
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script.into()], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let lines: Vec<&str> = out.lines().collect();
             let proxy = format!("http://127.0.0.1:{}", intercept.port);
@@ -3176,7 +3195,7 @@ mod tests {
 
                 let script = "cd \"$(mktemp -d)\" && npm pack --fetch-retries=0 --cache \"$(mktemp -d)\" is-number@7.0.0 2>&1";
                 let argv =
-                    crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
+                    crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script.into()], false);
                 let mut out = String::new();
                 let mut verdicts = tarball_verdicts();
                 for _ in 0..10 {
@@ -3298,7 +3317,7 @@ mod tests {
             let script = format!(
                 "for i in $(seq 50); do out=$(curl -fsS https://{NPM}{TARBALL} 2>&1) && break; sleep 0.2; done; echo \"curl=$out\""
             );
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script], false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             assert!(out.lines().any(|l| l == "curl=tarball-bytes"), "{out}");
             assert_eq!(seen.lock().unwrap().len(), 1);
@@ -3389,7 +3408,7 @@ mod tests {
                  echo cleared_fill=$(printf 'protocol=https\\nhost=github.com\\n\\n' | env -i GIT_TERMINAL_PROMPT=0 /usr/bin/git credential fill | grep password=)"
             );
             let argv =
-                crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script], false);
+                crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let lines: Vec<&str> = out.lines().collect();
             let proxy = format!("http://127.0.0.1:{}", git_port.port);
@@ -3676,7 +3695,7 @@ mod tests {
             assert_eq!(bridge.outcome(std::time::Duration::from_secs(10)), Some(Ok(())), "bridge handshake");
             let sh = |script: &str| {
                 let argv =
-                    crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script.into()], false);
+                    crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script.into()], false);
                 backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap()
             };
 
@@ -3941,7 +3960,7 @@ mod tests {
                 pr("R_app"),
                 pr("R_lib")
             );
-            let argv = crate::commands::exec::exec_argv_with(info, false, false, &["sh".into(), "-c".into(), script], false);
+            let argv = crate::commands::exec::exec_argv_with(info.container.name().unwrap(), info, false, false, &["sh".into(), "-c".into(), script], false);
             let out = backend().output_quiet(&argv.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             let lines: Vec<&str> = out.lines().collect();
             for want in ["status=0", "allowed=0", "outside=0", "pr_in=0", "secret=0"] {

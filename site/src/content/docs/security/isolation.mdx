@@ -1,6 +1,6 @@
 ---
 title: Isolation
-description: Run a sandbox under gVisor, so the code in it talks to a kernel of its own instead of your host's.
+description: Run a sandbox under gVisor, so the code in it talks to a kernel of its own instead of your host's, or without a container at all.
 eyebrow: SECURITY
 order: 5.5
 ---
@@ -64,3 +64,25 @@ gVisor covers the sandbox's container. It doesn't cover:
 - When docker restarts a sandbox with services on its own, after a reboot for example, names don't resolve in it until you run `devsandbox start`.
 - On podman, memory and CPU limits aren't enforced, and connections to a port published with `-p` in `runArgs` are reset. Use `forwardPorts` or `devsandbox port` instead.
 - GPUs are untested.
+
+## No container at all
+
+Some work can't run in a container: Xcode and the iOS simulator, a GPU through Metal, KVM. `isolation = "none"` runs a sandbox straight on your host:
+
+```toml title="devsandboxes.toml"
+[sandbox.ios]
+folder = "../my-app"
+isolation = "none"
+postCreateCommand = "pod install"
+```
+
+**This is not a security boundary.** Whatever runs there is you: it can read your SSH keys, your logins and every file you can, and change them. Only use it for code you'd run in your own terminal.
+
+What you get is the rest of devsandbox: a worktree and branch per instance, the lifecycle commands, `containerEnv` and `remoteEnv`, `devsandbox exec` in the right folder, and a row in `ps` and the dashboard, whose status reads `host`. No container runtime needs to be installed.
+
+- The sandbox has to say it itself. A template can't, and a host without a container runtime never falls back to it.
+- Anything that needs a container is refused with it: `image`, `features`, `mounts`, `services`, `access` and so on.
+- Only you can start or open one, from that host's command line or dashboard. A dispatcher, your other machines, the web dashboard and your paired devices can't.
+- `stop`, `start` and `rebuild` don't apply. After changing its config, `devsandbox rm` it and `devsandbox run` it again.
+- `rm` doesn't end what you left running in the background.
+- Windows isn't supported yet.

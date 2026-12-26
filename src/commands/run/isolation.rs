@@ -22,7 +22,11 @@ fn isolation_decision(
     match wanted {
         None => return Ok(Vec::new()),
         Some(Isolation::Gvisor) => {}
-        Some(other @ (Isolation::None | Isolation::Vm)) => return Err(other.unsupported()),
+        Some(Isolation::None) => bail!(
+            "it was made in a container, and its sandbox now says `isolation = \"none\"`: `devsandbox rm` it, then \
+             `devsandbox run` makes it on this host"
+        ),
+        Some(Isolation::Vm) => return Err(Isolation::Vm.unsupported()),
     }
     let why = match support() {
         Ok(GvisorSupport::None(reason)) => reason,
@@ -58,6 +62,12 @@ pub(crate) fn check_start(
     under_gvisor: impl FnOnce() -> Result<bool>,
     key: &str,
 ) -> Result<()> {
+    if wanted == Some(Isolation::None) {
+        bail!(
+            "`{key}` was made in a container, and its sandbox now says `isolation = \"none\"`: `devsandbox rm {key}`, \
+             then `devsandbox run` makes it on this host"
+        );
+    }
     if wanted.is_none() || under_gvisor()? {
         return Ok(());
     }
@@ -147,9 +157,17 @@ mod tests {
 
     #[test]
     fn unbuilt_isolations_never_run_as_something_else() {
-        for other in [Isolation::None, Isolation::Vm] {
-            let e = isolation_decision(Some(other), || Ok(GvisorSupport::Runsc)).unwrap_err().to_string();
-            assert!(e.contains(other.as_str()) && e.contains(crate::NOT_SUPPORTED_YET), "{e}");
+        let e = isolation_decision(Some(Isolation::Vm), || Ok(GvisorSupport::Runsc)).unwrap_err().to_string();
+        assert!(e.contains("vm") && e.contains(crate::NOT_SUPPORTED_YET), "{e}");
+    }
+
+    #[test]
+    fn a_container_never_follows_its_sandbox_onto_the_host() {
+        let unasked = || -> Result<bool> { panic!("inspected for a sandbox that has no container") };
+        let start = check_start(Some(Isolation::None), unasked, "web").unwrap_err().to_string();
+        let rebuild = isolation_decision(Some(Isolation::None), || Ok(GvisorSupport::Runsc)).unwrap_err().to_string();
+        for e in [start, rebuild] {
+            assert!(e.contains("`isolation = \"none\"`") && e.contains("`devsandbox rm"), "{e}");
         }
     }
 

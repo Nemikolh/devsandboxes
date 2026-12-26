@@ -80,8 +80,8 @@ pub(super) fn snapshot_with(n: usize) -> Snapshot {
         .map(|i| InstanceRow {
             name: format!("inst{i}"),
             sandbox: "s".into(),
-            container: format!("devsandbox-inst{i}"),
-            runtime: crate::runtime::default_runtime(),
+            container: Some(format!("devsandbox-inst{i}")),
+            runtime: Some(crate::runtime::default_runtime()),
             status: ContainerStatus::Missing,
             uptime_secs: 0,
             cpu: None,
@@ -192,8 +192,8 @@ pub(super) fn orphan_snapshot() -> Snapshot {
     let instances = vec![InstanceRow {
         name: "orphan0".into(),
         sandbox: "gone".into(),
-        container: "devsandbox-orphan0".into(),
-        runtime: crate::runtime::default_runtime(),
+        container: Some("devsandbox-orphan0".into()),
+        runtime: Some(crate::runtime::default_runtime()),
         status: ContainerStatus::Missing,
         uptime_secs: 0,
         cpu: None,

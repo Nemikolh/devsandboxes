@@ -30,7 +30,7 @@ use crate::serve::fleet::member::{self, Member};
 use crate::serve::fleet::membership::Stored;
 use crate::serve::machines::forward as fwd;
 use crate::serve::verbs;
-use crate::state::State;
+use crate::state::{on_this_host, State, NOT_FROM_ELSEWHERE};
 use crate::worker_policy::Trust;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,7 +310,7 @@ pub fn lent_instances(state: &State, reach: &Reach) -> Lent {
         if i.config_dir.as_deref().is_some_and(|d| reach.admits_recorded(d)) {
             lent.names.insert(name.clone());
             lent.ids.insert(i.instance_id.clone());
-            lent.containers.insert(i.container.clone());
+            lent.containers.extend(i.container.name().map(str::to_string));
             if let Some(dir) = &i.config_dir {
                 lent.roots.insert(dir.clone());
             }
@@ -450,6 +450,7 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
     if method == "run" {
         admit_placed(&params, peer, reach)?;
     }
+    refuse_on_host(method, &params, reach, state)?;
     if reach.trust == Trust::Full {
         if verbs::is_verb(method)
             && let Some(obj) = params.as_object_mut()
@@ -548,6 +549,27 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
         peer_env(obj, peer)?;
     }
     Ok(params)
+}
+
+fn refuse_on_host(method: &str, params: &Value, reach: &Reach, state: &Path) -> Result<(), ApiError> {
+    let one = params.get("instance").and_then(Value::as_str);
+    let many = params.get("instances").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let named: Vec<&str> = one.into_iter().chain(many).collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    let state = State::load_at(state).map_err(ApiError::internal)?;
+    for name in named {
+        let matched = crate::commands::instance_matches(&state, name);
+        let on_host = state.instances.iter().find(|(key, i)| i.on_host() && (matched.contains(key) || i.instance_id == name));
+        let Some((key, instance)) = on_host else { continue };
+        let shown = reach.trust == Trust::Full || instance.config_dir.as_deref().is_some_and(|d| reach.admits_recorded(d));
+        return Err(match shown {
+            true => ApiError::denied(format!("`{method}`: {}", on_this_host(key, NOT_FROM_ELSEWHERE))),
+            false => ApiError::not_found(format!("no instance `{name}`")),
+        });
+    }
+    Ok(())
 }
 
 fn fetch_in_fleet_root(obj: &serde_json::Map<String, Value>, reach: &Reach, state: &Path) -> Result<(), ApiError> {
@@ -879,6 +901,51 @@ mod tests {
             key: None,
             introduced_by: None,
         }
+    }
+
+    #[test]
+    fn no_remote_caller_names_an_instance_on_the_host_whatever_the_trust() {
+        let base = scratch("on-host");
+        let root = base.join("fleet/control_plane");
+        std::fs::create_dir_all(root.join("cfg")).unwrap();
+        std::fs::create_dir_all(base.join("mine")).unwrap();
+        let state = state_with(&base, &root);
+        let text = std::fs::read_to_string(&state).unwrap();
+        std::fs::write(&state, text.replace("container = \"devsandbox-in\"", "container = false").replace("container = \"devsandbox-own\"", "container = false")).unwrap();
+        let s = peer(&root);
+        let worker = fleet(&root);
+        let full = Reach { trust: Trust::Full, ..worker.clone() };
+        let cfg = root.join("cfg");
+        let calls = |name: &str| {
+            [
+                ("stop", json!({"root": cfg, "instance": name, "env": {}})),
+                ("start", json!({"root": cfg, "instance": name, "env": {}})),
+                ("rebuild", json!({"root": cfg, "instance": name, "env": {}})),
+                ("rm", json!({"root": cfg, "instance": name, "env": {}})),
+                ("instances.done", json!({"instance": name, "done": true})),
+                ("instances.rename", json!({"instance": name, "to": "x"})),
+                ("instances.procs", json!({"instances": [name]})),
+                ("instances.fetch", json!({"instance": name})),
+                ("sessions.list", json!({"root": cfg, "instance": name})),
+                ("helper.call", json!({"instance": name, "method": "run.start"})),
+                ("endpoint.open", json!({"instance": name, "name": "x"})),
+            ]
+        };
+        for name in ["in", "id-in"] {
+            for (method, params) in calls(name) {
+                for reach in [&worker, &full] {
+                    let e = admit(method, params.clone(), &s, reach, &state).unwrap_err();
+                    assert_eq!(e.code, "denied", "{method} {name}: {}", e.message);
+                    assert!(e.message.contains("without a container: only its own user"), "{method}: {}", e.message);
+                }
+            }
+        }
+        for (method, params) in calls("own") {
+            assert_eq!(admit(method, params.clone(), &s, &worker, &state).unwrap_err().code, "not-found", "{method}: not told it exists");
+            assert_eq!(admit(method, params, &s, &full, &state).unwrap_err().code, "denied", "{method}");
+        }
+        assert_eq!(admit("rm", json!({"root": cfg, "instance": "web", "env": {}}), &s, &full, &state).unwrap_err().code, "denied", "by its sandbox");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -2255,6 +2255,10 @@ struct ConnState {
 }
 
 impl ConnState {
+    fn is_the_user_here(&self) -> bool {
+        own_command_line(&self.table, self.own_user, &self.client)
+    }
+
     fn label(&self) -> String {
         match self.client.as_str() {
             "" => format!("connection {}", self.id),
@@ -3009,8 +3013,9 @@ fn verb(id: Option<u64>, method: &str, params: Value, shared: &Shared, conn: &Co
     let Some(runner) = shared.runner.get() else {
         return Some(Response::err(id, "internal", "this daemon runs no verbs"));
     };
+    let host_allowed = conn.is_the_user_here() && !fleet::placed::asked(&params);
     let req = match verbs::parse(method, params) {
-        Ok(req) => req,
+        Ok(req) => verbs::VerbRequest { host_allowed, ..req },
         Err(e) => return Some(Response::err(id, e.code, e.message)),
     };
     let peer = ConnPeer { out: &conn.out, shared };
@@ -3208,7 +3213,7 @@ fn helper_call(id: Option<u64>, params: Value, shared: &Shared, conn: &ConnState
         Err(e) => return Some(Response::err(id, e.code, e.message)),
     };
     let container = match crate::state::State::load_at(&shared.state) {
-        Ok(state) => state.instances.get(&p.instance).map(crate::state::Instance::container_ref),
+        Ok(state) => state.instances.get(&p.instance).map(|i| i.contained(&p.instance, "it has no helper")),
         Err(e) => {
             log(&format!("{}: helper.call: {e:#}", conn.label()));
             return Some(Response::err(id, "internal", format!("{e:#}")));
@@ -3216,6 +3221,10 @@ fn helper_call(id: Option<u64>, params: Value, shared: &Shared, conn: &ConnState
     };
     let Some(container) = container else {
         return Some(Response::err(id, "not-found", format!("no instance `{}`", p.instance)));
+    };
+    let container = match container {
+        Ok(container) => container,
+        Err(e) => return Some(Response::err(id, "unsupported", e.to_string())),
     };
     let peer = ConnPeer { out: &conn.out, shared };
     match helper::serve(client, &container, p, id, &conn.audit, &peer) {
@@ -3350,6 +3359,10 @@ fn fetch_placement(shared: &Shared, entry: &fleet::placements::Entry) -> anyhow:
         Err(e) => log(&format!("fetch {}/{}: {e:#}", entry.machine, entry.instance)),
     }
     got
+}
+
+fn own_command_line(table: &Table, own_user: bool, client: &str) -> bool {
+    matches!(table, Table::Full) && own_user && matches!(client, "cli" | "tui")
 }
 
 fn placement_from(method: &str, params: &Value, table: &Table) -> std::result::Result<(), String> {
@@ -3888,6 +3901,20 @@ pub(crate) mod tests {
             assert!(!brings_folders(method, &Table::Full), "{method}");
         }
         assert!(!brings_folders("run", &peer));
+    }
+
+    #[test]
+    fn only_this_users_command_line_and_dashboard_here_run_on_the_host() {
+        let p = lent::Peer { name: "lap".into(), fleet_root: None, env: None, agent: None, key: None, introduced_by: None };
+        let peer = Table::Peer(Arc::new(p));
+        for client in ["cli", "tui"] {
+            assert!(own_command_line(&Table::Full, true, client));
+            assert!(!own_command_line(&Table::Full, false, client), "another user's `{client}`");
+            assert!(!own_command_line(&peer, true, client), "a machine's `{client}`");
+        }
+        for client in ["", "web", "api", "npm:app", "fleet-link", "CLI"] {
+            assert!(!own_command_line(&Table::Full, true, client), "`{client}`");
+        }
     }
 
     #[test]
