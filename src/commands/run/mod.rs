@@ -33,6 +33,8 @@ mod folders;
 pub(crate) mod git;
 mod gpu;
 pub(crate) mod host;
+#[cfg(unix)]
+pub(crate) mod host_logins;
 mod identity;
 mod image;
 mod isolation;
@@ -3521,7 +3523,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn http_backend(root: &Path, token: &str, head: &str, body: &[u8]) -> Vec<u8> {
+    pub(super) fn http_backend(root: &Path, token: &str, head: &str, body: &[u8]) -> Vec<u8> {
         use std::io::Write;
         use std::process::{Command, Stdio};
 

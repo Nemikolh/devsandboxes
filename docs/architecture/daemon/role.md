@@ -150,7 +150,11 @@ The daemon exits `IDLE_TIMEOUT` (10 min) after its last holder left
 - `web`: 1 while the web dashboard's server is wanted (`[web] enabled`
   at start, or `web.start` until `web.stop`), between its restarts too
   (`serve::web::Web::wanted`, [server](../web/server.md#supervision)).
-  Its own connections to the socket are `clients` as well.
+  Its own connections to the socket are `clients` as well;
+- `host_logins`: instances with no container that have logins wired, until
+  `rm` or an `exec` that finds the logins gone (`HostLogins::wired`): a
+  shell open there, or a tmux started from it, goes out through this
+  daemon's listener ([host.md](../credentials/host.md#the-listener)).
 
 `--keep-alive` or `[serve] keep-alive = true` in
 `daemon.config.toml` (read once at start; a bad file is logged, defaults
@@ -168,7 +172,9 @@ held calls and `access wait` answered `pending`,
 [broker](../credentials/broker.md#permission-requests)), and so do the
 web pairing requests (`Pairings::drain`: `webPairing.wait` answered
 `pending`, `webPairing.open` refused `busy`,
-[devices](../web/devices.md#pairing-requests)), the host poll
+[devices](../web/devices.md#pairing-requests)), the
+[login listener](../credentials/host.md#the-listener) closes and drains the
+broker, the host poll
 stops, the web dashboard's server is stopped (`Web::shutdown`,
 [server](../web/server.md#supervision)), the git guard watch is told to stop (no pass starts after it, and a
 running one skips what is left of its reads), and every bridge is quiesced
@@ -196,7 +202,8 @@ What's left is a lame duck: the kept bridges' open streams (broker
 connections, a brokered WebSocket's included, endpoint streams, terminal
 sessions) and this process's
 channels (`Shared::spawn_channel`: endpoint splices, `PTY`, `TUNNEL` and
-other fleet channels taken over from serve.sock) run to their end. The
+other fleet channels taken over from serve.sock, connections of the login
+listener) run to their end. The
 process exits when the last one ends or `LAME_DUCK_MAX` (10 min) passes,
 cutting the rest, whichever is first (`daemon::lame_duck`), and only then
 drops the kept bridges. `serve.log` says `lame duck: <n> bridge(s) kept

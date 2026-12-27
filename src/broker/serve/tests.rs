@@ -4491,6 +4491,7 @@ fn cache_rig(tag: &str, port: u16, store: &std::path::Path) -> Rig {
         proxy_env: Vec::new(),
         bundle: "/b".into(),
         installed: None,
+        secret: None,
     };
     state.instances.get_mut("web-1").unwrap().intercept = Some(side(&["api.github.com", NPM]));
     let mut plain = crate::broker::policy::tests::instance("plain", Vec::new());

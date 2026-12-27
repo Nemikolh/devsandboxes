@@ -70,7 +70,9 @@ A fourth table, `[profiles.*]`, is typed at parse.
   [credentials CLI](../reference/credentials-cli.md)); `enabled` is
   refused on a kind `credentials::builtin::native` doesn't list, naming
   the native kinds, or as not supported yet while it lists none
-  (`NOT_SUPPORTED_YET`).
+  (`NOT_SUPPORTED_YET`). With `isolation = "none"` the kinds are
+  `credentials::ON_HOST_KINDS` alone, each taking `enabled`
+  ([host](credentials/host.md)).
 - **Profiles**: `[profiles.*]` deserialize into `Profile` (no fields yet,
   `deny_unknown_fields`); `Config::validate`, run by both parsers, checks
   their names.

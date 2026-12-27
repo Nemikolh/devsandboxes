@@ -13,6 +13,8 @@ pub mod fence;
 pub mod git;
 #[cfg(unix)]
 pub mod home;
+#[cfg(unix)]
+pub mod host_logins;
 pub mod instance;
 pub mod jwt;
 #[cfg(unix)]
@@ -32,6 +34,8 @@ pub mod trust;
 use anyhow::{Result, bail};
 
 const MAX_NAME: usize = 64;
+
+pub const ON_HOST_KINDS: [&str; 2] = ["github", "anthropic"];
 
 pub fn check_name(name: &str) -> Result<()> {
     let part = name.strip_prefix(claim::MCP_NAMESPACE).unwrap_or(name);

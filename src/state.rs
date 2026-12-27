@@ -397,6 +397,8 @@ pub struct State {
     pub updates: BTreeMap<String, BTreeMap<String, UpdateRecord>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub profile_secrets_upgrade_noted: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,6 +649,7 @@ mod tests {
                     proxy_env: vec![("HTTPS_PROXY".into(), "http://corp:3128".into())],
                     bundle: "/etc/ssl/certs/ca-certificates.crt".into(),
                     installed: Some("ab".repeat(32)),
+                    secret: None,
                 }),
                 github_repos: vec!["o/r".into()],
                 resend: None,

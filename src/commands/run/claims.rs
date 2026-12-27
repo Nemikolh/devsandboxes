@@ -210,6 +210,7 @@ pub(super) fn wire(
             proxy_env: proxying.proxy_env,
             bundle: probe_bundle(proxying.rt, proxying.image, proxying.isolation_args),
             installed: None,
+            secret: None,
         };
         wired.env.extend(side_env(&intercept, &kept, &proxying.aliases));
         if let Some(git) = &intercept.git {
@@ -1295,6 +1296,7 @@ pub(crate) mod tests {
             proxy_env: Vec::new(),
             bundle: "/b".into(),
             installed: None,
+            secret: None,
         };
         let env = side_env(&i, &kept, &[]);
         assert!(env.contains(&("HTTPS_PROXY".into(), format!("http://127.0.0.1:{}", shared.port))), "{env:?}");
@@ -1472,6 +1474,7 @@ pub(crate) mod tests {
             proxy_env: Vec::new(),
             bundle: "/etc/ssl/certs/ca-certificates.crt".into(),
             installed: None,
+            secret: None,
         }
     }
 
@@ -1510,6 +1513,7 @@ pub(crate) mod tests {
             proxy_env: Vec::new(),
             bundle: "/b".into(),
             installed: None,
+            secret: None,
         };
         let env = side_env(&i, &sel(&kept), &[]);
         assert!(env.contains(&("SENTRY_CA".into(), "/b".into())), "{env:?}");

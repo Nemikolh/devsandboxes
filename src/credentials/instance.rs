@@ -170,6 +170,8 @@ pub struct Intercept {
     pub bundle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
 }
 
 impl Intercept {
@@ -577,6 +579,10 @@ pub fn no_proxy(original: &[(String, String)], bound: &[String], aliases: &[Stri
         }
     }
     out.join(",")
+}
+
+pub fn exempted(no_proxy: &str, host: &str) -> bool {
+    no_proxy.split(',').map(str::trim).any(|entry| !entry.is_empty() && exempts(entry, host))
 }
 
 fn exempts(entry: &str, host: &str) -> bool {
@@ -1357,6 +1363,7 @@ pub(crate) mod tests {
             proxy_env: vars(&[("https_proxy", "http://corp:3128"), ("NO_PROXY", "corp")]),
             bundle: "/etc/pki/tls/certs/ca-bundle.crt".into(),
             installed: None,
+            secret: None,
         };
         let env = intercept_env(&i, &["db".into()]);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
@@ -1475,6 +1482,7 @@ pub(crate) mod tests {
             proxy_env: vars(&[("HTTPS_PROXY", "http://corp:3128")]),
             bundle: "/b".into(),
             installed: None,
+            secret: None,
         };
         assert_eq!(ports(&rec, None).collect::<Vec<_>>(), [29000, 29001, 29002]);
         assert_eq!(ports(&rec, Some(&i)).collect::<Vec<_>>(), [29000, 29001, 29002, 29003]);
@@ -1516,6 +1524,7 @@ pub(crate) mod tests {
             proxy_env: Vec::new(),
             bundle: "/b".into(),
             installed: None,
+            secret: None,
         };
         assert_eq!(i.bound_hosts(), ["api.github.com", "github.com"]);
         assert_eq!(ports(&planned.claims, Some(&i)).collect::<Vec<_>>(), [29000, 29001]);
@@ -1556,6 +1565,7 @@ pub(crate) mod tests {
             proxy_env: Vec::new(),
             bundle: "/b".into(),
             installed: None,
+            secret: None,
         };
         assert_eq!(ports(&planned.claims, Some(&i)).collect::<Vec<_>>(), [29000, 29001, 29002]);
         assert!(forward_refusal(&planned.claims, Some(&i), "web", 29002).unwrap().contains("credential broker LFS listener"));
@@ -1582,6 +1592,7 @@ pub(crate) mod tests {
             proxy_env: vars(&[("HTTPS_PROXY", "http://corp:3128"), ("NO_PROXY", "")]),
             bundle: "/etc/ssl/certs/ca-certificates.crt".into(),
             installed: Some("ab".repeat(32)),
+            secret: None,
         };
         let w = Wrap { claims: rec, intercept: Some(intercept) };
         let text = toml::to_string(&w).unwrap();
@@ -1627,6 +1638,7 @@ pub(crate) mod tests {
             proxy_env: Vec::new(),
             bundle: "/b".into(),
             installed: None,
+            secret: None,
         };
         let spec = broker_spec(&[], Some(&i)).expect("a broker file without claims");
         let text = brokerfile::serialize(&spec);

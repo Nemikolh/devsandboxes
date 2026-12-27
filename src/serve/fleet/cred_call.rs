@@ -179,6 +179,7 @@ pub fn record(entry: &Entry) -> Instance {
             proxy_env: Vec::new(),
             bundle: String::new(),
             installed: None,
+            secret: None,
         }),
         claims: claims(entry),
         endpoints: Vec::new(),

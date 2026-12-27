@@ -2084,6 +2084,12 @@ impl Service {
         let _ = io::copy(&mut (&mut conn).take(placed::DRAIN_LIMIT), &mut io::sink());
     }
 
+    pub fn lfs_caller(&self, handle: &str) -> Option<Caller> {
+        let store = self.lfs.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = store.owner(handle, Instance::now())?;
+        Some(Caller { instance: owner.instance.clone(), instance_id: owner.instance_id.clone() })
+    }
+
     fn lfs_request(&self, at: At<'_>, caller: &Caller, listener: u16, conn: &mut Conn) -> io::Result<bool> {
         let read = self.read_head(conn, false);
         let mut line = Line { route: "lfs".into(), ..self.line(caller) };

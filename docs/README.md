@@ -65,7 +65,8 @@ User-facing docs live in `site/` (and the config reference in
   [repo fence](architecture/credentials/fence.md),
   [git](architecture/credentials/git.md),
   [gh](architecture/credentials/gh.md),
-  [sentry](architecture/credentials/sentry.md)
+  [sentry](architecture/credentials/sentry.md),
+  [with no container](architecture/credentials/host.md)
 - **Inbox**: [model](architecture/inbox/model.md),
   [threads and feed](architecture/inbox/threads-and-feed.md),
   [forms](architecture/inbox/forms.md),

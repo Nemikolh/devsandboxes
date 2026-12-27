@@ -405,6 +405,8 @@ pub struct Access {
     /// of it off; `true` wires it past the conditions under which `run`
     /// would skip it for changing the sandbox's own proxy or CA settings.
     /// Changes the container, so it alone of `access` is in `config_hash`.
+    /// With `isolation = "none"` it takes `github` and `anthropic` instead:
+    /// `false` keeps the user's own login in the sandbox's `exec`.
     pub enabled: Option<bool>,
 }
 
@@ -775,7 +777,7 @@ impl SandboxProperties {
             autostart,
             dispatcher,
             inbox,
-            access,
+            access: _,
             ssh_keys,
             git_guard,
             image,
@@ -822,7 +824,6 @@ impl SandboxProperties {
             ("autostart", autostart.is_some()),
             ("dispatcher", dispatcher.is_some()),
             ("inbox", inbox.is_some()),
-            ("access", access.is_some()),
             ("ssh-keys", ssh_keys.is_some()),
             ("git-guard", git_guard.is_some()),
             ("customizations", customizations.is_some()),
@@ -1613,8 +1614,16 @@ impl Config {
             ),
             Some(Isolation::Gvisor) | None => {}
         }
+        let on_host = properties.isolation == Some(Isolation::None);
         for (kind, access) in properties.access.iter_mut().flatten() {
             let key = crate::credentials::toml_key(kind);
+            let wired_here = on_host && crate::credentials::ON_HOST_KINDS.contains(&kind.as_str());
+            if on_host && !wired_here {
+                bail!(
+                    "sandbox `{name}`: `access.{key}`: with `isolation = \"none\"` devsandbox gives a sandbox its {} logins only",
+                    crate::credentials::ON_HOST_KINDS.map(|k| format!("`{k}`")).join(" and ")
+                );
+            }
             crate::credentials::claim::check_kind(kind).with_context(|| format!("sandbox `{name}`: `access.{key}`"))?;
             if let Some(c) = &access.credential {
                 if let Some((n, p)) = c.split_once('@') {
@@ -1628,7 +1637,7 @@ impl Config {
             if let Some(a) = &access.as_ {
                 crate::credentials::claim::TokenKind::parse(a).with_context(|| format!("sandbox `{name}`: `access.{key}.as`"))?;
             }
-            if access.enabled.is_some() && !crate::credentials::builtin::native().any(|c| c.kind == *kind) {
+            if access.enabled.is_some() && !wired_here && !crate::credentials::builtin::native().any(|c| c.kind == *kind) {
                 let natives: Vec<String> = crate::credentials::builtin::native().map(|c| format!("`{}`", c.kind)).collect();
                 bail!("sandbox `{name}`: `access.{key}.enabled`: only devsandbox's native claims take it ({})", natives.join(", "));
             }
@@ -2257,6 +2266,13 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
             let e = err(line, HERE);
             assert!(e.contains(&format!("`{key}` (from what it extends) can't go with it")), "{key}: {e}");
         }
+        let access = "access.github.repos = [\"o/r\"]\naccess.github.enabled = true\naccess.anthropic.enabled = false";
+        let got = resolve("", &format!("{NONE}\n{access}")).unwrap().properties.access.unwrap();
+        assert_eq!((got["github"].enabled, got["anthropic"].enabled), (Some(true), Some(false)));
+        let e = err("", &format!("{NONE}\naccess.sentry.credential = \"s\""));
+        assert!(e.contains("`access.sentry`") && e.contains("its `github` and `anthropic` logins only"), "{e}");
+        let e = err("", "image = \"i\"\naccess.github.enabled = false");
+        assert!(e.contains("only devsandbox's native claims take it"), "{e}");
         let e = err("", &format!("{NONE}\nruntime = \"docker\""));
         assert!(e.contains("`runtime = \"docker\"` can't go with it"), "{e}");
     }

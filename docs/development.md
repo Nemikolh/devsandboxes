@@ -225,7 +225,10 @@ requests:
 - `service-manager-macos` runs `tests/service_manager.rs` (`serve
   install`) under a real launchd, as `test` does under systemd, and
   `tests/host_instance.rs` (`isolation = "none"`, which needs no container
-  runtime) on macOS. The two Linux suites run the latter too.
+  runtime) on macOS, and the unit tests of a host instance's logins, which
+  drive the system's `git` and `git-lfs` through a real listener and
+  broker (no `git-lfs` skips that test locally, fails it here). The two
+  Linux suites run these too.
 - `build-windows` builds `devsandbox` on Windows: a release ships a
   Windows binary and most of the code is `cfg(unix)`, so a wrong gate
   shows here rather than when a release tag builds.

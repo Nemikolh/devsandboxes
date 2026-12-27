@@ -57,10 +57,7 @@ pub fn is_config_var(key: &str) -> bool {
     key == "GIT_CONFIG_COUNT" || indexed("GIT_CONFIG_KEY_") || indexed("GIT_CONFIG_VALUE_")
 }
 
-pub fn config_env<'a>(
-    user: impl IntoIterator<Item = (&'a String, &'a String)>,
-    ours: &[(String, String)],
-) -> Vec<(String, String)> {
+pub fn env_entries<'a>(user: impl IntoIterator<Item = (&'a String, &'a String)>) -> Vec<(String, String)> {
     let mut vars: std::collections::BTreeMap<&str, &str> = Default::default();
     for (k, v) in user {
         if is_config_var(k) {
@@ -68,12 +65,19 @@ pub fn config_env<'a>(
         }
     }
     let count = vars.get("GIT_CONFIG_COUNT").and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(0);
-    let theirs = (0..count).filter_map(|i| {
+    let entries = (0..count).filter_map(|i| {
         let key = vars.get(format!("GIT_CONFIG_KEY_{i}").as_str())?;
         let value = vars.get(format!("GIT_CONFIG_VALUE_{i}").as_str())?;
         Some((key.to_string(), value.to_string()))
     });
-    let all: Vec<(String, String)> = theirs.chain(ours.iter().cloned()).collect();
+    entries.collect()
+}
+
+pub fn config_env<'a>(
+    user: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ours: &[(String, String)],
+) -> Vec<(String, String)> {
+    let all: Vec<(String, String)> = env_entries(user).into_iter().chain(ours.iter().cloned()).collect();
     let mut out = Vec::with_capacity(all.len() * 2 + 1);
     for (n, (k, v)) in all.iter().enumerate() {
         out.push((format!("GIT_CONFIG_KEY_{n}"), k.clone()));

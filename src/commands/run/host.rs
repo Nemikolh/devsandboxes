@@ -4,9 +4,10 @@
 //! nothing but that user, on this host, may make or enter one:
 //! [`check_asked_here`] is the last word on a `run`, whichever way it came.
 //!
-//! The env is resolved once, at `run`, and recorded, so an `exec` needs no
-//! config. The host's env stands where an image's would: `${containerEnv:…}`
-//! reads it, and `${containerWorkspaceFolder}` is the folder on this host.
+//! The env is resolved once, at `run`, and recorded; an `exec` adds
+//! devsandbox's logins to it ([`super::host_logins`]). The host's env stands
+//! where an image's would: `${containerEnv:…}` reads it, and
+//! `${containerWorkspaceFolder}` is the folder on this host.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -146,7 +147,7 @@ pub(crate) fn exec(key: &str, info: &Instance, command: &[String]) -> Result<i32
     };
     let (program, args) = command.split_first().context("no command")?;
     let mut child = Command::new(program);
-    child.args(args).current_dir(&info.folder).envs(info.exec_env());
+    child.args(args).current_dir(&info.folder).envs(terminal_env(key, info));
     match status_past_interrupts(&mut child) {
         Ok(status) => Ok(exit_code(status)),
         Err(e) => {
@@ -154,6 +155,20 @@ pub(crate) fn exec(key: &str, info: &Instance, command: &[String]) -> Result<i32
             Ok(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 })
         }
     }
+}
+
+#[cfg(unix)]
+fn terminal_env(key: &str, info: &Instance) -> BTreeMap<String, String> {
+    let mut env = info.exec_env();
+    let mut base: BTreeMap<String, String> = std::env::vars_os().filter_map(utf8_pair).collect();
+    base.extend(env.clone());
+    env.extend(super::host_logins::env(key, info, &base));
+    env
+}
+
+#[cfg(not(unix))]
+fn terminal_env(_: &str, info: &Instance) -> BTreeMap<String, String> {
+    info.exec_env()
 }
 
 fn nowhere_yet(key: &str, view: Option<&PhaseView>) -> Option<String> {

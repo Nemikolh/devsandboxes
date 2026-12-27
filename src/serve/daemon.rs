@@ -565,6 +565,17 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         helper::install(client.clone());
         let _ = shared.helper.set(client);
     }
+    if let Some(broker) = shared.broker.get() {
+        let serving = Arc::downgrade(&shared);
+        let spawn = Box::new(move |serve: Box<dyn FnOnce() + Send>| {
+            if let Some(shared) = serving.upgrade() {
+                shared.spawn_channel("host-login", serve);
+            }
+        });
+        let logins = super::host_logins::HostLogins::new(shared.state.clone(), Arc::clone(broker), spawn, log);
+        logins.resume();
+        let _ = shared.host_logins.set(logins);
+    }
     let watcher = Watcher::spawn(&shared, host.as_ref().map(Host::changes), opts.watch);
     let exit = loop {
         if let Some(exit) = *shared.stop.lock().unwrap() {
@@ -601,6 +612,9 @@ pub fn run(dir: &Path, opts: &Options) -> Result<Exit> {
         _ => "idle",
     });
     shared.asks.drain();
+    if let Some(logins) = shared.host_logins.get() {
+        logins.close();
+    }
     let mut bridges = host.as_mut().and_then(Host::quiesce);
     if let Some(web) = shared.web.get() {
         web.shutdown();
@@ -838,6 +852,7 @@ struct Shared {
     popups: OnceLock<crate::notifier::Notifier>,
     credentials_stamp: Mutex<Option<CredentialStamps>>,
     broker: OnceLock<Arc<crate::broker::serve::Service>>,
+    host_logins: OnceLock<Arc<super::host_logins::HostLogins>>,
     web_devices: Arc<crate::web_devices::devices::Devices>,
     pairings: Arc<crate::web_devices::pairing::Pairings>,
     web: OnceLock<super::web::Web>,
@@ -915,6 +930,7 @@ impl Shared {
             popups: OnceLock::new(),
             credentials_stamp: Mutex::default(),
             broker: OnceLock::new(),
+            host_logins: OnceLock::new(),
             pairings: Arc::new(crate::web_devices::pairing::Pairings::new(Arc::clone(&web_devices))),
             web_devices,
             web: OnceLock::new(),
@@ -1128,13 +1144,15 @@ impl Shared {
         let verbs = self.verbs.len() + self.remote_verbs.load(Ordering::SeqCst);
         let links = self.links().map_or(0, |l| l.entries().iter().filter(|e| matches!(e.kind, machines::Kind::Ssh { .. })).count());
         let web = self.web.get().map_or(0, |w| usize::from(w.wanted()));
-        let Some(host) = host else { return Holders { clients, forwards, verbs, links, web, ..Default::default() } };
+        let host_logins = self.host_logins.get().map_or(0, |l| l.wired());
+        let Some(host) = host else { return Holders { clients, forwards, verbs, links, web, host_logins, ..Default::default() } };
         Holders {
             clients,
             forwards,
             verbs,
             links,
             web,
+            host_logins,
             live_instances: host.live_instances(),
             control: host.control(),
             autostart: host.autostarting(),
@@ -2375,6 +2393,7 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
         "link.attach" => return Some(link_attach(req.id, &req.params, shared, conn)),
         "links.inbound" => return Some(links_inbound(req.id, req.params, shared, conn)),
         "instances.attach" => return Some(instances_attach(req.id, req.params, shared, conn)),
+        "logins.listen" => return Some(logins_listen(req.id, shared, conn)),
         "endpoint.open" => return endpoint_open(req.id, req.params, shared, conn),
         "open.deliver" => return Some(open_deliver(req.id, req.params, shared, conn)),
         _ => {}
@@ -2651,6 +2670,19 @@ fn links_inbound(id: Option<u64>, params: Value, shared: &Shared, conn: &mut Con
 struct AttachParams {
     instance: String,
     machine: Option<String>,
+}
+
+fn logins_listen(id: Option<u64>, shared: &Shared, conn: &ConnState) -> Response {
+    if !matches!(conn.table, Table::Full) || !conn.own_user {
+        return Response::err(id, "denied", "`logins.listen` is for this user's own local clients");
+    }
+    let Some(logins) = shared.host_logins.get() else {
+        return Response::err(id, "internal", "this daemon brokers no credential");
+    };
+    match logins.listen() {
+        Ok(port) => Response::ok(id, json!({ "port": port })),
+        Err(e) => Response::err(id, "internal", format!("{e:#}")),
+    }
 }
 
 fn instances_attach(id: Option<u64>, params: Value, shared: &Shared, conn: &mut ConnState) -> Response {
@@ -4683,6 +4715,36 @@ pub(crate) mod tests {
         assert_eq!(ask(&mut full, "instances.attach", json!({"instance": "id-w"})).0["error"]["code"], "denied");
         drop((worker, full));
         assert!(!shared.attaches.live_in("id-w"));
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn the_login_listener_is_for_this_users_own_clients() {
+        use crate::serve::fleet::member::{self, Member};
+        let store = scratch("logins-listen");
+        std::fs::create_dir_all(&store).unwrap();
+        let mut s = Shared::new(v(1), store.join("inbox.json"), store.join("state.toml"), fake_join());
+        s.member = Some(store.join("member.toml"));
+        let shared = Arc::new(s);
+        let mut own = subscribed(&shared, 1, json!(["instances"]));
+        assert_eq!(ask(&mut own, "logins.listen", json!({})).0["error"]["code"], "internal", "no broker");
+        let upstream = crate::broker::upstream::Upstream::new(rustls::RootCertStore::empty(), None, Default::default()).unwrap();
+        let service = Arc::new(crate::broker::serve::Service::new(store.join("state.toml"), Ok(upstream)).unwrap());
+        let spawn = Box::new(|serve: Box<dyn FnOnce() + Send>| serve());
+        let logins = crate::serve::host_logins::HostLogins::new(store.join("state.toml"), service, spawn, |_| {});
+        assert!(shared.host_logins.set(logins).is_ok());
+        let port = ask(&mut own, "logins.listen", json!({})).0["result"]["port"].as_u64().unwrap();
+        assert_eq!(ask(&mut own, "logins.listen", json!({})).0["result"], json!({ "port": port }));
+        assert_eq!(crate::state::State::load_at(&store.join("state.toml")).unwrap().login_port.map(u64::from), Some(port));
+
+        member::write_for_test(&store.join("member.toml"), &Member { trust: crate::worker_policy::Trust::Full, ..Default::default() });
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let peer = lent::Peer { name: "lap".into(), fleet_root: None, env: None, agent: None, key: None, introduced_by: None };
+        shared.spawn_conn_as(9, server, Table::Peer(Arc::new(peer)));
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut peer = BufReader::new(client);
+        assert_eq!(ask(&mut peer, "logins.listen", json!({})).0["error"]["code"], "denied");
+        shared.host_logins.get().unwrap().close();
         let _ = std::fs::remove_dir_all(&store);
     }
 

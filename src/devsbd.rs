@@ -40,6 +40,9 @@ pub mod notify;
 #[cfg(unix)]
 pub mod forward;
 #[cfg(unix)]
+#[allow(dead_code, reason = "shared with the helper, which alone tells of a proxy that can't be used up front (`problems`)")]
+pub mod httpproxy;
+#[cfg(unix)]
 pub(crate) mod mux;
 #[allow(dead_code, reason = "partly helper-only (e.g. `Frame::encode` callers on the daemon side)")]
 pub mod proto;

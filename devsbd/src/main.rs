@@ -55,6 +55,8 @@ mod control;
 mod endpoint;
 #[path = "../../src/devsbd/escape.rs"]
 mod escape;
+#[path = "../../src/devsbd/httpproxy.rs"]
+mod httpproxy;
 #[path = "../../src/devsbd/mux.rs"]
 mod mux;
 #[path = "../../src/devsbd/notify.rs"]

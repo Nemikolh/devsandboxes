@@ -1222,6 +1222,8 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<()> {
+    #[cfg(unix)]
+    credentials::host_logins::drop_inherited();
     exe::own_build_stamp();
     let cli = Cli::parse();
     style::set_choice(cli.color);

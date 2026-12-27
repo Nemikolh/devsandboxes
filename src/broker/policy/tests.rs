@@ -1283,6 +1283,7 @@ pub(crate) fn with_lfs(inst: &mut Instance) {
         proxy_env: Vec::new(),
         bundle: "/b".into(),
         installed: None,
+        secret: None,
     });
 }
 

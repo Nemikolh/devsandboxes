@@ -135,3 +135,11 @@ When it runs:
 
 Every failure is a warning naming the hosts whose TLS fails there; `run`
 and `start` go on.
+
+## Trust on the host
+
+An instance with no container installs nothing: git reads the CA from the
+file its repo-scoped `sslCAInfo` names, git-lfs from a bundle of its own,
+Claude Code from
+`NODE_EXTRA_CA_CERTS` ([host.md](host.md#the-ca-files)). The host's trust
+stores never get it.

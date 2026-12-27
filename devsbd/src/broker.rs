@@ -27,7 +27,8 @@ use crate::brokerfile::{self, BrokerSpec, Mode, PhantomFile, SKIPPED_EXIT, WRITE
 use crate::handoff::{self, Role};
 use crate::mux::{Conn, Mux, Refused};
 use crate::proto::{self, channel, ProxyHeader};
-use crate::proxy::{self, ProxyPort, Upstreams};
+use crate::httpproxy::Upstreams;
+use crate::proxy::{self, ProxyPort};
 
 const MAX_CONTENT: u64 = 1 << 20;
 
@@ -87,7 +88,7 @@ pub fn start(
         let (route, ids) = (Arc::clone(&route), Arc::clone(&ids));
         std::thread::spawn(move || serve(listener, &header, &route, &ids));
     }
-    let upstreams = Arc::new(Upstreams::from_env(&proxy_env));
+    let upstreams = Arc::new(Upstreams::from_env(proxy::CONTAINERS, &proxy_env));
     if !proxy_listeners.is_empty() {
         for why in upstreams.problems() {
             eprintln!("devsbd: proxy ports: {why}");

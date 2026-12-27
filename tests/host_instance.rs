@@ -191,6 +191,22 @@ fn two_instances_of_a_repo_run_on_the_host_each_in_its_own_folder() {
 }
 
 #[test]
+fn with_no_credential_an_exec_has_the_callers_env_and_says_nothing() {
+    let host = Host::new("env", "containerEnv = { WHO = \"me\" }\naccess.anthropic.enabled = false");
+    host.run();
+    let ran = host.devsandbox(&["exec", "app", "--", "/usr/bin/env"]);
+    assert!(ran.code == Some(0) && !ran.stderr.contains("warning") && !ran.stderr.contains("login"), "{ran}");
+    let mut got: Vec<&str> = ran.stdout.lines().map(|l| l.split_once('=').unwrap().0).collect();
+    got.retain(|k| !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].contains(k));
+    got.sort();
+    let caller = [
+        "GIT_CONFIG_NOSYSTEM", "HOME", "HOST_SAYS", "PATH", "SHELL", "TMPDIR", "WHO",
+        "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
+    ];
+    assert_eq!(got, caller, "{ran}");
+}
+
+#[test]
 fn what_needs_a_container_is_refused_and_rm_keeps_uncommitted_work() {
     let host = Host::new("rm", "");
     host.run();

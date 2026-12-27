@@ -116,6 +116,8 @@ the credential kept on this host, by policy, per call.
   claim: its proxy port, settings, credential helper and boot check.
 - [gh.md](credentials/gh.md): `features/gh`'s claim and the tests holding
   it to gh's calls and GitHub's GraphQL schema.
+- [host.md](credentials/host.md): git and Claude Code in the `exec` of an
+  instance with no container, by env and one loopback proxy.
 - CLI and files: [reference/credentials-cli.md](../reference/credentials-cli.md).
 
 ## The Inbox

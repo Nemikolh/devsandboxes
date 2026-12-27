@@ -22,6 +22,7 @@ pub mod forwards;
 mod guard;
 pub mod helper;
 mod host;
+pub mod host_logins;
 pub mod idle;
 pub mod install;
 pub mod locked_file;

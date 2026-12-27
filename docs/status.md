@@ -22,7 +22,8 @@ limitation means editing this file in the same commit.
 - **instances** (host): sandboxes without a container, for work that must
   run on the host itself. Built: `isolation = "none"` on a sandbox, with its
   worktree, record, row, lifecycle commands, `rm` and a plain `exec`, for
-  this host's user only. Next: devsandbox's logins in that `exec`, by env.
+  this host's user only, with devsandbox's git and Claude Code logins in
+  that `exec`. Next: the OS's own sandbox around it.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1164,6 +1165,25 @@ is frozen: no new work on it.
   `run::host::exec`
 - `isolation = "none"` on Windows: refused at `run`.
   `run::host::check_asked_here`
+- Logins with `isolation = "none"`: git and Claude Code only, and only in
+  `exec`: lifecycle commands don't get them.
+  → [host](architecture/credentials/host.md)
+- Logins with `isolation = "none"`: while Claude Code is wired, another
+  program in that shell calling `api.anthropic.com`, `claude.ai`,
+  `claude.com` or `platform.claude.com` through `HTTPS_PROXY` fails TLS
+  unless it reads `NODE_EXTRA_CA_CERTS`. `access.anthropic.enabled = false`
+  turns it off.
+- Logins with `isolation = "none"`: a GitHub remote written without `.git`
+  keeps the user's ssh keys when it is an ssh URL, or when a dotfile
+  rewrites https to ssh; so does one naming a `Host` alias of `~/.ssh/config`.
+  `credentials::host_logins::repo_entries`
+- Logins with `isolation = "none"`: an `http.https://github.com/.sslCAInfo`
+  of the user's own ranks the same as ours for git-lfs, which may then take
+  either: with theirs, LFS in the fenced repos fails TLS. A plain
+  `http.sslCAInfo` is fine. `credentials::host_logins::LFS_CA_KEY`
+- Logins with `isolation = "none"`: when the daemon can't take its port
+  back, shells already open lose https until a new `exec`.
+  `serve::host_logins::HostLogins::bind`
 - gVisor with services, on docker: a container docker restarts by itself (`autostart =
   "runtime"`, a reboot, a daemon restart) resolves neither service nor
   outside names until `devsandbox start`, since docker writes `/etc/hosts`

@@ -81,7 +81,9 @@ postCreateCommand = "pod install"
 What you get is the rest of devsandbox: a worktree and branch per instance, the lifecycle commands, `containerEnv` and `remoteEnv`, `devsandbox exec` in the right folder, and a row in `ps` and the dashboard, whose status reads `host`. No container runtime needs to be installed.
 
 - The sandbox has to say it itself. A template can't, and a host without a container runtime never falls back to it.
-- Anything that needs a container is refused with it: `image`, `features`, `mounts`, `services`, `access` and so on.
+- Anything that needs a container is refused with it: `image`, `features`, `mounts`, `services` and so on.
+- `devsandbox exec` logs in git, for the sandbox's own GitHub repos, and Claude Code with your [devsandbox logins](/docs/security/agent-secrets) if you have them. This saves you a login and protects nothing: a process there can still read the real ones. `access.github.enabled = false` or `access.anthropic.enabled = false` keeps your own login instead.
+- While Claude Code is logged in this way, other programs in that terminal can fail to connect to Anthropic's hosts, as they don't know devsandbox's certificate.
 - Only you can start or open one, from that host's command line or dashboard. A dispatcher, your other machines, the web dashboard and your paired devices can't.
 - `stop`, `start` and `rebuild` don't apply. After changing its config, `devsandbox rm` it and `devsandbox run` it again.
 - `rm` doesn't end what you left running in the background.

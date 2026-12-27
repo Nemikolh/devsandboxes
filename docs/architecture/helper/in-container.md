@@ -15,6 +15,8 @@ Code: `devsbd/src/daemon.rs` (`run`, `take_over`, `hand_off`,
 `devsbd/src/credential.rs`, `devsbd/src/gitcheck.rs`,
 `devsbd/src/rpc_server.rs`, `devsbd/src/rpc_runs.rs`,
 `devsbd/src/endpoint_server.rs`;
+`src/devsbd/httpproxy.rs` (the proxy protocol, which the daemon's
+[login listener](../credentials/host.md#the-listener) speaks too),
 `src/devsbd/brokerfile.rs`, `src/devsbd/endpoint.rs`;
 `src/commands/run/mod.rs` (`container_command`, `BOOT_HOOK_LABEL`).
 

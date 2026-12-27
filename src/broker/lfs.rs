@@ -110,6 +110,10 @@ impl Store {
         }
     }
 
+    pub fn owner(&self, handle: &str, now: u64) -> Option<&Owner> {
+        self.entries.get(handle).filter(|e| e.expires > now).map(|e| &e.owner)
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -297,6 +301,8 @@ mod tests {
         assert_eq!(e.headers, [("Authorization".to_string(), "RemoteAuth SECRET".to_string())], "reserved fields dropped");
         assert_eq!(e.expires, NOW + 600, "expires_in wins");
         assert_eq!((e.kind.as_deref(), e.credential.as_deref()), (Some("github"), Some("github-work")));
+        let handed = handle(&download["href"]);
+        assert_eq!((store.owner(&handed, NOW), store.owner(&handed, NOW + 600), store.owner("x", NOW)), (Some(&web), None, None));
 
         let upload = &v["objects"][1]["actions"]["upload"];
         let Lookup::Found(e) = store.get(&handle(&upload["href"]), &web, NOW) else { panic!("stored") };

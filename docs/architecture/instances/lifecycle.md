@@ -245,8 +245,8 @@ container: … ``.
 **Config.** `resolve_sandbox` wants the key on the `[sandbox.*]` itself and
 refuses, by name, what needs a container
 (`SandboxProperties::needing_a_container`). What stays: the folder, worktree
-and `checkout` keys, `profiles`, `placement`, `containerEnv`, `remoteEnv`
-and the lifecycle commands.
+and `checkout` keys, `profiles`, `placement`, `containerEnv`, `remoteEnv`,
+`access` for `github` and `anthropic`, and the lifecycle commands.
 
 **`run`** takes the same steps as for a container up to the working tree,
 but asks no runtime, so it works where none is installed.
@@ -267,7 +267,8 @@ starts with. This host's env stands where the image's would:
 instance's folder.
 
 **`exec`** (`run::host::exec`) is a child process in that folder with the
-caller's stdio and env, plus the recorded one. Without a command it is
+caller's stdio and env, plus the recorded one and what gives git and Claude
+Code devsandbox's logins ([host.md](../credentials/host.md)). Without a command it is
 `$SHELL -l`, else `/bin/sh -l`. The exit code is the program's, 128 plus the
 signal that ended it, 127 when it isn't found and 126 when it can't run.
 Ctrl-C goes to the program, not to `devsandbox`. `-i` and `-t` change

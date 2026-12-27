@@ -216,15 +216,31 @@ pub fn ensure_bridge(
     agent: Option<&Path>,
     wait: Option<Duration>,
 ) -> Result<(Conn, Option<crate::devsbd::bridge::Readiness>)> {
-    let dir = endpoint::socket_dir()?;
-    let mut conn = if IN_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
-        connect_running(&dir, "cli", &Version::current(), START_TIMEOUT)?
-            .context("devsandbox serve isn't running (not starting it from an --in-process verb)")?
-    } else {
-        connect(&dir, "cli")?
-    };
+    let mut conn = reach()?;
     let ready = request_bridge(&mut conn, instance, agent, wait)?;
     Ok((conn, ready))
+}
+
+fn reach() -> Result<Conn> {
+    let dir = endpoint::socket_dir()?;
+    if in_process() {
+        return connect_running(&dir, "cli", &Version::current(), START_TIMEOUT)?
+            .context("devsandbox serve isn't running (not starting it from an --in-process verb)");
+    }
+    connect(&dir, "cli")
+}
+
+pub fn login_port() -> Result<u16> {
+    login_port_on(&mut reach()?)
+}
+
+pub(crate) fn login_port_on(conn: &mut Conn) -> Result<u16> {
+    let r = conn.call("logins.listen", serde_json::json!({}))?;
+    if let Some(e) = r.error {
+        bail!("devsandbox serve: {} ({})", e.message, e.code);
+    }
+    let port = r.result.as_ref().and_then(|r| r.get("port")).and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+    port.context("devsandbox serve named no port")
 }
 
 static IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

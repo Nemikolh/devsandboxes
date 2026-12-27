@@ -99,7 +99,7 @@ pub fn check(
     }
     for var in ["NO_PROXY", "no_proxy"] {
         let Some(value) = env(var) else { continue };
-        for host in want.hosts.iter().filter(|h| crate::proxy::bypass(&value, h, 443)) {
+        for host in want.hosts.iter().filter(|h| crate::httpproxy::bypass(&value, h, 443)) {
             out.push(format!(
                 "`{var}` covers {host}: git dials it directly, past the credential broker, and the host refuses \
                  the phantom git's credential helper sends (\"Invalid username or token\"); drop that entry"

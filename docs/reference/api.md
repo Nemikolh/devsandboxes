@@ -32,6 +32,7 @@ checks the typings against the wire structs).
 | instances | `instances.list\|resolve\|cancel\|procs\|buildLog\|signal\|rename\|setProfile\|done` | yes |
 | | `instances.watch\|unwatch` | no (`machines: true` federates) |
 | | `instances.attach` (local only) | its own (never forwarded) |
+| logins | `logins.listen` (local only) | no |
 | sessions | `sessions.list\|rm` | yes |
 | containers, config | `containers.logs\|inspect\|list\|stats`, `sandboxes.list\|get`, `services.get`, `config.findings\|migrate\|ack` | yes |
 | | `roots.list` | no |
@@ -139,7 +140,7 @@ A remote caller's connection is served with this member's trust table
 ([fleet.md](../architecture/daemon/fleet.md#the-trust-table)), read from
 its `member.toml` per request: a link peer's channel streams (those the
 daemon answers in-process on the links it dials, and those after
-`link.attach`, below). `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `placements.*`, `access.*`, `credentials.*`, `web.*`, `webPairing.*`, `webDevices.*`, `instances.attach` and `endpoint.open` are
+`link.attach`, below). `member.*`, `membership.*`, `graph.*`, `link.*`, `links.*`, `placements.*`, `access.*`, `credentials.*`, `logins.*`, `web.*`, `webPairing.*`, `webDevices.*`, `instances.attach` and `endpoint.open` are
 `denied` under either trust, as are a `subscribe` to the `access` or `web` topic and a hello's handoff. Under `trust = "worker"` (the
 default) the caller may call `hello`, `subscribe` / `unsubscribe`
 (`instances` and `roots` only), `instances.watch` / `unwatch`, the quick calls (the
@@ -703,6 +704,18 @@ is for local clients of this user only, never forwarded. Result:
 Errors: `denied` (a link peer, or another user), `not-found` (no such
 instance here), `invalid` (bad params), `internal` (`state.toml` doesn't
 read).
+
+### `logins.listen`
+
+No params. The loopback port on which this daemon proxies the logins of
+instances with no container, bound now if it wasn't
+([host.md](../architecture/credentials/host.md#the-listener)). The `exec`
+of such an instance calls it. The port alone gives nothing: each connection
+needs its instance's password. For this user's local clients only, never
+forwarded. Result: `{"port": 49731}`.
+
+Errors: `denied` (a link peer, or another user), `internal` (this daemon
+brokers no credential, is stopping, or can't listen).
 
 ## Sessions
 

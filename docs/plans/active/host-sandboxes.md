@@ -2,8 +2,10 @@
 
 Status: agreed, in small steps. What exists (the key, worktree, record,
 row, `rm`, a plain `exec`):
-[lifecycle](../../architecture/instances/lifecycle.md#on-the-host). Its
-terminals are to use devsandbox's logins; the rest below is proposed.
+[lifecycle](../../architecture/instances/lifecycle.md#on-the-host), and git
+and Claude Code logged in there:
+[host.md](../../architecture/credentials/host.md). The rest below is
+proposed.
 
 For work a Linux container can't do (Xcode, the iOS simulator, macOS
 signing, a GPU through Metal), or that needs the Linux host itself (its GPU
@@ -20,7 +22,7 @@ isolation levels are in [isolation](isolation.md).
 | terminals from another machine or the web page | work once sessions do, but give a shell on this host: own permission (below) |
 | ports | already on the host: no forward, but two instances of one dev server collide |
 | services | kept where the host has a runtime, reached on published loopback ports instead of by name |
-| credentials | devsandbox's logins, by env (below) |
+| credentials | git and Claude Code in `exec`; not the lifecycle commands, nor tools that need a config dir (below) |
 | extra `folders` | their targets are container paths: needs a meaning on the host |
 | `autostart` | reruns `postStartCommand` after a boot |
 
@@ -38,24 +40,7 @@ isolation levels are in [isolation](isolation.md).
 
 ## Credentials
 
-The aim is convenience: `devsandbox login` once, and every terminal opened
-here is logged in, as in any other sandbox. Without it these sandboxes are
-the only ones where each tool needs a login of its own.
-
-**First**, what env alone can do, set for the instance's processes only and
-writing no file in your home:
-
-- git: `GIT_CONFIG_*`, clearing the helpers it would inherit (Apple's git
-  comes with `osxkeychain`);
-- Claude Code: `CLAUDE_CODE_OAUTH_TOKEN` holding the phantom,
-  `HTTPS_PROXY` at a broker listener on loopback, and
-  `NODE_EXTRA_CA_CERTS`.
-
-In a container a feature wires Claude Code. Features are refused here, so
-devsandbox holds this wiring itself, for the tools it knows. The listener is
-the daemon's, which a plain `exec` can use: no helper, no session.
-
-**Later**, tools that need more:
+Tools that need more than git and Claude Code do:
 
 - a config dir per instance for those with a login file (`CODEX_HOME`,
   `GH_CONFIG_DIR`). A phantom file never lands in your real home, where it
@@ -66,16 +51,9 @@ the daemon's, which a plain `exec` can use: no helper, no session.
   that they fail TLS to intercepted hosts. Tools that only use the keychain
   can't be wired.
 
-What changes in the broker's guarantees:
-
-- **[The bridge is the identity](../../architecture/credentials/decisions.md#the-bridge-is-the-identity)
-  doesn't hold.** There is no bridge: any process of any user on this host
-  can connect to a loopback port. The phantom becomes the only proof, so
-  calls the broker serves without one (`bare` routes) must be refused here.
-- **The credential isn't kept from the process**: it can read the file, or
-  approve its own request through the CLI. What's left is one login per
-  account, the scopes and fences against mistakes, and `access.log`. The
-  OS's own sandbox (next) is what would close this.
+The credential isn't kept from the process, which can read the file or
+approve its own request through the CLI. The OS's own sandbox (next) is what
+would close this.
 
 ## The OS's own sandbox around a terminal
 
@@ -124,7 +102,9 @@ the tools below that can't run inside one.
   isn't there, and it can have its own network with one socket to the
   broker in it. That socket is the instance's alone, so
   [the bridge is the identity](../../architecture/credentials/decisions.md#the-bridge-is-the-identity)
-  holds again. On macOS only the phantom tells instances apart.
+  holds again. On macOS
+  [the proxy password](../../architecture/credentials/decisions.md#a-password-is-the-identity-on-the-host)
+  still tells instances apart.
 - It is a package to install, and Ubuntu from 24.04 on restricts the user
   namespaces it needs: an AppArmor profile for `bwrap` lifts that.
 - The session bus has to be hidden, as `systemd-run --user` starts a process
@@ -140,13 +120,12 @@ refused.
 
 ## Steps
 
-1. Logins by env in `exec`: git, then Claude Code.
-2. The OS's own sandbox around it. First a trial per OS: a day's work in a
-   real project under it (on macOS an Xcode one), and every way out above
+1. The OS's own sandbox around `exec`. First a trial per OS: a day's work in
+   a real project under it (on macOS an Xcode one), and every way out above
    tried.
-3. Sessions and tracked runs, then terminals from other machines behind
+2. Sessions and tracked runs, then terminals from other machines behind
    their own allowance.
-4. Ports, services, and the tools that need a config dir.
+3. Ports, services, and the tools that need a config dir.
 
 Each is usable alone.
 

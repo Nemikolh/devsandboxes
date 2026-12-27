@@ -53,12 +53,25 @@ grep -qF -- "$k" "$1" || { echo "$1 doesn't hold the member CA after the install
 "#;
 
 pub fn install_input(ca_pem: &str) -> String {
-    let mut out = ca_pem.trim_end().to_string();
-    out.push('\n');
-    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        out.push_str(&pem(cert));
+    format!("{}\n{}", ca_pem.trim_end(), mozilla_roots())
+}
+
+fn mozilla_roots() -> String {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| pem(cert)).collect()
+}
+
+#[cfg(unix)]
+pub fn host_roots() -> String {
+    let found = rustls_native_certs::load_native_certs().certs;
+    roots_or_mozillas(found.iter().map(|cert| cert.as_ref()).collect())
+}
+
+#[cfg(unix)]
+fn roots_or_mozillas(found: std::collections::BTreeSet<&[u8]>) -> String {
+    match found.is_empty() {
+        true => mozilla_roots(),
+        false => found.into_iter().map(pem).collect(),
     }
-    out
 }
 
 fn pem(der: &[u8]) -> String {
@@ -105,6 +118,14 @@ mod tests {
         let parsed: Vec<_> = CertificateDer::pem_slice_iter(input.as_bytes()).skip(1).collect::<Result<_, _>>().unwrap();
         assert_eq!(parsed[0].as_ref(), webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref());
         assert!(input.lines().all(|l| l.len() <= 64 || l.starts_with("-----")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_with_no_roots_of_its_own_gets_mozillas() {
+        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+        assert_eq!(roots_or_mozillas([].into()), mozilla_roots());
+        assert_eq!(roots_or_mozillas([roots[0].as_ref()].into()), pem(&roots[0]));
     }
 
     #[test]
