@@ -72,43 +72,88 @@ the host, with the host's tools, and loses what it has no reason to touch:
 It is weaker than a container (the host's kernel, processes and most files
 stay visible), but it makes the logins worth more than convenience: the
 process holds a phantom and can neither read the credential nor approve its
-own request.
+own request, once every way out below is closed.
 
 **A value of its own**, not something `"none"` does when it can: the
 [isolation key is a requirement](../../architecture/decisions.md#isolation-is-a-requirement),
 so a host that can't give it refuses. `"none"` keeps meaning no boundary, for
 the tools below that can't run inside one.
 
-**macOS**, tried by hand on 13.7 with Xcode 15.2:
+### What the trials found
 
-- Writes outside the worktree, reads of a denied dir and connections to a
-  denied socket or address fail, in children too. One loopback port can be
-  left open. Starting a process costs about 20 ms.
-- git and ad hoc `codesign` work.
-- **It doesn't nest**: `sandbox-exec` inside one is refused. `swift build`
-  fails on its package manifest for that reason, and passes with
-  `--disable-sandbox`. Claude Code's own sandbox can't start in there
-  either.
-- `xcodebuild` wants to write under `~/Library` and crashed without it.
-  Whether a rule can be narrow enough is unknown, as is the simulator
-  (`simctl` hung on that Mac without a sandbox too).
-- `launchctl submit` was refused. Other ways to have something outside
-  start a process (`open`, Apple events) weren't tried and must be.
+Run on throwaway CI machines with fake secrets: macOS 26.7 with Xcode 26.6
+building and testing Alamofire, and Ubuntu 24.04 with bubblewrap 0.9
+building and testing this repository. An older trial by hand on macOS 13.7
+agrees where they overlap. In both, plain rules on files leave the ways out
+below open: each needs a rule of its own.
+
+| way out | Seatbelt | bubblewrap |
+|---|---|---|
+| the credential file, `~/.ssh`, writes elsewhere | closed by the file rules | closed: not mounted, or read-only |
+| the daemon's socket | closed by a rule on its path | a read-only bind still connects: it has to be hidden |
+| container engine | not tried, a socket like the daemon's | open until `/run` is hidden |
+| a process started outside | `launchctl`, `cron`, `at` and `sudo` fail in any profile; `open` and Apple events need `lsopen` and `appleevent-send` denied | `sudo`, `cron` and `at` fail; `systemd-run --user` until `/run` is hidden |
+| a tmux server outside | closed by a rule on its socket | closed by a private `/tmp` |
+| ssh-agent | open until its socket is denied | the same, wherever the socket is |
+| hooks and config in the shared git dir, run by your next `git` outside | open until both are read-only; commits in a worktree still work | the same |
+| keychain, clipboard | open until their services are denied | not tried |
+| `defaults write`, which changes other apps' settings | open until `user-preference-write` is denied | none |
+| signals to your other processes | **still open**: `(deny signal (target others))` didn't stop a `kill` | closed by a pid namespace |
+| abstract sockets | none | open until the network is cut too |
+| the iOS simulator | **open**, below | none |
+
+**macOS**
+
+- **The simulator is a way out.** `simctl spawn` has a service outside start
+  the program, which read the denied file and wrote where it pleased.
+  Denying the service closes it, and then nothing builds for or runs in a
+  simulator. So a profile either has the simulator or is a boundary.
+- Without the simulator a day's work passes: git, `swift build`, `xcodebuild`
+  for macOS and for a generic iOS device, both unsigned, and the macOS tests.
+- With it, an app builds for the simulator. Its tests weren't seen to pass:
+  the rule that closes ssh-agent (every socket under `/private/tmp`) also cut
+  Xcode off from its test runner, so ssh-agent's needs a narrower one.
+- **It doesn't nest.** SwiftPM and the compiler's macro plugins start a
+  sandbox of their own and fail. `swift build --disable-sandbox` and
+  `OTHER_SWIFT_FLAGS="$(inherited) -disable-sandbox"` get past it, and
+  devsandbox can't set either for an Xcode project by env.
+- Signing with a real identity needs the keychain, which has to be closed.
+  Not tried.
+- One loopback port can be left open, for the broker's listener. A process
+  costs about 20 ms more to start (both on 13.7).
 - Apple marks `sandbox-exec` deprecated, with no replacement for this use.
 
-**Linux**, from documentation, not tried:
+**Linux**
 
-- `bwrap` gives the process its own view of the files, so what isn't bound
-  isn't there, and it can have its own network with one socket to the
-  broker in it. That socket is the instance's alone, so
+- With `/run` and `/tmp` private and namespaces for processes and IPC, only
+  abstract sockets and an ssh-agent socket left in view stayed reachable.
+  Cutting the network closes the first.
+- With no network at all, one socket bound in reached a server outside. That
+  socket is the instance's alone, so
   [the bridge is the identity](../../architecture/credentials/decisions.md#the-bridge-is-the-identity)
   holds again. On macOS
   [the proxy password](../../architecture/credentials/decisions.md#a-password-is-the-identity-on-the-host)
   still tells instances apart.
-- It is a package to install, and Ubuntu from 24.04 on restricts the user
-  namespaces it needs: an AppArmor profile for `bwrap` lifts that.
-- The session bus has to be hidden, as `systemd-run --user` starts a process
-  outside.
+- A day's work passes: git, `cargo check`, and 4782 of this repository's
+  unit tests. 64 failed, those seen mostly for want of a container engine or
+  the embedded helper; the list was cut short. The site's build failed as
+  Astro writes under `~/.config`: caches and tool config need naming.
+- `/dev/kvm` works when passed in. A process costs 3 ms more to start.
+- **Ubuntu 24.04 refuses `bwrap` as installed.** It takes an AppArmor
+  profile, loaded with `sudo`. The one Ubuntu ships in `apparmor-profiles`
+  works, and stops a `bwrap` inside ours; one that only allows `userns` lets
+  it nest.
+- Without `--die-with-parent`, what runs inside outlives a killed `bwrap`.
+
+**Claude Code** starts and sends its requests under both, against a stand-in
+server. With `~/.claude` read-only it still runs but can't save its
+sessions, so it needs a `CLAUDE_CONFIG_DIR` of its own, or that dir
+writable. Its own sandbox can't start inside Seatbelt, nor inside `bwrap`
+under Ubuntu's profile.
+
+**What follows** (proposed): Linux is worth building as described. macOS is
+too, for work without the simulator; a sandbox that needs the simulator
+stays `"none"`, and the profile never opens it quietly.
 
 ## Terminals from elsewhere
 
@@ -120,9 +165,8 @@ refused.
 
 ## Steps
 
-1. The OS's own sandbox around `exec`. First a trial per OS: a day's work in
-   a real project under it (on macOS an Xcode one), and every way out above
-   tried.
+1. The OS's own sandbox around `exec`, on Linux first, then macOS without
+   the simulator.
 2. Sessions and tracked runs, then terminals from other machines behind
    their own allowance.
 3. Ports, services, and the tools that need a config dir.
@@ -135,4 +179,9 @@ Each is usable alone.
   placeholder.
 - Does it refuse what `"none"` refuses from elsewhere (placed work, a
   peer's terminal, a dispatcher's child), or is it boundary enough for some?
-  Proposed: the same refusals until the trials are in.
+  Proposed: the same refusals, as both leave the host's kernel and most of
+  its files in view.
+- On macOS, how signals to the user's other processes are stopped, and
+  whether signing with a real identity can work with the keychain closed.
+- On Linux, who loads the AppArmor profile: `devsandbox install`, as for
+  gVisor, or the user.
