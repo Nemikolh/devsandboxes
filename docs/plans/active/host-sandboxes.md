@@ -74,10 +74,13 @@ stay visible), but it makes the logins worth more than convenience: the
 process holds a phantom and can neither read the credential nor approve its
 own request, once every way out below is closed.
 
-**A value of its own**, not something `"none"` does when it can: the
-[isolation key is a requirement](../../architecture/decisions.md#isolation-is-a-requirement),
-so a host that can't give it refuses. `"none"` keeps meaning no boundary, for
-the tools below that can't run inside one.
+**It comes with `"none"`**, which keeps meaning "no container". It is then a
+requirement like the other levels
+([why](../../architecture/decisions.md#isolation-is-a-requirement)): a Linux
+host without `bwrap` offers to install it (next section) or refuses, and
+never starts one bare. What can't run inside one (signing with the keychain,
+Swift macros in an Xcode project, tools that start a sandbox of their own)
+turns it off with a key the sandbox itself has to write, as for `"none"`.
 
 ### What the trials found
 
@@ -104,10 +107,14 @@ below open: each needs a rule of its own.
 
 **macOS**
 
-- **The simulator is a way out.** `simctl spawn` has a service outside start
-  the program, which read the denied file and wrote where it pleased.
-  Denying the service closes it, and then nothing builds for or runs in a
-  simulator. So a profile either has the simulator or is a boundary.
+- **The simulator is a way out**, accepted as a documented limitation.
+  `simctl spawn` has a service outside start the program, which read the
+  denied file and wrote where it pleased. Denying the service closes it, and
+  then nothing builds for or runs in a simulator.
+- The service isn't on every Mac: Xcode's own package installs it
+  (`CoreSimulator.framework` under `/Library/Developer/PrivateFrameworks`),
+  the Command Line Tools don't. So devsandbox can tell, and says it only
+  where it applies.
 - Without the simulator a day's work passes: git, `swift build`, `xcodebuild`
   for macOS and for a generic iOS device, both unsigned, and the macOS tests.
 - With it, an app builds for the simulator. Its tests weren't seen to pass:
@@ -151,9 +158,32 @@ sessions, so it needs a `CLAUDE_CONFIG_DIR` of its own, or that dir
 writable. Its own sandbox can't start inside Seatbelt, nor inside `bwrap`
 under Ubuntu's profile.
 
-**What follows** (proposed): Linux is worth building as described. macOS is
-too, for work without the simulator; a sandbox that needs the simulator
-stays `"none"`, and the profile never opens it quietly.
+## Installing what a config needs
+
+`devsandbox install deps` sets up what the sandboxes of the current config
+need on this host, and nothing else: gVisor for `isolation = "gvisor"`, on
+the engine each one uses; on Linux, `bwrap` and where needed its AppArmor
+profile for `"none"`. macOS has `sandbox-exec` already. It keeps the rules of
+`install gvisor`: everything is shown first, nothing changes before a yes,
+what runs as root is one script shown whole, and set up already is a success.
+
+The same check runs when a sandbox is created or started:
+
+- **On a terminal**, what is missing is listed, with the question whether to
+  install it. A yes installs it and goes on with the start.
+- **In the dashboard**, a modal asks the same. A yes leaves the full-screen
+  view for the install, as other commands that need the terminal do, so
+  `sudo` asks for its password itself and devsandbox never sees it. Then the
+  dashboard comes back and the start is tried again. The verb runs in the
+  daemon, so its refusal has to name what is missing in a form the dashboard
+  can read, not only in a message.
+- **With no terminal** (`--json`, a dispatcher's child, autostart, the web
+  page), it is refused as today, naming the command.
+- **On another machine**, it is refused naming the command to run there:
+  this terminal's `sudo` is not that host's.
+
+A config can only pick from what devsandbox knows how to install, never name
+a package or a script: it comes with the repository, and this runs as root.
 
 ## Terminals from elsewhere
 
@@ -165,23 +195,22 @@ refused.
 
 ## Steps
 
-1. The OS's own sandbox around `exec`, on Linux first, then macOS without
-   the simulator.
-2. Sessions and tracked runs, then terminals from other machines behind
+1. The OS's own sandbox around `exec` and the lifecycle commands, on Linux,
+   then macOS. Until step 2 a Linux host without `bwrap` is refused, with
+   how to install it.
+2. `devsandbox install deps`, and the offer at a start, on a terminal and in
+   the dashboard, for gVisor and `bwrap`.
+3. Sessions and tracked runs, then terminals from other machines behind
    their own allowance.
-3. Ports, services, and the tools that need a config dir.
+4. Ports, services, and the tools that need a config dir.
 
 Each is usable alone.
 
 ## Open questions
 
-- What the value for the OS's own sandbox is called. `"process"` is a
-  placeholder.
 - Does it refuse what `"none"` refuses from elsewhere (placed work, a
   peer's terminal, a dispatcher's child), or is it boundary enough for some?
   Proposed: the same refusals, as both leave the host's kernel and most of
   its files in view.
 - On macOS, how signals to the user's other processes are stopped, and
   whether signing with a real identity can work with the keychain closed.
-- On Linux, who loads the AppArmor profile: `devsandbox install`, as for
-  gVisor, or the user.

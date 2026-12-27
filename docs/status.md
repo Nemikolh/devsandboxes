@@ -23,7 +23,8 @@ limitation means editing this file in the same commit.
   run on the host itself. Built: `isolation = "none"` on a sandbox, with its
   worktree, record, row, lifecycle commands, `rm` and a plain `exec`, for
   this host's user only, with devsandbox's git and Claude Code logins in
-  that `exec`. Next: the OS's own sandbox around it.
+  that `exec`. Next: the OS's own sandbox around it, then
+  `devsandbox install deps`.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
