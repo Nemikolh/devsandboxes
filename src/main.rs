@@ -1208,6 +1208,8 @@ enum ServiceCommand {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    commands::run::os_sandbox::enter_if_asked();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -1227,6 +1229,8 @@ fn run() -> Result<()> {
     exe::own_build_stamp();
     let cli = Cli::parse();
     style::set_choice(cli.color);
+    #[cfg(unix)]
+    commands::run::os_sandbox::refuse_inside()?;
     #[cfg(unix)]
     if cli.in_process {
         serve::client::set_in_process();

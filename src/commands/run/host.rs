@@ -1,8 +1,11 @@
 //! `isolation = "none"`: an instance that is a folder on this host and no
 //! container (docs/architecture/instances/lifecycle.md, *On the host*).
-//! Whatever runs in one runs as this host's user with all it can reach, so
-//! nothing but that user, on this host, may make or enter one:
-//! [`check_asked_here`] is the last word on a `run`, whichever way it came.
+//! Whatever runs in one runs as this host's user, in the OS's own sandbox
+//! ([`super::os_sandbox`]) unless its record says otherwise: [`command`] is
+//! where that is read, for hooks and `exec`s alike. That is less than a
+//! container, so nothing but that user, on this host, may make or enter
+//! one: [`check_asked_here`] is the last word on a `run`, whichever way it
+//! came.
 //!
 //! The env is resolved once, at `run`, and recorded; an `exec` adds
 //! devsandbox's logins to it ([`super::host_logins`]). The host's env stands
@@ -10,6 +13,7 @@
 //! `${containerWorkspaceFolder}` is the folder on this host.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -19,7 +23,7 @@ use super::lifecycle::{lifecycle_steps, run_host_commands};
 use super::worktree::{copy_worktree_includes, link_shared_files, lock_worktree};
 use super::{link_store, notes, remotes, RunExtras, Tracker};
 use crate::config::{substitute, ContainerEnv, LifecycleCommand, MountContext, SandboxProperties};
-use crate::state::{Instance, Phase, PhaseView};
+use crate::state::{Instance, OsSandbox, Phase, PhaseView};
 
 pub(super) fn check_asked_here(sandbox: &str, extras: &RunExtras) -> Result<()> {
     let who = match extras {
@@ -41,6 +45,18 @@ fn check_platform() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub(super) fn settle_sandbox(sandbox: &str, props: &SandboxProperties, ctx: &MountContext, folder: &Path, base: &Path) -> Result<OsSandbox> {
+    let linked = props.worktree_link.as_ref().is_some_and(|l| !l.is_empty());
+    let store = linked.then(|| link_store(Path::new(ctx.config_dir), base, ctx.workspace_folder_basename));
+    super::os_sandbox::settle(sandbox, props, ctx, folder, store)
+}
+
+#[cfg(not(unix))]
+pub(super) fn settle_sandbox(_: &str, _: &SandboxProperties, _: &MountContext, _: &Path, _: &Path) -> Result<OsSandbox> {
+    Ok(OsSandbox::default())
+}
+
 pub(super) struct Made<'a> {
     pub dir: &'a Path,
     pub instance: &'a str,
@@ -54,8 +70,22 @@ pub(super) fn materialize(made: &Made, props: &SandboxProperties, ctx: &MountCon
     if let Some(checkout) = made.checkout {
         notes::note(super::clone::note(made.instance, checkout, made.folder));
     }
+    let mut info = None;
+    tracker.record(|i| info = Some(i.clone()))?;
+    let mut info = info.with_context(|| format!("instance `{}` is gone", made.instance))?;
+    #[cfg(unix)]
+    if let Some(note) = super::os_sandbox::simulator_note(made.instance).filter(|_| !info.os_sandbox.off) {
+        notes::note(note);
+    }
     if let Some(cmd) = &props.initialize_command {
-        run_host_commands(made.dir, cmd).context("initializeCommand failed")?;
+        let ran = match info.os_sandbox.off {
+            true => run_host_commands(made.dir, cmd),
+            false => {
+                let before_env = Instance { extra_env: Default::default(), ..info.clone() };
+                run_hook(made.instance, &before_env, Path::new(ctx.config_dir), cmd)
+            }
+        };
+        ran.context("initializeCommand failed")?;
     }
     if let Some(links) = props.worktree_link.as_deref().filter(|l| !l.is_empty()) {
         let trees: Vec<&Path> = std::iter::once(made.folder).chain(made.worktree).collect();
@@ -72,16 +102,15 @@ pub(super) fn materialize(made: &Made, props: &SandboxProperties, ctx: &MountCon
 
     let workspace = made.source.to_string_lossy().into_owned();
     let env = resolve_env(props, &workspace, std::env::vars_os().filter_map(utf8_pair).collect(), ctx);
-    let mut exec_env = BTreeMap::new();
     tracker.record(|i| {
         i.workspace = workspace;
         i.remote_env = env;
         i.github_repos = github_repos;
-        exec_env = i.exec_env();
+        info = i.clone();
     })?;
     for step in lifecycle_steps(&[], props) {
         tracker.enter(Phase::Lifecycle(step.label.clone()))?;
-        run_hook(made.source, &exec_env, step.cmd).with_context(|| format!("{} failed", step.label))?;
+        run_hook(made.instance, &info, made.source, step.cmd).with_context(|| format!("{} failed", step.label))?;
     }
     tracker.finish()
 }
@@ -108,16 +137,37 @@ fn resolve_env(
     resolved.sandbox.iter().map(|(k, v)| (k.clone(), v.clone())).chain(remote).collect()
 }
 
-fn run_hook(folder: &Path, env: &BTreeMap<String, String>, cmd: &LifecycleCommand) -> Result<()> {
+type Logins = Vec<(String, String)>;
+
+fn command(
+    key: &str,
+    info: &Instance,
+    argv: &[String],
+    cwd: &Path,
+    logins: impl FnOnce(&BTreeMap<String, String>) -> Logins,
+) -> Result<io::Result<Command>> {
+    #[cfg(unix)]
+    if !info.os_sandbox.off {
+        return super::os_sandbox::command(&super::os_sandbox::Host::here()?, key, info, argv, cwd, logins).with_context(|| format!("nothing was started in `{key}`"));
+    }
+    let _ = key;
+    let mut env = info.exec_env();
+    let mut base: BTreeMap<String, String> = std::env::vars_os().filter_map(utf8_pair).collect();
+    base.extend(env.clone());
+    env.extend(logins(&base));
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).current_dir(cwd).envs(env);
+    Ok(Ok(command))
+}
+
+fn run_hook(key: &str, info: &Instance, cwd: &Path, cmd: &LifecycleCommand) -> Result<()> {
     for argv in cmd.commands() {
-        let Some((program, rest)) = argv.split_first() else { continue };
-        let status = Command::new(program)
-            .args(rest)
-            .current_dir(folder)
-            .envs(env)
-            .stdin(Stdio::null())
-            .status()
+        let Some(program) = argv.first() else { continue };
+        let status = command(key, info, &argv, cwd, |_| Logins::new())?
+            .and_then(|mut c| c.stdin(Stdio::null()).status())
             .with_context(|| format!("cannot run `{program}`"))?;
+        #[cfg(unix)]
+        super::os_sandbox::after(info);
         if !status.success() {
             bail!("`{}` exited with status {}", argv.join(" "), exit_code(status));
         }
@@ -131,7 +181,7 @@ pub(super) fn kept_hint(instance: &str) -> String {
     )
 }
 
-pub(crate) fn exec(key: &str, info: &Instance, command: &[String]) -> Result<i32> {
+pub(crate) fn exec(key: &str, info: &Instance, argv: &[String]) -> Result<i32> {
     if let Some(why) = nowhere_yet(key, info.phase_view().as_ref()) {
         bail!("{why}");
     }
@@ -139,36 +189,35 @@ pub(crate) fn exec(key: &str, info: &Instance, command: &[String]) -> Result<i32
         bail!("`{key}`'s folder `{}` is gone: `devsandbox rm {key}` forgets the instance", info.folder.display());
     }
     let shell: Vec<String>;
-    let command = if command.is_empty() {
+    let argv = if argv.is_empty() {
         shell = login_shell(std::env::var("SHELL").ok());
         &shell
     } else {
-        command
+        argv
     };
-    let (program, args) = command.split_first().context("no command")?;
-    let mut child = Command::new(program);
-    child.args(args).current_dir(&info.folder).envs(terminal_env(key, info));
-    match status_past_interrupts(&mut child) {
+    let program = argv.first().context("no command")?;
+    let started = command(key, info, argv, &info.folder, |base| logins(key, info, base, program))?;
+    let bwraps = cfg!(target_os = "linux") && !info.os_sandbox.off;
+    let status = started.and_then(|mut child| status_past_interrupts(&mut child, !bwraps));
+    #[cfg(unix)]
+    super::os_sandbox::after(info);
+    match status {
         Ok(status) => Ok(exit_code(status)),
         Err(e) => {
             crate::warning!("cannot run `{program}` in `{key}`: {e}");
-            Ok(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 })
+            Ok(if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 })
         }
     }
 }
 
 #[cfg(unix)]
-fn terminal_env(key: &str, info: &Instance) -> BTreeMap<String, String> {
-    let mut env = info.exec_env();
-    let mut base: BTreeMap<String, String> = std::env::vars_os().filter_map(utf8_pair).collect();
-    base.extend(env.clone());
-    env.extend(super::host_logins::env(key, info, &base));
-    env
+fn logins(key: &str, info: &Instance, base: &BTreeMap<String, String>, program: &str) -> Logins {
+    super::host_logins::env(key, info, base, program)
 }
 
 #[cfg(not(unix))]
-fn terminal_env(_: &str, info: &Instance) -> BTreeMap<String, String> {
-    info.exec_env()
+fn logins(_: &str, _: &Instance, _: &BTreeMap<String, String>, _: &str) -> Logins {
+    Logins::new()
 }
 
 fn nowhere_yet(key: &str, view: Option<&PhaseView>) -> Option<String> {
@@ -195,7 +244,7 @@ fn exit_code(status: ExitStatus) -> i32 {
 }
 
 #[cfg(unix)]
-fn status_past_interrupts(child: &mut Command) -> std::io::Result<ExitStatus> {
+fn status_past_interrupts(child: &mut Command, child_sees_them: bool) -> io::Result<ExitStatus> {
     use std::os::unix::process::CommandExt;
     const KEYS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
     let before = KEYS.map(|key| unsafe { libc::signal(key, libc::SIG_IGN) });
@@ -206,7 +255,9 @@ fn status_past_interrupts(child: &mut Command) -> std::io::Result<ExitStatus> {
     };
     unsafe {
         child.pre_exec(move || {
-            restore();
+            if child_sees_them {
+                restore();
+            }
             Ok(())
         })
     };
@@ -216,7 +267,7 @@ fn status_past_interrupts(child: &mut Command) -> std::io::Result<ExitStatus> {
 }
 
 #[cfg(not(unix))]
-fn status_past_interrupts(child: &mut Command) -> std::io::Result<ExitStatus> {
+fn status_past_interrupts(child: &mut Command, _: bool) -> io::Result<ExitStatus> {
     child.status()
 }
 
@@ -286,7 +337,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exit_codes_are_the_childs_a_signal_counted_from_128() {
-        let run = |script: &str| exit_code(status_past_interrupts(Command::new("sh").args(["-c", script])).unwrap());
+        let run = |script: &str| exit_code(status_past_interrupts(Command::new("sh").args(["-c", script]), true).unwrap());
         assert_eq!((run("exit 7"), run("kill -TERM $$"), run("kill -INT $$")), (7, 143, 130), "Ctrl-C still reaches the child");
     }
 }

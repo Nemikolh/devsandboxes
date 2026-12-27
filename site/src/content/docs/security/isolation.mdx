@@ -76,13 +76,64 @@ isolation = "none"
 postCreateCommand = "pod install"
 ```
 
-**This is not a security boundary.** Whatever runs there is you: it can read your SSH keys, your logins and every file you can, and change them. Only use it for code you'd run in your own terminal.
+Everything devsandbox starts there, lifecycle commands included, runs inside your OS's own sandbox: [bubblewrap](https://github.com/containers/bubblewrap) on Linux, Seatbelt on macOS. **It is weaker than a container.** Use it for code you'd run in your own terminal, not for code you don't trust.
+
+| | inside |
+|---|---|
+| **Can be written** | the instance's folder, its git repository, a temp dir of its own, and what you name in `os-sandbox-write` |
+| **Can't be read** | your SSH keys, keychain, browser profiles, shell history, cloud and package registry logins, your Claude Code login, and devsandbox's own data |
+| **Can't be reached** | ssh-agent, Docker, Podman, your tmux, your other processes |
+| **Read-only** | git's config and hooks and your `devsandboxes.toml`, as your own programs act on them |
+
+It doesn't protect you from:
+
+- **What you run outside later.** Building or running the code of a worktree in your own terminal, or opening it in an editor that runs its tasks, gives that code all you have. Look at the changes first.
+- **The network.** It is open. The rest of your files can be read, and what is read can be sent. So can a token exported in the shell you start from.
+- **Your terminal's permissions on macOS.** If you gave your terminal app Screen Recording or Accessibility, what runs inside has them too: it can take screenshots, for example.
+- **The iOS simulator.** What runs in a simulator is outside the sandbox. `run` reminds you on a Mac with Xcode.
+
+### Setting it up
+
+macOS has it already. On Linux, install the `bubblewrap` package. Ubuntu 24.04 also refuses it until you load an AppArmor profile (26.04 has it already):
+
+```bash
+sudo apt install bubblewrap apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
+sudo apparmor_parser -r /etc/apparmor.d/bwrap
+```
+
+A host where it doesn't work refuses the `run` and tells you why. It never runs without it.
+
+### Letting it write more
+
+Tools' caches outside the folder are read-only. Name those you need:
+
+```toml title="devsandboxes.toml"
+[sandbox.ios]
+folder = "../my-app"
+isolation = "none"
+os-sandbox-write = [
+  "~/Library/Developer/Xcode/DerivedData",
+  "~/Library/Caches/org.swift.swiftpm",
+  "~/Library/org.swift.swiftpm",
+]
+```
+
+Your next build outside uses what is in a cache, so each one is a way out: a path inside the folder is safer when the tool lets you pick one. SwiftPM starts a sandbox of its own, which can't run inside this one: use `swift build --disable-sandbox`. Claude Code's own sandbox can't start there either.
+
+### Turning it off
+
+Signing with your own identity needs the keychain, and some tools need more than a path. `os-sandbox = false` runs the instance with no sandbox, so **it can then read and change all you can**. It has to be on the sandbox itself, not on a template. Like any change to the config of such a sandbox, it applies to new instances: `devsandbox rm` it and `devsandbox run` it again.
+
+### What you get
 
 What you get is the rest of devsandbox: a worktree and branch per instance, the lifecycle commands, `containerEnv` and `remoteEnv`, `devsandbox exec` in the right folder, and a row in `ps` and the dashboard, whose status reads `host`. No container runtime needs to be installed.
 
 - The sandbox has to say it itself. A template can't, and a host without a container runtime never falls back to it.
 - Anything that needs a container is refused with it: `image`, `features`, `mounts`, `services` and so on.
-- `devsandbox exec` logs in git, for the sandbox's own GitHub repos, and Claude Code with your [devsandbox logins](/docs/security/agent-secrets) if you have them. This saves you a login and protects nothing: a process there can still read the real ones. `access.github.enabled = false` or `access.anthropic.enabled = false` keeps your own login instead.
+- `devsandbox exec` logs in git, for the sandbox's own GitHub repos, and Claude Code with your [devsandbox logins](/docs/security/agent-secrets). The process never sees the real tokens. Without a devsandbox login those tools have none in there, as yours are hidden: `devsandbox login github` and `devsandbox login anthropic` give them one. With `os-sandbox = false`, they use your own.
+- Claude Code starts with a config dir of its own, without your settings.
+- git can't write its config in there: `git push -u` pushes, then fails to record the upstream.
 - While Claude Code is logged in this way, other programs in that terminal can fail to connect to Anthropic's hosts, as they don't know devsandbox's certificate.
 - Only you can start or open one, from that host's command line or dashboard. A dispatcher, your other machines, the web dashboard and your paired devices can't.
 - `stop`, `start` and `rebuild` don't apply. After changing its config, `devsandbox rm` it and `devsandbox run` it again.

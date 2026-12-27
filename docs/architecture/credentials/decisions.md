@@ -65,8 +65,10 @@ says which it is. Mechanism: [host.md](host.md#the-listener).
   call is read: `bare` routes work as in a container. git, curl and Claude
   Code all take one from a proxy URL.
 - Its limit: another process of the same user can read it, as it can read
-  the credential itself. It tells instances and users apart; it guards
-  nothing from the user's own processes.
+  the credential itself, unless it is in
+  [the OS's sandbox](../instances/os-sandbox.md), which hides both. It tells
+  instances and users apart; it guards nothing from the user's own processes
+  outside one.
 - Rejected: a port per instance (anyone may connect, so it names nobody);
   the phantom alone (`bare` routes carry none); the peer's process looked
   up from its socket (racy, differs per OS); a listener held by the `exec`
@@ -75,8 +77,9 @@ says which it is. Mechanism: [host.md](host.md#the-listener).
   `github.com` only for git, in the fenced repos. Rejected: all of
   `github.com`. Tools that don't read our CA variables would fail TLS, and
   the user's other repos would lose the logins they have.
-- **The user's own login stands wherever ours can't**, with a line at most.
-  A shell on one's own host has to open.
+- **A login that can't be wired never fails an `exec`**, with a line at
+  most: a shell on one's own host has to open. The user's own login stands
+  there instead, unless the OS's sandbox hides it.
 - Code: `serve::host_logins`, `credentials::host_logins::Route`,
   `credentials::instance::Intercept::secret`
 

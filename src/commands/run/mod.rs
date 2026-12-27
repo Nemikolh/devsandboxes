@@ -43,6 +43,8 @@ mod mounts;
 mod native;
 pub(crate) mod notes;
 mod origin;
+#[cfg(unix)]
+pub(crate) mod os_sandbox;
 pub(crate) mod pin;
 pub(crate) mod profile;
 mod progress;
@@ -250,13 +252,19 @@ pub fn run(
     let use_worktree = base_in_use(&state, &folder) || extras.dispatcher.is_some();
     let planned_worktree = config_dir.join(".worktrees").join(&instance_id);
 
+    let instance_folder = if use_worktree { planned_worktree.clone() } else { folder.clone() };
+    let os_sandbox = match sandbox.on_host() {
+        true => host::settle_sandbox(&sandbox_name, props, &var_ctx, &instance_folder, &folder)?,
+        false => Default::default(),
+    };
+
     let provisional = Instance {
         sandbox: sandbox_name.clone(),
         instance_id: instance_id.clone(),
         project: project.clone(),
         container: rt.map_or(Container::OnHost, |_| Container::Named(container_name)),
         runtime: rt.map(|rt| rt.runtime()),
-        folder: if use_worktree { planned_worktree.clone() } else { folder.clone() },
+        folder: instance_folder,
         base_folder: folder.clone(),
         checkout: checkout.clone(),
         worktree: None,
@@ -287,6 +295,7 @@ pub fn run(
         intercept: None,
         claims: Vec::new(),
         endpoints: Vec::new(),
+        os_sandbox,
         github_repos: Vec::new(),
         resend: None,
         placer_access: None,
@@ -335,6 +344,7 @@ pub fn run(
         }
         let (source, worktree, branch, branch_created) =
             prepare_worktree(&folder, use_worktree, &planned_worktree, branch_override, base_override, &extras, props, &var_ctx, &state, &fetcher)?;
+        let source = if sandbox.on_host() { source.canonicalize().unwrap_or(source) } else { source };
         if branch_created && worktree.is_some() {
             branch_start = worktree.as_deref().and_then(|wt| progress::commit_of(wt, "HEAD"));
         }
@@ -1103,6 +1113,7 @@ pub(crate) fn materialize(
         placement,
         config_dir: Some(prior_config_dir.unwrap_or(config_dir)),
         extra_env: run_env,
+        os_sandbox: Default::default(),
         forwarded_ports,
         incarnation: Some(wired.incarnation),
         claims: wired.claims,
@@ -1466,6 +1477,7 @@ mod tests {
             intercept: None,
             claims: Vec::new(),
             endpoints: Vec::new(),
+            os_sandbox: Default::default(),
             progress: None,
             github_repos: Vec::new(),
             resend: None,

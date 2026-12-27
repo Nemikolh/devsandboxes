@@ -48,6 +48,8 @@ are per-instance (`isolated`, the default) or shared per root (`global`).
 
 - [lifecycle.md](instances/lifecycle.md): `run`, the instance record,
   `start`/`stop`/`rename`/`rm`.
+- [os-sandbox.md](instances/os-sandbox.md): bubblewrap and Seatbelt around
+  an instance with no container: the policy, the ways out it closes.
 - [worktrees.md](instances/worktrees.md): repeat instances, `folders`
   worktrees, `.worktreeinclude`/`worktree-link`, locking.
 - [rebuild-and-drift.md](instances/rebuild-and-drift.md): `config_hash`,

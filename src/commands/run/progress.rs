@@ -120,6 +120,10 @@ pub(crate) fn rollback(instance_id: &str, branch_start: Option<&str>) {
             }
         }
     }
+    #[cfg(unix)]
+    if info.on_host() {
+        crate::commands::rm::forget_own_dir(&key, instance_id);
+    }
     crate::commands::rm::remove_bind_dirs(&info.bind_dirs, info.config_dir.as_deref(), &info.instance_id, |_| {});
     if let Err(e) = crate::commands::rm::remove_folder_worktrees(&info.folders, true) {
         warn("`folders` worktrees", e);

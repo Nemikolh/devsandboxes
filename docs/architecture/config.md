@@ -72,7 +72,9 @@ A fourth table, `[profiles.*]`, is typed at parse.
   the native kinds, or as not supported yet while it lists none
   (`NOT_SUPPORTED_YET`). With `isolation = "none"` the kinds are
   `credentials::ON_HOST_KINDS` alone, each taking `enabled`
-  ([host](credentials/host.md)).
+  ([host](credentials/host.md)), and `os-sandbox` and `os-sandbox-write`
+  are allowed, which every other sandbox refuses
+  ([os-sandbox](instances/os-sandbox.md)).
 - **Profiles**: `[profiles.*]` deserialize into `Profile` (no fields yet,
   `deny_unknown_fields`); `Config::validate`, run by both parsers, checks
   their names.

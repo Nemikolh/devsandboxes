@@ -355,6 +355,16 @@ fn link_end_in_container(at: &str, target: &str) -> Result<String> {
 
 const UNMOUNTABLE: &str = "its path holds a `,`, `\"`, `=` or a control character, which a mount spec can't carry";
 
+#[cfg(unix)]
+pub(crate) fn submodule_dirs(git_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let tree = Tree { roots: git_dirs, budget: &Budget::new(u64::MAX) };
+    let mut out = Vec::new();
+    for dir in git_dirs {
+        modules(&tree, &dir.join("modules"), &mut out, 0);
+    }
+    out
+}
+
 fn modules(tree: &Tree, dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > MAX_MODULES_DEPTH {
         return;

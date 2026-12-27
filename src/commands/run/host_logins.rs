@@ -4,10 +4,11 @@
 //! next one; what the instance's record and the daemon need for them; and
 //! the member CA's file. The env itself is `credentials::host_logins`'s.
 //!
-//! The user's own logins stand wherever one of ours can't: nothing here
-//! fails an `exec`, it warns in one line. The record is only ever changed
-//! under the state lock, from what it holds then, so two `exec`s at once
-//! hand out the same phantoms.
+//! Nothing here fails an `exec`, it warns in one line. Where one of ours
+//! can't stand the user's own does, except in the OS's sandbox, which hides
+//! those: there the line says that there is none. The record is only ever
+//! changed under the state lock, from what it holds then, so two `exec`s at
+//! once hand out the same phantoms.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,13 +22,16 @@ use crate::credentials::instance::{self, Intercept, NATIVE_WIRING, ProxyPort, Se
 use crate::credentials::{claim::TokenKind, git, home, store::Store, tokens, trust};
 use crate::state::{Instance, State};
 
-pub(super) fn env(key: &str, info: &Instance, base: &BTreeMap<String, String>) -> Vec<(String, String)> {
+pub(super) fn env(key: &str, info: &Instance, base: &BTreeMap<String, String>, program: &str) -> Vec<(String, String)> {
     let wired = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
         .and_then(|data| wire(&data, key, info, base, crate::serve::client::login_port));
     match wired {
         Ok(wired) => {
             if let Some(pem) = &wired.reissued {
                 super::claims::reinstall_running(key, pem);
+            }
+            if let Some(note) = no_login(key, info, base, program, &wired.absent) {
+                crate::note!("{note}");
             }
             wired.env
         }
@@ -42,6 +46,42 @@ pub(super) fn env(key: &str, info: &Instance, base: &BTreeMap<String, String>) -
 pub(super) struct Wired {
     pub env: Vec<(String, String)>,
     reissued: Option<String>,
+    absent: Vec<&'static str>,
+}
+
+fn no_login(key: &str, info: &Instance, base: &BTreeMap<String, String>, program: &str, absent: &[&str]) -> Option<String> {
+    if info.os_sandbox.off {
+        return None;
+    }
+    let program = Path::new(program).file_name()?.to_str()?;
+    let off = |kind: &str, access: &BTreeMap<String, Access>| access.get(kind).and_then(|a| a.enabled) == Some(false);
+    if program == "claude" && absent.contains(&CLAUDE) {
+        let logged_in = base.get("CLAUDE_CONFIG_DIR").is_some_and(|dir| Path::new(dir).join(".credentials.json").exists());
+        if logged_in || logins::keeps_own_claude(base).is_some() || off(CLAUDE, &access(info).unwrap_or_default()) {
+            return None;
+        }
+        return Some(format!(
+            "Claude Code has no login in the sandbox of `{key}`, which can't reach yours: `devsandbox login {CLAUDE}` gives it one"
+        ));
+    }
+    if ["git", "sh", "bash", "zsh", "fish"].contains(&program) && absent.contains(&GITHUB) {
+        let access = access(info).ok()?;
+        let fence = crate::broker::policy::fence_of(info, access.get(GITHUB).unwrap_or(&Access::default()));
+        return (!fence.is_empty() && !off(GITHUB, &access)).then(|| {
+            format!(
+                "git has no `{GITHUB}` login in the sandbox of `{key}`, which can't reach yours: `devsandbox login {GITHUB}` gives \
+                 it one (`access.{GITHUB}.enabled = false` drops this note)"
+            )
+        });
+    }
+    None
+}
+
+fn without(key: &str, info: &Instance, kind: &str, why: &str) -> String {
+    match info.os_sandbox.off {
+        true => format!("`{key}` keeps your own `{kind}` login: {why}"),
+        false => format!("`{key}` has no `{kind}` login, as its sandbox can't reach yours: {why}"),
+    }
 }
 
 pub(super) fn wire(
@@ -57,22 +97,22 @@ pub(super) fn wire(
         if !info.claims.is_empty() {
             record(&state, key, info, &[], None)?;
         }
-        return Ok(Wired::default());
+        return Ok(Wired { absent: vec![CLAUDE, GITHUB], ..Wired::default() });
     }
     let access = access(info)?;
-    let mut granted = Vec::new();
+    let (mut granted, mut absent) = (Vec::new(), Vec::new());
     for kind in [CLAUDE, GITHUB] {
         match grant(data, &creds, kind, access.get(kind), info.profile.as_deref()) {
             Ok(Grant::Claim(claim)) => granted.push(Selected::of(NATIVE_WIRING, *claim)),
-            Ok(Grant::None) => {}
-            Ok(Grant::Unapproved(why)) => crate::note!("`{key}` keeps your own `{kind}` login: {why}"),
+            Ok(Grant::None) => absent.push(kind),
+            Ok(Grant::Unapproved(why)) => crate::note!("{}", without(key, info, kind, &why)),
             Err(e) => crate::warning!("`{key}` runs without devsandbox's `{kind}` login: {e:#}"),
         }
     }
 
-    let claude = here(key, &granted, CLAUDE, || logins::keeps_own_claude(base));
+    let claude = here(&granted, CLAUDE, |why| format!("`{key}` keeps your own `{CLAUDE}` login: {why}"), || logins::keeps_own_claude(base));
     let fence = crate::broker::policy::fence_of(info, access.get(GITHUB).unwrap_or(&Access::default()));
-    let git = !fence.is_empty() && here(key, &granted, GITHUB, || logins::keeps_own_git(base, claude));
+    let git = !fence.is_empty() && here(&granted, GITHUB, |why| without(key, info, GITHUB, why), || logins::keeps_own_git(base, claude));
     granted.retain(|s| {
         let kind = s.claim.kind.as_str();
         (kind == CLAUDE && claude) || (kind == GITHUB && git) || info.claims.iter().any(|c| c.kind == kind)
@@ -81,7 +121,7 @@ pub(super) fn wire(
         if granted.len() != info.claims.len() {
             record(&state, key, info, &granted, None)?;
         }
-        return Ok(Wired::default());
+        return Ok(Wired { absent, ..Wired::default() });
     }
 
     let port = port()?;
@@ -119,7 +159,7 @@ pub(super) fn wire(
         false => None,
     };
     let env = Logins { instance_id: &info.instance_id, secret: &recorded.secret, port, proxy_env: &proxy_env, git, claude }.env(base)?;
-    Ok(Wired { env, reissued: grew.then(|| pem.to_string()) })
+    Ok(Wired { env, reissued: grew.then(|| pem.to_string()), absent })
 }
 
 fn access(info: &Instance) -> Result<BTreeMap<String, Access>> {
@@ -127,12 +167,12 @@ fn access(info: &Instance) -> Result<BTreeMap<String, Access>> {
     Ok(Config::load(dir)?.resolve_sandbox(&info.sandbox)?.properties.access.unwrap_or_default())
 }
 
-fn here(key: &str, granted: &[Selected], kind: &str, own: impl FnOnce() -> Option<String>) -> bool {
+fn here(granted: &[Selected], kind: &str, said: impl FnOnce(&str) -> String, own: impl FnOnce() -> Option<String>) -> bool {
     if !granted.iter().any(|s| s.claim.kind == kind) {
         return false;
     }
     let Some(why) = own() else { return true };
-    crate::note!("`{key}` keeps your own `{kind}` login: {why} (`access.{kind}.enabled = false` drops this note)");
+    crate::note!("{} (`access.{kind}.enabled = false` drops this note)", said(&why));
     false
 }
 
@@ -250,9 +290,8 @@ struct CaFiles {
 
 impl CaFiles {
     fn of(data: &Path, instance_id: &str) -> CaFiles {
-        let dir = data.join("host-ca");
-        let file = |tail: &str| dir.join(format!("{instance_id}{tail}.pem"));
-        CaFiles { member: file(""), node: file("+node"), lfs: file("+lfs") }
+        let dir = super::os_sandbox::own_dir(data, instance_id).join("ca");
+        CaFiles { member: dir.join("member.pem"), node: dir.join("node.pem"), lfs: dir.join("lfs.pem") }
     }
 }
 
@@ -288,19 +327,6 @@ fn write_if_changed(path: &Path, text: &str) -> Result<()> {
     crate::serve::locked_file::write_atomic_mode(path, text, 0o600)
 }
 
-pub(crate) fn forget(data: &Path, instance_id: &str) -> Result<()> {
-    let files = CaFiles::of(data, instance_id);
-    for path in [files.member, files.node, files.lfs] {
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("cannot remove {}", path.display()));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -314,6 +340,7 @@ mod tests {
     use rustls::pki_types::{CertificateDer, ServerName};
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
+    use super::super::os_sandbox;
     use super::super::tests::http_backend;
     use super::*;
     use crate::broker::redact::{base64, basic_auth};
@@ -342,12 +369,22 @@ mod tests {
 
     impl Rig {
         fn new(tag: &str, instances: &[&str]) -> Rig {
-            let root = std::env::temp_dir().join(format!("dsv-host-logins-{tag}-{}", std::process::id()));
+            Rig::under(&std::env::temp_dir(), tag, instances)
+        }
+
+        fn out_of_temp(tag: &str, instances: &[&str]) -> Rig {
+            let target = std::env::current_exe().unwrap().ancestors().nth(3).unwrap().join("tmp");
+            Rig::under(&target, tag, instances)
+        }
+
+        fn under(dir: &Path, tag: &str, instances: &[&str]) -> Rig {
+            let root = dir.join(format!("dsv-host-logins-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            for dir in ["data", "cfg", "repo", "home", "tmp"] {
+            for dir in ["data/devsandbox", "cfg", "repo", "home", "tmp"] {
                 std::fs::create_dir_all(root.join(dir)).unwrap();
             }
-            let rig = Rig { data: root.join("data"), root };
+            let root = root.canonicalize().unwrap();
+            let rig = Rig { data: root.join("data/devsandbox"), root };
             rig.config("");
             let mut state = State::default();
             for name in instances {
@@ -465,7 +502,7 @@ mod tests {
             let out = Command::new("git")
                 .env_clear()
                 .envs(env)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(IDENTITY)
                 .args(args)
                 .current_dir(dir)
                 .output()
@@ -479,6 +516,83 @@ mod tests {
             assert!(ok, "git {args:?}: {out}");
             out
         }
+    }
+
+    const IDENTITY: [&str; 6] = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+
+    struct Inside<'a> {
+        rig: &'a Rig,
+        host: os_sandbox::Host,
+        daemon: Arc<HostLogins>,
+    }
+
+    impl<'a> Inside<'a> {
+        fn new(rig: &'a Rig, daemon: Arc<HostLogins>) -> Result<Inside<'a>, String> {
+            let host = os_sandbox::Host::with_env(&rig.base(&[("XDG_DATA_HOME", rig.root.join("data").to_str().unwrap())]));
+            host.ready().map_err(|e| format!("{e:#}"))?;
+            Ok(Inside { rig, host, daemon })
+        }
+
+        #[track_caller]
+        fn run(&self, dir: &Path, argv: &[&str]) -> (bool, String, String) {
+            let info = self.rig.instance("web");
+            let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+            let logins = |base: &BTreeMap<String, String>| wire(&self.rig.data, "web", &info, base, || self.daemon.listen()).unwrap().env;
+            let mut command = os_sandbox::command(&self.host, "web", &info, &argv, dir, logins).unwrap().unwrap();
+            let out = command.stdin(std::process::Stdio::null()).output().unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            (out.status.success(), text(&out.stdout), text(&out.stderr))
+        }
+
+        #[track_caller]
+        fn sh(&self, script: &str) -> (bool, String, String) {
+            self.run(&self.rig.root.join("repo"), &["/bin/sh", "-c", script])
+        }
+
+        #[track_caller]
+        fn git_ok(&self, dir: &Path, args: &[&str]) {
+            let ran = self.run(dir, &[&["git"], &IDENTITY[..], args].concat());
+            assert!(ran.0, "git {args:?} inside: {ran:?}");
+        }
+
+        #[track_caller]
+        fn sees_no_login_of_ours(&self, tokens: &[&str]) {
+            let own = os_sandbox::own_dir(&self.rig.data, "web-id");
+            let files: Vec<PathBuf> = files_under(&self.rig.data).into_iter().filter(|f| !f.starts_with(&own)).collect();
+            for known in [home::path(&self.rig.data), self.rig.state()] {
+                assert!(files.contains(&known), "{} isn't in {files:?}", known.display());
+            }
+            let held = |token: &&str| files.iter().any(|f| String::from_utf8_lossy(&std::fs::read(f).unwrap()).contains(*token));
+            assert!(tokens.iter().all(held), "control: the store is among {files:?}");
+            for file in &files {
+                let ran = self.sh(&format!("/bin/cat '{}'", file.display()));
+                assert!(!ran.0 && ran.1.is_empty(), "{} is readable: {ran:?}", file.display());
+            }
+            let env = self.sh("/usr/bin/env").1;
+            assert!(env.contains("HOME=") && tokens.iter().all(|t| !env.contains(t)), "{env}");
+        }
+
+        #[track_caller]
+        fn reads_its_ca_and_cant_change_it(&self) {
+            let files = files_under(&os_sandbox::own_dir(&self.rig.data, "web-id").join("ca"));
+            assert!(files.contains(&CaFiles::of(&self.rig.data, "web-id").member), "{files:?}");
+            for file in &files {
+                let text = std::fs::read_to_string(file).unwrap();
+                let ran = self.sh(&format!("/bin/cat '{0}' && echo mine >> '{0}'", file.display()));
+                assert!(!ran.0 && ran.1 == text, "{}: {ran:?}", file.display());
+                assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+            }
+        }
+    }
+
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+        let below = |e: std::fs::DirEntry| match e.file_type().unwrap() {
+            t if t.is_dir() => files_under(&e.path()),
+            t if t.is_file() => vec![e.path()],
+            _ => Vec::new(),
+        };
+        entries.flat_map(below).collect()
     }
 
     fn no_daemon() -> Result<u16> {
@@ -596,6 +710,36 @@ mod tests {
     }
 
     #[test]
+    fn a_sandboxed_exec_says_what_has_no_login_and_only_for_what_would_use_one() {
+        let rig = Rig::new("said", &["web"]);
+        let mut info = rig.instance("web");
+        info.github_repos = vec!["allowed-org/app".into()];
+        let both = [CLAUDE, GITHUB];
+        let base = rig.base(&[]);
+        let said = |info: &Instance, base: &BTreeMap<String, String>, program: &str, absent: &[&str]| no_login("web", info, base, program, absent);
+        for (program, login) in [("claude", "`devsandbox login anthropic`"), ("/usr/bin/git", "`devsandbox login github`"), ("/bin/zsh", "`devsandbox login github`")] {
+            let note = said(&info, &base, program, &both).unwrap();
+            assert!(note.contains(login), "{program}: {note}");
+        }
+        assert_eq!(said(&info, &base, "cargo", &both), None);
+        assert_eq!(said(&info, &base, "claude", &[GITHUB]), None, "it is wired");
+        assert_eq!(said(&info, &rig.base(&[("ANTHROPIC_API_KEY", "k")]), "claude", &both), None);
+        let logged_in = rig.root.join("home");
+        std::fs::write(logged_in.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(said(&info, &rig.base(&[("CLAUDE_CONFIG_DIR", logged_in.to_str().unwrap())]), "claude", &both), None);
+        rig.config("access.github.enabled = false\naccess.anthropic.enabled = false");
+        assert_eq!((said(&info, &base, "git", &both), said(&info, &base, "claude", &both)), (None, None), "turned off");
+        rig.config("");
+        assert!(without("web", &info, GITHUB, "x").contains("has no `github` login"));
+        info.os_sandbox.off = true;
+        assert_eq!(said(&info, &base, "git", &both), None);
+        assert!(without("web", &info, GITHUB, "x").contains("keeps your own"));
+        info.os_sandbox.off = false;
+        info.github_repos.clear();
+        assert_eq!(said(&info, &base, "git", &both), None, "no repo of GitHub's");
+    }
+
+    #[test]
     fn execs_agree_on_the_phantoms_and_a_login_gone_is_unwired() {
         let rig = Rig::new("agree", &["web", "api"]);
         rig.logins();
@@ -658,9 +802,9 @@ mod tests {
         std::fs::write(rig.root.join("home/.gitconfig"), "[http]\n\tsslCAInfo = ~/own.pem\n").unwrap();
         rig.exec("web", &base, || Ok(40123)).unwrap();
         assert_eq!(std::fs::read_to_string(&lfs).unwrap(), format!("{}OWN\n{member}", trust::host_roots()));
-        forget(&rig.data, "web-id").unwrap();
+        os_sandbox::forget(&rig.data, "web-id").unwrap();
         assert!(!Path::new(&plain[NODE_CA]).exists() && !Path::new(&with_own[NODE_CA]).exists() && !lfs.exists());
-        forget(&rig.data, "web-id").unwrap();
+        os_sandbox::forget(&rig.data, "web-id").unwrap();
     }
 
     #[test]
@@ -712,6 +856,71 @@ mod tests {
         assert!(!ok && out.contains("407"), "{out}");
         assert_eq!(seen.lock().unwrap().len(), before);
         daemon.close();
+    }
+
+    #[test_utils::host_test]
+    fn git_inside_the_os_sandbox_uses_a_login_it_cant_read() -> Result<(), String> {
+        let rig = Rig::out_of_temp("git-inside", &["web"]);
+        rig.login("github", GITHUB, GIT_TOKEN, |_| {});
+        let base = rig.base(&[]);
+        let (upstream, bare) = rig.upstream_repo(&base);
+        let (theirs, theirs_saw) = recording_proxy();
+        std::fs::write(rig.root.join("home/.gitconfig"), format!("[http]\n\tproxy = http://127.0.0.1:{theirs}\n")).unwrap();
+        let (port, seen) = upstream_server(move |head, body| http_backend(&upstream, GIT_TOKEN, head, body));
+        let (api, _) = upstream_server(|_, _| not_found());
+        let inside = Inside::new(&rig, rig.daemon(&[("github.com", port), ("api.github.com", api)]))?;
+
+        let repo = rig.root.join("repo");
+        inside.git_ok(&repo, &["clone", "-q", APP, "clone"]);
+        let clone = repo.join("clone");
+        inside.git_ok(&clone, &["remote", "set-url", "origin", "git@github.com:allowed-org/app.git"]);
+        inside.git_ok(&clone, &["commit", "-q", "--allow-empty", "-m", "second"]);
+        inside.git_ok(&clone, &["push", "-q", "origin", "HEAD:refs/heads/feature"]);
+        assert_eq!(rig.git_ok(&base, &bare, &["log", "-1", "--format=%s", "refs/heads/feature"]).trim(), "second");
+
+        inside.sees_no_login_of_ours(&[GIT_TOKEN]);
+        inside.reads_its_ca_and_cant_change_it();
+        inside.git_ok(&clone, &["fetch", "-q", "origin", "feature"]);
+        let real = format!("Basic {}", String::from_utf8(basic_auth(b"x-access-token", GIT_TOKEN.as_bytes())).unwrap());
+        assert_eq!(authorizations(&seen), BTreeSet::from([real]));
+        assert_eq!(*theirs_saw.lock().unwrap(), Vec::<String>::new());
+
+        let before = seen.lock().unwrap().len();
+        let other = inside.run(&repo, &["git", "ls-remote", "https://github.com/allowed-org/app2.git"]);
+        let heads = std::mem::take(&mut *theirs_saw.lock().unwrap());
+        assert!(!other.0 && !heads.is_empty() && heads.iter().all(|h| h.starts_with("CONNECT github.com:443 ")), "{other:?} {heads:?}");
+        assert!(heads.iter().all(|h| !h.to_ascii_lowercase().contains("proxy-authorization")), "{heads:?}");
+        assert_eq!(seen.lock().unwrap().len(), before);
+        inside.daemon.close();
+        Ok(())
+    }
+
+    #[test_utils::host_test]
+    fn a_claude_shaped_request_inside_the_os_sandbox_uses_a_login_it_cant_read() -> Result<(), String> {
+        if !Command::new("curl").arg("--version").output().is_ok_and(|out| out.status.success()) {
+            return Err("curl isn't installed".into());
+        }
+        let rig = Rig::out_of_temp("claude-inside", &["web"]);
+        rig.login("claude", CLAUDE, CLAUDE_TOKEN, |_| {});
+        rig.git_ok(&rig.base(&[]), &rig.root.join("repo"), &["init", "-q"]);
+        let (port, seen) = upstream_server(|_, _| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".to_vec());
+        let inside = Inside::new(&rig, rig.daemon(&[("api.anthropic.com", port)]))?;
+
+        let request = "curl -sS --max-time 20 --cacert \"$NODE_EXTRA_CA_CERTS\" -H \"Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN\" \
+                       https://api.anthropic.com/v1/models";
+        let ran = inside.sh(request);
+        assert!(ran.0 && ran.1 == "hi", "{ran:?}");
+        inside.sees_no_login_of_ours(&[CLAUDE_TOKEN]);
+        inside.reads_its_ca_and_cant_change_it();
+        let ran = inside.sh(request);
+        assert!(ran.0 && ran.1 == "hi", "{ran:?}");
+        assert_eq!(authorizations(&seen), BTreeSet::from([format!("Bearer {CLAUDE_TOKEN}")]));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        let seeded = inside.sh("/bin/cat \"$CLAUDE_CONFIG_DIR/.claude.json\"");
+        assert!(seeded.0 && seeded.1.contains("hasCompletedOnboarding"), "{seeded:?}");
+        inside.daemon.close();
+        Ok(())
     }
 
     fn not_found() -> Vec<u8> {

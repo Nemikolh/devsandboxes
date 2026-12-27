@@ -297,11 +297,11 @@ mod tests {
     }
 
     fn git_side(repos: Repos) -> GitSide {
-        GitSide { repos, phantom: PHANTOM.into(), ca: "/data/host-ca/web.pem".into(), lfs_ca: "/data/host-ca/web+lfs.pem".into() }
+        GitSide { repos, phantom: PHANTOM.into(), ca: "/data/on-host/web/ca/member.pem".into(), lfs_ca: "/data/on-host/web/ca/lfs.pem".into() }
     }
 
     fn claude_side() -> ClaudeSide {
-        ClaudeSide { hosts: vec!["api.anthropic.com".into()], phantom: CLAUDE_PHANTOM.into(), ca: "/data/host-ca/web.pem".into() }
+        ClaudeSide { hosts: vec!["api.anthropic.com".into()], phantom: CLAUDE_PHANTOM.into(), ca: "/data/on-host/web/ca/member.pem".into() }
     }
 
     fn env_of(id: &str, base: &BTreeMap<String, String>, git: Option<GitSide>, claude: Option<ClaudeSide>) -> BTreeMap<String, String> {
@@ -381,13 +381,13 @@ mod tests {
         let git = env_of("web", &base, Some(git_side(app())), None);
         let extra: Vec<&String> = git.keys().filter(|k| !base.contains_key(*k) && !git::is_config_var(k)).collect();
         assert_eq!(extra, [SET_VAR]);
-        assert!(git::env_entries(&git).contains(&(LFS_CA_KEY.to_string(), "/data/host-ca/web+lfs.pem".to_string())));
+        assert!(git::env_entries(&git).contains(&(LFS_CA_KEY.to_string(), "/data/on-host/web/ca/lfs.pem".to_string())));
         assert_eq!(dropped(&git), base);
         let claude = env_of("web", &base, None, Some(claude_side()));
         assert_eq!(git::env_entries(&claude), [("credential.http://127.0.0.1:40123.helper".to_string(), String::new())]);
         assert_eq!((claude["HTTPS_PROXY"].as_str(), &claude["https_proxy"]), ("http://devsandbox-tools-web:s3cret@127.0.0.1:40123", &claude["HTTPS_PROXY"]));
         assert_eq!((claude["NO_PROXY"].as_str(), claude["no_proxy"].as_str()), ("localhost,127.0.0.1,::1", "localhost,127.0.0.1,::1"));
-        assert_eq!((claude[CLAUDE_TOKEN].as_str(), claude[NODE_CA].as_str()), (CLAUDE_PHANTOM, "/data/host-ca/web.pem"));
+        assert_eq!((claude[CLAUDE_TOKEN].as_str(), claude[NODE_CA].as_str()), (CLAUDE_PHANTOM, "/data/on-host/web/ca/member.pem"));
         assert_eq!(env_of("web", &base, None, None), base);
     }
 
@@ -501,8 +501,8 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
         for (url, want) in [
-            ("https://github.com/Org/App.git", "/data/host-ca/web.pem"),
-            ("https://github.com/org/app/info/refs", "/data/host-ca/web.pem"),
+            ("https://github.com/Org/App.git", "/data/on-host/web/ca/member.pem"),
+            ("https://github.com/org/app/info/refs", "/data/on-host/web/ca/member.pem"),
             ("https://github.com/Org/App2.git", ""),
             ("https://github.com/", ""),
             ("https://github.com", ""),
@@ -510,7 +510,7 @@ mod tests {
             assert_eq!(ca(url), want, "git-lfs's bundle isn't git's: {url}");
         }
         let all = isolated_git(&home, &env).args(["config", "--get-all", LFS_CA_KEY]).output().unwrap();
-        assert_eq!(String::from_utf8(all.stdout).unwrap(), "/data/host-ca/web+lfs.pem\n", "git accepts the key");
+        assert_eq!(String::from_utf8(all.stdout).unwrap(), "/data/on-host/web/ca/lfs.pem\n", "git accepts the key");
         let password = |url: &str| {
             let mut cmd = isolated_git(&home, &env);
             let mut child = cmd

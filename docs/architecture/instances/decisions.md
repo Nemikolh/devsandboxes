@@ -401,10 +401,12 @@ blocks the command. Mechanism: [mounts and state](mounts-and-state.md#git-guard)
 
 ## No container
 
-`isolation = "none"` makes an instance that is a folder on this host. Its
-processes run as the user, with all the user can reach: it is no boundary,
-and its status reads `host` so that nothing suggests one. Mechanism:
-[lifecycle](lifecycle.md#on-the-host).
+`isolation = "none"` makes an instance that is a folder on this host. No
+container stands around its processes. The OS's own sandbox does by default,
+bubblewrap or Seatbelt, which is still weaker than one: it shares the
+kernel, the network and the sight of most files. Its status reads `host` so
+that nothing suggests more. Mechanism: [lifecycle](lifecycle.md#on-the-host),
+[os-sandbox](os-sandbox.md).
 
 - **A key on an ordinary `[sandbox.*]`.** Names, worktrees, profiles, `rm`
   and the rows are the same thing for both. Rejected: a table of its own,
@@ -417,6 +419,37 @@ and its status reads `host` so that nothing suggests one. Mechanism:
   field, so a new one has to be sorted.
 - **Never a fallback.** A host with no runtime refuses a sandbox without the
   key: a sandbox written for a container trusts it to be there.
+- **The OS's sandbox is on by default, and a requirement.** Why: a host
+  instance is for what a container can't run, not for code trusted with your
+  ssh keys, and most of that work passes inside one. A host where it doesn't
+  work refuses the `run` and says what to install, as for
+  [the other levels](../decisions.md#isolation-is-a-requirement). Rejected:
+  off until asked for, which nobody asks for; a warning and a bare start,
+  which reads as protected.
+- **`os-sandbox = false` is on the sandbox itself**, for the reason `"none"`
+  is: a shared template can't take it away. It is recorded at `run`, so a
+  config edited from inside doesn't free an instance that exists.
+- **Lifecycle commands are inside too.** They run files of the worktree,
+  which code inside can edit before the next `run`. Rejected: trusting
+  `initializeCommand` because it comes from the config: what it calls
+  doesn't.
+- **git's config and hooks, and devsandbox's config, are read-only inside**,
+  though the git dir is writable. Why: your next `git status` outside runs
+  what they name. The git guard protects devsandbox's own
+  git, not yours. Rejected: a clone per instance, which loses the shared
+  branches; the git dir read-only but for its known writable children, as
+  deleting a ref, a stash and a rebase make lock files at its top.
+- **No cache of a tool is writable unless named.** What is cached inside
+  would be run outside. Rejected: the usual ones by default, which is how
+  other sandboxes do it and a way out that nobody sees.
+- **Its own `CLAUDE_CONFIG_DIR`.** The user's holds settings that run
+  commands outside. Rejected: a copy of the user's settings, whose hooks and
+  servers may name what isn't reachable.
+- **bubblewrap and `sandbox-exec`, not rules of our own.** Landlock
+  only adds rights below a path, so it can't hide one file in a readable
+  home, and connecting to a unix socket isn't covered on the kernels in use.
+  Apple offers a command line program nothing but `sandbox-exec`, deprecated
+  or not.
 - **Not a `Backend`.** The trait is container-shaped (images, networks,
   labels), and its callers splice `exec` argvs. The record's `container` is
   a name or `false`, and what reaches a runtime goes through
@@ -427,8 +460,8 @@ and its status reads `host` so that nothing suggests one. Mechanism:
 - **Only this host's user, from this host, starts or enters one.** Its own
   command line and dashboard do; a dispatcher's child, placed work, a fleet
   member (whatever its trust), a client of the API, the web page and a
-  paired device are refused, with no allowance. Why: a shell in it is a
-  shell on the host, and those were trusted with containers. The default is
+  paired device are refused, with no allowance, sandboxed or not. Why: a
+  shell in it is a shell on the host, and those were trusted with containers. The default is
   to refuse: the daemon passes `run --no-host` for every caller it doesn't
   know as this user's own `cli` or `tui`.
 - **What that check is worth**: the client's name is its own word, so it
@@ -436,7 +469,7 @@ and its status reads `host` so that nothing suggests one. Mechanism:
   as well run `devsandbox` itself; one of another user can't connect as this
   one, and a peer is told by its link, never by a name.
 - Code: `config::ResolvedSandbox::on_host`, `state::Container`,
-  `commands::run::host`, `serve::daemon::own_command_line`,
+  `state::OsSandbox`, `commands::run::host`, `commands::run::os_sandbox`, `serve::daemon::own_command_line`,
   `serve::fleet::lent::refuse_on_host`
 
 ## One working tree per instance

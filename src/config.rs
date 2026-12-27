@@ -34,6 +34,11 @@ pub fn candidates(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     CONFIG_FILES.iter().chain([&LEGACY_CONFIG_FILE]).map(move |f| dir.join(f))
 }
 
+#[cfg(unix)]
+pub fn names_in(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    CONFIG_FILES.iter().map(move |f| dir.join(f))
+}
+
 pub fn find(dir: &Path) -> Result<Option<PathBuf>> {
     let present: Vec<PathBuf> =
         CONFIG_FILES.iter().map(|f| dir.join(f)).filter(|p| p.is_file()).collect();
@@ -262,12 +267,23 @@ pub struct SandboxProperties {
     /// feature that needs it.
     pub privileged: Option<bool>,
     /// What must stand between the container and the host, or that there is no
-    /// container (`"none"`). A requirement: a host that can't give it refuses
+    /// container (`"none"`, see [`Self::os_sandbox`]). A requirement: a host that can't give it refuses
     /// the `run`
     /// (`commands::run::isolation_on`), and so does `privileged`, the
     /// sandbox's or a feature's. Unset: the runtime's ordinary container.
     /// Changes how the container is created, so it stays in `config_hash`.
     pub isolation: Option<Isolation>,
+    /// With `isolation = "none"`, the OS's own sandbox (bubblewrap,
+    /// Seatbelt) around all devsandbox starts for an instance. On unless
+    /// `false`, which the `[sandbox.*]` has to say itself. Decided at `run`
+    /// and recorded (`commands::run::os_sandbox`).
+    #[serde(rename = "os-sandbox")]
+    pub os_sandbox: Option<bool>,
+    /// Paths that sandbox lets an instance write besides its folder and git
+    /// dir. `~`, `${…}` and paths relative to the config dir are resolved at
+    /// `run`; one that holds or is inside what the sandbox hides is refused.
+    #[serde(rename = "os-sandbox-write")]
+    pub os_sandbox_write: Option<Vec<String>>,
     /// The container runtime an instance is created on; says nothing about
     /// safety. Unset: `DEVSANDBOX_RUNTIME`, else the host's default. A host
     /// without it refuses the `run`, and a `rebuild` moves the instance to it
@@ -767,6 +783,8 @@ impl SandboxProperties {
             post_start_command: _,
             post_attach_command: _,
             isolation: _,
+            os_sandbox: _,
+            os_sandbox_write: _,
             runtime: _,
             name: _,
             services,
@@ -1615,6 +1633,16 @@ impl Config {
             Some(Isolation::Gvisor) | None => {}
         }
         let on_host = properties.isolation == Some(Isolation::None);
+        let os_keys = [("os-sandbox", properties.os_sandbox.is_some()), ("os-sandbox-write", properties.os_sandbox_write.is_some())];
+        if let Some((key, _)) = os_keys.iter().find(|(_, set)| *set && !on_host) {
+            bail!("sandbox `{name}`: `{key}` only goes with `isolation = \"none\"`: a container has its own boundary");
+        }
+        if properties.os_sandbox == Some(false) && sandbox.get("os-sandbox").is_none() {
+            bail!(
+                "sandbox `{name}`: `os-sandbox = false` comes from what it extends, and it takes the OS's sandbox away: \
+                 write it on `[sandbox.{name}]` itself"
+            );
+        }
         for (kind, access) in properties.access.iter_mut().flatten() {
             let key = crate::credentials::toml_key(kind);
             let wired_here = on_host && crate::credentials::ON_HOST_KINDS.contains(&kind.as_str());
@@ -2284,6 +2312,30 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert!(e.contains("write it on `[sandbox.app]` itself"), "{e}");
         let over = config.replace("folder", "isolation = \"gvisor\"\nimage = \"i\"\nfolder");
         assert!(!Config::parse(&over).unwrap().resolve_sandbox("app").unwrap().on_host());
+    }
+
+    #[test]
+    fn only_a_sandbox_on_the_host_has_the_oss_sandbox_and_only_it_can_drop_it() {
+        let resolve = |template: &str, sandbox: &str| {
+            Config::parse(&format!("[template.t]\n{template}\n[sandbox.app]\nextends = \"t\"\nfolder = \".\"\n{sandbox}\n"))
+                .unwrap()
+                .resolve_sandbox("app")
+        };
+        let err = |template: &str, sandbox: &str| format!("{:#}", resolve(template, sandbox).unwrap_err());
+        const NONE: &str = "isolation = \"none\"";
+        assert_eq!(resolve("", NONE).unwrap().properties.os_sandbox, None);
+        assert_eq!(resolve("", &format!("{NONE}\nos-sandbox = false")).unwrap().properties.os_sandbox, Some(false));
+        let e = err("os-sandbox = false", NONE);
+        assert!(e.contains("`os-sandbox = false` comes from what it extends") && e.contains("`[sandbox.app]` itself"), "{e}");
+        assert!(resolve("os-sandbox = false", &format!("{NONE}\nos-sandbox = true")).is_ok());
+        assert!(resolve("os-sandbox = true", NONE).is_ok());
+        let write = "os-sandbox-write = [\"~/a\"]";
+        let both = resolve(write, &format!("{NONE}\nos-sandbox-write = [\"~/b\"]")).unwrap();
+        assert_eq!(both.properties.os_sandbox_write.unwrap(), ["~/a", "~/b"]);
+        for (key, line) in [("os-sandbox", "os-sandbox = true"), ("os-sandbox-write", write)] {
+            let e = err("", &format!("image = \"i\"\n{line}"));
+            assert!(e.contains(&format!("`{key}` only goes with `isolation = \"none\"`")), "{e}");
+        }
     }
 
     #[test]

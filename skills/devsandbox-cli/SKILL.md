@@ -104,10 +104,15 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
 
 An instance whose sandbox says `isolation = "none"` has no container: it is a
 folder on the host, its status reads `host`, and `exec` runs there as the
-host user, with no boundary. After `devsandbox login github` or `anthropic`,
-`exec` there logs in git (the instance's own GitHub repos only) and Claude
-Code by env; with no such login, or with `access.<kind>.enabled = false`,
-they use the user's own. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
+host user, inside bubblewrap (Linux) or Seatbelt (macOS) unless the sandbox
+says `os-sandbox = false`. In there only the folder, its git dir and a temp
+dir (`$TMPDIR`) can be written, plus the sandbox's `os-sandbox-write` paths;
+the user's logins, ssh keys and agent are out of reach, git's config and
+hooks are read-only, and `devsandbox` itself refuses to run. On Linux it needs
+the `bubblewrap` package, and the error says what is missing. After
+`devsandbox login github` or `anthropic`, `exec` there logs in git (the
+instance's own GitHub repos only) and Claude Code by env; without, they have
+no login, or the user's own with `os-sandbox = false`. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
 `ps` and `logs --build` work on it, `code` opens its folder, and `stop`,
 `start`, `rebuild`, `logs`, `inspect` and `port` are refused (`--all` skips
 it). It only works from that host's own command line or dashboard, not over

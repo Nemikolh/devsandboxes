@@ -46,6 +46,11 @@ jobs:
           target/debug/devsandbox install gvisor --runtime docker --yes | grep "already set up"
           target/debug/devsandbox install gvisor --runtime docker --remove --yes
           target/debug/devsandbox install gvisor --runtime docker --yes
+      - name: Bubblewrap, under the AppArmor profile Ubuntu 26.04 loads itself
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --ro-bind / / --unshare-pid --proc /proc true
       - run: cargo test --workspace
         env:
           DEVSANDBOX_DEVSBD_REQUIRED: "1"
@@ -114,6 +119,13 @@ jobs:
           target/debug/devsandbox install gvisor --runtime podman --yes
         env:
           DEVSANDBOX_RUNTIME: podman
+      - name: Bubblewrap, under the profile Ubuntu 24.04 leaves to the user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          bwrap --ro-bind / / --unshare-pid --proc /proc true
       - run: cargo test --workspace
         env:
           DEVSANDBOX_RUNTIME: podman
@@ -127,7 +139,7 @@ jobs:
       - run: cargo test --test service_manager --test host_instance
         env:
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
-      - run: cargo test --bin devsandbox -- host_logins httpproxy login_listener
+      - run: cargo test --bin devsandbox -- host_logins httpproxy login_listener os_sandbox
 
   build-windows:
     runs-on: windows-latest

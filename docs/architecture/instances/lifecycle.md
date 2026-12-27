@@ -240,19 +240,23 @@ container and no runtime ([why](decisions.md#no-container)). Its record says
 `container = false` (`state::Container::OnHost`), so `Instance::runtime` and
 `Instance::container_ref` are `None`, and `Instance::contained` is the error
 of a verb that needs a container: `` `x` runs on this host, without a
-container: … ``.
+container: … ``. All devsandbox starts for it runs in
+[the OS's own sandbox](os-sandbox.md), unless `os-sandbox = false`.
 
 **Config.** `resolve_sandbox` wants the key on the `[sandbox.*]` itself and
 refuses, by name, what needs a container
 (`SandboxProperties::needing_a_container`). What stays: the folder, worktree
 and `checkout` keys, `profiles`, `placement`, `containerEnv`, `remoteEnv`,
 `access` for `github` and `anthropic`, and the lifecycle commands.
+`os-sandbox` and `os-sandbox-write` only go with it, and `os-sandbox = false`
+has to be on the `[sandbox.*]` itself too.
 
 **`run`** takes the same steps as for a container up to the working tree,
 but asks no runtime, so it works where none is installed.
 `run::host::check_asked_here` first refuses a run that this host's user
 didn't type here (`--dispatcher`, `--placement`, `--no-host`, `--place`) and
-any on Windows. Then `run::host::materialize`: `initializeCommand` in the
+any on Windows, and `run::host::settle_sandbox` one whose sandbox can't
+work here, before anything is made. Then `run::host::materialize`: `initializeCommand` in the
 config dir, the shared files and worktree includes, the worktree's lock, the
 env, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand` and
 `postStartCommand` in the instance's folder, as the user, with no stdin. A
@@ -268,7 +272,8 @@ instance's folder.
 
 **`exec`** (`run::host::exec`) is a child process in that folder with the
 caller's stdio and env, plus the recorded one and what gives git and Claude
-Code devsandbox's logins ([host.md](../credentials/host.md)). Without a command it is
+Code devsandbox's logins ([host.md](../credentials/host.md)); the sandbox
+[changes some of it](os-sandbox.md#the-env). Without a command it is
 `$SHELL -l`, else `/bin/sh -l`. The exit code is the program's, 128 plus the
 signal that ended it, 127 when it isn't found and 126 when it can't run.
 Ctrl-C goes to the program, not to `devsandbox`. `-i` and `-t` change
@@ -276,7 +281,8 @@ nothing. `--session`, `--attach`, `--sessions`, `--end` and `--service` are
 refused.
 
 **Other verbs.** `rm` asks its questions about the worktree and branch and
-contacts no runtime; a folder that isn't a worktree stays. `rename`, `done`,
+contacts no runtime; a folder that isn't a worktree stays, and what the
+instance kept in the data dir ([its own dir](os-sandbox.md#its-own-dir)) goes. `rename`, `done`,
 `profile` and `logs --build` work on the record. `code` opens the folder
 in VS Code, with nothing attached. `stop`, `start`, `rebuild`, `logs`,
 `inspect` and `port` are refused, and `--all` passes over it without a word.

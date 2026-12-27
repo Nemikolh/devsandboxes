@@ -11,10 +11,19 @@ files), `src/credentials/host_logins.rs` (the env, pure),
 `src/serve/host_logins.rs` (the listener), `src/devsbd/httpproxy.rs` (the
 proxy protocol, shared with the helper).
 
-**These logins are a convenience, not a protection.** The process runs as
-the user, so it can read the credential files themselves, or approve its
-own request through the CLI. What the broker adds is one login per
-account, the scopes and the repo fence against mistakes, and `access.log`.
+**In [the OS's sandbox](../instances/os-sandbox.md), these are the only
+logins there are.** The process holds a phantom, and can neither read the
+credential nor approve its own request: the data dir and the daemon's socket
+are hidden, and so are the user's ssh keys, keychain, credential helpers'
+files and Claude Code login. The network is open, so whatever else the
+process can read can leave.
+
+**With `os-sandbox = false` they are a convenience, not a protection.** The
+process can then read the credential files themselves, or approve its own
+request through the CLI. What the broker adds is one login per account, the
+scopes and the repo fence against mistakes, and `access.log`. Where this page
+says that a tool keeps the user's own login, that is this case only: in the
+sandbox it has none.
 
 ## What is wired
 
@@ -25,7 +34,10 @@ login that is gone stops being wired. The dashboard's terminal is an
 A kind is wired when the credential home grants the instance a usable
 credential (`home::resolve`, with its profile and
 `access.<kind>.credential`). With none, the tool keeps the user's own
-login and nothing is said. A credential that can't be used (several
+login and nothing is said; in the sandbox, one `note:` names the
+`devsandbox login` to run when the program started is one that would use it
+(`host_logins::no_login`): `claude`, or `git` or a shell in an instance with
+a GitHub repo. A credential that can't be used (several
 granted, a missing secret, one that stopped working) is one `warning:`,
 and so is a daemon that can't be reached. An `exec` never fails over a
 login.
@@ -86,13 +98,13 @@ With git alone wired, none of these is set.
 
 ## The CA files
 
-In the data dir's `host-ca/`:
+In the data dir's `on-host/<instance id>/ca/`:
 
 | file | holds |
 |---|---|
-| `<instance id>.pem` | the member CA, for git, and for Claude Code when the user had no file of their own |
-| `<instance id>+node.pem` | the user's `NODE_EXTRA_CA_CERTS` file, then the member CA |
-| `<instance id>+lfs.pem` | the host's roots, the file the user's own `http.sslCAInfo` for `github.com` names, then the member CA |
+| `member.pem` | the member CA, for git, and for Claude Code when the user had no file of their own |
+| `node.pem` | the user's `NODE_EXTRA_CA_CERTS` file, then the member CA |
+| `lfs.pem` | the host's roots, the file the user's own `http.sslCAInfo` for `github.com` names, then the member CA |
 
 The last is written whenever git is wired, whether the claim takes part in
 LFS or not, since git-lfs goes through the proxy either way. It holds
@@ -102,14 +114,16 @@ whose roots don't load gets Mozilla's set (`trust::host_roots`). A user's
 `http.sslCAInfo` that can't be read is left out.
 
 Each `exec` rewrites them when they differ, so a reissued CA reaches open
-shells too, and `rm` deletes them.
+shells too: the sandbox mounts the dir, read-only, not the files. `rm`
+deletes them.
 
 ## An `exec` inside an `exec`
 
 `DEVSANDBOX_EXEC_SET` holds what was set and what stood there before.
 `devsandbox` undoes it first thing (`drop_inherited`), whatever the verb,
 so a nested `exec` starts from the user's own env, for the same instance or
-another, and never chains to the listener. What the shell changed since is
+another, and never chains to the listener. In the sandbox `devsandbox`
+refuses instead. What the shell changed since is
 kept.
 
 ## The listener

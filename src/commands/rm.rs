@@ -133,7 +133,7 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     forget_replaced(&key, &instance_id);
     #[cfg(unix)]
     if container.is_none() {
-        forget_logins(&key, &instance_id);
+        forget_own_dir(&key, &instance_id);
     }
     println!("{}", crate::style::Style::stdout().ok(&format!("removed {key}")));
     Ok(())
@@ -331,11 +331,11 @@ fn forget_answers(key: &str, instance_id: &str) {
 }
 
 #[cfg(unix)]
-fn forget_logins(key: &str, instance_id: &str) {
+pub(super) fn forget_own_dir(key: &str, instance_id: &str) {
     let forgotten = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
-        .and_then(|data| crate::commands::run::host_logins::forget(&data, instance_id));
+        .and_then(|data| crate::commands::run::os_sandbox::forget(&data, instance_id));
     if let Err(e) = forgotten {
-        eprintln!("warning: the CA files of `{key}` stay: {e:#}");
+        eprintln!("warning: what `{key}` kept on this host stays: {e:#}");
     }
 }
 

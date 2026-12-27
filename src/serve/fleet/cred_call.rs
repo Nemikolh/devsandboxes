@@ -183,6 +183,7 @@ pub fn record(entry: &Entry) -> Instance {
         }),
         claims: claims(entry),
         endpoints: Vec::new(),
+        os_sandbox: Default::default(),
         github_repos: entry.github.clone(),
         resend: None,
         placer_access: None,

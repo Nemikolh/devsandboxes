@@ -22,9 +22,9 @@ limitation means editing this file in the same commit.
 - **instances** (host): sandboxes without a container, for work that must
   run on the host itself. Built: `isolation = "none"` on a sandbox, with its
   worktree, record, row, lifecycle commands, `rm` and a plain `exec`, for
-  this host's user only, with devsandbox's git and Claude Code logins in
-  that `exec`. Next: the OS's own sandbox around it, then
-  `devsandbox install deps`.
+  this host's user only, inside the OS's own sandbox (bubblewrap,
+  Seatbelt), with devsandbox's git and Claude Code logins in that `exec`.
+  Next: `devsandbox install deps`.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1166,6 +1166,47 @@ is frozen: no new work on it.
   `run::host::exec`
 - `isolation = "none"` on Windows: refused at `run`.
   `run::host::check_asked_here`
+- [The OS's sandbox](architecture/instances/os-sandbox.md) around
+  `isolation = "none"`, on both systems:
+  - The network is open, the host's own loopback ports included: what can be
+    read can be sent.
+  - Most of the home is readable, `~/.claude`'s history included, and so is
+    the caller's env: a `GITHUB_TOKEN` exported in your shell is there.
+  - Your own programs still act on what is in the folder: build scripts, an
+    editor's workspace settings, a repository inside it with a `.git` of its
+    own, and the state of a rebase or merge you go on with outside.
+  - What is made after an `exec` started isn't covered in it: a new worktree
+    or submodule, another config dir, on Linux also a login file or socket.
+  - git can't write its config inside: `git push -u`, `git remote add`,
+    `git submodule add` and `git config` fail, and deleting a branch prints a
+    warning. A `git checkout` that changes a `devsandboxes.toml` in use fails.
+  - A folder whose `.git` is a symlink, or a submodule's, is refused: what to
+    protect isn't known. `places::Git::of`
+  - What starts a sandbox of its own fails or needs it turned off: Claude
+    Code's, SwiftPM's (`--disable-sandbox`), macro plugins in Xcode, on
+    Ubuntu a browser's.
+- The same, on macOS:
+  - What runs in the iOS simulator is outside the sandbox. `run` says so
+    where Xcode is installed. `os_sandbox::simulator_note`
+  - `/private/tmp` and the user's Darwin temp and cache dirs are shared with
+    every other program, less known sockets. `seatbelt::OTHERS_IN_TEMP`
+  - Your other terminals' `/dev/ttys*` can be written to, not typed into.
+  - What you allowed your terminal app under Privacy & Security goes for what
+    runs inside: with Screen Recording it can take screenshots, and with
+    Accessibility it could press keys in other apps (not tried).
+  - `ps`, signing with a real identity and other uses of the keychain don't
+    work; `DYLD_*` variables don't reach the program; one `exec` can't signal
+    what another started.
+- The same, on Linux:
+  - Abstract unix sockets are reachable, an X server's among them: without
+    its `XAUTHORITY`, but one that lets any local user in is a way out.
+  - A `commondir` written to the git dir points your own git at another
+    repository's config until the process that wrote it, or the next one,
+    ends. `places::set_aside_commondir`
+  - A file replaced outside, as `git config` does, is unprotected in the
+    `exec`s already open: the new one isn't mounted over.
+  - Only x86_64 and aarch64. A git dir whose `config` or `hooks` is a symlink
+    is refused.
 - Logins with `isolation = "none"`: git and Claude Code only, and only in
   `exec`: lifecycle commands don't get them.
   → [host](architecture/credentials/host.md)
@@ -1175,8 +1216,8 @@ is frozen: no new work on it.
   unless it reads `NODE_EXTRA_CA_CERTS`. `access.anthropic.enabled = false`
   turns it off.
 - Logins with `isolation = "none"`: a GitHub remote written without `.git`
-  keeps the user's ssh keys when it is an ssh URL, or when a dotfile
-  rewrites https to ssh; so does one naming a `Host` alias of `~/.ssh/config`.
+  keeps the user's ssh keys, which the OS's sandbox hides, when it is an ssh
+  URL, or when a dotfile rewrites https to ssh; so does one naming a `Host` alias of `~/.ssh/config`.
   `credentials::host_logins::repo_entries`
 - Logins with `isolation = "none"`: an `http.https://github.com/.sslCAInfo`
   of the user's own ranks the same as ours for git-lfs, which may then take

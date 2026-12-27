@@ -185,11 +185,27 @@ pub struct Instance {
     pub build_notes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub git_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "OsSandbox::is_default")]
+    pub os_sandbox: OsSandbox,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
     pub created_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsSandbox {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write: Vec<PathBuf>,
+}
+
+impl OsSandbox {
+    fn is_default(&self) -> bool {
+        *self == OsSandbox::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -601,6 +617,7 @@ mod tests {
                 config_dir: Some("/home/u/.devsandboxes".into()),
                 extra_env: BTreeMap::from([("PR_NUMBER".into(), "42".into())]),
                 forwarded_ports: BTreeMap::from([("8080:3000".into(), 8081)]),
+                os_sandbox: Default::default(),
                 done: Some(1_790_900_000),
                 incarnation: Some("Zx9".into()),
                 claims: vec![crate::credentials::instance::InstanceClaim {

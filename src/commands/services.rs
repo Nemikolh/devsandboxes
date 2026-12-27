@@ -1573,6 +1573,7 @@ ports = ["5432:5432"]
             intercept: None,
             claims: Vec::new(),
             endpoints: Vec::new(),
+            os_sandbox: Default::default(),
             progress: None,
             github_repos: Vec::new(),
             resend: None,
