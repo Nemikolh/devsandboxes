@@ -195,10 +195,16 @@ cited in code and every relative link in the docs.
 requests:
 
 - `test` builds the helper, the page and the sidecar (*Building*),
-  installs gVisor for docker with the binary it built (`devsandbox install
-  gvisor`, run a second time, removed and installed again, so the verb is
-  tested on a real engine), then runs `cargo test --workspace` with `DEVSANDBOX_DEVSBD_REQUIRED=1`,
-  `DEVSANDBOX_WEB_REQUIRED=1` and `DEVSANDBOX_DEVSBTS_REQUIRED=1`: the
+  compiles the suite (`cargo test --workspace --no-run`), installs gVisor
+  for docker with the binary this leaves in `target/debug` (`devsandbox
+  install gvisor`, run a second time, removed and installed again, so the
+  verb is tested on a real engine), then runs `cargo test --workspace`.
+  `cargo run` would compile the whole crate once more: without the
+  dev-dependencies cargo builds `zstd`, which `build.rs` uses, with another
+  profile, and shares nothing downstream of it with the tests. Both `cargo
+  test` steps set `DEVSANDBOX_DEVSBD_REQUIRED=1`,
+  `DEVSANDBOX_WEB_REQUIRED=1` and `DEVSANDBOX_DEVSBTS_REQUIRED=1`, as
+  `build.rs` reruns when one changes: the
   helper-gated tests (*Checks*) have a helper to install, and the binary
   under test embeds the page and the sidecar.
   `DEVSANDBOX_SERVICE_MANAGER_E2E=1` runs `tests/service_manager.rs`,
