@@ -43,6 +43,8 @@ The child gets:
   `.<daemon-pid>-<seq>.out|.err.tmp`, the daemon's pid keeping a draining
   daemon's and its successor's apart. The files are removed once the exit
   is reported; an unreadable spool loses output, not the verb;
+- in `DEVSANDBOX_DEPS_FILE`, the path of a third file beside those,
+  `.<daemon-pid>-<seq>.deps.tmp` ([below](#what-a-refused-verb-needs));
 - for `run`/`rebuild`/`start`, an optional `tty` size its build log tees
   through (coloured output, docker's TTY progress).
 
@@ -62,11 +64,27 @@ branch question, having removed nothing; `run` with `ask` (`run
 version it found unapproved (`claims::parse_unapproved` of the message),
 rolled back.
 
+### What a refused verb needs
+
+A verb refused for something devsandbox can install
+([missing-deps](../instances/missing-deps.md)) writes the list to the file
+of `DEVSANDBOX_DEPS_FILE` (`deps::report`), and the answer is the error
+`missing-deps` with `data {exit, instance, deps}`. The child takes the
+variable out of its env first, so nothing it starts has it, and honours it
+only with `--in-process`. It never creates the file: one whose daemon is
+gone is gone too. The daemon reads through the handle it opened, at a
+non-zero exit, and takes a whole list of known names or nothing
+(`deps::read_report`); anything else is an ordinary `failed`.
+
+An empty list means the checks passed: it is what a detached `start` is
+answered on.
+
 ## Detach and hang-up
 
 - **Detached verbs** (`run`, `rebuild`, `start` with `detach`) answer
   early (`{instance, detached: true, record?}`): `run` and a one-instance
-  `rebuild` once an instance's `progress.pid` is the child's, `start` and
+  `rebuild` once an instance's `progress.pid` is the child's, a
+  one-instance `start` once its checks passed, `start --all` and
   `rebuild --all` right after the spawn (`DetachAt`). The verb runs on.
 - **Held verbs** (`stop`, `rm`, `services.rebuild`, `gc`) always answer at the
   exit; `detach` only means a hang-up doesn't cancel them.
@@ -130,15 +148,17 @@ question (`ask` → `confirm` → resend). A `rebuild` that may
 (`rebuild::may_move`: the config pins another runtime than the recorded one),
 from a TTY, here and not `-d`, isn't sent: it runs in the CLI's process,
 which can ask before a service's data goes. Any other sender's is refused
-where it would ask. One
-question can't come first: a claim version the run's credential hasn't
+where it would ask. Two
+questions can't come first. One is a claim version the run's credential hasn't
 approved, known once the features image is built. A `run` here (not a
 machine's, not `--json`, `-d` or `--place`) on a TTY is sent with `ask`;
 an `approve` answer gets the version's review and the question "Approve
 this claim for `<credential>`?" (`access::ask_approve`, as `access
 approve` shows it), and
 the run is resent, once per credential (`with_answers`); a no is `run`'s
-refusal. The request env is the CLI's whole env (`caller_env`, non-UTF-8 vars dropped), with its colour decision set in it (`style::forward`): the verb writes to spool files, never a terminal.
+refusal. The other is [what is missing](../instances/missing-deps.md#the-offer):
+a verb for this host answered `missing-deps` is sent again once it is
+installed. The request env is the CLI's whole env (`caller_env`, non-UTF-8 vars dropped), with its colour decision set in it (`style::forward`): the verb writes to spool files, never a terminal.
 
 While the request streams, `output` is printed as it comes (a closed
 pipe such as `| head` loses output, not the verb). `-d`, and rm's `ask`

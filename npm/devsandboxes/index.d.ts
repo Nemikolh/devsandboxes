@@ -584,7 +584,7 @@ export interface HelloResult {
 export interface ApiErrorBody {
   code: string;
   message: string;
-  /** Details some codes carry: {@link VerbFailedData} for `failed`. */
+  /** Details some codes carry: {@link VerbFailedData} for `failed`, {@link VerbMissingDepsData} for `missing-deps`. */
   data?: unknown;
 }
 
@@ -2309,6 +2309,16 @@ export interface VerbFailedData {
   instance: string | null;
 }
 
+/** What a host may lack that `devsandbox install deps` can install there. */
+export type MissingDep = 'gvisor-docker' | 'gvisor-podman' | 'bubblewrap' | 'bubblewrap-profile';
+
+/** `data` of a `missing-deps` error: refused, having made nothing, until these are installed on the verb's host. */
+export interface VerbMissingDepsData {
+  exit: number;
+  instance: string | null;
+  deps: MissingDep[];
+}
+
 /** `output` params: a chunk of a verb's stdout or stderr. */
 export interface VerbOutput {
   /** The verb request's id. */
@@ -2825,7 +2835,7 @@ export declare function connect(opts?: ConnectOptions): Promise<Api>;
 
 /**
  * Rejection of an API call. `code` is the daemon's (`not-found`, `invalid`,
- * `denied`, `closed-form`, `conflict`, `unsupported`, `bind-failed`, `failed`, `unknown-method`, `internal`, …) or the client's
+ * `denied`, `closed-form`, `conflict`, `unsupported`, `bind-failed`, `failed`, `missing-deps`, `unknown-method`, `internal`, …) or the client's
  * own: `closed` (the connection ended), `protocol`, `unsupported`.
  */
 export declare class DevsandboxApiError extends Error {
@@ -2833,6 +2843,6 @@ export declare class DevsandboxApiError extends Error {
   readonly code: string;
   /** The method called; `hello` for a failed connect. */
   readonly method: string;
-  /** The error body's `data`, when its code carries some ({@link VerbFailedData} for `failed`). */
+  /** The error body's `data`, when its code carries some ({@link VerbFailedData} for `failed`, {@link VerbMissingDepsData} for `missing-deps`). */
   readonly data?: unknown;
 }

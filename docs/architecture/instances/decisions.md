@@ -472,6 +472,35 @@ that nothing suggests more. Mechanism: [lifecycle](lifecycle.md#on-the-host),
   `state::OsSandbox`, `commands::run::host`, `commands::run::os_sandbox`, `serve::daemon::own_command_line`,
   `serve::fleet::lent::refuse_on_host`
 
+## Only known dependencies are installed
+
+What a sandbox lacks on the host is one of a closed list (`deps::Dep`), and
+devsandbox installs those. Mechanism: [missing-deps](missing-deps.md).
+
+- **A config picks, it never names.** Why: it comes with the repository, and
+  this runs as root. The same goes for a daemon's or another machine's
+  answer: an unknown name makes the whole list void. Rejected: a key
+  for packages to install.
+- **Missing is what the start's own check says.** Why: two ways to tell would
+  end up disagreeing, an install that says "already set up" beside a start
+  that refuses.
+- **Asked in the user's foreground process.** The daemon has no terminal,
+  and `sudo` asks for its password itself: devsandbox never sees it.
+  Rejected: a password field in the dashboard; polkit, which a server
+  doesn't have.
+- **Never for another machine.** This terminal's `sudo` isn't that host's.
+- **One question per dependency.** Why: docker's script holds hashes of
+  what was unpacked, so it can't be shown before the download. What is
+  missing is listed first. Rejected: one question before the scripts are
+  known, a yes to something not yet seen. In the dashboard the modal is the
+  question, and the script is printed before `sudo` runs.
+- **Once.** A command goes on once after an install. Refused again, asking
+  again would change nothing.
+- **A profile that is there stays.** Another file at `/etc/apparmor.d/bwrap`
+  is someone's choice. Rejected: replacing it, with a backup; turning the
+  kernel's restriction off, which opens it for every program.
+- Code: `deps`, `commands::install`, `tui::app::missing_deps`
+
 ## One working tree per instance
 
 A `run` on a folder another instance mounts directly, and every dispatcher

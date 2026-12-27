@@ -1,6 +1,7 @@
-//! `devsandbox install gvisor`: a pinned gVisor, and its registration with
-//! docker or rootless podman (docs/architecture/runtimes.md, *Installing
-//! gVisor*).
+//! `devsandbox install`: a pinned gVisor, and its registration with docker
+//! or rootless podman (docs/architecture/runtimes.md, *Installing gVisor*),
+//! and all that a config needs ([`config`]), bubblewrap included
+//! ([`bubblewrap`]).
 //!
 //! Nothing on the host changes before a yes, on a terminal or by `--yes`:
 //! without either it says what it would do and fails. What is downloaded is
@@ -11,8 +12,11 @@
 //! `--remove` only takes away what this put there, once no container needs it.
 
 mod archive;
+mod bubblewrap;
+mod config;
 mod docker;
 mod podman;
+mod root;
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -20,11 +24,25 @@ use std::process::Command;
 
 use anyhow::{bail, Result};
 
+use crate::deps::Dep;
 use crate::runtime::gvisor::never_on;
 use crate::runtime::installed::{installed_on, missing_note};
 use crate::runtime::{default_runtime, Backend, Runtime};
 
 use archive::{Release, SENTRY, VERSION};
+
+#[cfg_attr(target_os = "macos", allow(unused_imports, reason = "macOS has no bwrap to install"))]
+pub(crate) use bubblewrap::{package_installable, profile_obstacle};
+pub(crate) use config::{deps, install_argv, offer};
+
+pub(crate) fn gvisor_installable(rt: Runtime) -> Option<Dep> {
+    supported(rt, std::env::consts::OS, std::env::consts::ARCH).ok()?;
+    match rt {
+        Runtime::Docker => docker::installable().then_some(Dep::GvisorDocker),
+        Runtime::Podman => podman::installable().then_some(Dep::GvisorPodman),
+        Runtime::Apple => None,
+    }
+}
 
 pub fn gvisor(runtime: Option<Runtime>, remove: bool, yes: bool) -> Result<()> {
     let rt = runtime.unwrap_or_else(default_runtime);

@@ -9,6 +9,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::config::{Isolation, SandboxProperties};
+use crate::deps::{Dep, INSTALL, Missing};
 use crate::runtime::gvisor::{never_on, GvisorSupport};
 use crate::runtime::installed::installed_on;
 use crate::runtime::{every_network, Backend, Runtime};
@@ -37,8 +38,27 @@ fn isolation_decision(
 }
 
 pub(crate) fn isolation_on(rt: &dyn Backend, wanted: Option<Isolation>) -> Result<Vec<String>> {
-    isolation_decision(wanted, || rt.gvisor_support())
-        .map_err(|e| anyhow::anyhow!("{e:#}{}", docker_hint(wanted, rt.runtime(), || installed_on(Runtime::Docker))))
+    isolation_decision(wanted, || rt.gvisor_support()).map_err(|e| {
+        let hint = docker_hint(wanted, rt.runtime(), || installed_on(Runtime::Docker));
+        refused(format!("{e:#}{hint}"), wanted, || gvisor_installable(rt.runtime()))
+    })
+}
+
+fn refused(why: String, wanted: Option<Isolation>, installable: impl FnOnce() -> Option<Dep>) -> anyhow::Error {
+    match (wanted == Some(Isolation::Gvisor)).then(installable).flatten() {
+        Some(dep) => Missing::refusal(Some(dep), format!("{why} ({INSTALL} sets up all that this config needs)")),
+        None => Missing::refusal(None, why),
+    }
+}
+
+fn gvisor_installable(on: Runtime) -> Option<Dep> {
+    #[cfg(unix)]
+    return crate::commands::install::gvisor_installable(on);
+    #[cfg(not(unix))]
+    {
+        let _ = on;
+        None
+    }
 }
 
 fn docker_hint(wanted: Option<Isolation>, on: Runtime, docker_installed: impl FnOnce() -> bool) -> &'static str {
@@ -153,6 +173,19 @@ mod tests {
         for can_have_it in [Runtime::Docker, Runtime::Podman] {
             assert_eq!(docker_hint(gvisor, can_have_it, || true), "", "{can_have_it:?}: its own reason names the install");
         }
+    }
+
+    #[test]
+    fn a_refusal_carries_what_is_missing_only_when_it_can_be_installed() {
+        let gvisor = Some(Isolation::Gvisor);
+        let deps = |e: &anyhow::Error| e.downcast_ref::<Missing>().map(|m| m.deps.clone());
+        let e = refused("no runsc".into(), gvisor, || Some(Dep::GvisorPodman));
+        assert_eq!(deps(&e), Some(vec![Dep::GvisorPodman]));
+        assert!(e.to_string().starts_with("no runsc (") && e.to_string().contains(INSTALL), "{e}");
+        let e = refused("rootless docker".into(), gvisor, || None);
+        assert_eq!((deps(&e), e.to_string().as_str()), (None, "rootless docker"));
+        let e = refused("not built".into(), Some(Isolation::Vm), || panic!("nothing to install for a VM"));
+        assert_eq!(deps(&e), None);
     }
 
     #[test]

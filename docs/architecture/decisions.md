@@ -133,8 +133,8 @@ Mechanism: [runtimes](runtimes.md#installing-gvisor).
 - Why the copies are checked again as root on docker: the unpacked files
   belong to the user until then, and any program of theirs could change one
   between the check and the copy.
-- Why the root script is shown whole: it is the only thing devsandbox runs
-  as root on the host.
+- Why the root script is shown whole: only such scripts
+  (`install::root`) are run as root on the host by devsandbox.
 - Rejected: `runsc` alone, without its `gvisor-bin/` (no sandbox starts);
   the distribution's package or the latest release (another version on each
   host); replacing a working `runsc` that isn't ours.

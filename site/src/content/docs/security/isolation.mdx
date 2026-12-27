@@ -24,7 +24,7 @@ It works with docker and rootless podman, on Linux (x86_64 and aarch64):
 devsandbox install gvisor
 ```
 
-It downloads the gVisor release this devsandbox is tested with, checks its hash and registers it with the runtime your sandboxes use. Pick another with `--runtime docker` or `--runtime podman`.
+It downloads the gVisor release this devsandbox is tested with, checks its hash and registers it with the runtime your sandboxes use. Pick another with `--runtime docker` or `--runtime podman`, or run `devsandbox install deps` to set up each one your config uses.
 
 - **docker** needs root. It shows you the script it will run with `sudo` before it asks, and reloads docker, which leaves your containers running.
 - **podman** needs no root: it adds files to your own data and config directories only.
@@ -94,7 +94,15 @@ It doesn't protect you from:
 
 ### Setting it up
 
-macOS has it already. On Linux, install the `bubblewrap` package. Ubuntu 24.04 also refuses it until you load an AppArmor profile (26.04 has it already):
+macOS has it already. On Linux:
+
+```bash
+devsandbox install deps
+```
+
+It installs what the sandboxes of your config need and your host doesn't have: here bubblewrap, and gVisor for those that ask for it. It shows you the script it will run with `sudo` before it asks. In a terminal or the dashboard, starting a sandbox that lacks something offers the same, then goes on.
+
+It knows apt, dnf and pacman. Elsewhere, install your distribution's `bubblewrap` package. By hand on Ubuntu 24.04, which refuses bubblewrap until you load an AppArmor profile (26.04 has it already):
 
 ```bash
 sudo apt install bubblewrap apparmor-profiles

@@ -28,6 +28,7 @@ mod forms;
 mod identity;
 mod inbox;
 mod links;
+mod missing_deps;
 mod procs;
 mod selection;
 mod terminal;
@@ -151,6 +152,8 @@ pub struct App {
     pending_claim: Option<(String, String, crate::commands::access::ClaimAnswer)>,
     claim_in_flight: BTreeSet<String>,
     pub code_note: Option<String>,
+    pending_install: Option<(Vec<crate::deps::Dep>, PromptAction)>,
+    retried_after_install: Vec<PromptAction>,
     pub stopping: BTreeSet<String>,
     pub starting: BTreeSet<String>,
     after_start: Option<(String, thread_actions::Deferred)>,
@@ -241,6 +244,8 @@ impl App {
             pending_claim: None,
             claim_in_flight: BTreeSet::new(),
             code_note: None,
+            pending_install: None,
+            retried_after_install: Vec::new(),
             stopping: BTreeSet::new(),
             starting: BTreeSet::new(),
             after_start: None,

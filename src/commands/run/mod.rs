@@ -220,6 +220,9 @@ pub fn run(
     let instance_id = unique_instance_id(&state, &instance);
     let container_name = format!("{NAME_PREFIX}{instance_id}");
     let rt = (!sandbox.on_host()).then(|| crate::runtime::of(pin::runtime_for(None, props.runtime, default_runtime())));
+    if let Some(rt) = rt {
+        isolation_on(rt, props.isolation)?;
+    }
     if let Some(rt) = rt
         && rt.is_running(&container_name)?.is_some()
     {

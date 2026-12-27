@@ -96,6 +96,8 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
     match resolved_sandbox(dir, info) {
         Some((config, sandbox)) => {
             run::check_start(sandbox.properties.isolation, || rt.under_gvisor(container), key)?;
+            run::isolation_on(rt, sandbox.properties.isolation)?;
+            crate::deps::report_nothing_missing();
             run::warn_on_drift(rt, dir, container, &sandbox)?;
             let project = services::project_id(dir)?;
             let service_names = sandbox.properties.services.clone().unwrap_or_default();
@@ -172,6 +174,7 @@ fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
             }
         }
         None => {
+            crate::deps::report_nothing_missing();
             let services = stop::service_containers(rt, &info.project, &info.instance_id);
             start_containers(rt, container, &services);
             let established_arch = crate::devsbd::ensure_recorded(key, info, false);

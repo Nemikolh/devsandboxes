@@ -24,6 +24,7 @@ mod credentials;
 mod daemon_config;
 #[cfg(target_os = "linux")]
 mod dbus;
+mod deps;
 mod devsbd;
 #[cfg(unix)]
 mod devsbts;
@@ -103,7 +104,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Command {
     /// List the sandbox configs defined in devsandboxes.toml
     Ls {
@@ -628,7 +629,7 @@ enum Command {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum GuardCommand {
     /// List every set-aside item, newest first: its id, instance, path,
     /// time, findings, and what was put back in its place
@@ -651,7 +652,7 @@ enum GuardCommand {
 }
 
 #[cfg(unix)]
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum AccessCommand {
     /// List credentials: grant, token kind and expiry (never the value),
     /// claim versions, and the instances here that take each
@@ -727,7 +728,7 @@ enum AccessCommand {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum InstallCommand {
     /// Download gVisor and register it, so sandboxes with `isolation =
     /// "gvisor"` run here
@@ -753,10 +754,24 @@ enum InstallCommand {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Install what the sandboxes of this config need here and don't have
+    ///
+    /// gVisor for those with `isolation = "gvisor"`, on the runtime each one
+    /// uses. On Linux, bubblewrap for those with `isolation = "none"`, and
+    /// on Ubuntu 24.04 the AppArmor profile it needs. It lists what is
+    /// missing, then asks for each, showing any script it runs with sudo.
+    /// What it can't set up is named with why, and it then fails.
+    Deps {
+        /// Do it without asking
+        #[arg(short, long)]
+        yes: bool,
+        #[arg(long, hide = true, value_enum, value_delimiter = ',')]
+        only: Vec<deps::Dep>,
+    },
 }
 
 #[cfg(unix)]
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum WebCommand {
     /// Have the daemon run the web dashboard's server, now and whenever it
     /// starts, and print where to reach it
@@ -847,7 +862,7 @@ const REPROBE_HELP: &str = "Probe the runtime's user-namespace mode again (rootf
      with a throwaway container, instead of the cached result";
 
 #[cfg(unix)]
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum ServeCommand {
     /// Start the daemon at login, keep-alive: a systemd user unit (Linux) or
     /// a LaunchAgent (macOS). Run again to refresh its PATH and runtime env
@@ -857,7 +872,7 @@ enum ServeCommand {
 }
 
 #[cfg(unix)]
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum MachineCommand {
     /// Register a machine: an ssh target running devsandbox
     ///
@@ -1028,7 +1043,7 @@ enum MachineCommand {
 }
 
 #[cfg(unix)]
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum KeyCommand {
     /// Replace this host's member key with a new one, countersigned by it
     ///
@@ -1044,7 +1059,7 @@ enum KeyCommand {
 }
 
 #[cfg(unix)]
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 struct AllowArgs {
     /// Run privileged containers
     #[arg(long, value_name = "on|off", value_parser = commands::machine::parse_on_off)]
@@ -1112,7 +1127,7 @@ impl AllowArgs {
 }
 
 #[cfg(unix)]
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum RootsCommand {
     /// Pick roots: existing directories (`~` is this host's home, relative
     /// paths are against the current directory)
@@ -1129,7 +1144,7 @@ enum RootsCommand {
 
 type ThreadArg = commands::inbox::ThreadArg;
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum InboxCommand {
     /// List threads, last change first
     Ls {
@@ -1191,7 +1206,7 @@ enum InboxCommand {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum ServiceCommand {
     /// Recreate a service's container(s) from the current config and rewire
     /// every running sandbox that references it (no sandbox restart)
@@ -1217,6 +1232,9 @@ fn main() -> std::process::ExitCode {
                 let _ = usage.print();
                 return std::process::ExitCode::from(2);
             }
+            if let Some(missing) = e.downcast_ref::<deps::Missing>() {
+                deps::report(&missing.deps);
+            }
             eprintln!("{} {e:?}", style::Style::stderr().paint(style::Role::Danger, "Error:"));
             std::process::ExitCode::FAILURE
         }
@@ -1228,6 +1246,7 @@ fn run() -> Result<()> {
     credentials::host_logins::drop_inherited();
     exe::own_build_stamp();
     let cli = Cli::parse();
+    deps::take_report_file(cli.in_process);
     style::set_choice(cli.color);
     #[cfg(unix)]
     commands::run::os_sandbox::refuse_inside()?;
@@ -1309,9 +1328,22 @@ fn run() -> Result<()> {
     let in_process = cli.in_process || fallback.is_some();
     let detach_refused = || detach_needs_daemon(cli.in_process, fallback.as_deref());
 
-    let result = dispatch(command, &cli.dir, in_process, &detach_refused, &settle);
+    let result = deps::go_on_once_installed(
+        || dispatch(command.clone(), &cli.dir, in_process, &detach_refused, &settle),
+        |missing| asking && offer_install(&cli.dir, missing),
+    );
     settle(result.is_ok());
     result
+}
+
+#[cfg(unix)]
+fn offer_install(dir: &std::path::Path, missing: &[deps::Dep]) -> bool {
+    commands::install::offer(dir, missing)
+}
+
+#[cfg(not(unix))]
+fn offer_install(_: &std::path::Path, _: &[deps::Dep]) -> bool {
+    false
 }
 
 fn dispatch(
@@ -1468,6 +1500,17 @@ fn dispatch(
             {
                 let _ = (runtime, remove, yes);
                 anyhow::bail!("gVisor runs on Linux only")
+            }
+        }
+        Command::Install { cmd: InstallCommand::Deps { yes, only } } => {
+            #[cfg(unix)]
+            {
+                commands::install::deps(dir, &only, yes)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (yes, only);
+                anyhow::bail!("`devsandbox install deps` on Windows: {NOT_SUPPORTED_YET}")
             }
         }
         Command::Exec { interactive, tty, attach, sessions, end, session, service, reserve_255, name, command } => {
@@ -1776,6 +1819,22 @@ mod tests {
         assert_eq!(parse(&["gvisor", "--runtime", "podman", "-y"]).unwrap(), (Some(Runtime::Podman), false, true));
         assert_eq!(parse(&["gvisor", "--runtime=apple", "--remove", "--yes"]).unwrap(), (Some(Runtime::Apple), true, true));
         for bad in [&["gvisor", "--runtime", "lxc"][..], &[], &["kata"]] {
+            let parsed: Result<_, clap::Error> = parse(bad);
+            assert!(parsed.is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn install_deps_takes_no_name_but_those_devsandbox_knows() {
+        use super::InstallCommand;
+        use crate::deps::Dep;
+        let parse = |args: &[&str]| match Cli::try_parse_from(["devsandbox", "install", "deps"].iter().chain(args))?.command {
+            Some(Command::Install { cmd: InstallCommand::Deps { yes, only } }) => Ok((yes, only)),
+            _ => panic!("not install deps"),
+        };
+        assert_eq!(parse(&[]).unwrap(), (false, vec![]));
+        assert_eq!(parse(&["--only=gvisor-docker,bubblewrap", "-y"]).unwrap(), (true, vec![Dep::GvisorDocker, Dep::Bubblewrap]));
+        for bad in [&["--only=curl"][..], &["--only=bubblewrap;id"], &["bubblewrap"]] {
             let parsed: Result<_, clap::Error> = parse(bad);
             assert!(parsed.is_err(), "{bad:?}");
         }

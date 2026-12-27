@@ -21,7 +21,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{MountContext, SandboxProperties, substitute};
 use crate::credentials::host_logins::CLAUDE_TOKEN;
+use crate::deps::{Dep, INSTALL, Missing};
 use crate::state::{Instance, OsSandbox, State};
+#[cfg(not(target_os = "macos"))]
+use crate::commands::install;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux starts bubblewrap; its tests run everywhere"))]
 mod bwrap;
@@ -200,6 +203,10 @@ impl Host {
         }
         places::rules(paths, Access::Hidden)
     }
+}
+
+pub(crate) fn check() -> Result<()> {
+    Host::here()?.ready().map(drop)
 }
 
 pub(super) fn settle(
@@ -427,7 +434,7 @@ impl Host {
         if !cfg!(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))) {
             bail!("the OS's sandbox around `isolation = \"none\"` on this system: {}. {WITHOUT}", crate::NOT_SUPPORTED_YET);
         }
-        let tool = bwrap_in(BWRAP_DIRS)?;
+        let tool = bwrap_in(BWRAP_DIRS, install::package_installable)?;
         let mut probe = Command::new(&tool);
         probe.env_clear().args(["--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run"]);
         probe.args(bwrap::NAMESPACES).args(["--perms", "0700", "--dir", "/run/probe", "--ro-bind"]);
@@ -437,32 +444,41 @@ impl Host {
             return Ok(tool);
         }
         let restricted = std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
-        bail!("{}", bwrap_refused(&String::from_utf8_lossy(&out.stderr), restricted.is_ok_and(|v| v.trim() == "1")))
+        let restricted = restricted.is_ok_and(|v| v.trim() == "1");
+        Err(bwrap_refused(&String::from_utf8_lossy(&out.stderr), restricted, || install::profile_obstacle(&tool)))
     }
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS has no bwrap to look for; its tests run there too"))]
-fn bwrap_in(dirs: &[&str]) -> Result<PathBuf> {
-    let found = dirs.iter().map(|d| Path::new(d).join("bwrap")).find(|p| p.is_file());
-    found.with_context(|| {
-        format!(
-            "`isolation = \"none\"` runs inside bubblewrap, and this host has no `bwrap`: install the `bubblewrap` package \
-             (`sudo apt install bubblewrap`, `sudo dnf install bubblewrap`, `sudo pacman -S bubblewrap`). {WITHOUT}"
-        )
-    })
+fn bwrap_in(dirs: &[&str], installable: impl FnOnce() -> bool) -> Result<PathBuf> {
+    if let Some(found) = dirs.iter().map(|d| Path::new(d).join("bwrap")).find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    let dep = installable().then_some(Dep::Bubblewrap);
+    let how = match dep {
+        Some(_) => format!("{INSTALL} installs it"),
+        None => "install the `bubblewrap` package of your distribution".into(),
+    };
+    Err(Missing::refusal(dep, format!("`isolation = \"none\"` runs inside bubblewrap, and this host has no `bwrap`: {how}. {WITHOUT}")))
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS has no bwrap to be refused; its tests run there too"))]
-fn bwrap_refused(said: &str, restricted: bool) -> String {
+fn bwrap_refused(said: &str, restricted: bool, obstacle: impl FnOnce() -> Option<String>) -> anyhow::Error {
     let said = said.trim();
     if !restricted {
-        return format!("`isolation = \"none\"` runs inside bubblewrap, which doesn't work on this host: {said}. {WITHOUT}");
+        let why = format!("`isolation = \"none\"` runs inside bubblewrap, which doesn't work on this host: {said}. {WITHOUT}");
+        return Missing::refusal(None, why);
     }
-    format!(
-        "`isolation = \"none\"` runs inside bubblewrap, and this host's AppArmor refuses `bwrap` until a profile allows it \
-         ({said}). On Ubuntu 24.04:\n  sudo apt install apparmor-profiles\n  \
-         sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap\n  \
-         sudo apparmor_parser -r /etc/apparmor.d/bwrap\n{WITHOUT}"
+    let (dep, how) = match obstacle() {
+        None => (Some(Dep::BubblewrapProfile), format!("{INSTALL} loads one")),
+        Some(by_hand) => (None, by_hand),
+    };
+    Missing::refusal(
+        dep,
+        format!(
+            "`isolation = \"none\"` runs inside bubblewrap, and this host's AppArmor refuses `bwrap` until a profile allows it \
+             ({said}): {how}. {WITHOUT}"
+        ),
     )
 }
 
@@ -579,12 +595,25 @@ mod tests {
 
     #[test]
     fn a_host_without_bwrap_or_whose_kernel_refuses_it_is_told_what_to_do() {
-        let e = bwrap_in(&["/nowhere", "/nor/here"]).unwrap_err().to_string();
-        assert!(e.contains("install the `bubblewrap` package") && e.contains("`os-sandbox = false`"), "{e}");
-        let e = bwrap_refused("bwrap: setting up uid map: Permission denied\n", true);
-        assert!(e.contains("uid map: Permission denied") && e.contains("apparmor_parser -r") && e.contains("`os-sandbox = false`"), "{e}");
-        let e = bwrap_refused("bwrap: no", false);
-        assert!(!e.contains("AppArmor") && e.contains("bwrap: no") && e.contains("`os-sandbox = false`"), "{e}");
+        let dep = |e: &anyhow::Error| e.downcast_ref::<Missing>().map(|m| m.deps.clone());
+        let nowhere = &["/nowhere", "/nor/here"];
+        let e = bwrap_in(nowhere, || true).unwrap_err();
+        assert_eq!(dep(&e), Some(vec![Dep::Bubblewrap]));
+        assert!(e.to_string().contains(INSTALL) && e.to_string().contains("`os-sandbox = false`"), "{e}");
+        let e = bwrap_in(nowhere, || false).unwrap_err();
+        assert_eq!(dep(&e), None);
+        assert!(e.to_string().contains("install the `bubblewrap` package") && !e.to_string().contains(INSTALL), "{e}");
+
+        let said = "bwrap: setting up uid map: Permission denied\n";
+        let e = bwrap_refused(said, true, || None);
+        assert_eq!(dep(&e), Some(vec![Dep::BubblewrapProfile]));
+        assert!(e.to_string().contains("uid map: Permission denied") && e.to_string().contains(INSTALL), "{e}");
+        let e = bwrap_refused(said, true, || Some("load it yourself".into()));
+        assert_eq!(dep(&e), None);
+        assert!(e.to_string().contains("load it yourself") && !e.to_string().contains(INSTALL), "{e}");
+        let e = bwrap_refused("bwrap: no", false, || panic!("AppArmor isn't what refused"));
+        assert_eq!(dep(&e), None);
+        assert!(!e.to_string().contains("AppArmor") && e.to_string().contains("bwrap: no") && e.to_string().contains("`os-sandbox = false`"), "{e}");
     }
 
     #[test]

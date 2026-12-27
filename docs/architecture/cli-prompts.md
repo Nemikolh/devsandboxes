@@ -66,6 +66,9 @@ records a review's tree as `Fold::plain_lines` prints it):
   profiles`, the first preselected; asked only for a bare name with
   several known profiles on a terminal.
 
+`install` asks with `commands::confirm`, No preselected, once per
+dependency ([missing-deps.md](instances/missing-deps.md)).
+
 All treat a cancel as the safe answer (for the method and profile
 picks: no login). docs/reference/credentials-cli.md
 has what the user sees.

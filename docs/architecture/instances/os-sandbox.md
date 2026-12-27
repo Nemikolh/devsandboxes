@@ -29,8 +29,9 @@ A record without the field means sandboxed. `exec` goes by the record and
 never reads the config for this.
 
 `run`, each `exec` and each hook first check that the sandbox works here
-(`os_sandbox::ready`). When it doesn't, nothing starts and the error says
-what to install or load. There is no way on without it.
+(`Host::ready`). When it doesn't, nothing starts and the error says
+what to do. What devsandbox can install, it
+[offers](missing-deps.md#the-offer). There is no way on without it.
 
 ## The policy
 
@@ -180,4 +181,4 @@ never through `PATH`, which a config can set.
   back and becomes the program.
 - Ubuntu 24.04 and later refuse unprivileged user namespaces but to programs
   with an AppArmor profile that allows them. 26.04 loads one for bwrap; on
-  24.04 the user has to, and the error says how.
+  24.04 [`devsandbox install deps`](missing-deps.md#bubblewrap) does.

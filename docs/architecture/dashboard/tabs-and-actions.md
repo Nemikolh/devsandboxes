@@ -381,7 +381,8 @@ fills the modal if it is still the one open:
   append-only, its last screenful may be redrawn between reads, so the
   longest shared prefix counts too). A removed instance's log (a
   cancelled `run` takes its record along) stays up as last read.
-- `Confirm`: rm's branch question, "cancel the build?", and the identity
+- `Confirm`: rm's branch question, "cancel the build?", the install of what
+  a start lacks (`Confirmed::InstallDeps`), and the identity
   modals (`Confirmed::Identity`/`IdentityOffer`, a listing under the
   question: [Identity modals](#identity-modals)), and `P`'s profile
   picker (`Confirmed::Profile`: the allowed profiles listed, the current
@@ -465,12 +466,16 @@ from `spawn_verb`, each on a thread and connection of its own (lazy
 start), always with `detach: true` and this config root, the caller's env
 and, for build verbs, a pty sized to the build-log modal
 ([../daemon/verbs.md](../daemon/verbs.md)). `run`/`rebuild`/`start` are
-answered once the instance is registered and the build runs on; `stop`/
+answered once the instance is registered (`start`: once its checks passed)
+and the build runs on; `stop`/
 `rm`/`services.rebuild` are held until done. Quitting cancels none. The
 answer becomes a status line (`verb_status`), or for an unanswered rm a
 `confirm` whose `Confirm` modal resends it with `deleteBranch`. A verb
 for a machine's row carries `machine` and its remote root
-(`routed_verb_call`). No daemon, no verb: the dashboard never builds in
+(`routed_verb_call`). A verb refused for want of something devsandbox can
+install here opens a modal offering it (`VerbEnd::MissingDeps`,
+[missing-deps.md](../instances/missing-deps.md#in-the-dashboard)). No
+daemon, no verb: the dashboard never builds in
 its own process.
 
 `rename` (`instances.rename`), profile switches (`instances.setProfile`,

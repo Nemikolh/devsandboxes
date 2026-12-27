@@ -113,7 +113,7 @@ know. A breaking change bumps `protocol`; check it after the hello.
 ## Errors
 
 `{"id":n,"error":{"code":"…","message":"…"}}`. `message` is for humans;
-match on `code`. Some codes add a `data` object (`failed`: *Verbs*); it's
+match on `code`. Some codes add a `data` object (`failed`, `missing-deps`: *Verbs*); it's
 absent otherwise (`confirm` included; `approve`: *Verbs*).
 
 | code | |
@@ -129,6 +129,7 @@ absent otherwise (`confirm` included; `approve`: *Verbs*).
 | `not-running` | the instance isn't running, or its helper didn't come up once woken: no live bridge to its helper (*Endpoints*) |
 | `bind-failed` | a forward's host port couldn't be bound (in use, privileged, an address not on this host) |
 | `failed` | a verb exited non-zero; `data`: `{"exit": n, "instance": name \| null}` (*Verbs*). Also a machine that couldn't be reached: ssh failed, the hello failed or the protocols differ, the link is `unreachable` (*Machines*) |
+| `missing-deps` | a verb was refused, having made nothing, for want of something `devsandbox install deps` can install on the host it runs on; `data`: `failed`'s plus `"deps": [name, …]` (*Verbs*) |
 | `confirm` | an `rm` sent with `ask: true` needs an answer; `message` is the question, nothing was removed (*Verbs*) |
 | `busy` | a limit on how often it may be asked was reached, or the daemon is restarting: a `webPairing.open` past its bounds or during a drain (*Web devices*); the message says in how many seconds to retry |
 | `approve` | a `run` sent with `ask: true` reached a claim version its credential hasn't approved; `data`: `{"credential", "version"}` (short), recorded pending, the run rolled back (*Verbs*) |
@@ -1531,6 +1532,15 @@ last `Error:` line (causes joined with `: `), else its last non-empty
 stderr line, else `` `devsandbox <verb>` exited with <n> ``; `data.exit`
 the exit code (128 + the signal when killed).
 
+**What a host lacks**: a sandbox whose `isolation` needs something
+devsandbox could install is refused with `missing-deps` instead of
+`failed`. `data.deps` lists it, from a fixed set: `gvisor-docker`,
+`gvisor-podman`, `bubblewrap`, `bubblewrap-profile` (its AppArmor
+profile). There is no method to install them: it needs a terminal on that
+host. A client that offers it asks its user, runs `devsandbox install deps`
+there and resends. Never install here for an answer about another
+`machine`.
+
 **`rm`'s question**: without `deleteBranch`, `rm` asks before deleting a
 branch with commits not on its remote, and off a TTY (as here) keeps it.
 With `"ask": true` it answers the error `confirm` instead, `message` the
@@ -1567,7 +1577,8 @@ the placement.
 `{"instance": name | null, "detached": true}`, while the verb runs on:
 for `run` and a single `rebuild` once an instance records the verb's
 process as its builder (plus `"record"`, the `run --json` record without
-its envelope, for `run` with `json`), for `start` and `all` right after
+its envelope, for `run` with `json`), for a single `start` once its
+checks passed, just before the container starts, and for `all` right after
 the spawn. A verb that exits first answers as usual. No notifications follow
 the answer; the client may hang up or send more requests.
 

@@ -34,6 +34,7 @@ User-facing docs live in `site/` (and the config reference in
 - **Config**: [architecture/config.md](architecture/config.md)
 - **Instances**: [lifecycle](architecture/instances/lifecycle.md),
   [os-sandbox](architecture/instances/os-sandbox.md),
+  [missing dependencies](architecture/instances/missing-deps.md),
   [worktrees](architecture/instances/worktrees.md),
   [rebuild and drift](architecture/instances/rebuild-and-drift.md),
   [services](architecture/instances/services.md),

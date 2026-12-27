@@ -46,10 +46,21 @@ jobs:
           target/debug/devsandbox install gvisor --runtime docker --yes | grep "already set up"
           target/debug/devsandbox install gvisor --runtime docker --remove --yes
           target/debug/devsandbox install gvisor --runtime docker --yes
-      - name: Bubblewrap, under the AppArmor profile Ubuntu 26.04 loads itself
+      - name: Install what isolation = "none" needs, under the AppArmor profile Ubuntu 26.04 loads itself
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get remove -y bubblewrap
+          none="$RUNNER_TEMP/none"
+          on_none() { target/debug/devsandbox --in-process -C "$none" "$@"; }
+          mkdir -p "$none/repo"
+          printf '[sandbox.app]\nfolder = "repo"\nisolation = "none"\n' > "$none/devsandboxes.toml"
+          touch "$none/missing"
+          if DEVSANDBOX_DEPS_FILE="$none/missing" on_none run app < /dev/null 2> "$none/refused"; then exit 1; fi
+          grep "devsandbox install deps" "$none/refused"
+          grep -x '\["bubblewrap\(-profile\)\?"\]' "$none/missing"
+          on_none ps --all --json | jq -e '.data.instances == []'
+          if on_none install deps < /dev/null; then exit 1; fi
+          on_none install deps --yes
+          on_none install deps --yes | grep "already set up"
           bwrap --ro-bind / / --unshare-pid --proc /proc true
       - run: cargo test --workspace
         env:
@@ -119,13 +130,24 @@ jobs:
           target/debug/devsandbox install gvisor --runtime podman --yes
         env:
           DEVSANDBOX_RUNTIME: podman
-      - name: Bubblewrap, under the profile Ubuntu 24.04 leaves to the user
+      - name: Install what isolation = "none" needs, with the profile Ubuntu 24.04 leaves to the user
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap apparmor-profiles
-          sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
-          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          none="$RUNNER_TEMP/none"
+          on_none() { target/debug/devsandbox --in-process -C "$none" "$@"; }
+          mkdir -p "$none/repo"
+          printf '[sandbox.app]\nfolder = "repo"\nisolation = "none"\n' > "$none/devsandboxes.toml"
+          touch "$none/missing"
+          if DEVSANDBOX_DEPS_FILE="$none/missing" on_none run app < /dev/null 2> "$none/refused"; then exit 1; fi
+          grep "devsandbox install deps" "$none/refused"
+          grep -x '\["bubblewrap\(-profile\)\?"\]' "$none/missing"
+          on_none ps --all --json | jq -e '.data.instances == []'
+          if on_none install deps < /dev/null; then exit 1; fi
+          on_none install deps --yes
+          on_none install deps --yes | grep "already set up"
           bwrap --ro-bind / / --unshare-pid --proc /proc true
+        env:
+          DEVSANDBOX_RUNTIME: podman
+          DEVSANDBOX_DEVSBD_REQUIRED: "1"
       - run: cargo test --workspace
         env:
           DEVSANDBOX_RUNTIME: podman

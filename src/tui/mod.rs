@@ -252,6 +252,12 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
             }
         }
 
+        if let Some((deps, action)) = app.take_pending_install() {
+            let argv = app.install_argv(&deps);
+            let installed = run_suspended(terminal, argv)?;
+            terminal.clear()?;
+            app.install_ended(action, installed);
+        }
         if let Some(sig) = app.take_pending_signal() {
             daemon.signal(sig);
         }
@@ -465,17 +471,17 @@ fn run(terminal: &mut Term, mut app: App) -> Result<()> {
     Ok(())
 }
 
-fn run_suspended(terminal: &mut Term, argv: std::result::Result<Vec<String>, String>) -> Result<()> {
+fn run_suspended(terminal: &mut Term, argv: std::result::Result<Vec<String>, String>) -> Result<bool> {
     restore();
 
     let result = argv.map_err(|e| anyhow::anyhow!("{e}")).and_then(|argv| {
         std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .status()
-            .map(|_| ())
+            .map(|status| status.success())
             .with_context(|| format!("failed to run {}", argv[0]))
     });
-    if let Err(e) = result {
+    if let Err(e) = &result {
         eprintln!("error: {e:#}");
     }
 
@@ -486,7 +492,7 @@ fn run_suspended(terminal: &mut Term, argv: std::result::Result<Vec<String>, Str
 
     enter()?;
     terminal.hide_cursor()?;
-    Ok(())
+    Ok(result.unwrap_or(false))
 }
 
 fn wait_for_key() {
@@ -714,7 +720,7 @@ fn routed_verb_call(
     Ok((method, params))
 }
 
-fn verb_end(action: &PromptAction, sent: Result<crate::serve::client::Streamed>) -> VerbEnd {
+fn verb_end(action: &PromptAction, machine: Option<&str>, sent: Result<crate::serve::client::Streamed>) -> VerbEnd {
     use crate::serve::client::Streamed;
     if let (PromptAction::Rm { delete_branch: None, .. }, Ok(Streamed::Answer(r))) = (action, &sent)
         && let Some(e) = &r.error
@@ -722,8 +728,17 @@ fn verb_end(action: &PromptAction, sent: Result<crate::serve::client::Streamed>)
     {
         return VerbEnd::Confirm(e.message.clone());
     }
+    let missing = match &sent {
+        Ok(Streamed::Answer(r)) => r.error.as_ref().and_then(crate::serve::verbs_client::missing_deps),
+        _ => None,
+    };
     let (status, failed) = verb_status(action, sent);
-    VerbEnd::Done { status, failed }
+    let placed = matches!(action, PromptAction::Run { place: true, .. });
+    match missing {
+        Some(deps) if machine.is_none() && !placed => VerbEnd::MissingDeps { status, deps },
+        Some(_) => VerbEnd::Done { status: format!("{} · {status}", crate::serve::verbs_client::install_elsewhere(machine, None)), failed },
+        None => VerbEnd::Done { status, failed },
+    }
 }
 
 fn verb_status(action: &PromptAction, sent: Result<crate::serve::client::Streamed>) -> (String, bool) {
@@ -782,7 +797,7 @@ fn spawn_verb(
             let mut conn = endpoint::socket_dir().and_then(|socket| client::connect(&socket, "tui"))?;
             conn.call_streaming(method, params, Duration::from_secs(1), &mut |_| true)
         });
-        let _ = tx.send(verb_end(&action, sent));
+        let _ = tx.send(verb_end(&action, route.machine.as_deref(), sent));
     });
     rx
 }
@@ -1110,13 +1125,42 @@ mod tests {
         };
         let q = "delete branch `b`? it has commits not on its remote";
         let rm = |delete_branch| PromptAction::Rm { instance: "web-2".into(), force: false, delete_branch };
-        assert_eq!(verb_end(&rm(None), answer("confirm", q)), VerbEnd::Confirm(q.into()));
+        assert_eq!(verb_end(&rm(None), None, answer("confirm", q)), VerbEnd::Confirm(q.into()));
         assert_eq!(
-            verb_end(&rm(Some(true)), answer("confirm", q)),
+            verb_end(&rm(Some(true)), None, answer("confirm", q)),
             VerbEnd::Done { status: format!("rm web-2 failed: {q}"), failed: true },
             "asked again after an answer: a failure, never a second modal"
         );
         let ok = Ok(Streamed::Answer(Response { id: Some(1), result: Some(json!({"instance": "web-2", "exit": 0})), error: None }));
-        assert_eq!(verb_end(&rm(None), ok), VerbEnd::Done { status: "removed web-2".into(), failed: false });
+        assert_eq!(verb_end(&rm(None), None, ok), VerbEnd::Done { status: "removed web-2".into(), failed: false });
+    }
+
+    #[test]
+    fn missing_deps_are_offered_for_this_host_and_only_named_for_another() {
+        use crate::deps::Dep;
+        use crate::serve::client::Streamed;
+        use crate::serve::proto::{ErrorBody, Response};
+        use serde_json::json;
+        let start = PromptAction::Start { instance: "web-2".into() };
+        let end = |action: &PromptAction, machine: Option<&str>, deps: serde_json::Value| {
+            let data = Some(json!({"exit": 1, "instance": "web-2", "deps": deps}));
+            let error = Some(ErrorBody { code: "missing-deps".into(), message: "no bwrap".into(), data });
+            verb_end(action, machine, Ok(Streamed::Answer(Response { id: Some(1), result: None, error })))
+        };
+        let status = "start web-2 failed: no bwrap".to_string();
+        assert_eq!(
+            end(&start, None, json!(["bubblewrap"])),
+            VerbEnd::MissingDeps { status: status.clone(), deps: vec![Dep::Bubblewrap] }
+        );
+        assert_eq!(end(&start, None, json!(["curl"])), VerbEnd::Done { status, failed: true });
+        let placed = PromptAction::Run { sandbox: "web".into(), name: None, branch: None, base: None, place: true };
+        for (action, machine, named) in [(&start, Some("box"), "on `box`"), (&placed, None, "placed on")] {
+            match end(action, machine, json!(["bubblewrap"])) {
+                VerbEnd::Done { status, failed: true } => {
+                    assert!(status.contains(named) && status.contains("`devsandbox install deps`") && status.contains("no bwrap"), "{status}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }

@@ -109,7 +109,7 @@ says `os-sandbox = false`. In there only the folder, its git dir and a temp
 dir (`$TMPDIR`) can be written, plus the sandbox's `os-sandbox-write` paths;
 the user's logins, ssh keys and agent are out of reach, git's config and
 hooks are read-only, and `devsandbox` itself refuses to run. On Linux it needs
-the `bubblewrap` package, and the error says what is missing. After
+bubblewrap, which `devsandbox install deps` sets up; the error says so. After
 `devsandbox login github` or `anthropic`, `exec` there logs in git (the
 instance's own GitHub repos only) and Claude Code by env; without, they have
 no login, or the user's own with `os-sandbox = false`. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
@@ -457,6 +457,16 @@ the fleet. To apply a config change, or after a failed lifecycle command,
      rather than passing `--yes` yourself. Off a terminal and without
      `--yes` it only says what it would do, and fails. `--remove` is
      refused while a container uses it.
+   - **`install deps [--yes]`**: installs what the sandboxes of this config
+     need on this host and don't have: gVisor on the runtime each
+     `isolation = "gvisor"` one uses, and on Linux bubblewrap (with its
+     AppArmor profile on Ubuntu 24.04) for `isolation = "none"`. It lists
+     what is missing, then shows each plan and asks. Exit 1 when something
+     can't be set up, named with why. On a terminal, `run`, `start`,
+     `rebuild` and `exec` offer the same and then go on. Off one, or for
+     another machine, they are refused naming this command: as for
+     `install gvisor`, tell the user to run it, on that machine, rather
+     than passing `--yes` yourself.
    - **`serve [--keep-alive]`**, **`serve install|uninstall`**, **`api
      --stdio`** — the host daemon in the foreground, from login, and its API
      relayed over stdin/stdout (plumbing).

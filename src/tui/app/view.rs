@@ -12,6 +12,7 @@ use crate::commands::vscode::Goto;
 use crate::commands::NO_LOGS;
 use crate::config::SandboxText;
 use crate::daemon_config::WebReaches;
+use crate::deps::Dep;
 use crate::serve::api::WebReachChoice;
 use crate::runtime::Runtime;
 use crate::snapshot::PhaseRow;
@@ -321,6 +322,7 @@ impl ConfirmModal {
         match self.action {
             Confirmed::CancelBuild(_)
             | Confirmed::CodeLeak { .. }
+            | Confirmed::InstallDeps { .. }
             | Confirmed::DeviceRevoke { .. }
             | Confirmed::ClaimDrop { .. }
             | Confirmed::AccessRevoke { .. }
@@ -340,6 +342,7 @@ impl ConfirmModal {
             Confirmed::CancelBuild(_)
             | Confirmed::RmBranch { .. }
             | Confirmed::CodeLeak { .. }
+            | Confirmed::InstallDeps { .. }
             | Confirmed::DeviceRevoke { .. }
             | Confirmed::ClaimDrop { .. }
             | Confirmed::AccessRevoke { .. }
@@ -386,6 +389,7 @@ pub(super) enum Confirmed {
     Profile { instance: String, profiles: Vec<String>, current: Option<String>, cursor: usize },
     Attach { instance: String, sessions: Vec<(String, String)>, cursor: usize },
     CodeLeak { instance: String, goto: Option<Goto>, note: Option<String> },
+    InstallDeps { deps: Vec<Dep>, action: PromptAction, status: String },
     DeviceRevoke { id: String, name: String },
     ClaimDrop { credential: String, version: String },
     AccessRevoke { request: String, what: String },
@@ -746,6 +750,8 @@ impl App {
                         self.pending_action = Some(PromptAction::Code { instance, goto, allow_credential_leak: true });
                     }
                     (Confirmed::CodeLeak { .. }, _) => {}
+                    (Confirmed::InstallDeps { deps, action, .. }, Some(true)) => self.pending_install = Some((deps, action)),
+                    (Confirmed::InstallDeps { action, status, .. }, _) => self.not_done(&action, status),
                     (Confirmed::DeviceRevoke { id, name }, Some(true)) => self.device_revoke_confirmed(id, name),
                     (Confirmed::DeviceRevoke { .. }, _) => {}
                     (Confirmed::ClaimDrop { credential, version }, Some(true)) => self.claim_drop_confirmed(credential, version),

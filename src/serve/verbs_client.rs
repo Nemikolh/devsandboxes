@@ -31,9 +31,10 @@ use super::endpoint;
 use super::machines::cli::{choose, found_of, machine_info, resolve_params};
 use super::machines::{Where, parse_name};
 use super::proto::{Notification, Response, Version};
-use super::verbs::{GcParams, RebuildParams, RmParams, RunParams, ServicesRebuildParams, StartParams, StopParams, TtySize};
+use super::verbs::{MISSING_DEPS, GcParams, RebuildParams, RmParams, RunParams, ServicesRebuildParams, StartParams, StopParams, TtySize};
 use crate::Command;
 use crate::commands::run::cancel;
+use crate::deps::{Dep, INSTALL};
 use crate::state::PhaseView;
 
 pub(crate) mod identity;
@@ -201,7 +202,7 @@ pub(crate) fn run(dir: &Path, verb: CliVerb, fed: &Fed) -> Result<Done> {
         if here {
             note_set_aside(prepared.instance.as_deref(), false);
         }
-        let (done, go_on, instance) = send(&mut conn, &verb, prepared)?;
+        let (done, go_on, instance) = send(&mut conn, &root, &verb, prepared)?;
         if here {
             note_set_aside(instance.as_deref(), matches!(verb, CliVerb::Rebuild { .. } | CliVerb::Start { .. } | CliVerb::Stop { .. }));
         }
@@ -235,20 +236,26 @@ fn note_set_aside(instance: Option<&str>, or_every: bool) {
     noted.into_iter().for_each(crate::git_guard::note_instance);
 }
 
-fn send(conn: &mut Conn, verb: &CliVerb, prepared: Prepared) -> Result<(Done, bool, Option<String>)> {
+fn send(conn: &mut Conn, dir: &Path, verb: &CliVerb, prepared: Prepared) -> Result<(Done, bool, Option<String>)> {
     let instance = prepared.instance.clone();
     let machine = prepared.machine.clone();
     let mut last = Streaming::new(instance.clone(), false, None);
-    let answer = with_answers(
-        prepared.params,
-        &mut |params| {
-            let (answer, streaming) = stream(conn, verb, prepared.method, params, instance.clone(), machine.clone())?;
-            last = streaming;
-            Ok(answer)
-        },
-        &mut |question| crate::commands::confirm(question),
-        &mut approve_here,
-    )?;
+    let json = matches!(verb, CliVerb::Run { json: true, .. });
+    let elsewhere = machine.is_some() || matches!(verb, CliVerb::Run { place: true, .. });
+    let on_terminal = crate::commands::guard::asks(std::io::stdin().is_terminal(), std::io::stderr().is_terminal(), json, false);
+    let ask = || {
+        with_answers(
+            prepared.params.clone(),
+            &mut |params| {
+                let (answer, streaming) = stream(conn, verb, prepared.method, params, instance.clone(), machine.clone())?;
+                last = streaming;
+                Ok(answer)
+            },
+            &mut |question| crate::commands::confirm(question),
+            &mut approve_here,
+        )
+    };
+    let answer = go_on_once_installed(on_terminal && !elsewhere, ask, |deps| crate::commands::install::offer(dir, deps))?;
     if let Answer::Ok(v) = &answer
         && last.instance.is_none()
     {
@@ -261,9 +268,13 @@ fn send(conn: &mut Conn, verb: &CliVerb, prepared: Prepared) -> Result<(Done, bo
     let machine = machine.or(last.placed.clone()).or(placed);
     last.finish_stdout();
 
+    let missing_elsewhere = elsewhere && matches!(answer, Answer::Missing(..));
     let ending = ending(answer, last.cancelled);
     if !matches!(ending, Ok(Ending::Detached(_))) {
         last.replay();
+    }
+    if missing_elsewhere {
+        crate::note!("{}", install_elsewhere(machine.as_deref(), prepared.params["root"].as_str().filter(|_| machine.is_some())));
     }
     let (done, go_on) = match ending? {
         Ending::Exit(code) => (Done::Exit(code), code != CANCELLED_EXIT),
@@ -821,6 +832,7 @@ fn note_unreachable(sandbox: &str, call: &mut Call) {
 enum Answer {
     Ok(Value),
     Failed(i32),
+    Missing(i32, Vec<Dep>),
     Confirm(String),
     Approve(Unapproved),
     Error(String),
@@ -839,10 +851,11 @@ impl Answer {
         match reply(r) {
             Reply::Ok(v) => Answer::Ok(v),
             Reply::Old(why) => Answer::Old(why),
-            Reply::Err(e) if e.code == "failed" => {
-                let exit = e.data.as_ref().and_then(|d| d["exit"].as_i64()).and_then(|n| i32::try_from(n).ok());
-                Answer::Failed(exit.filter(|&n| n != 0).unwrap_or(1))
-            }
+            Reply::Err(e) if e.code == "failed" => Answer::Failed(failed_exit(&e)),
+            Reply::Err(e) if e.code == MISSING_DEPS => match missing_deps(&e) {
+                Some(deps) => Answer::Missing(failed_exit(&e), deps),
+                None => Answer::Failed(failed_exit(&e)),
+            },
             Reply::Err(e) if e.code == "confirm" => Answer::Confirm(e.message),
             Reply::Err(e) if e.code == "approve" => {
                 let field = |k: &str| e.data.as_ref().and_then(|d| d[k].as_str()).map(str::to_string);
@@ -856,6 +869,33 @@ impl Answer {
             Reply::Err(e) => Answer::Error(e.message),
         }
     }
+}
+
+fn failed_exit(e: &super::proto::ErrorBody) -> i32 {
+    let exit = e.data.as_ref().and_then(|d| d["exit"].as_i64()).and_then(|n| i32::try_from(n).ok());
+    exit.filter(|&n| n != 0).unwrap_or(1)
+}
+
+pub(crate) fn missing_deps(e: &super::proto::ErrorBody) -> Option<Vec<Dep>> {
+    let deps = e.data.as_ref().filter(|_| e.code == MISSING_DEPS).and_then(|d| crate::deps::parse(&d["deps"]))?;
+    (!deps.is_empty()).then_some(deps)
+}
+
+fn go_on_once_installed(
+    may_offer: bool,
+    mut send: impl FnMut() -> Result<Answer>,
+    offer: impl FnOnce(&[Dep]) -> bool,
+) -> Result<Answer> {
+    match send()? {
+        Answer::Missing(_, deps) if may_offer && offer(&deps) => send(),
+        answer => Ok(answer),
+    }
+}
+
+pub(crate) fn install_elsewhere(machine: Option<&str>, root: Option<&str>) -> String {
+    let on = machine.map_or("the host it was placed on".into(), |m| format!("`{m}`"));
+    let at = root.map(|r| format!(", in {r}")).unwrap_or_default();
+    format!("it is missing on {on}: run {INSTALL} there{at}")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1066,7 +1106,7 @@ fn ending(answer: Answer, cancelled: bool) -> Result<Ending> {
         Answer::Approve(u) => bail!("{}", u.refusal()),
         _ if cancelled => Ending::Exit(CANCELLED_EXIT),
         Answer::Lost => Ending::Lost,
-        Answer::Failed(exit) => Ending::Exit(exit),
+        Answer::Failed(exit) | Answer::Missing(exit, _) => Ending::Exit(exit),
         Answer::Ok(v) if v["detached"] == true => Ending::Detached(v),
         Answer::Ok(_) => Ending::Exit(0),
     })
@@ -1256,6 +1296,50 @@ mod tests {
         let mut again = |_: Value| Ok(Answer::Confirm("q".into()));
         let mut no = |_: &str| Ok(false);
         assert!(with_answers(json!({"ask": true}), &mut again, &mut no, &mut never_approve).is_err());
+    }
+
+    #[test]
+    fn a_verb_is_sent_again_once_after_an_install_and_only_when_it_may_be_offered() {
+        let missing = || Answer::Missing(1, vec![Dep::GvisorDocker]);
+        let tried = |may_offer: bool, installed: Option<bool>, second: Answer| {
+            let mut answers = vec![second, missing()];
+            let mut sent = 0;
+            let answer = go_on_once_installed(
+                may_offer,
+                || {
+                    sent += 1;
+                    Ok(answers.pop().expect("sent a third time"))
+                },
+                |deps| {
+                    assert_eq!(deps, [Dep::GvisorDocker]);
+                    installed.expect("offered")
+                },
+            );
+            (answer.unwrap(), sent)
+        };
+        assert_eq!(tried(true, Some(true), Answer::Ok(json!({"exit": 0}))), (Answer::Ok(json!({"exit": 0})), 2));
+        assert_eq!(tried(true, Some(true), missing()), (missing(), 2), "refused again: shown, not offered again");
+        assert_eq!(tried(true, Some(false), Answer::Failed(3)), (missing(), 1));
+        assert_eq!(tried(false, None, Answer::Failed(3)), (missing(), 1), "--json, no terminal, or on another machine");
+        assert_eq!(ending(missing(), false).unwrap(), Ending::Exit(1));
+    }
+
+    #[test]
+    fn what_another_machine_calls_missing_is_read_as_names_devsandbox_knows_or_as_a_failure() {
+        let answer = |data: Value| {
+            let error = Some(crate::serve::proto::ErrorBody { code: MISSING_DEPS.into(), message: "m".into(), data: Some(data) });
+            Answer::of(Streamed::Answer(Response { id: Some(1), result: None, error }))
+        };
+        assert_eq!(answer(json!({"exit": 1, "deps": ["bubblewrap"]})), Answer::Missing(1, vec![Dep::Bubblewrap]));
+        for data in [json!({"exit": 1, "deps": ["bubblewrap", "nmap"]}), json!({"exit": 1, "deps": []}), json!({"exit": 1}), json!(null)] {
+            assert_eq!(answer(data.clone()), Answer::Failed(1), "{data}");
+        }
+    }
+
+    #[test]
+    fn what_is_missing_elsewhere_is_to_be_installed_there() {
+        assert_eq!(install_elsewhere(Some("box"), Some("/srv/cfg")), "it is missing on `box`: run `devsandbox install deps` there, in /srv/cfg");
+        assert!(install_elsewhere(None, None).contains("on the host it was placed on"));
     }
 
     fn never_approve(_: &str, _: &str) -> Result<bool> {

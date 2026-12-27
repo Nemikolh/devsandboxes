@@ -234,9 +234,9 @@ requests:
   runtime) on macOS, and the unit tests of a host instance's logins, which
   drive the system's `git` and `git-lfs` through a real listener and
   broker (no `git-lfs` skips that test locally, fails it here). The two
-  Linux suites run these too, with bubblewrap: `test` on Ubuntu 26.04,
-  which loads an AppArmor profile for it, `test-podman` on 24.04 with the
-  one its users have to load. On your own Linux machine these tests skip without a `bwrap`
+  Linux suites run these too, with the bubblewrap `devsandbox install deps`
+  sets up: `test` on Ubuntu 26.04, which loads an AppArmor profile for it,
+  `test-podman` on 24.04, where the command does. On your own Linux machine these tests skip without a `bwrap`
   that works.
 - `build-windows` builds `devsandbox` on Windows: a release ships a
   Windows binary and most of the code is `cfg(unix)`, so a wrong gate

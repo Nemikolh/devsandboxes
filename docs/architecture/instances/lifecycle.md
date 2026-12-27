@@ -208,8 +208,9 @@ passed the `run` boundary's checks when first given and aren't re-checked.
 ## Isolation
 
 `isolation::isolation_on` turns the sandbox's `isolation` into `run`
-flags, first thing in `materialize`, so a host that can't give the boundary
-refuses before `initializeCommand`, anything built or pulled. Unset: no
+flags. `run` asks it before it records or removes anything, so a host that
+can't give the boundary leaves nothing behind, and offers
+[what is missing](missing-deps.md#the-offer) when it can be installed. Unset: no
 flags, and `Backend::gvisor_support` isn't called. `"gvisor"`: the flags of
 `GvisorSupport::run_args` (`--runtime runsc` on docker, `--runtime
 devsandbox-gvisor` on podman,
@@ -228,8 +229,8 @@ created (its image is built by then).
 
 A `rebuild` checks both before it removes the old container
 (`isolation::check_rebuild`), so a refusal leaves that one as it was.
-`start` restarts the container with its create flags and doesn't probe
-again, but it refuses a container created without the isolation its config
+`start` restarts the container with its create flags. It probes again
+first, for a gVisor taken away since, and refuses a container created without the isolation its config
 asks for, naming `rebuild` (`isolation::check_start`): the drift warning
 other keys get would let it run with less.
 

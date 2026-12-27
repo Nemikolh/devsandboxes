@@ -111,14 +111,29 @@ fn unseen(why: &str, conf: &Path, containers_conf: Option<&OsString>) -> String 
     }
 }
 
+fn containers_conf() -> Option<OsString> {
+    std::env::var_os("CONTAINERS_CONF").filter(|v| !v.is_empty())
+}
+
+fn is_written(files: &[(PathBuf, String, u32)]) -> bool {
+    files.iter().all(|(path, text, _)| std::fs::read_to_string(path).is_ok_and(|t| t == *text))
+}
+
+pub fn installable() -> bool {
+    let in_place = |paths: &Paths| Ok::<_, anyhow::Error>(is_written(&paths.files()?) && is_pinned(installed_version(&paths.dir).as_deref()));
+    containers_conf().is_none()
+        && check_podman(of(Runtime::Podman)).is_ok()
+        && Paths::here().and_then(|paths| in_place(&paths)).is_ok_and(|in_place| !in_place)
+}
+
 pub fn install(release: &Release, yes: bool) -> Result<()> {
     let rt = of(Runtime::Podman);
     check_podman(rt)?;
     let paths = Paths::here()?;
     let files = paths.files()?;
-    let containers_conf = std::env::var_os("CONTAINERS_CONF").filter(|v| !v.is_empty());
+    let containers_conf = containers_conf();
     let pinned = is_pinned(installed_version(&paths.dir).as_deref());
-    let written = files.iter().all(|(path, text, _)| std::fs::read_to_string(path).is_ok_and(|t| t == *text));
+    let written = is_written(&files);
     match rt.gvisor_support()? {
         GvisorSupport::None(why) if containers_conf.is_some() || (pinned && written) => {
             bail!("{}", unseen(&why, &paths.conf, containers_conf.as_ref()))

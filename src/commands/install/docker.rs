@@ -10,7 +10,6 @@
 //! it would lose a sandbox's files.
 
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -21,6 +20,7 @@ use crate::runtime::{fixed_path, of, Backend, Runtime, INFO_TIMEOUT};
 use crate::serve::machines::ssh::quote;
 
 use super::archive::{fetch, Release, Staging, Unpacked, VERSION};
+use super::root::{root_plan, run_as_root};
 use super::{agreed, can_agree, installed_version, is_pinned, restart_note, running, still_used};
 
 const DIR: &str = "/usr/local/lib/devsandbox/gvisor";
@@ -113,28 +113,6 @@ fn remove_script(registered: bool) -> String {
     fixed_path(&format!("set -eu\n{unregister}rm -rf {DIR}\nrmdir /usr/local/lib/devsandbox 2>/dev/null || true\n"))
 }
 
-fn root_plan(what: &str, script: &str) -> String {
-    let as_root = if is_root() { "this script" } else { "this script with sudo" };
-    let shown: String = script.lines().map(|line| format!("\n  {line}")).collect();
-    format!("{what}, running {as_root}:\n{shown}\n")
-}
-
-fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn run_as_root(script: &str) -> Result<()> {
-    let mut cmd = if is_root() { Command::new("/bin/sh") } else { Command::new("sudo") };
-    if !is_root() {
-        cmd.args(["--", "/bin/sh"]);
-    }
-    let status = cmd.args(["-c", script]).status().context("failed to run the script as root (is sudo installed?)")?;
-    if !status.success() {
-        bail!("the root script failed with status {}", status.code().unwrap_or(1));
-    }
-    Ok(())
-}
-
 fn reloaded(rt: &dyn Backend, done: impl Fn(&DockerRuntimes) -> bool) -> bool {
     let deadline = std::time::Instant::now() + RELOADED_WITHIN;
     loop {
@@ -146,6 +124,11 @@ fn reloaded(rt: &dyn Backend, done: impl Fn(&DockerRuntimes) -> bool) -> bool {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+pub fn installable() -> bool {
+    let rt = of(Runtime::Docker);
+    check_docker(rt).is_ok() && runtimes(rt).is_ok_and(|found| matches!(find(found.runsc.as_ref(), true), Found::Missing { .. }))
 }
 
 pub fn install(release: &Release, yes: bool) -> Result<()> {
@@ -227,6 +210,8 @@ pub fn remove(yes: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     fn at(path: &str, args: &[&str]) -> Registration {

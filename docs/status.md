@@ -24,7 +24,8 @@ limitation means editing this file in the same commit.
   worktree, record, row, lifecycle commands, `rm` and a plain `exec`, for
   this host's user only, inside the OS's own sandbox (bubblewrap,
   Seatbelt), with devsandbox's git and Claude Code logins in that `exec`.
-  Next: `devsandbox install deps`.
+  `devsandbox install deps`, or a yes at a start, sets up what it needs on
+  Linux. Next: sessions and tracked runs.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1158,6 +1159,12 @@ is frozen: no new work on it.
 - `devsandbox install gvisor`: rootful podman, a remote engine and rootless
   docker are refused. aarch64 and podman versions other than 4.9 are
   untested. `commands::install`
+- `devsandbox install deps`: bubblewrap by apt, dnf or pacman only, and its
+  AppArmor profile on apt systems only. dnf and pacman are untested.
+  `commands::install::bubblewrap`
+- `devsandbox install deps`: one that a verb started by `autostart` or a
+  wake lacks is only named in the log or the refusal, never offered.
+  → [missing-deps](architecture/instances/missing-deps.md#not-offered)
 - gVisor covers the sandbox's container only: image builds, feature
   installs and its services run on the engine's ordinary runtime.
   → [runtimes](architecture/runtimes.md#gvisor)

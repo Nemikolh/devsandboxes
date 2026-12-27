@@ -5,6 +5,7 @@
 
 use crate::commands::vscode::Goto;
 use crate::commands::NOTHING_RUNS;
+use crate::deps::Dep;
 use crate::snapshot::{InstanceRow, PhaseRow};
 use crate::state::on_this_host;
 use crate::tui::data::ContainerStatus;
@@ -48,6 +49,7 @@ fn profile_switch(current: Option<&str>, allowed: &[String]) -> ProfileSwitch {
 pub enum VerbEnd {
     Done { status: String, failed: bool },
     Confirm(String),
+    MissingDeps { status: String, deps: Vec<Dep> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,7 +260,9 @@ impl App {
                 self.confirm_rm_branch(instance.clone(), *force, question);
             }
             (_, VerbEnd::Confirm(question)) => self.status = Some(question),
+            (action, VerbEnd::MissingDeps { status, deps }) => self.deps_missing(action, status, deps),
             (action, VerbEnd::Done { status, failed }) => {
+                self.answered_after_install(action);
                 self.status = Some(status);
                 match action {
                     PromptAction::Stop { instance } => {

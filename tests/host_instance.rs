@@ -170,6 +170,17 @@ impl Host {
         self.fed("", args)
     }
 
+    fn with_a_docker_that_has_no_gvisor(&self) -> PathBuf {
+        let (docker, calls) = (self.root.join("bin/docker"), self.root.join("docker-calls"));
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in info) echo '{{\"Runtimes\":{{}},\"OSType\":\"linux\"}}' ;; ps) ;; *) exit 1 ;; esac\n",
+            calls.display()
+        );
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        calls
+    }
+
     fn sh(&self, instance: &str, script: &str) -> Ran {
         self.devsandbox(&["exec", instance, "--", "/bin/sh", "-c", script])
     }
@@ -546,4 +557,27 @@ fn a_folder_swapped_for_a_link_is_not_entered() -> Result<(), String> {
     let ran = host.sh("app", "echo entered");
     assert!(ran.code == Some(1) && ran.stdout.is_empty() && ran.stderr.contains("replaced it with a link"), "{ran}");
     Ok(())
+}
+
+#[test]
+fn install_deps_installs_nothing_where_nothing_is_needed_and_takes_no_name_from_outside_its_list() {
+    let host = Host::new("deps", "os-sandbox = false");
+    assert!(host.devsandbox(&["install", "deps"]).ok().contains("no sandbox of this config needs anything installed"));
+    let forged = host.devsandbox(&["install", "deps", "--only=curl", "--yes"]);
+    assert_eq!(forged.code, Some(2), "{forged}");
+}
+
+#[test]
+fn a_run_refused_for_want_of_gvisor_has_made_nothing_so_it_can_be_run_again() {
+    let host = Host::new("no-gvisor", "os-sandbox = false\n[sandbox.safe]\nfolder = \"repo\"\nimage = \"i\"\nisolation = \"gvisor\"\nruntime = \"docker\"");
+    let calls = host.with_a_docker_that_has_no_gvisor();
+    let before = host.git(&["for-each-ref"]);
+    host.devsandbox(&["run", "safe"]).refused("`isolation = \"gvisor\"` can't be had here");
+    let asked = std::fs::read_to_string(calls).unwrap();
+    let changes = ["run", "rm", "build", "pull", "create", "start", "network"];
+    assert!(!asked.lines().any(|l| changes.iter().any(|verb| l.split(' ').next() == Some(verb))), "{asked}");
+    assert_eq!(host.git(&["for-each-ref"]), before);
+    assert!(!host.root.join("cfg/.worktrees").exists());
+    let state = std::fs::read_to_string(host.root.join("data/devsandbox/state.toml")).unwrap_or_default();
+    assert!(!state.contains("safe"), "{state}");
 }

@@ -466,6 +466,9 @@ left alone when sandboxes can use it, and replaced, which the question says,
 when it drops files. Rootless docker, Docker Desktop and a daemon elsewhere
 are refused.
 
+[`devsandbox install deps`](instances/missing-deps.md) runs the same
+installers for the engines a config's sandboxes use.
+
 **`--remove`** is refused while a container of that engine, running or not,
 uses the runtime, and names them. On podman it deletes the drop-in and the
 directory. On docker it runs `runsc uninstall`, reloads and deletes the
