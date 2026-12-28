@@ -1622,7 +1622,9 @@ impl Config {
                     .map(|key| if own(key) { format!("`{key}`") } else { format!("`{key}` (from what it extends)") })
                     .collect();
                 if !refused.is_empty() {
-                    bail!("sandbox `{name}`: `isolation = \"none\"` runs no container, so {} can't go with it", refused.join(", "));
+                    let has_its_own = properties.caches.is_some() && properties.os_sandbox != Some(false);
+                    let hint = if has_its_own { ". Installs there already have a cache of the instance's own: drop `caches`" } else { "" };
+                    bail!("sandbox `{name}`: `isolation = \"none\"` runs no container, so {} can't go with it{hint}", refused.join(", "));
                 }
             }
             Some(Isolation::Vm) => bail!("sandbox `{name}`: {}", Isolation::Vm.unsupported()),
@@ -2288,6 +2290,7 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
             ("inbox", "inbox = true"),
             ("workspaceFolder", "workspaceFolder = \"/w\""),
             ("userns", "userns = true"),
+            ("caches", "caches = [\"npm\"]"),
         ] {
             let e = err("", &format!("{NONE}\n{line}"));
             assert!(e.contains(&format!("`{key}` can't go with it")), "{key}: {e}");
@@ -2303,6 +2306,9 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert!(e.contains("only devsandbox's native claims take it"), "{e}");
         let e = err("", &format!("{NONE}\nruntime = \"docker\""));
         assert!(e.contains("`runtime = \"docker\"` can't go with it"), "{e}");
+        let already = "Installs there already have a cache of the instance's own";
+        assert!(err("", &format!("{NONE}\ncaches = [\"npm\"]")).contains(already));
+        assert!(!err("", &format!("{NONE}\nos-sandbox = false\ncaches = [\"npm\"]")).contains(already), "they use the user's there");
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! Every command runs `--in-process` with a cleared env, and its own `HOME`
 //! and `XDG_*` dirs under a temp root, so no daemon starts and nothing of
 //! the user's is read or written. The root isn't in the system's temp dir,
-//! which is another one, or writable, inside the OS's sandbox.
+//! which is another one, or writable, inside the OS's sandbox. Only
+//! [`Install`]s have the caller's `PATH` and toolchains, and use the network.
 //!
 //! What a shell can't try, this binary does when started inside by
 //! [`Host::probe`], as [`in_the_sandbox`].
@@ -412,9 +413,10 @@ fn with_no_credential_an_exec_has_the_callers_env_and_says_nothing() -> Result<(
     got.retain(|k| !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].contains(k));
     got.sort();
     let callers_and_the_sandboxs = [
-        "CLAUDE_CONFIG_DIR", "DEVSANDBOX_INSIDE", "GIT_CONFIG_NOSYSTEM", "HOME", "HOST_SAYS", "PATH", "SHELL", "TMPDIR",
-        "TMUX_TMPDIR", "WHO", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
-        "npm_config_userconfig",
+        "BUN_INSTALL_CACHE_DIR", "CARGO_HOME", "CLAUDE_CONFIG_DIR", "DENO_DIR", "DEVSANDBOX_INSIDE", "GIT_CONFIG_NOSYSTEM",
+        "GOCACHE", "GOMODCACHE", "GOPATH", "HOME", "HOST_SAYS", "PATH", "PIP_CACHE_DIR", "SHELL", "TMPDIR", "TMUX_TMPDIR",
+        "UV_CACHE_DIR", "WHO", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
+        "YARN_GLOBAL_FOLDER", "npm_config_cache", "npm_config_store_dir", "npm_config_userconfig", "pnpm_config_store_dir",
     ];
     assert_eq!(got, callers_and_the_sandboxs, "{ran}");
     Ok(())
@@ -646,7 +648,7 @@ fn without_the_oss_sandbox_an_instance_has_all_you_have() {
     let host = Host::new("bare", "os-sandbox = false\npostCreateCommand = '''echo hook > \"$HOME/hook\"'''");
     host.run();
     assert_eq!(std::fs::read_to_string(host.root.join("home/hook")).unwrap(), "hook\n");
-    let ran = host.sh("app", "echo \"$TMPDIR|$DEVSANDBOX_INSIDE|$CLAUDE_CONFIG_DIR\"; echo x > \"$HOME/f\"").ok();
+    let ran = host.sh("app", "echo \"$TMPDIR|$DEVSANDBOX_INSIDE|$CLAUDE_CONFIG_DIR$CARGO_HOME$npm_config_cache\"; echo x > \"$HOME/f\"").ok();
     assert_eq!(ran, format!("{}||\n", host.root.join("tmp").display()));
     assert!(host.root.join("home/f").is_file() && !host.root.join("data/devsandbox/on-host/app/tmp").exists());
 }
@@ -878,6 +880,196 @@ fn an_instances_own_dir_lasts_from_one_exec_to_the_next_until_rm() -> Result<(),
     host.devsandbox(&["exec", "web", "--", env!("CARGO_BIN_EXE_devsandbox"), "ps"]).refused("inside the sandbox of `web`");
     host.devsandbox(&["rm", "web"]).ok();
     assert!(!own.exists());
+    Ok(())
+}
+
+struct Install {
+    tool: &'static str,
+    registry: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    script: &'static str,
+    made: &'static str,
+    cache: &'static str,
+}
+
+const INSTALLS: [Install; 9] = [
+    Install {
+        tool: "cargo",
+        registry: "index.crates.io",
+        files: &[
+            ("Cargo.toml", "[package]\nname = \"probe\"\nedition = \"2021\"\n[dependencies]\ncfg-if = \"=1.0.0\"\n[workspace]\n"),
+            ("src/main.rs", "extern crate cfg_if;\n\nfn main() {}\n"),
+        ],
+        script: "cargo build",
+        made: "target/debug/probe",
+        cache: "cargo/registry",
+    },
+    Install {
+        tool: "go",
+        registry: "proxy.golang.org",
+        files: &[
+            ("go.mod", "module probe\n\ngo 1.18\n\nrequire github.com/pkg/errors v0.9.1\n"),
+            ("main.go", "package main\n\nimport \"github.com/pkg/errors\"\n\nfunc main() { println(errors.New(\"x\") != nil) }\n"),
+        ],
+        script: "go mod tidy && go build -o probe .",
+        made: "probe",
+        cache: "go/pkg/mod/github.com/pkg/errors@v0.9.1",
+    },
+    Install {
+        tool: "npm",
+        registry: "registry.npmjs.org",
+        files: &[("package.json", "{}")],
+        script: "npm install --no-audit --no-fund is-number@7.0.0",
+        made: "node_modules/is-number/index.js",
+        cache: "npm/_cacache",
+    },
+    Install {
+        tool: "pnpm",
+        registry: "registry.npmjs.org",
+        files: &[("package.json", "{}")],
+        script: "pnpm add is-number@7.0.0",
+        made: "node_modules/is-number/index.js",
+        cache: "pnpm-store",
+    },
+    Install {
+        tool: "yarn",
+        registry: "registry.yarnpkg.com",
+        files: &[("package.json", "{}")],
+        script: "yarn add is-number@7.0.0",
+        made: "node_modules/is-number/index.js",
+        cache: "",
+    },
+    Install {
+        tool: "pip3",
+        registry: "pypi.org",
+        files: &[],
+        script: "pip3 install --disable-pip-version-check --target out six==1.17.0",
+        made: "out/six.py",
+        cache: "pip",
+    },
+    Install {
+        tool: "uv",
+        registry: "pypi.org",
+        files: &[],
+        script: "uv pip install --target out six==1.17.0",
+        made: "out/six.py",
+        cache: "uv",
+    },
+    Install {
+        tool: "bun",
+        registry: "registry.npmjs.org",
+        files: &[("package.json", "{}")],
+        script: "bun add is-number@7.0.0",
+        made: "node_modules/is-number/index.js",
+        cache: "bun",
+    },
+    Install {
+        tool: "deno",
+        registry: "registry.npmjs.org",
+        files: &[("main.ts", "import \"npm:is-number@7.0.0\";\n")],
+        script: "deno cache main.ts && echo > cached",
+        made: "cached",
+        cache: "deno",
+    },
+];
+
+fn answers(registry: &str) -> Result<(), String> {
+    let no = |why: String| format!("no network: {registry} can't be reached from outside the sandbox: {why}");
+    let mut addresses = std::net::ToSocketAddrs::to_socket_addrs(&(registry, 443)).map_err(|e| no(e.to_string()))?;
+    let connected = addresses.any(|at| std::net::TcpStream::connect_timeout(&at, Duration::from_secs(5)).is_ok());
+    connected.then_some(()).ok_or_else(|| no("no answer".into()))
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        out.push(entry.path());
+        if entry.file_type().unwrap().is_dir() {
+            out.extend(files_in(&entry.path()));
+        }
+    }
+    out.sort();
+    out
+}
+
+impl Install {
+    fn is_here(&self) -> bool {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()).any(|dir| dir.join(self.tool).is_file())
+    }
+
+    fn within(&self, host: &Host) -> Result<(), String> {
+        answers(self.registry)?;
+        let project = host.repo().join(self.tool);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        for (name, text) in self.files {
+            std::fs::write(project.join(name), text).unwrap();
+        }
+        let script = format!("cd {} && {{ {}; }}", self.tool, self.script);
+        let mut cmd = host.command("", &["exec", "app", "--", "/bin/sh", "-c", &script]);
+        let real_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        cmd.env("PATH", std::env::var_os("PATH").unwrap());
+        cmd.env("RUSTUP_HOME", std::env::var_os("RUSTUP_HOME").unwrap_or_else(|| real_home.join(".rustup").into()));
+        cmd.envs(std::env::var_os("RUSTUP_TOOLCHAIN").map(|toolchain| ("RUSTUP_TOOLCHAIN", toolchain)));
+        let said = host.root.join(format!("{}.log", self.tool));
+        let log = File::create(&said).unwrap();
+        let mut child = cmd.stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let ended = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break Some(status),
+                None if Instant::now() > deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        let said = String::from_utf8_lossy(&std::fs::read(&said).unwrap()).into_owned();
+        let how = ended.map_or("not done within 180 s".into(), |status| status.to_string());
+        let about = format!("{}: {how}, and {} answered just before:\n{said}", self.script, self.registry);
+        assert!(ended.is_some_and(|status| status.success()), "{about}");
+        assert!(project.join(self.made).exists(), "no {}: {about}", self.made);
+        let cache = host.root.join("data/devsandbox/on-host/app/cache").join(self.cache);
+        assert!(cache.is_dir(), "no {}: {about}", cache.display());
+        assert!(!host.repo().join(".pnpm-store").exists() && !project.join(".pnpm-store").exists(), "{about}");
+        Ok(())
+    }
+}
+
+#[test_utils::host_test]
+fn installs_work_with_no_configuration_and_leave_nothing_in_the_home_nor_after_rm() -> Result<(), String> {
+    let (here, missing): (Vec<Install>, Vec<Install>) = INSTALLS.into_iter().partition(Install::is_here);
+    for install in missing {
+        assert_ne!(install.tool, "cargo", "what runs this test is on its PATH");
+        eprintln!("{} isn't installed here, so it isn't tried", install.tool);
+    }
+    let host = Host::new("installs", "");
+    host.run();
+    host.sh("app", "true").ok();
+    let outside = || ["home", "cache"].map(|dir| files_in(&host.root.join(dir)));
+    let before = outside();
+    std::thread::scope(|scope| {
+        let running: Vec<_> = here.iter().map(|install| (install.tool, scope.spawn(|| install.within(&host)))).collect();
+        let ended: Vec<_> = running.into_iter().map(|(tool, thread)| (tool, thread.join())).collect();
+        let failed: Vec<&str> = ended.iter().filter(|(_, result)| result.is_err()).map(|(tool, _)| *tool).collect();
+        assert!(failed.is_empty(), "failed, each as said above: {failed:?}");
+        ended.into_iter().try_for_each(|(_, result)| result.unwrap())
+    })?;
+    assert_eq!(outside(), before);
+    host.devsandbox(&["rm", "app"]).ok();
+    assert_eq!(files_in(&host.root.join("data/devsandbox/on-host")), Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test_utils::host_test]
+fn a_cache_opened_in_the_home_is_the_one_used() -> Result<(), String> {
+    let host = Host::new("opened", "os-sandbox-write = [\"~/.npm\"]\ncontainerEnv = { UV_CACHE_DIR = \"/mine\" }");
+    host.run();
+    let said = host.sh("app", "echo x > \"$npm_config_cache/f\"; echo x > \"$XDG_CACHE_HOME/f\"; echo \"$UV_CACHE_DIR\"").ok();
+    assert_eq!(said, "/mine\n");
+    assert!(host.root.join("home/.npm/f").is_file());
+    assert!(host.root.join("data/devsandbox/on-host/app/cache/f").is_file());
     Ok(())
 }
 

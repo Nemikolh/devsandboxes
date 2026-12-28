@@ -439,9 +439,14 @@ that nothing suggests more. Mechanism: [lifecycle](lifecycle.md#on-the-host),
   git, not yours. Rejected: a clone per instance, which loses the shared
   branches; the git dir read-only but for its known writable children, as
   deleting a ref, a stash and a rebase make lock files at its top.
-- **No cache of a tool is writable unless named.** What is cached inside
-  would be run outside. Rejected: the usual ones by default, which is how
-  other sandboxes do it and a way out that nobody sees.
+- **Tools' caches are the instance's own**, set by env, so that installing
+  dependencies works with no configuration, and `rm` deletes them. Why: what
+  is cached inside would be run by your next build outside, the rule of
+  [per-instance caches](#per-instance-caches). The home's are shared only
+  where the sandbox names them. Rejected: the home's writable, which is how
+  other sandboxes do it and a way out that nobody sees; the home's read-only
+  as a seed, which most tools have no setting for, and copying them costs
+  what downloading does. The cost: each instance downloads its own.
 - **Its own `CLAUDE_CONFIG_DIR`.** The user's holds settings that run
   commands outside. Rejected: a copy of the user's settings, whose hooks and
   servers may name what isn't reachable.

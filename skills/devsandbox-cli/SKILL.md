@@ -105,8 +105,9 @@ name). Off a TTY it is a missing-argument usage error (exit 2), like any require
 An instance whose sandbox says `isolation = "none"` has no container: it is a
 folder on the host, its status reads `host`, and `exec` runs there as the
 host user, inside bubblewrap (Linux) or Seatbelt (macOS) unless the sandbox
-says `os-sandbox = false`. In there only the folder, its git dir and a temp
-dir (`$TMPDIR`) can be written, plus the sandbox's `os-sandbox-write` paths;
+says `os-sandbox = false`. In there only the folder, its git dir, a temp
+dir (`$TMPDIR`) and package caches of its own can be written, plus the
+sandbox's `os-sandbox-write` paths; installing dependencies works as usual;
 the user's logins, ssh keys and agent are out of reach, git's config and
 hooks are read-only, and `devsandbox` itself refuses to run. On Linux it needs
 bubblewrap, which `devsandbox install deps` sets up; the error says so. After

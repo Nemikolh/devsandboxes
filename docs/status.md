@@ -1194,6 +1194,21 @@ is frozen: no new work on it.
     warning. A `git checkout` that changes a `devsandboxes.toml` in use fails.
   - A folder whose `.git` is a symlink, or a submodule's, is refused: what to
     protect isn't known. `places::Git::of`
+  - rustup can't add a toolchain or component, such as one a
+    `rust-toolchain.toml` names, nor uv a Python: install it outside first.
+  - Global installs land in the instance's dir, off `PATH`, and go with it
+    (`cargo install`, `go install`), or fail (`npm install -g`, `uv tool
+    install`, `go install` with `GOBIN` set).
+  - `~/.cargo/config.toml` isn't read when the folder is outside the home,
+    nor is the config of a `CARGO_HOME` elsewhere.
+    → [os-sandbox](architecture/instances/os-sandbox.md#cargo_home)
+  - Caches devsandbox sets no variable for are read-only: Gradle's, Maven's,
+    NuGet's, CocoaPods', and on macOS all in `~/Library/Caches` but Go's,
+    pip's and Deno's. `os-sandbox-write` opens them. `caches::CACHES`
+  - Each instance downloads its own packages, without the shared package
+    cache. On Linux, tools that hard link from their cache copy instead.
+  - npm warns of an unknown `store-dir` at each command: the variable is
+    pnpm 10's. A later npm is to refuse such names.
   - What starts a sandbox of its own fails or needs it turned off: Claude
     Code's, SwiftPM's (`--disable-sandbox`), macro plugins in Xcode, on
     Ubuntu a browser's.

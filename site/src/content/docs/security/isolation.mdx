@@ -80,7 +80,7 @@ Everything devsandbox starts there, lifecycle commands included, runs inside you
 
 | | inside |
 |---|---|
-| **Can be written** | the instance's folder, its git repository, a temp dir of its own, and what you name in `os-sandbox-write` |
+| **Can be written** | the instance's folder, its git repository, a temp dir and package caches of its own, and what you name in `os-sandbox-write` |
 | **Can't be read** | your SSH keys, keychain, browser profiles, shell history, cloud and package registry logins, your Claude Code login, and devsandbox's own data |
 | **Can't be reached** | ssh-agent, Docker, Podman, your tmux, your other processes |
 | **Read-only** | git's config and hooks and your `devsandboxes.toml`, as your own programs act on them |
@@ -112,9 +112,20 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap
 
 A host where it doesn't work refuses the `run` and tells you why. It never runs without it.
 
+### Installing dependencies
+
+cargo, npm, pnpm, Yarn, Bun, Deno, Go, pip and uv install with nothing to set up. Each instance has caches of its own, which `rm` deletes, so your own builds never use a package that was cached in a sandbox. The first install in each instance downloads everything.
+
+- `cargo install` and `go install` put programs in the instance's own dir, not on your `PATH`. `npm install -g` fails.
+- rustup can't add a toolchain, nor uv a Python. Install it in your own terminal first.
+- Other tools that keep downloads in `~/.cache` look in the instance's cache too, so what they had, such as Playwright's browsers, is downloaded again.
+- npm prints a warning about an unknown `store-dir`. It is harmless: the setting is there for pnpm.
+
+To place a cache yourself, set the tool's variable in `containerEnv`.
+
 ### Letting it write more
 
-Tools' caches outside the folder are read-only. Name those you need:
+Other paths outside the folder are read-only, the caches of tools such as Gradle and Maven included. Name those you need:
 
 ```toml title="devsandboxes.toml"
 [sandbox.ios]
@@ -127,7 +138,7 @@ os-sandbox-write = [
 ]
 ```
 
-Your next build outside uses what is in a cache, so each one is a way out: a path inside the folder is safer when the tool lets you pick one. SwiftPM starts a sandbox of its own, which can't run inside this one: use `swift build --disable-sandbox`. Claude Code's own sandbox can't start there either.
+Your next build outside uses what is in a cache, so each one is a way out: a path inside the folder is safer when the tool lets you pick one. Naming a cache of a tool above, such as `~/.npm`, makes the tool use it instead of the instance's own. SwiftPM starts a sandbox of its own, which can't run inside this one: use `swift build --disable-sandbox`. Claude Code's own sandbox can't start there either.
 
 ### Turning it off
 

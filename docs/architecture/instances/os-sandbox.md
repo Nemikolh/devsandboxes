@@ -8,8 +8,9 @@ instance, or changing what one may touch.
 
 Code, in `src/commands/run/os_sandbox/`: `mod.rs` (the one way in,
 `os_sandbox::command`, and the rest of the I/O), `policy.rs` (the rules,
-pure), `places.rs` (what they name on this host), `seatbelt.rs` and
-`bwrap.rs` (the rules written out, pure).
+pure), `places.rs` (what they name on this host), `caches.rs` (where tools
+keep what they download), `seatbelt.rs` and `bwrap.rs` (the rules written
+out, pure).
 
 It is weaker than a container: the host's kernel, most of its files and its
 network stay in view. What it takes away is what a process has no reason to
@@ -42,7 +43,7 @@ where a path really is. One that isn't UTF-8 or has a line break is refused.
 
 | access | what |
 |---|---|
-| writable | the instance's folder; the shared git dir; its own `tmp`, `claude` and `npm` ([below](#its-own-dir)); the `os-sandbox-write` paths; the `worktree-link` store when it has one |
+| writable | the instance's folder; the shared git dir; its own `tmp`, `claude`, `npm` and `cache` ([below](#its-own-dir)); the `os-sandbox-write` paths; the `worktree-link` store when it has one |
 | writable, less other programs' sockets | macOS only: `/private/tmp`, `DARWIN_USER_TEMP_DIR`, `DARWIN_USER_CACHE_DIR`, which Xcode and clang need |
 | read-only inside those | what your own programs act on outside, below; devsandbox's cache dir |
 | hidden, neither read nor written | devsandbox's data, config, state and runtime dirs; the logins, browser profiles and shell histories of `places::hidden`, where they usually are and where `XDG_*`, `GH_CONFIG_DIR`, `DOCKER_CONFIG`, `CARGO_HOME`, `GNUPGHOME`, `KUBECONFIG` and the like moved them |
@@ -65,9 +66,10 @@ otherwise get past a rule on `.git/config`.
 Commits, branches, fetches and new objects work. What writes git's config
 doesn't: `git push -u` pushes and then fails to record the upstream.
 
-No tool cache is writable by default: a package cached from inside would be
-run by your next build outside. A sandbox names the ones it accepts with
-`os-sandbox-write`. A path that is or holds the home, or holds or is inside
+The home's tool caches are read-only: a package cached from inside would be
+run by your next build outside. Tools have [caches of the instance's
+own](#tools-caches) instead, and a sandbox names the home's it accepts to
+share with `os-sandbox-write`. A path that is or holds the home, or holds or is inside
 a hidden one, is refused (`policy::refused`).
 
 **What inside could have changed** since the last start is checked: the
@@ -88,22 +90,78 @@ which wins:
 | `CLAUDE_CONFIG_DIR` | the instance's `claude` |
 | `npm_config_userconfig` | an empty file: npm fails on a `~/.npmrc` it can't read |
 | `XDG_RUNTIME_DIR` | Linux: a private one |
+| the tools' cache variables | dirs in the instance's `cache` ([below](#tools-caches)) |
 
 A socket the sandbox's own env names in `SSH_AUTH_SOCK` or `DOCKER_HOST` is
 left open. `DEVSANDBOX_INSIDE` holds the instance's name, and any
 `devsandbox` started with it refuses (`os_sandbox::refuse_inside`): its data
 isn't there.
 
+### Tools' caches
+
+Installing dependencies works with no configuration: `caches::CACHES` points
+each tool at a dir of the instance's `cache`. The policy's own paths, such as
+devsandbox's cache dir, are found from the caller's env, before this.
+
+| variable | in `cache` | what else it moves |
+|---|---|---|
+| `CARGO_HOME` | `cargo` | `config.toml`, `credentials.toml` and `bin`, [below](#cargo_home) |
+| `npm_config_cache` | `npm` | npm's logs and what `npx` fetched |
+| `npm_config_store_dir`, `pnpm_config_store_dir` | `pnpm-store` | nothing. pnpm up to 10 reads the first, later ones the second |
+| `YARN_GLOBAL_FOLDER` | `yarn-berry` | Yarn 2+'s shared cache; in Yarn 1, the packages of `yarn global add` |
+| `BUN_INSTALL_CACHE_DIR` | `bun` | nothing: global installs stay in `BUN_INSTALL` |
+| `DENO_DIR` | `deno` | compiled modules and `localStorage` |
+| `GOPATH` | `go` | `bin`, where `go install` puts programs; the checksum database's state (`pkg/sumdb`), which `go mod tidy` writes and no other variable moves; `src`, for code built without modules |
+| `GOMODCACHE` | `go/pkg/mod` | the Go toolchains a `go.mod` asks for. Set though it follows `GOPATH`, as the user may have set it |
+| `GOCACHE` | `go-build` | nothing |
+| `PIP_CACHE_DIR` | `pip` | nothing |
+| `UV_CACHE_DIR` | `uv` | nothing: Pythons and tools uv installs stay in the home |
+| `XDG_CACHE_HOME` | `cache` itself | every other tool that goes by it, corepack and Yarn 1 on Linux among them |
+
+- **The sandbox's own env wins**, name by name; npm's and pnpm's names count
+  in any case, as they read them.
+- **A cache opened with `os-sandbox-write` stays in use.** When the dir a
+  tool would use outside (the caller's variable, else its usual place on this
+  OS) overlaps an opened path, the variable is set to that dir. Set, not left
+  alone: a tool with no variable of its own set would follow
+  `XDG_CACHE_HOME`. A path inside two of them, such as `~/.cache/uv`, counts
+  for the narrower only. Opening a part is enough, as `~/.cargo` itself
+  can't be opened: it holds a login.
+- **`YARN_CACHE_FOLDER` is not set**: in Yarn 2+ it would replace the
+  `.yarn/cache` a repo commits. Yarn 1 finds a dir it can write by itself.
+- **npm warns** about `npm_config_store_dir` ("Unknown env config") at each
+  command. It is set all the same: without it pnpm 10 picks the home's store
+  when the project is the instance's folder, and fails.
+- **What was only read is out of sight** with `XDG_CACHE_HOME` moved, as with
+  the others: browsers Playwright downloaded, models of Hugging Face, package
+  managers of corepack. They are downloaded again, or the sandbox's
+  `containerEnv` points the variable back.
+
+#### CARGO_HOME
+
+- `PATH` keeps `~/.cargo/bin`. `cargo install` puts programs in the
+  instance's `cargo/bin`, where cargo finds its subcommands.
+- `~/.cargo/config.toml` is still read when the folder is under the home, as
+  cargo looks for `.cargo` in each dir above the one it runs in. When the
+  folder is elsewhere, or the user's `CARGO_HOME` isn't `~/.cargo`, it isn't.
+  It isn't carried over: relative paths in it would lead elsewhere, it can
+  hold a registry token, and run from a dir under the home, cargo would load
+  it twice and join its arrays twice.
+- rustup's dir (`RUSTUP_HOME`) is not moved, and stays read-only: the
+  toolchains installed work, and one that isn't can't be added.
+
 ## Its own dir
 
 `on-host/<instance id>/` in the data dir, by id so that `rename` moves
-nothing. `rm`, or a rolled back `run`, deletes it.
+nothing. `rm`, or a rolled back `run`, deletes it, the read-only dirs of
+Go's module cache included (`os_sandbox::forget`).
 
 | dir | |
 |---|---|
 | `tmp` | temp files, shared by the instance's `exec`s, so a tmux started in one is reached from the next |
 | `claude` | Claude Code's config dir. `~/.claude` can't be writable, as its settings run commands outside, and its login is hidden. Seeded to skip the onboarding when devsandbox's login is wired |
 | `npm` | the empty user config |
+| `cache` | [what tools download](#tools-caches) |
 | `ca` | [the CA files](../credentials/host.md#the-ca-files), read-only inside |
 | `sessions`, `runs` | records and sockets of [what still runs](lifecycle.md#what-still-runs). Hidden inside, as the rest of the data dir, so code there can't list, forge or connect to them |
 

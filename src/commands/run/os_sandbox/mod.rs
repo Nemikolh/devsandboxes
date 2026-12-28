@@ -28,6 +28,7 @@ use crate::commands::install;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux starts bubblewrap; its tests run everywhere"))]
 mod bwrap;
+mod caches;
 mod places;
 mod policy;
 mod seatbelt;
@@ -73,10 +74,23 @@ pub(crate) fn own_dir(data: &Path, instance_id: &str) -> PathBuf {
 
 pub(crate) fn forget(data: &Path, instance_id: &str) -> Result<()> {
     let dir = own_dir(data, instance_id);
-    match std::fs::remove_dir_all(&dir) {
+    let removed = std::fs::remove_dir_all(&dir).or_else(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => {
+            open_dirs(&dir);
+            std::fs::remove_dir_all(&dir)
+        }
+        _ => Err(e),
+    });
+    match removed {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).with_context(|| format!("cannot remove {}", dir.display())),
         _ => Ok(()),
     }
+}
+
+fn open_dirs(dir: &Path) {
+    let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).for_each(|e| open_dirs(&e.path()));
 }
 
 pub(crate) fn refuse_inside() -> Result<()> {
@@ -102,6 +116,7 @@ struct Own {
     temp: PathBuf,
     claude: PathBuf,
     npm: PathBuf,
+    cache: PathBuf,
     ca: PathBuf,
 }
 
@@ -115,7 +130,7 @@ impl Own {
             builder.create(&path).with_context(|| format!("cannot create {}", path.display()))?;
             path.canonicalize().with_context(|| format!("cannot resolve {}", path.display()))
         };
-        let own = Own { temp: made("tmp")?, claude: made("claude")?, npm: made("npm")?, ca: made("ca")? };
+        let own = Own { temp: made("tmp")?, claude: made("claude")?, npm: made("npm")?, cache: made("cache")?, ca: made("ca")? };
         create_if_missing(&own.npmrc(), "")?;
         Ok(own)
     }
@@ -135,7 +150,15 @@ fn create_if_missing(path: &Path, text: &str) -> Result<()> {
     }
 }
 
-fn env_inside(key: &str, host: &Env, recorded: &BTreeMap<String, String>, own: &Own, linux: Option<u32>) -> Env {
+fn env_inside(
+    key: &str,
+    host: &Env,
+    recorded: &BTreeMap<String, String>,
+    own: &Own,
+    home: &Path,
+    opened: &[PathBuf],
+    linux: Option<u32>,
+) -> Env {
     let mut env = host.clone();
     env.retain(|name, _| !DROPPED.iter().any(|d| name == d));
     let temp = if linux.is_some() { Path::new("/tmp") } else { &own.temp };
@@ -146,6 +169,8 @@ fn env_inside(key: &str, host: &Env, recorded: &BTreeMap<String, String>, own: &
     if let Some(uid) = linux {
         env.insert("XDG_RUNTIME_DIR".into(), bwrap::runtime_dir(uid).into());
     }
+    caches::set(&mut env, home, &own.cache, opened, linux.is_none());
+    env.retain(|name, _| !recorded.keys().any(|k| caches::same_variable(name, k)));
     env.extend(recorded.iter().map(|(k, v)| (k.into(), v.into())));
     env.insert(INSIDE.into(), key.into());
     env
@@ -387,7 +412,7 @@ pub(super) fn command(
     let own = Own::make(&data, &info.instance_id)?;
     let uid = unsafe { libc::getuid() };
     let recorded = info.exec_env();
-    let mut env = env_inside(key, &host.env, &recorded, &own, cfg!(target_os = "linux").then_some(uid));
+    let mut env = env_inside(key, &host.env, &recorded, &own, &home, &info.os_sandbox.write, cfg!(target_os = "linux").then_some(uid));
     let readable = env.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).collect();
     env.extend(logins(&readable).into_iter().map(|(k, v)| (k.into(), v.into())));
     if env.contains_key(OsStr::new(CLAUDE_TOKEN)) {
@@ -445,7 +470,7 @@ fn policy_of(host: &Host, info: &Instance, home: &Path, own: &Own, git: &Git, re
     if cfg!(target_os = "linux") {
         rules.retain(|r| r.kind != Kind::Absent);
     }
-    let written = [&info.folder, &own.temp, &own.claude, &own.npm].into_iter().chain(&info.os_sandbox.write);
+    let written = [&info.folder, &own.temp, &own.claude, &own.npm, &own.cache].into_iter().chain(&info.os_sandbox.write);
     rules.extend(places::rules(written.cloned(), Access::Writable));
     rules.extend(places::rules(shared_temp(), Access::SharedTemp));
     rules.extend(git.rules());
@@ -674,13 +699,19 @@ mod tests {
     }
 
     fn own() -> Own {
-        Own { temp: "/d/web/tmp".into(), claude: "/d/web/claude".into(), npm: "/d/web/npm".into(), ca: "/d/web/ca".into() }
+        let dir = |name: &str| Path::new("/d/web").join(name);
+        Own { temp: dir("tmp"), claude: dir("claude"), npm: dir("npm"), cache: dir("cache"), ca: dir("ca") }
+    }
+
+    fn inside(host: &Env, recorded: &BTreeMap<String, String>, linux: Option<u32>) -> Env {
+        env_inside("web", host, recorded, &own(), Path::new("/nowhere/u"), &[], linux)
     }
 
     #[test]
     fn the_env_loses_what_leads_outside_unless_the_sandbox_sets_it() {
         let host = env(&[("SSH_AUTH_SOCK", "/a"), ("DISPLAY", ":0"), ("TMPDIR", "/t"), ("NPM_CONFIG_USERCONFIG", "/n"), ("LANG", "C")]);
-        let mac = env_inside("web", &host, &BTreeMap::new(), &own(), None);
+        let mut mac = inside(&host, &BTreeMap::new(), None);
+        mac.retain(|_, v| !Path::new(v).starts_with("/d/web/cache"));
         let want = env(&[
             ("LANG", "C"),
             ("TMPDIR", "/d/web/tmp"),
@@ -691,10 +722,46 @@ mod tests {
         ]);
         assert_eq!(mac, want);
         let recorded = [("SSH_AUTH_SOCK", "/mine"), ("CLAUDE_CONFIG_DIR", "/c"), (INSIDE, "no")].map(|(k, v)| (k.into(), v.into())).into();
-        let linux = env_inside("web", &host, &recorded, &own(), Some(7));
+        let linux = inside(&host, &recorded, Some(7));
         let got = |name: &str| linux.get(OsStr::new(name)).and_then(|v| v.to_str());
         assert_eq!((got("SSH_AUTH_SOCK"), got("CLAUDE_CONFIG_DIR"), got(INSIDE)), (Some("/mine"), Some("/c"), Some("web")));
         assert_eq!((got("TMPDIR"), got("XDG_RUNTIME_DIR"), got("DISPLAY")), (Some("/tmp"), Some("/run/user/7"), None));
+    }
+
+    #[test]
+    fn the_sandboxs_own_env_places_a_cache_before_the_instances_does() {
+        let host = env(&[("CARGO_HOME", "/host/cargo"), ("npm_config_cache", "/host/npm")]);
+        let recorded = [("CARGO_HOME", "/mine/cargo"), ("NPM_CONFIG_CACHE", "/mine/npm")].map(|(k, v)| (k.into(), v.into())).into();
+        for linux in [None, Some(7)] {
+            let got = inside(&host, &recorded, linux);
+            let got = |name: &str| got.get(OsStr::new(name)).and_then(|v| v.to_str());
+            assert_eq!((got("CARGO_HOME"), got("NPM_CONFIG_CACHE")), (Some("/mine/cargo"), Some("/mine/npm")));
+            assert_eq!(got("npm_config_cache"), None, "npm would read either");
+            assert_eq!(got("UV_CACHE_DIR"), Some("/d/web/cache/uv"));
+        }
+    }
+
+    #[test]
+    fn an_own_dir_with_read_only_dirs_in_it_is_deleted_and_what_it_links_to_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("dsv-os-sandbox-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (module, outside) = (own_dir(&root, "web").join("cache/go/pkg/mod/m@v1/sub"), root.join("outside"));
+        for dir in [&module, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, module.join("link")).unwrap();
+        for dir in [&*module, module.parent().unwrap(), &*outside] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        forget(&root, "web").unwrap();
+        assert!(!own_dir(&root, "web").exists());
+        assert!(outside.join("file").is_file());
+        assert_eq!(outside.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        forget(&root, "web").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
