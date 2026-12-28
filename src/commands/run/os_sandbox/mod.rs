@@ -157,6 +157,10 @@ struct Enter {
     args: &'static [&'static str],
 }
 
+#[cfg(all(test, not(target_os = "macos")))]
+const ENTER_IN_TESTS: &[&str] =
+    &["-c", "[ $# = 0 ] && exit; in=$1 out=$2 err=$3; shift 3; exec \"$@\" <&$in >&$out 2>&$err {in}<&- {out}<&- {err}<&-", "sh"];
+
 pub(super) struct Host {
     env: Env,
     #[cfg(not(target_os = "macos"))]
@@ -177,7 +181,7 @@ impl Host {
         Host {
             env: env.iter().map(|(k, v)| (k.into(), v.into())).collect(),
             #[cfg(not(target_os = "macos"))]
-            enter: Enter { program: Path::new("/bin/sh").canonicalize().unwrap(), args: &["-c", "exec \"$@\"", "sh"] },
+            enter: Enter { program: Path::new("/bin/bash").canonicalize().unwrap(), args: ENTER_IN_TESTS },
         }
     }
 
@@ -259,6 +263,95 @@ fn check_folder(folder: &Path, home: &Path, hidden: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
+pub(super) struct Ready {
+    pub command: Command,
+    pub init: Option<io::PipeReader>,
+    pub handed: Option<Handed>,
+}
+
+pub(crate) struct Begun {
+    pub child: std::process::Child,
+    pub init: Option<u32>,
+    pub said: Option<std::fs::File>,
+}
+
+impl Begun {
+    pub(crate) fn said_by_the_sandbox(said: Option<std::fs::File>) -> String {
+        let mut text = Vec::new();
+        if let Some(mut said) = said {
+            let _ = io::Seek::rewind(&mut said).and_then(|()| io::Read::read_to_end(&mut said, &mut text));
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    }
+}
+
+pub(super) struct Handed {
+    stdio: [std::fs::File; 3],
+    nothing: std::fs::File,
+    said: std::fs::File,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only bubblewrap stays behind with the caller's stdio"))]
+impl Handed {
+    fn new(said: std::fs::File) -> io::Result<Handed> {
+        let null = || std::fs::File::options().read(true).write(true).open("/dev/null");
+        Ok(Handed { stdio: [null()?, null()?, null()?], nothing: null()?, said })
+    }
+
+    fn numbers(&self) -> [String; 3] {
+        use std::os::fd::AsRawFd;
+        self.stdio.each_ref().map(|file| file.as_raw_fd().to_string())
+    }
+
+    fn move_stdio(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let to = |from: libc::c_int, to: libc::c_int| match unsafe { libc::dup2(from, to) } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        for (at, file) in (0..).zip(&self.stdio) {
+            to(at, file.as_raw_fd())?;
+        }
+        to(self.nothing.as_raw_fd(), 0)?;
+        to(self.nothing.as_raw_fd(), 1)?;
+        to(self.said.as_raw_fd(), 2)
+    }
+}
+
+impl Ready {
+    pub(super) fn bare(command: Command) -> Ready {
+        Ready { command, init: None, handed: None }
+    }
+
+    pub(super) fn spawn(self) -> io::Result<Begun> {
+        use std::os::unix::process::CommandExt;
+        let Ready { mut command, init, handed } = self;
+        let said = handed.as_ref().map(|handed| handed.said.try_clone()).transpose()?;
+        if let Some(handed) = handed {
+            unsafe { command.pre_exec(move || handed.move_stdio()) };
+        }
+        let child = command.spawn()?;
+        drop(command);
+        Ok(Begun { child, init: init.and_then(|pipe| first_in_namespace(&one_object(pipe))), said })
+    }
+}
+
+fn one_object(mut from: impl io::Read) -> String {
+    let mut said = Vec::new();
+    let mut buf = [0u8; 512];
+    while !said.contains(&b'}') {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => said.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+fn first_in_namespace(said: &str) -> Option<u32> {
+    let said: serde_json::Value = serde_json::from_str(said).ok()?;
+    said["child-pid"].as_u64()?.try_into().ok()
+}
 
 fn unmoved(path: &Path) -> Result<()> {
     let real = path.canonicalize().with_context(|| format!("cannot resolve `{}`", path.display()))?;
@@ -279,8 +372,9 @@ pub(super) fn command(
     info: &Instance,
     argv: &[String],
     cwd: &Path,
+    run: &str,
     logins: impl FnOnce(&BTreeMap<String, String>) -> Vec<(String, String)>,
-) -> Result<io::Result<Command>> {
+) -> Result<io::Result<Ready>> {
     let tool = host.ready()?;
     let (home, data) = (host.home()?, host.data_dir()?);
     unmoved(&info.folder)?;
@@ -309,18 +403,18 @@ pub(super) fn command(
     if let Err(e) = runnable(&argv[0], env.get(OsStr::new("PATH")).map(OsString::as_os_str), cwd) {
         return Ok(Err(e));
     }
-    let command = match cfg!(target_os = "macos") {
+    let ready = match cfg!(target_os = "macos") {
         true => {
             let mut command = Command::new(tool);
-            command.arg("-p").arg(seatbelt::profile(&policy)).args(argv).current_dir(cwd).env_clear().envs(&env);
-            command
+            command.arg("-p").arg(seatbelt::profile(&policy, run)).args(argv).current_dir(cwd).env_clear().envs(&env);
+            Ready::bare(command)
         }
         false => in_bwrap(host, &tool, &policy, &own, uid, cwd, &env, argv)?,
     };
-    Ok(Ok(command))
+    Ok(Ok(ready))
 }
 
-pub(super) fn after(info: &Instance) {
+pub(crate) fn after(info: &Instance) {
     if cfg!(target_os = "linux") && !info.os_sandbox.off {
         match Git::of(info) {
             Ok(git) => refuse_commondir(&git),
@@ -492,7 +586,14 @@ pub(crate) fn enter_if_asked() {
     if args.next().as_deref() != Some(OsStr::new(ENTER_ARG)) {
         return;
     }
+    let stdio: Vec<libc::c_int> = args.by_ref().take(3).filter_map(|n| n.to_str()?.parse().ok()).collect();
     let Some(program) = args.next() else { std::process::exit(0) };
+    for (at, from) in (0..).zip(stdio) {
+        unsafe {
+            libc::dup2(from, at);
+            libc::close(from);
+        }
+    }
     for key in [libc::SIGINT, libc::SIGQUIT] {
         unsafe { libc::signal(key, libc::SIG_DFL) };
     }
@@ -503,7 +604,7 @@ pub(crate) fn enter_if_asked() {
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments, reason = "one caller, which has just made each of them")]
-fn in_bwrap(host: &Host, tool: &Path, policy: &Policy, own: &Own, uid: u32, cwd: &Path, env: &Env, argv: &[String]) -> Result<Command> {
+fn in_bwrap(host: &Host, tool: &Path, policy: &Policy, own: &Own, uid: u32, cwd: &Path, env: &Env, argv: &[String]) -> Result<Ready> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
@@ -514,29 +615,32 @@ fn in_bwrap(host: &Host, tool: &Path, policy: &Policy, own: &Own, uid: u32, cwd:
     let linux = bwrap::Linux { policy, temp: &own.temp, private: &private, devices: &devices, enter: &host.enter.program, uid, folder: cwd, env };
     let filter = memory_file(&bwrap::typing_filter())?;
     let mut args = linux.args();
+    let (init, tell) = io::pipe().context("cannot make a pipe")?;
     args.extend(["--seccomp".into(), filter.as_raw_fd().to_string().into()]);
+    args.extend(["--info-fd".into(), tell.as_raw_fd().to_string().into()]);
     let args: Vec<u8> = args.iter().flat_map(|a| a.as_bytes().iter().copied().chain([0])).collect();
     let args = memory_file(&args)?;
 
     let mut command = Command::new(tool);
     command.env_clear().arg("--args").arg(args.as_raw_fd().to_string());
-    command.args(["--", bwrap::ENTER]).args(host.enter.args).args(argv);
+    let handed = Handed::new(memory_file(b"")?).context("cannot open /dev/null")?;
+    command.args(["--", bwrap::ENTER]).args(host.enter.args).args(handed.numbers()).args(argv);
     unsafe {
         command.pre_exec(move || {
-            for file in [&args, &filter] {
-                if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+            for file in [args.as_raw_fd(), filter.as_raw_fd(), tell.as_raw_fd()] {
+                if libc::fcntl(file, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
             }
             Ok(())
         })
     };
-    Ok(command)
+    Ok(Ready { command, init: Some(init), handed: Some(handed) })
 }
 
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments, reason = "the signature is Linux's")]
-fn in_bwrap(_: &Host, _: &Path, _: &Policy, _: &Own, _: u32, _: &Path, _: &Env, _: &[String]) -> Result<Command> {
+fn in_bwrap(_: &Host, _: &Path, _: &Policy, _: &Own, _: u32, _: &Path, _: &Env, _: &[String]) -> Result<Ready> {
     bail!("bubblewrap is Linux's")
 }
 
@@ -644,6 +748,16 @@ mod tests {
         let e = unmoved(&cfg.join("link")).unwrap_err().to_string();
         assert!(e.contains("replaced it with a link"), "{e}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bubblewrap_says_which_process_ends_all_the_others() {
+        let said = "{\n    \"child-pid\": 4242,\n    \"pid-namespace\": 4026532750\n}\n";
+        assert_eq!(first_in_namespace(said), Some(4242));
+        assert_eq!(one_object(io::Read::chain(said.as_bytes(), io::repeat(b' '))).trim_end(), said.trim_end(), "read no further");
+        for said in ["", "{}", "{\"child-pid\": \"x\"}", "bwrap: no"] {
+            assert_eq!(first_in_namespace(said), None, "{said}");
+        }
     }
 
     #[test]

@@ -237,7 +237,10 @@ fn table_of(style: Style, rows: &[InstanceRow], machines: bool) -> String {
         .iter()
         .map(|r| {
             let status = r.status_label();
-            let status = Cell::new(if r.done { format!("{status} (done)") } else { status.to_string() }, status_role(r));
+            let more: Vec<String> =
+                (!r.activity.is_empty()).then(|| r.activity.text()).into_iter().chain(r.done.then(|| "done".to_string())).collect();
+            let status = if more.is_empty() { status.to_string() } else { format!("{status} ({})", more.join(", ")) };
+            let status = Cell::new(status, status_role(r));
             let uptime = match r.status {
                 ContainerStatus::Running(_) => humanize_secs(r.uptime_secs).into(),
                 _ => dash(),
@@ -307,6 +310,7 @@ mod tests {
             phase: None,
             root: None,
             mesh_root: None,
+            activity: Default::default(),
             machine: None,
         }
     }
@@ -362,6 +366,20 @@ mod tests {
              b     web      building        -       -     -\n\
              c     web      exited          -       -     -\n"
         );
+    }
+
+    #[test]
+    fn an_instance_on_the_host_says_how_much_runs_in_it() {
+        let host = |name: &str, sessions, runs| {
+            let mut host = row(name, ContainerStatus::Host);
+            host.activity = crate::snapshot::HostActivity { sessions, runs };
+            host
+        };
+        let mut done = host("c", 0, 1);
+        done.done = true;
+        let out = render(Style::plain(), snapshot(vec![host("a", 0, 0), host("b", 1, 2), done]), &[], false, false).unwrap();
+        let status: Vec<&str> = out.lines().skip(1).map(|l| l[15..].split("  ").next().unwrap()).collect();
+        assert_eq!(status, ["host", "host (1 session, 2 runs)", "host (1 run, done)"]);
     }
 
     #[test]

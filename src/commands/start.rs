@@ -53,7 +53,7 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
     let name = name.expect("commands::target fills a name without --all");
     let key = resolve_instance(&state, &name)?;
     let info = state.instances.get(&key).expect("key came from state");
-    let container = info.contained(&key, super::NOTHING_RUNS)?;
+    let container = info.contained(&key, super::NOTHING_TO_START)?;
     if let Some(why) = super::not_ready(&key, info.phase_view().as_ref()) {
         bail!("{why}");
     }
@@ -87,7 +87,7 @@ fn start_one(dir: &Path, key: &str, info: &Instance) -> Result<()> {
 }
 
 fn start_logged(dir: &Path, key: &str, info: &Instance) -> Result<()> {
-    let container = info.contained(key, super::NOTHING_RUNS)?;
+    let container = info.contained(key, super::NOTHING_TO_START)?;
     let (rt, container) = (container.backend(), container.name.as_str());
     run::ssh_agent_refresh(info);
     run::lock_instance_worktrees(info);

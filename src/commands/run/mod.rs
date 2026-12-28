@@ -35,6 +35,8 @@ mod gpu;
 pub(crate) mod host;
 #[cfg(unix)]
 pub(crate) mod host_logins;
+#[cfg(unix)]
+pub(crate) mod host_session;
 mod identity;
 mod image;
 mod isolation;
@@ -698,7 +700,7 @@ pub(crate) fn materialize(
     claims::approve_before_build(dir, props, profile.as_deref(), rebuilt, extras.unapproved)?;
 
     if let Some(cmd) = &props.initialize_command {
-        run_host_commands(dir, cmd).context("initializeCommand failed")?;
+        run_host_commands(dir, cmd, |_, mut command| Ok(command.status()?)).context("initializeCommand failed")?;
     }
 
     let mut links = props.worktree_link.clone().unwrap_or_default();
@@ -2173,7 +2175,7 @@ mod tests {
             crate::test_support::rmi_between_builds(&["-f", &image]);
         };
         let restart = || {
-            crate::commands::stop::stop(Some(name.clone()), false).unwrap();
+            crate::commands::stop::stop(Some(name.clone()), false, false).unwrap();
             assert_eq!(backend().is_running(&container).unwrap(), Some(false));
             crate::commands::start::start(&cfg, Some(name.clone()), false).unwrap();
         };
@@ -2268,7 +2270,7 @@ mod tests {
             run(&cfg, Some(name.clone()), Some(name.clone()), None, None, RunExtras::default()).unwrap();
             answers("cat /proc/version | tr A-Z a-z", "gvisor");
             names_work();
-            crate::commands::stop::stop(Some(name.clone()), false).unwrap();
+            crate::commands::stop::stop(Some(name.clone()), false, false).unwrap();
             crate::commands::start::start(&cfg, Some(name.clone()), false).unwrap();
             names_work();
         });

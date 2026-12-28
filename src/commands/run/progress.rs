@@ -122,6 +122,9 @@ pub(crate) fn rollback(instance_id: &str, branch_start: Option<&str>) {
     }
     #[cfg(unix)]
     if info.on_host() {
+        if let Err(e) = crate::on_host::end_for(&key, instance_id) {
+            warn("what runs in it", e);
+        }
         crate::commands::rm::forget_own_dir(&key, instance_id);
     }
     crate::commands::rm::remove_bind_dirs(&info.bind_dirs, info.config_dir.as_deref(), &info.instance_id, |_| {});

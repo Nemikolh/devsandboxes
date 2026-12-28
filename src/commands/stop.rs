@@ -1,16 +1,35 @@
+//! `devsandbox stop`: an instance's container and its services, or, for one
+//! with no container, the sessions and runs that `on_host` finds
+//! (docs/architecture/instances/lifecycle.md, *What still runs*). `--all` is
+//! every instance with something running, of either kind. `--no-host`, the
+//! daemon's `stop` for a caller that isn't this user's own command line or
+//! dashboard, leaves the second kind alone.
+
 use anyhow::Result;
 
 use super::resolve_instance;
 use crate::runtime::{default_runtime, Backend, ContainerRow, NAME_PREFIX};
 use crate::state::State;
 
-pub fn stop(name: Option<String>, all: bool) -> Result<()> {
+pub fn stop(name: Option<String>, all: bool, no_host: bool) -> Result<()> {
     let state = State::load()?;
     if all {
         let mut stopped = 0;
         let mut elsewhere = super::Elsewhere::new(default_runtime());
+        let mut failed = Vec::new();
         for (key, info) in &state.instances {
-            let Some(container) = info.container_ref() else { continue };
+            let Some(container) = info.container_ref() else {
+                if let Some(why) = super::in_flight(key, info.progress.as_ref(), info.phase_view().as_ref()).filter(|_| !no_host) {
+                    eprintln!("skipping: {why}");
+                    continue;
+                }
+                match (!no_host).then(|| end_on_host(key, info)) {
+                    Some(Ok(true)) => stopped += 1,
+                    Some(Err(e)) => failed.push(format!("{e:#}")),
+                    Some(Ok(false)) | None => {}
+                }
+                continue;
+            };
             if let Some(why) = super::in_flight(key, info.progress.as_ref(), info.phase_view().as_ref()) {
                 eprintln!("skipping: {why}");
                 continue;
@@ -30,6 +49,9 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
             stopped += 1;
         }
         elsewhere.finish()?;
+        if !failed.is_empty() {
+            anyhow::bail!("{}", failed.join("\n"));
+        }
         if stopped == 0 {
             println!("{}", crate::style::Style::stdout().dim("nothing to stop"));
         }
@@ -39,7 +61,16 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
     let name = name.expect("commands::target fills a name without --all");
     let key = resolve_instance(&state, &name)?;
     let info = state.instances.get(&key).expect("key came from state");
-    let container = info.contained(&key, super::NOTHING_RUNS)?;
+    if info.on_host() && !no_host {
+        if let Some(why) = super::in_flight(&key, info.progress.as_ref(), info.phase_view().as_ref()) {
+            anyhow::bail!("{why}");
+        }
+        if !end_on_host(&key, info)? {
+            println!("{}", crate::style::Style::stdout().dim(&format!("nothing runs in {key}")));
+        }
+        return Ok(());
+    }
+    let container = info.contained(&key, super::NOT_STOPPED_FROM_ELSEWHERE)?;
     if let Some(why) = super::in_flight(&key, info.progress.as_ref(), info.phase_view().as_ref()) {
         anyhow::bail!("{why}");
     }
@@ -50,6 +81,21 @@ pub fn stop(name: Option<String>, all: bool) -> Result<()> {
 
     println!("{}", crate::style::Style::stdout().ok(&format!("stopped {key}")));
     Ok(())
+}
+
+#[cfg(unix)]
+fn end_on_host(key: &str, info: &crate::state::Instance) -> Result<bool> {
+    let ended = crate::on_host::end_for(key, &info.instance_id)?;
+    super::run::os_sandbox::after(info);
+    if !ended.is_empty() {
+        println!("{}", crate::style::Style::stdout().ok(&format!("stopped {key}: ended {}", ended.text())));
+    }
+    Ok(!ended.is_empty())
+}
+
+#[cfg(not(unix))]
+fn end_on_host(_: &str, _: &crate::state::Instance) -> Result<bool> {
+    Ok(false)
 }
 
 pub(crate) fn own_service(row: &ContainerRow, project: &str, instance_id: &str) -> bool {

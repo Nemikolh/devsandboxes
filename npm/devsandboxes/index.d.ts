@@ -66,6 +66,8 @@ export interface InstanceRow {
   /** The runtime `container` is on, `null` without one. */
   runtime: Runtime | null;
   status: ContainerStatus;
+  /** What runs in an instance with no container; absent when nothing does, and for one with a container. */
+  activity?: HostActivity;
   uptime_secs: number;
   cpu: string | null;
   mem: string | null;
@@ -100,6 +102,13 @@ export interface InstanceRow {
   mesh_root?: string;
   /** The machine it's on, in a federated snapshot (`instances.watch` with `machines`); absent for this host's. @experimental */
   machine?: string;
+}
+
+/** What devsandbox started in an instance with no container and still runs. */
+export interface HostActivity {
+  sessions: number;
+  /** Commands without a terminal, lifecycle ones included, that run or left something running. */
+  runs: number;
 }
 
 /** One `[sandbox.*]` from devsandboxes.toml (`ls()`, `ps().sandboxes`). */

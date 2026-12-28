@@ -6,10 +6,14 @@
 //! followed, and the names as they are on disk; only a file that doesn't
 //! exist yet is seen as whoever creates it spells it, so on a disk that
 //! ignores case its rule has to as well ([`any_case`]).
+//!
+//! A run's profile is the only one that may look its own name up: that is
+//! how what belongs to it is found from outside (`on_host`).
 
 use std::path::Path;
 
 use super::policy::{Access, Kind, Policy, Rule};
+use crate::on_host::RUN_NAME;
 
 const TIOCSTI: &str = "(ioctl-command (_IO \"t\" 114))";
 
@@ -30,13 +34,15 @@ const SERVICES: &str = r#"(version 1)
 
 pub(super) const OTHERS_IN_TEMP: [&str; 5] = ["com.apple.launchd.", "ssh-", "tmux-", "vscode-", "podman"];
 
-pub(super) fn profile(policy: &Policy) -> String {
+pub(super) fn profile(policy: &Policy, run: &str) -> String {
     let mut out = String::from(SERVICES);
     let mut line = |text: String| {
         out.push_str(&text);
         out.push('\n');
     };
     line(format!("(deny file-ioctl {TIOCSTI})"));
+    line(format!("(deny mach-lookup (global-name-prefix {}))", quoted(RUN_NAME)));
+    line(format!("(allow mach-lookup (global-name {}))", quoted(&format!("{RUN_NAME}{run}"))));
     line("(deny file-write*)".into());
     line("(allow file-write* (subpath \"/dev\"))".into());
     line(socket("deny", &subpath(&policy.home)));
@@ -126,9 +132,11 @@ mod tests {
 
     #[test]
     fn a_profile_goes_from_the_outside_in() {
-        let profile = profile(&sample());
+        let profile = profile(&sample(), "1790000000-a1b2");
         let at = |line: &str| profile.lines().position(|l| l == line).unwrap_or_else(|| panic!("no {line} in\n{profile}"));
         let order = [
+            "(deny mach-lookup (global-name-prefix \"devsandbox.run.\"))",
+            "(allow mach-lookup (global-name \"devsandbox.run.1790000000-a1b2\"))",
             "(deny file-write*)",
             "(deny network-outbound (remote unix-socket (subpath \"/home/u\")))",
             "(deny file-read* file-write* (subpath \"/home/u/.data\"))",

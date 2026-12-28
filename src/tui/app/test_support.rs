@@ -103,6 +103,7 @@ pub(super) fn snapshot_with(n: usize) -> Snapshot {
             phase: None,
             root: None,
             mesh_root: None,
+            activity: Default::default(),
             machine: None,
         })
         .collect();
@@ -215,6 +216,7 @@ pub(super) fn orphan_snapshot() -> Snapshot {
         phase: None,
         root: None,
         mesh_root: None,
+        activity: Default::default(),
         machine: None,
     }];
     Snapshot {

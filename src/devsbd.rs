@@ -46,6 +46,12 @@ pub mod httpproxy;
 pub(crate) mod mux;
 #[allow(dead_code, reason = "partly helper-only (e.g. `Frame::encode` callers on the daemon side)")]
 pub mod proto;
+#[cfg(unix)]
+#[allow(dead_code, reason = "shared with the helper, which alone calls some of it")]
+pub mod pty_session;
+#[cfg(unix)]
+#[allow(dead_code, reason = "shared with the helper, which alone calls some of it")]
+pub mod records;
 #[allow(
     dead_code,
     reason = "shared with the helper (its `rpc_server`); the host's caller is `serve::helper`; partly one-sided (caller vs. daemon records)"

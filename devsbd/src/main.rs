@@ -64,6 +64,10 @@ mod notify;
 #[path = "../../src/devsbd/proto.rs"]
 #[allow(dead_code, reason = "host-only helpers (e.g. Frame::Ping senders)")]
 mod proto;
+#[path = "../../src/devsbd/pty_session.rs"]
+mod pty_session;
+#[path = "../../src/devsbd/records.rs"]
+mod records;
 #[path = "../../src/devsbd/rpc.rs"]
 #[allow(dead_code, reason = "caller-side records and accessors the daemon doesn't use yet")]
 mod rpc;

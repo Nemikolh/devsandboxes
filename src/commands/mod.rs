@@ -89,7 +89,9 @@ impl<T: serde::Serialize> Envelope<T> {
 
 pub(crate) const NO_LOGS: &str = "there is no container to look at, and no output of one";
 
-pub(crate) const NOTHING_RUNS: &str = "nothing of it runs on its own, so there is nothing to start or stop";
+pub(crate) const NOTHING_TO_START: &str = "there is nothing to start, `devsandbox exec` runs a command in it";
+
+pub(crate) const NOT_STOPPED_FROM_ELSEWHERE: &str = "only its own user can end what runs in it, from this host's command line or dashboard";
 
 pub(crate) fn not_ready(key: &str, view: Option<&PhaseView>) -> Option<String> {
     match view? {

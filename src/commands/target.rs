@@ -104,7 +104,7 @@ fn slot(command: &mut Command) -> Option<Slot<'_>> {
     Some(match command {
         Command::Rebuild { name, all: false, .. } => ("rebuild", Want::Rebuild, name, None),
         Command::Start { name, all: false, .. } => ("start", Want::Stopped, name, None),
-        Command::Stop { name, all: false } => ("stop", Want::Running, name, None),
+        Command::Stop { name, all: false, .. } => ("stop", Want::Running, name, None),
         Command::Rm { name, .. } => ("rm", Want::Any, name, None),
         Command::Exec { name, .. } => ("exec", Want::Live, name, None),
         Command::Rename { name, new_name } => ("rename", Want::Any, name, Some(new_name)),
@@ -148,8 +148,12 @@ fn fits(row: &InstanceRow, want: Want) -> bool {
     let running = matches!(row.status, ContainerStatus::Running(_) | ContainerStatus::Unknown);
     let stopped = !matches!(row.status, ContainerStatus::Running(_));
     if row.on_host() {
-        let entered_from_here = want == Want::Live && row.machine.is_none();
-        return want == Want::Any || entered_from_here;
+        return match want {
+            Want::Any => true,
+            Want::Live => row.machine.is_none(),
+            Want::Running => row.machine.is_none() && !row.activity.is_empty() && !in_flight,
+            Want::Stopped | Want::Rebuild => false,
+        };
     }
     match want {
         Want::Any => true,
@@ -238,6 +242,7 @@ mod tests {
             phase: None,
             root: None,
             mesh_root: None,
+            activity: Default::default(),
             machine: machine.map(Into::into),
         }
     }
@@ -285,11 +290,17 @@ mod tests {
     #[test]
     fn an_instance_on_the_host_is_offered_to_what_can_act_on_it() {
         let host = |name: &str, machine| InstanceRow { container: None, runtime: None, ..row(name, machine, ContainerStatus::Host) };
-        let rows = || vec![host("here", None), host("there", Some("a")), up("web", None), down("old", None)];
+        let rows = || {
+            let mut there = host("there", Some("a"));
+            there.activity.sessions = 1;
+            let mut busy = host("busy", None);
+            busy.activity.runs = 1;
+            vec![host("here", None), busy, there, up("web", None), down("old", None)]
+        };
         let offered = |verb: &str| run(&[verb], None, true, rows(), Some(0), None).asked[0].1.clone();
-        assert_eq!(offered("exec"), ["@/here", "@/web"]);
-        assert_eq!(offered("rm"), ["@/here", "@/old", "@/web", "a/there"]);
-        assert_eq!(offered("stop"), ["@/web"]);
+        assert_eq!(offered("exec"), ["@/busy", "@/here", "@/web"]);
+        assert_eq!(offered("rm"), ["@/busy", "@/here", "@/old", "@/web", "a/there"]);
+        assert_eq!(offered("stop"), ["@/busy", "@/web"]);
         assert_eq!(offered("start"), ["@/old"]);
         assert_eq!(offered("rebuild"), ["@/old", "@/web"]);
     }

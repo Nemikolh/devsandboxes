@@ -1860,7 +1860,7 @@ fn draw_instances(frame: &mut Frame, app: &App, area: Rect) {
         };
         let sessions = match selected {
             Some(Node::Instance(i)) | Some(Node::Proc { instance: i, .. }) => {
-                snapshot.instances.get(i).and_then(|r| app.session_count(&super::remote::instance_key(r)))
+                snapshot.instances.get(i).and_then(|r| sessions_of(app, r))
             }
             _ => None,
         };
@@ -1998,7 +1998,7 @@ fn tree_cells<'a>(app: &App, snapshot: &'a Snapshot, node: Node, show_type: bool
                 inst,
                 instance_status_label(app, inst),
                 app.inbox.needs_you_for(&inst.instance_id),
-                app.session_count(&super::remote::instance_key(inst)),
+                sessions_of(app, inst),
                 super::data::dispatcher_label(inst, &snapshot.instances),
                 show_type.then(|| {
                     let group = super::data::group_of(&snapshot.sandboxes, inst);
@@ -2437,8 +2437,13 @@ fn agents_line(r: &InstanceRow, agent_count: Option<usize>) -> Line<'static> {
     ])
 }
 
+fn sessions_of(app: &App, r: &InstanceRow) -> Option<crate::tui::procs::SessionCount> {
+    let counted = || crate::tui::procs::SessionCount { running: r.activity.sessions, detached: 0 };
+    app.session_count(&super::remote::instance_key(r)).or_else(|| (!r.activity.is_empty()).then(counted))
+}
+
 fn sessions_line(r: &InstanceRow, sessions: Option<crate::tui::procs::SessionCount>) -> Option<Line<'static>> {
-    let s = sessions.filter(|_| matches!(r.status, ContainerStatus::Running(_)))?;
+    let s = sessions.filter(|_| matches!(r.status, ContainerStatus::Running(_) | ContainerStatus::Host))?;
     let dim = Style::default().add_modifier(Modifier::DIM);
     let mut spans = vec![
         Span::styled("sessions: ", dim),
@@ -3333,6 +3338,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
                 phase,
                 root: None,
                 mesh_root: None,
+                activity: Default::default(),
                 machine: None,
             })
             .collect();

@@ -36,6 +36,10 @@ opaque; the host owns the schema. Mechanism: [protocol](protocol.md).
 - Why: `devsbd` is copied into every container, so its size is the product;
   serde and a shared crate would cost a lot of it. Without C dependencies,
   `rust-lld` cross-links both arches from any host.
+- Code that both run is shared the same way, not only formats: the records of
+  runs and sessions, and the sessions themselves (`records`, `pty_session`),
+  so it takes no crate either and declares the libc calls it needs. What a
+  container and this host do differently is a `records::Place`.
 - Rejected: serde + a shared crate (the size); checking relayed JSON schemas
   in the helper (would pull in serde and duplicate the host's schema).
 - Code: `devsbd::proto`, `devsbd::escape`, `devsbd::notify`,
@@ -149,7 +153,7 @@ instances and service terminals stay plain execs. Mechanism:
   shell left overnight, which are exactly the sessions worth keeping — an
   opt-in timeout can come later).
 - Code: `commands::exec::session_for`, `commands::exec::choose_session`,
-  `devsbd::sessions`
+  `devsbd::pty_session`
 
 ## Session client exit codes
 
@@ -172,8 +176,8 @@ or the RPC caller. Mechanism: [in-container](in-container.md#sessions-devsbd-ses
   tells "not there" from a failed end without reading stderr.
 - Rejected: reusing 250 for a version mismatch (the host would report a live
   session as gone).
-- Code: `sessions::NO_SESSION_EXIT`, `sessions::DETACHED_EXIT`,
-  `sessions::VERSION_EXIT`
+- Code: `pty_session::NO_SESSION_EXIT`, `pty_session::DETACHED_EXIT`,
+  `pty_session::VERSION_EXIT`
 
 ## Mux never blocks its frame reader
 
@@ -581,5 +585,5 @@ polled every `SIZE_POLL` rather than taken from `SIGWINCH`. Mechanism:
 - Rejected: `/bin/kill` (a minimal image may lack it, and its group syntax
   differs between procps, util-linux and busybox); `CommandExt::uid` /
   `gid` (drop the supplementary groups); a `SIGWINCH` handler (above).
-- Code: `rpc_runs::switch_user`, `runs::signal_group`, `sessions::sys`,
-  `sessions::sys::Termios`
+- Code: `rpc_runs::switch_user`, `runs::signal_group`, `pty_session::sys`,
+  `pty_session::sys::Termios`

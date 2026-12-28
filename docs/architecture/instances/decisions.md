@@ -462,13 +462,33 @@ that nothing suggests more. Mechanism: [lifecycle](lifecycle.md#on-the-host),
   member (whatever its trust), a client of the API, the web page and a
   paired device are refused, with no allowance, sandboxed or not. Why: a
   shell in it is a shell on the host, and those were trusted with containers. The default is
-  to refuse: the daemon passes `run --no-host` for every caller it doesn't
+  to refuse: the daemon passes `--no-host` to `run` and `stop` for every caller it doesn't
   know as this user's own `cli` or `tui`.
 - **What that check is worth**: the client's name is its own word, so it
   separates honest callers. A process of this user that lies about it could
   as well run `devsandbox` itself; one of another user can't connect as this
   one, and a peer is told by its link, never by a name.
-- Code: `config::ResolvedSandbox::on_host`, `state::Container`,
+- **A session is a process of `devsandbox` each**, outside the sandbox, with
+  the helper's own session code. Why: it is the shape sessions have in a
+  container, one that dies takes no other along, and there is nothing to
+  start first or keep alive. Rejected: one process per instance, which adds a
+  protocol to talk to it and a life of its own to manage; the daemon as the
+  owner, which is replaced on every upgrade; a second implementation.
+- **Runs have no process of their own.** An `exec` without a terminal must
+  stay the caller's child, with its stdio and signals. A record and a look at
+  the process table say what still runs. Rejected: a supervisor in between,
+  as the helper's tracked runs have, which nothing on the host starts.
+- **What belongs to a run is proven, not guessed**: by its pid namespace or
+  its Seatbelt sandbox, which nothing inside can leave, else by descent. A
+  signal to a wrong pid here is one to your own programs. Rejected: matching
+  a command line or a folder, which others share; process groups alone, which
+  any shell with job control leaves.
+- **macOS: a lookup only that run's profile allows, asked with
+  `sandbox_check`.** Why: macOS has no namespace or cgroup, and this finds
+  even what detached itself. It is a private call, already used to tell that
+  a process is sandboxed. Rejected: a mark in the env, which a program can
+  drop and another user of the same env has.
+- Code: `config::ResolvedSandbox::on_host`, `state::Container`, `on_host`,
   `state::OsSandbox`, `commands::run::host`, `commands::run::os_sandbox`, `serve::daemon::own_command_line`,
   `serve::fleet::lent::refuse_on_host`
 

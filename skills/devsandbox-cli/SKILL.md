@@ -98,7 +98,7 @@ listed when stdin is not a TTY. With [machines](#machines) registered, a bare `<
 machine; `<machine>/<name>` and `@/<name>` (this host) qualify it.
 
 Omitting `<name>` on `exec`, `stop`, `start`, `rebuild`, `rm`, `rename` and `port` opens a pick list on a TTY
-(`stop`: running instances, `start`: stopped ones, `rebuild`: changed config first; `rename` then asks the new
+(`stop`: instances with something running, `start`: stopped ones, `rebuild`: changed config first; `rename` then asks the new
 name). Off a TTY it is a missing-argument usage error (exit 2), like any required argument: **always pass
 `<name>` from scripts**. `port <port>` alone forwards that port from a picked instance.
 
@@ -113,9 +113,13 @@ bubblewrap, which `devsandbox install deps` sets up; the error says so. After
 `devsandbox login github` or `anthropic`, `exec` there logs in git (the
 instance's own GitHub repos only) and Claude Code by env; without, they have
 no login, or the user's own with `os-sandbox = false`. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
-`ps` and `logs --build` work on it, `code` opens its folder, and `stop`,
+`ps` and `logs --build` work on it, `code` opens its folder, and
 `start`, `rebuild`, `logs`, `inspect` and `port` are refused (`--all` skips
-it). It only works from that host's own command line or dashboard, not over
+it). `ps` counts what runs in it, `host (1 session, 2 runs)`: a run is an
+`exec` without a terminal or a lifecycle command that still runs or left
+something in the background. `stop` ends all of it (`stop --all` too) and
+succeeds when nothing runs; `rm` ends it first. With `os-sandbox = false`, a
+process that detached itself (`setsid`) is neither counted nor ended. It only works from that host's own command line or dashboard, not over
 the fleet. To apply a config change, or after a failed lifecycle command,
 `rm` it and `run` again.
 
@@ -137,14 +141,14 @@ the fleet. To apply a config change, or after a failed lifecycle command,
    devsandbox exec web          # interactive login shell on a TTY
    ```
 
-   With a TTY, on an instance with the devsbd helper, the command runs in a
+   With a TTY, on an instance with the devsbd helper or with
+   `isolation = "none"`, the command runs in a
    **session** that outlives the client (no idle timeout).
    `--sessions` lists them; `--attach[=ID]` takes one over (no ID: the one
    detached, else the one running); `--end ID` ends one (SIGHUP, SIGKILL
    after 2 s); `--session ID` runs in session ID, attaching if it is live.
    `--service NAME` opens a terminal in the instance's service container
-   instead (needs a TTY, never a session). None of these exist with
-   `isolation = "none"`.
+   instead (needs a TTY, never a session; not with `isolation = "none"`).
 
 2. **`run [sandbox] [--name <n>] [--branch <b>] [--base <ref>] [--profile <p>] [-d]`** — create/start an instance in the **background**.
    Prints the instance name on stdout, but child output (image builds,

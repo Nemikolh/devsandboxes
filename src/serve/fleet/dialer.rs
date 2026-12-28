@@ -743,7 +743,7 @@ pub(crate) mod tests {
         let stop = |root: &Path| json!({"root": root, "env": {}, "instance": "lap-1", "machine": "lap"});
         let (r, out, _) = verb(&mut k, "stop", stop(&fleet_root));
         assert!(r.error.is_none(), "{r:?}");
-        assert_eq!(out, format!("lap --in-process -C {} stop -- lap-1\n", fleet_root.display()));
+        assert_eq!(out, format!("lap --in-process -C {} stop --no-host -- lap-1\n", fleet_root.display()));
         let (r, ..) = verb(&mut k, "stop", stop(&pair.k_own));
         assert_eq!(r.error.unwrap().code, "denied", "L's trust: K's own root isn't K's to reach on L");
 
@@ -2057,7 +2057,7 @@ pub(crate) mod tests {
         assert_eq!(e.code, "denied", "B's trust for lap, not for the relay: {e:?}");
         let (r, out, _) = verb(&mut a, "stop", json!({"root": own, "env": {}, "instance": "b-1", "machine": "b"}));
         assert!(r.error.is_none(), "{r:?}");
-        assert_eq!(out, format!("b --in-process -C {} stop -- b-1\n", own.display()));
+        assert_eq!(out, format!("b --in-process -C {} stop --no-host -- b-1\n", own.display()));
         let r = a.call("instances.resolve", json!({"name": "b-1", "machines": true})).unwrap().result.unwrap();
         assert_eq!(r["matches"], json!(["b/b-1"]), "{r}");
 

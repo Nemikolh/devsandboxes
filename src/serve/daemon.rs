@@ -2983,7 +2983,7 @@ fn local_call(method: &str, params: Value, shared: &Shared, conn: &ConnState) ->
     let bridges = shared.bridges.get().map(|w| w as &dyn api::Bridging);
     let forwards = shared.forwards.get().map(|h| h as &dyn api::Forwarding);
     let data = shared.data_dir().filter(|_| (shared.installed)());
-    let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref() });
+    let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref(), user_here: conn.is_the_user_here() });
     let answer = api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), web_server: Some(shared), host });
     if matches!(method, "access.claimDecide" | "access.revoke") {
         shared.check_credentials();

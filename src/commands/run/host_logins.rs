@@ -538,8 +538,9 @@ mod tests {
             let info = self.rig.instance("web");
             let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
             let logins = |base: &BTreeMap<String, String>| wire(&self.rig.data, "web", &info, base, || self.daemon.listen()).unwrap().env;
-            let mut command = os_sandbox::command(&self.host, "web", &info, &argv, dir, logins).unwrap().unwrap();
-            let out = command.stdin(std::process::Stdio::null()).output().unwrap();
+            let mut ready = os_sandbox::command(&self.host, "web", &info, &argv, dir, "1790000000-a1b2", logins).unwrap().unwrap();
+            ready.command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let out = ready.spawn().unwrap().child.wait_with_output().unwrap();
             let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
             (out.status.success(), text(&out.stdout), text(&out.stderr))
         }

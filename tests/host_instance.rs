@@ -9,14 +9,21 @@
 //!
 //! What a shell can't try, this binary does when started inside by
 //! [`Host::probe`], as [`in_the_sandbox`].
+//!
+//! A [`Terminal`] is a real one with the command on it. What a test leaves
+//! running ends with its [`Host`], and by itself within a minute.
 #![cfg(unix)]
 
 use std::fmt::Display;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -83,7 +90,98 @@ struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        let _ = self.devsandbox(&["stop", "--all"]);
+        for pid in self.supervisors() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn soon(what: &str, mut happened: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !happened() {
+        assert!(Instant::now() < deadline, "not within 20 s: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Terminal {
+    child: Child,
+    master: File,
+    shown: Arc<Mutex<Vec<u8>>>,
+    read: usize,
+}
+
+impl Terminal {
+    fn new(mut cmd: Command) -> Terminal {
+        let (mut master, mut slave) = (-1, -1);
+        let none = std::ptr::null_mut();
+        let mut size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, none, none.cast(), &mut size) }, 0);
+        let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            })
+        };
+        let child = cmd.env("TERM", "xterm-test").spawn().unwrap();
+        drop(cmd);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let (mut from, to) = (master.try_clone().unwrap(), shown.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                to.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Terminal { child, master, shown, read: 0 }
+    }
+
+    fn types(&mut self, keys: &str) {
+        self.master.write_all(keys.as_bytes()).unwrap();
+    }
+
+    #[track_caller]
+    fn shows(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let shown = String::from_utf8_lossy(&self.shown.lock().unwrap()[self.read..]).into_owned();
+            if let Some(at) = shown.find(text) {
+                self.read += at + text.len();
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {text:?} in:\n{shown}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn resized(&self, rows: u16, cols: u16) {
+        let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+        assert_eq!(unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) }, 0);
+    }
+
+    #[track_caller]
+    fn code(mut self) -> Option<i32> {
+        let mut code = None;
+        soon("the command on the terminal ends", || {
+            code = self.child.try_wait().unwrap();
+            code.is_some()
+        });
+        code.unwrap().code()
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -149,12 +247,37 @@ impl Host {
         self.asked("", stdin, args)
     }
 
-    fn asked(&self, probe: &str, stdin: &str, args: &[&str]) -> Ran {
+    fn command(&self, probe: &str, args: &[&str]) -> Command {
         let mut cmd = self.within(Path::new(env!("CARGO_BIN_EXE_devsandbox")));
         if !probe.is_empty() {
             cmd.env(PROBE, probe);
         }
         cmd.arg("--in-process").arg("-C").arg(self.root.join("cfg")).args(args);
+        cmd
+    }
+
+    fn terminal(&self, args: &[&str]) -> Terminal {
+        Terminal::new(self.command("", args))
+    }
+
+    fn supervisors(&self) -> Vec<libc::pid_t> {
+        let dirs = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        let sessions = dirs(self.root.join("data/devsandbox/on-host")).flat_map(|own| dirs(own.join("sessions")));
+        let metas = sessions.filter_map(|session| std::fs::read_to_string(session.join("meta")).ok());
+        let live = metas.filter(|meta| !meta.contains("\nended "));
+        live.filter_map(|meta| meta.lines().find_map(|l| l.strip_prefix("supervisor "))?.parse().ok()).collect()
+    }
+
+    fn sessions(&self, instance: &str) -> String {
+        self.devsandbox(&["exec", "--sessions", instance]).ok()
+    }
+
+    fn activity(&self, instance: &str) -> Value {
+        self.listed().into_iter().find(|r| r["name"] == instance).unwrap()["activity"].clone()
+    }
+
+    fn asked(&self, probe: &str, stdin: &str, args: &[&str]) -> Ran {
+        let mut cmd = self.command(probe, args);
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
         let out = child.wait_with_output().unwrap();
@@ -222,9 +345,15 @@ fn in_the_sandbox() {
         "kill" => done(unsafe { libc::kill(arg.parse().unwrap(), libc::SIGKILL) }),
         "type" => done(unsafe { libc::ioctl(0, libc::TIOCSTI as _, c"x".as_ptr()) }),
         "resize" => done(unsafe { libc::ioctl(0, libc::TIOCGWINSZ as _, [0u16; 4].as_mut_ptr()) }),
+        "connect-in" => reach_in(Path::new(arg)),
         other => panic!("unknown probe {other}"),
     };
     println!("\n{ANSWER}{}", result.map_or_else(|e| e.raw_os_error().unwrap_or(-1), |()| 0));
+}
+
+fn reach_in(dir: &Path) -> std::io::Result<()> {
+    std::env::set_current_dir(dir)?;
+    UnixStream::connect("sock").map(drop)
 }
 
 #[test_utils::host_test]
@@ -297,14 +426,12 @@ fn what_needs_a_container_is_refused_and_rm_keeps_uncommitted_work() -> Result<(
     host.run();
     host.run();
     for args in [
-        &["stop", "app"][..],
-        &["start", "app"],
+        &["start", "app"][..],
         &["rebuild", "app"],
         &["logs", "app"],
         &["inspect", "app"],
         &["port", "app", "3000"],
-        &["exec", "--sessions", "app"],
-        &["exec", "--session", "1700000000-ab12", "app", "sh"],
+        &["exec", "--service", "db", "app"],
     ] {
         host.devsandbox(args).refused("`app` runs on this host, without a container");
     }
@@ -521,7 +648,213 @@ fn without_the_oss_sandbox_an_instance_has_all_you_have() {
     assert_eq!(std::fs::read_to_string(host.root.join("home/hook")).unwrap(), "hook\n");
     let ran = host.sh("app", "echo \"$TMPDIR|$DEVSANDBOX_INSIDE|$CLAUDE_CONFIG_DIR\"; echo x > \"$HOME/f\"").ok();
     assert_eq!(ran, format!("{}||\n", host.root.join("tmp").display()));
-    assert!(host.root.join("home/f").is_file() && !host.root.join("data/devsandbox/on-host").exists());
+    assert!(host.root.join("home/f").is_file() && !host.root.join("data/devsandbox/on-host/app/tmp").exists());
+}
+
+const ID: &str = "1700000000-ab12";
+
+const BEATS: &str = "i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo x >> \"$PWD/beats\"; /bin/sleep 0.1; done";
+
+fn beating(folder: &Path) -> bool {
+    let beats = || std::fs::metadata(folder.join("beats")).map_or(0, |m| m.len());
+    let before = beats();
+    std::thread::sleep(Duration::from_millis(600));
+    beats() > before
+}
+
+#[track_caller]
+fn starts_beating(folder: &Path) {
+    soon("what was started writes", || beating(folder));
+}
+
+fn a_session_lasts(host: &Host) {
+    host.run();
+    let script = "n=0; while read -r line; do n=$((n+1)); echo \"got $n $line $TERM\"; [ \"$line\" = bye ] && exit 7; done";
+    let mut first = host.terminal(&["exec", "app", "--", "/bin/sh", "-c", script]);
+    first.types("one\r");
+    first.shows("got 1 one xterm-test");
+    let listed = host.sessions("app");
+    assert!(listed.contains(" running attached ") && listed.lines().count() == 1, "{listed}");
+    assert_eq!(host.activity("app"), json!({"sessions": 1, "runs": 0}));
+
+    first.child.kill().unwrap();
+    drop(first);
+    soon("the session is let go", || host.sessions("app").contains(" running detached "));
+    let mut second = host.terminal(&["exec", "app", "--attach"]);
+    second.types("two\r");
+    second.shows("got 2 two");
+    let id = host.sessions("app").split(' ').next().unwrap().to_string();
+    let mut third = host.terminal(&["exec", "app", &format!("--attach={id}")]);
+    second.shows("was attached elsewhere");
+    assert_eq!(second.code(), Some(251));
+    third.types("bye\r");
+    third.shows("got 3 bye");
+    assert_eq!(third.code(), Some(7));
+    let listed = host.sessions("app");
+    assert!(listed.starts_with(&format!("{id} exited 7 ")), "{listed}");
+    assert_eq!(host.activity("app"), json!(null));
+    let gone = host.terminal(&["exec", "app", &format!("--attach={ID}")]);
+    assert_eq!(gone.code(), Some(250));
+}
+
+#[test_utils::host_test]
+fn a_session_outlives_its_client_and_the_next_one_finds_the_same_program() -> Result<(), String> {
+    a_session_lasts(&Host::new("session", ""));
+    Ok(())
+}
+
+#[test]
+fn a_session_lasts_without_the_oss_sandbox_too() {
+    a_session_lasts(&Host::new("session-bare", "os-sandbox = false"));
+}
+
+#[test_utils::host_test]
+fn the_keyboard_and_the_size_reach_the_program_of_a_session() -> Result<(), String> {
+    let host = Host::new("keys", "");
+    host.run();
+    let mut shell = host.terminal(&["exec", "app", "--", "/bin/bash", "--norc", "-i"]);
+    let sleeping = |shell: &mut Terminal| {
+        shell.types("echo go$((1+1)); /bin/sleep 50\r");
+        shell.shows("go2");
+        std::thread::sleep(Duration::from_millis(400));
+    };
+    for key in ["\x03", "\x1c"] {
+        sleeping(&mut shell);
+        shell.types(key);
+        shell.types("echo back$((1+1))\r");
+        shell.shows("back2");
+    }
+    sleeping(&mut shell);
+    shell.types("\x1a");
+    shell.types("jobs; echo then$((1+1))\r");
+    shell.shows("topped");
+    shell.shows("then2");
+    shell.types("fg\r");
+    std::thread::sleep(Duration::from_millis(400));
+    shell.types("\x03");
+    shell.types("jobs; echo none$((1+1))\r");
+    shell.shows("none2");
+    shell.resized(41, 123);
+    std::thread::sleep(Duration::from_millis(600));
+    shell.types("/bin/stty size\r");
+    shell.shows("41 123");
+    shell.types("exit 5\r");
+    assert_eq!(shell.code(), Some(5));
+
+    let script = "trap 'exit 9' INT; echo ready; i=0; while [ $i -lt 500 ]; do i=$((i+1)); /bin/sleep 0.1; done";
+    let mut trap = host.terminal(&["exec", "app", "--", "/bin/sh", "-c", script]);
+    trap.shows("ready");
+    trap.types("\x03");
+    assert_eq!(trap.code(), Some(9));
+    let missing = host.terminal(&["exec", "app", "--", "no-such-program"]);
+    assert_eq!(missing.code(), Some(127));
+    Ok(())
+}
+
+#[test_utils::host_test]
+fn a_session_ends_when_told_to() -> Result<(), String> {
+    let host = Host::new("end", "");
+    host.run();
+    let stubborn = format!("trap '' HUP; {BEATS}");
+    for script in [BEATS, &stubborn] {
+        let client = host.terminal(&["exec", "--session", ID, "app", "--", "/bin/sh", "-c", script]);
+        starts_beating(&host.repo());
+        let said = host.devsandbox(&["exec", "app", "--end", ID]).ok();
+        assert!(said.contains(&format!("ended session {ID} in app")), "{said}");
+        assert!(!beating(&host.repo()));
+        assert!(client.code().is_some());
+        assert_eq!(host.sessions("app"), "");
+    }
+    host.devsandbox(&["exec", "app", "--end", ID]).refused("no session 1700000000-ab12 in app");
+    Ok(())
+}
+
+fn left_behind_and_stopped(host: &Host, detached: bool) {
+    host.run();
+    let quiet = "</dev/null >/dev/null 2>&1 &";
+    let repo = host.repo();
+    host.sh("app", &format!("({BEATS}) {quiet}")).ok();
+    starts_beating(&repo);
+    assert_eq!(host.activity("app"), json!({"sessions": 0, "runs": 1}));
+    let said = host.devsandbox(&["stop", "app"]).ok();
+    assert!(said.contains("stopped app: ended 1 run"), "{said}");
+    assert!(!beating(&repo));
+    assert_eq!(host.activity("app"), json!(null));
+    let said = host.devsandbox(&["stop", "app"]).ok();
+    assert!(said.contains("nothing runs in app"), "{said}");
+
+    if detached {
+        let script = format!("/usr/bin/perl -MPOSIX -e 'setsid(); exec @ARGV' /bin/sh -c '{BEATS}' {quiet}");
+        host.sh("app", &script).ok();
+        starts_beating(&repo);
+    }
+    let _client = host.terminal(&["exec", "app", "--", "/bin/sh", "-c", BEATS]);
+    starts_beating(&repo);
+    let said = host.devsandbox(&["stop", "--all"]).ok();
+    let ended = if detached { "1 session, 1 run" } else { "1 session" };
+    assert!(said.contains(&format!("stopped app: ended {ended}")), "{said}");
+    assert!(!beating(&repo));
+}
+
+#[test_utils::host_test]
+fn stop_ends_the_sessions_and_all_that_was_left_running_detached_or_not() -> Result<(), String> {
+    left_behind_and_stopped(&Host::new("stop", ""), true);
+    Ok(())
+}
+
+#[test]
+fn stop_ends_what_was_left_running_without_the_oss_sandbox() {
+    left_behind_and_stopped(&Host::new("stop-bare", "os-sandbox = false"), false);
+}
+
+#[test_utils::host_test]
+fn rm_ends_what_runs_and_keeps_uncommitted_work_as_ever() -> Result<(), String> {
+    let host = Host::new("rm-ends", "postStartCommand = '''(i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo x >> beats; /bin/sleep 0.1; done) </dev/null >/dev/null 2>&1 &'''");
+    host.run();
+    host.run();
+    let (repo, worktree) = (host.repo(), host.worktree("app-2"));
+    assert_eq!(host.activity("app"), json!({"sessions": 0, "runs": 1}), "what a lifecycle command left");
+    host.devsandbox(&["rm", "app-2", "--delete-branch"]).refused("uncommitted or untracked changes");
+    assert!(beating(&worktree), "a refused rm ends nothing");
+    host.devsandbox(&["rename", "app-2", "web"]).ok();
+    assert_eq!(host.activity("web"), json!({"sessions": 0, "runs": 1}));
+    host.devsandbox(&["rm", "web", "--delete-branch", "--force"]).ok();
+    assert!(!worktree.exists() && !beating(&worktree));
+    assert!(beating(&repo), "the other one's");
+    let client = host.terminal(&["exec", "app", "--", "/bin/sh", "-i"]);
+    soon("the session is there", || host.sessions("app").contains("running"));
+    host.devsandbox(&["rm", "app"]).ok();
+    assert!(!beating(&repo));
+    assert!(client.code().is_some());
+    assert!(!host.root.join("data/devsandbox/on-host/app").exists());
+    Ok(())
+}
+
+#[test_utils::host_test]
+fn a_sessions_socket_is_out_of_reach_from_inside() -> Result<(), String> {
+    let host = Host::new("socket", "");
+    host.run();
+    let dir = host.root.join("data/devsandbox/on-host/app/sessions").join(ID);
+    let me = std::env::current_exe().unwrap();
+    let wait = "read -r go; exec \"$@\"";
+    let args = ["exec", "--session", ID, "app", "--", "/bin/sh", "-c", wait, "sh", me.to_str().unwrap(), "--exact", "in_the_sandbox", "--nocapture"];
+    let mut own = Terminal::new(host.command(&format!("connect-in {}", dir.display()), &args));
+    soon("the session is there", || host.sessions("app").contains("running attached"));
+    let outside = Command::new(&me).args(["--exact", "in_the_sandbox", "--nocapture"]).env(PROBE, format!("connect-in {}", dir.display())).output().unwrap();
+    let outside = String::from_utf8_lossy(&outside.stdout).into_owned();
+    assert!(outside.contains(&format!("{ANSWER}0\n")), "from outside it is reached: {outside}");
+    assert_ne!(host.probe("app", &format!("connect-in {}", dir.display())), "0", "from another exec");
+    for hidden in [&*dir, dir.parent().unwrap()] {
+        let listed = host.sh("app", &format!("/bin/ls '{}'", hidden.display()));
+        assert!(listed.code != Some(0) && listed.stdout.is_empty(), "{listed}");
+    }
+    own.types("go\r");
+    own.shows(ANSWER);
+    std::thread::sleep(Duration::from_millis(200));
+    let shown = String::from_utf8_lossy(&own.shown.lock().unwrap()[own.read..]).into_owned();
+    let answer = shown.lines().next().unwrap().trim().to_string();
+    assert!(!answer.is_empty() && answer != "0", "from the session itself: {answer:?}");
+    Ok(())
 }
 
 #[test_utils::host_test]

@@ -26,7 +26,8 @@ never lazy-start a daemon (`client::set_in_process`) or route to a machine.
 A `run` gets `--no-host`, which refuses a sandbox with `isolation = "none"`
 ([who may](../instances/lifecycle.md#on-the-host)), unless the connection is
 this user's own command line or dashboard
-(`daemon::own_command_line`) and the run doesn't ask for `place`.
+(`daemon::own_command_line`) and the run doesn't ask for `place`. A `stop`
+gets it by the same rule: it then leaves such instances alone.
 
 The child gets:
 

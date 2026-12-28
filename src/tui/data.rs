@@ -295,6 +295,7 @@ mod tests {
             phase: None,
             root: None,
             mesh_root: None,
+            activity: Default::default(),
             machine: None,
         }
     }

@@ -277,18 +277,21 @@ Code devsandbox's logins ([host.md](../credentials/host.md)); the sandbox
 [changes some of it](os-sandbox.md#the-env). Without a command it is
 `$SHELL -l`, else `/bin/sh -l`. The exit code is the program's, 128 plus the
 signal that ended it, 127 when it isn't found and 126 when it can't run.
-Ctrl-C goes to the program, not to `devsandbox`. `-i` and `-t` change
-nothing. `--session`, `--attach`, `--sessions`, `--end` and `--service` are
-refused.
+Ctrl-C goes to the program, not to `devsandbox`. With a terminal it is a
+[session](#sessions-on-the-host) instead, by the rules a container's `exec`
+has. `--service` is refused.
 
 **Other verbs.** `rm` asks its questions about the worktree and branch and
 contacts no runtime; a folder that isn't a worktree stays, and what the
 instance kept in the data dir ([its own dir](os-sandbox.md#its-own-dir)) goes. `rename`, `done`,
 `profile` and `logs --build` work on the record. `code` opens the folder
-in VS Code, with nothing attached. `stop`, `start`, `rebuild`, `logs`,
+in VS Code, with nothing attached. `stop` and `rm` end
+[what still runs](#what-still-runs). `start`, `rebuild`, `logs`,
 `inspect` and `port` are refused, and `--all` passes over it without a word.
 
-**Status**: `host`, or `missing` when its folder is gone. It has no drift.
+**Status**: `host`, or `missing` when its folder is gone, with how many
+sessions and runs there are (`InstanceRow::activity`, absent when none): `ps`
+prints `host (1 session, 2 runs)`. It has no drift.
 
 **Who may**: this host's user, from its command line or dashboard. The
 refusals, each on its own:
@@ -300,8 +303,89 @@ refusals, each on its own:
 | a fleet member or linked machine: a `run` | `serve::daemon::own_command_line`, as `--no-host` |
 | the same: any call naming the instance | `serve::fleet::lent::refuse_on_host` |
 | the same: a terminal, an `exec` | `serve::fleet::pty::gate` |
-| a client of the API: a `run` | `serve::daemon::own_command_line` |
+| a client of the API: a `run`, a `stop` | `serve::daemon::own_command_line`, as `--no-host` |
+| the same: `sessions.*`, `instances.procs`, `instances.signal` | `serve::api::on_host` (`HostPaths::user_here`) |
 | the web page, a paired device | `web_server::status::terminal_ready`, `web_server::status::actions` |
+
+### Sessions on the host
+
+An `exec` with a terminal runs in a session, as in a container: same ids,
+flags, exit codes, takeover and redraw. The code is the helper's, shared
+(`src/devsbd/pty_session.rs`, `src/devsbd/records.rs`;
+[Sessions](../helper/in-container.md#sessions-devsbd-session-newattachlsrmprune)).
+What differs is its `records::Place`, `on_host::session::OnHost`: how a
+record's dir is made, how a recorded pid is told from a later one, how a
+socket is reached.
+
+- **One supervisor per session**, this binary as `devsandbox __host-session
+  <instance id> <session id>` (`run::host_session::supervise_if_asked`),
+  started by `exec` in a session of its own with null stdio, so it outlives
+  the client, the terminal and the daemon. It stands outside the OS's
+  sandbox and starts the program inside it, on the pty, through
+  `run::host::command`, as every `exec`.
+- **Nothing secret is passed to it.** It has the client's env, `TERM`
+  included, and works out the logins itself. Its command line holds two ids;
+  the record holds the command, as a container's.
+- What preparing the program says on stderr, which the supervisor doesn't
+  have, is collected in a file with no name and shown to the client
+  (`run::host_session::overheard`).
+- `<data dir>/on-host/<instance id>/sessions/<session id>/` holds `argv`,
+  `meta` and `sock`, in dirs of mode 0700. The sandbox
+  [hides them](os-sandbox.md#its-own-dir).
+- **A socket's path may be longer than the system allows** (104 bytes on
+  macOS). It is then reached from its directory: by a relative name on a
+  thread with a working dir of its own on macOS, through `/proc/self/fd` on
+  Linux (`on_host::session::within_reach`).
+- On Linux the kernel sends Ctrl-C and Ctrl-\ to `bwrap` too, which is
+  started ignoring them
+  ([why](os-sandbox.md#linux)). Ctrl-Z and a new size need nothing: the
+  shell inside gives each job its own process group.
+- When the program ends, what it left running becomes a run
+  (`Kept::leave_behind`). So does what a supervisor that was killed leaves.
+
+`Kept::create_session`, `join_session`, `sessions_listed` and `end_session`
+take a stdin, an output and a size, not a terminal, so any caller can hold
+one.
+
+### What still runs
+
+`on_host::Kept` answers it for one instance, from
+`<data dir>/on-host/<instance id>/`: the live sessions, and `runs/`, one
+record per `exec` without a terminal and per lifecycle command, for as long
+as it or something it started runs. Its stdio, exit code and signals are
+those of a plain child. A record that can't be written is a warning. No
+process watches a run: whoever reads the records deletes those with nothing
+left (`Kept::settle`).
+
+A record has the pid of what was started and a stamp of it (`born`: when it
+started, in which boot), as a pid is given again. **Which processes belong**
+to it (`on_host::found`):
+
+| | how | one that detached itself (`setsid`) |
+|---|---|---|
+| Linux | descendants of the pid namespace's first process, which `bwrap` reports (`--info-fd`) | found |
+| macOS | those in the run's own Seatbelt sandbox: its profile allows one lookup no other run's does, and the kernel says who may do it (`on_host::process::in_sandbox_of`) | found |
+| `os-sandbox = false` | those in its terminal session that descend from it, by the parent each one keeps on macOS, or by `DEVSANDBOX_RUN` in their env on Linux | lost |
+
+Only what is found this way is signalled, each pid checked again just
+before, and never pid 0 or 1 or a group (`on_host::process::signal`).
+
+- **`stop <name>`** (`Kept::end_all`): SIGHUP to what is in a session,
+  SIGTERM to the rest, each with SIGCONT, then SIGKILL after 2 s (to the
+  namespace's first process on Linux, which takes all with it). It prints
+  how many ended; nothing running is a success that says so.
+- **`stop --all`** means every instance with something running, so it takes
+  these too.
+- `stop` and `rm` typed in one of the instance's own processes, possible
+  only without the OS's sandbox, are refused: they would end themselves.
+- An instance still being created is refused by `stop`, as a container's is.
+- The daemon passes `stop --no-host` for a caller that isn't this user's own
+  command line or dashboard: `--all` then leaves host instances alone.
+- A rolled back `run` ends what its lifecycle commands left. `rename` changes
+  nothing: records go by instance id.
+
+Rows read the records at each poll and the process table once, and only when
+a record exists (`on_host::Table`, `snapshot::activities`).
 
 ## GPUs
 
@@ -429,7 +513,8 @@ The dashboard's Detail panel shows them
   running. Idempotent: an already-stopped or missing container is no error.
   An in-flight instance is refused (`--all` skips it): stopping its container
   would only fail the step in progress, and Ctrl-C on the `run`/`rebuild`
-  cancels it properly.
+  cancels it properly. For an instance with no container:
+  [What still runs](#what-still-runs).
 
 ## The exec cgroup check
 

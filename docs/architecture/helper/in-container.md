@@ -494,6 +494,12 @@ and `<key> <id>` remotely, `start`/`supervise` exist only here.
 
 ### Run records
 
+The format, its caps and its states are `src/devsbd/records.rs`, shared with
+devsandbox, which keeps the same records for
+[an instance with no container](../instances/lifecycle.md#what-still-runs).
+What is a container's own (the root, `/proc` to tell who a supervisor is)
+is `runs::Container`, its `records::Place`.
+
 A run's dir (`runs::DIR`, id: `control::valid_run_id`, starting with the
 start time) holds:
 
@@ -590,10 +596,13 @@ offer them, and the host execs them as the user instead. `run.ls`,
 
 ## Sessions: `devsbd session new|attach|ls|rm|prune`
 
-Interactive commands that outlive their client, dtach's shape
-(`devsbd/src/sessions.rs`). One dir per session under
+Interactive commands that outlive their client, dtach's shape. The verbs are
+`devsbd/src/sessions.rs`; the supervisor, the wire and the client
+(`Supervisor`, `terminal`, `relay`, `join_end`, `Record`, `Modes`) are
+`src/devsbd/pty_session.rs`, shared with devsandbox, which uses them for
+[sessions on the host](../instances/lifecycle.md#sessions-on-the-host). One dir per session under
 `/var/lib/devsandbox/sessions/<id>/`: `argv` and `meta` in the runs format
-(the bookkeeping is `runs.rs`'s, over this root), `sock` (0600) while the
+(the bookkeeping is `records.rs`'s, over this root), `sock` (0600) while the
 command runs, `client` while a client is attached. The id is the caller's
 (`control::valid_run_id` rules). The sessions dir sits next to the runs
 dir for the same reasons ([Run records](#run-records)) and apart from it,
@@ -617,7 +626,7 @@ daemon then being the session's client.
   null stdio, in `DIR` with the caller's env), then attaches; an id that
   already exists attaches instead. `attach <id>` only attaches. Before it
   creates the dir, `new` quietly prunes (`prune_settled`, over
-  `runs::prune_ended_before`; errors ignored, as the caller's user, so
+  `records::prune_ended_before`; errors ignored, as the caller's user, so
   other users' dirs stay): every `lost` session, and every ended one
   whose `ended` is more than `ENDED_GRACE` (5 min) old. Recently ended
   ones stay so an attach still gets their code: the ssh reconnect loop
@@ -626,7 +635,7 @@ daemon then being the session's client.
   own (not the daemon, `boot` or `ls`). `meta`'s first line is `proto
   <N>`, the session wire's `WIRE_VERSION`.
 - The supervisor (`supervise`) binds `sock`, opens a pty (`open_pty`,
-  libc through `extern "C"`, per-OS ioctl numbers in `sessions::sys`),
+  libc through `extern "C"`, per-OS ioctl numbers in `pty_session::sys`),
   waits for its creator, and runs the command on it as a session leader
   with the pty as its controlling terminal, so its pid is its pgid. The
   wait (`Supervisor::await_creator`) is why the creator sees the program's
@@ -708,11 +717,11 @@ daemon then being the session's client.
   versions), `size` (`u16 cols, u16 rows`) and `data` from the client,
   `data`, `exit` (`i32`) and `detached` from the supervisor. Only the
   helper speaks it, and `WIRE_VERSION` is bumped on any change to the
-  records. A bad length (over `sessions::MAX_PAYLOAD`, 64 KiB), an
+  records. A bad length (over `pty_session::MAX_PAYLOAD`, 64 KiB), an
   unknown tag or a wrong-size payload drops the peer, so a bad peer can't
   make a reader buffer without bound.
 - `ls`: `<id> <state> <attached|detached|-> <started, UTC> <argv…>`, the
-  newest `runs::MAX_LS_RUNS`, states as in `run ls`. `attached` means a
+  newest `records::MAX_LS_RUNS`, states as in `run ls`. `attached` means a
   client is connected, not that anyone watches it: the client a runtime
   leaves behind after its exec's terminal went (docker keeps the exec
   running) stays connected, and nothing in the container can tell (its
@@ -755,7 +764,7 @@ created (after the same quiet prune) and `lchown`ed to `user`
 `env`, `cwd`), so the session, its dir and its `sock` are the user's; the
 daemon reaps the supervisor. An id that is already a session attaches to
 it. Without `create`, attach only. The daemon is then a client like any
-other (`sessions::join_end`, without `terminal`'s raw mode): `meta`'s
+other (`pty_session::join_end`, without `terminal`'s raw mode): `meta`'s
 `proto` and the `hello` are checked, and a later attach (CLI or RPC) takes
 over. The stream's `stdin` records go through a pipe into the relay's
 input, `stdin-eof` closes it, `resize` sets what the relay's size fn
@@ -768,7 +777,7 @@ waits out a write in progress and drops later ones, so no `stdout` lands
 after it). `signal` and any other record are ignored (a session's program
 gets signals from its terminal, as input bytes).
 
-The end (`sessions::End`, kept apart from exit codes so a program's own
+The end (`pty_session::End`, kept apart from exit codes so a program's own
 250 stays an exit): `exit <code>` (`128 + n` for signal `n`; an ended
 session's at once), else `error` `no-session` (unknown, `lost`, or the
 connection gone without an end), `detached` (taken over) or `version`

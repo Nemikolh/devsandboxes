@@ -406,7 +406,8 @@ installed has an `error` (in the snapshot's `error` too), and its
 containers are `unknown`, or in a watched root's pushes their last known
 status, never `missing`. An instance made with `isolation = "none"` has no
 container: its `container` and `runtime` are `null` and its status `host`,
-or `missing` when its folder is gone; what needs a container answers an
+or `missing` when its folder is gone; `activity` says how many `sessions`
+and `runs` it has, absent when none; what needs a container answers an
 error for it. Each other instance row says its `runtime`, and a
 service's `containers` are `[name, status, runtime]`: an isolated one has
 one per instance using it, a global one, one per runtime those are on (the
@@ -585,6 +586,12 @@ whose listing failed is an `{"error": "…"}` entry, never a failed call.
 Up to three `exec`s per instance (`ps`, `run ls`, `session ls`): seconds
 on a busy machine.
 
+For an instance with `isolation = "none"`, `processes` are those of its
+sessions and runs, with this host's pids, and `runs` the `exec`s without a
+terminal and lifecycle commands with something still running, always
+`running`. Only this user's own command line and dashboard get it; anyone
+else gets an `error` entry.
+
 Errors: `invalid` (no `instances`), `internal` (`state.toml` doesn't
 read).
 
@@ -627,7 +634,10 @@ Params: `{"instance": "<name>", "pid": "42", "signal": "TERM"}`: an exact
 instance name, a pid of its container (from `instances.procs`, when
 `signalable`) as a string of digits, `signal` `TERM` or `KILL`. Runs the
 runtime's `kill` in the instance's container (from `state.toml`). Result:
-`{"ok": true}` once `kill` succeeded, not once the process is gone.
+`{"ok": true}` once `kill` succeeded, not once the process is gone. With
+`isolation = "none"`, only a pid `instances.procs` lists is signalled, and
+only for this user's own command line and dashboard (`unsupported` for
+others).
 
 Errors: `invalid` (another signal, a pid that isn't a positive number, a
 missing param), `not-found` (no such instance), `internal` (the runtime's
@@ -727,6 +737,10 @@ exact name, else an instance id, whose config root is under `root`
 (canonicalized), and must have the helper. The helper's `session.*`
 methods are root only: an instance whose helper daemon isn't root
 (`containerUser`), or an older helper, answers `unsupported`.
+
+An instance with `isolation = "none"` has no helper: devsandbox answers
+itself, in the same shape, to this user's own command line and dashboard, and
+`unsupported` to anyone else.
 
 Errors of both: `invalid` (a missing param, a relative `root`),
 `not-found` (no directory `root`; no such instance in it; no live bridge

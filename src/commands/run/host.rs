@@ -2,10 +2,10 @@
 //! container (docs/architecture/instances/lifecycle.md, *On the host*).
 //! Whatever runs in one runs as this host's user, in the OS's own sandbox
 //! ([`super::os_sandbox`]) unless its record says otherwise: [`command`] is
-//! where that is read, for hooks and `exec`s alike. That is less than a
-//! container, so nothing but that user, on this host, may make or enter
-//! one: [`check_asked_here`] is the last word on a `run`, whichever way it
-//! came.
+//! where that is read, for hooks, `exec`s and sessions ([`super::host_session`])
+//! alike. That is less than a container, so nothing but that user, on this
+//! host, may make or enter one: [`check_asked_here`] is the last word on a
+//! `run`, whichever way it came.
 //!
 //! The env is resolved once, at `run`, and recorded; an `exec` adds
 //! devsandbox's logins to it ([`super::host_logins`]). The host's env stands
@@ -79,7 +79,9 @@ pub(super) fn materialize(made: &Made, props: &SandboxProperties, ctx: &MountCon
     }
     if let Some(cmd) = &props.initialize_command {
         let ran = match info.os_sandbox.off {
-            true => run_host_commands(made.dir, cmd),
+            true => run_host_commands(made.dir, cmd, |argv, command| {
+                attend(&info, argv, |_| Ok(Ok(Ready::bare(command))), Ready::spawn)?.context("nothing was started")
+            }),
             false => {
                 let before_env = Instance { extra_env: Default::default(), ..info.clone() };
                 run_hook(made.instance, &before_env, Path::new(ctx.config_dir), cmd)
@@ -137,34 +139,93 @@ fn resolve_env(
     resolved.sandbox.iter().map(|(k, v)| (k.clone(), v.clone())).chain(remote).collect()
 }
 
-type Logins = Vec<(String, String)>;
+pub(super) type Logins = Vec<(String, String)>;
 
-fn command(
+#[cfg(unix)]
+pub(super) use super::os_sandbox::{Begun, Ready};
+
+#[cfg(not(unix))]
+pub(super) struct Ready {
+    pub command: Command,
+}
+
+#[cfg(not(unix))]
+pub(super) struct Begun {
+    child: std::process::Child,
+}
+
+#[cfg(not(unix))]
+impl Ready {
+    fn bare(command: Command) -> Ready {
+        Ready { command }
+    }
+
+    fn spawn(mut self) -> io::Result<Begun> {
+        Ok(Begun { child: self.command.spawn()? })
+    }
+}
+
+pub(super) fn command(
     key: &str,
     info: &Instance,
     argv: &[String],
     cwd: &Path,
+    run: &str,
     logins: impl FnOnce(&BTreeMap<String, String>) -> Logins,
-) -> Result<io::Result<Command>> {
+) -> Result<io::Result<Ready>> {
     #[cfg(unix)]
     if !info.os_sandbox.off {
-        return super::os_sandbox::command(&super::os_sandbox::Host::here()?, key, info, argv, cwd, logins).with_context(|| format!("nothing was started in `{key}`"));
+        return super::os_sandbox::command(&super::os_sandbox::Host::here()?, key, info, argv, cwd, run, logins).with_context(|| format!("nothing was started in `{key}`"));
     }
-    let _ = key;
+    let _ = (key, run);
     let mut env = info.exec_env();
     let mut base: BTreeMap<String, String> = std::env::vars_os().filter_map(utf8_pair).collect();
     base.extend(env.clone());
     env.extend(logins(&base));
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).current_dir(cwd).envs(env);
-    Ok(Ok(command))
+    #[cfg(unix)]
+    command.env(crate::on_host::RUN_VAR, run);
+    Ok(Ok(Ready::bare(command)))
+}
+
+fn attend(
+    info: &Instance,
+    argv: &[String],
+    ready: impl FnOnce(&str) -> Result<io::Result<Ready>>,
+    spawn: impl FnOnce(Ready) -> io::Result<Begun>,
+) -> Result<io::Result<ExitStatus>> {
+    #[cfg(unix)]
+    let recording = crate::on_host::Kept::of(&info.instance_id)?.record(argv);
+    #[cfg(unix)]
+    let run = recording.id();
+    #[cfg(not(unix))]
+    let run = "";
+    #[cfg(not(unix))]
+    let _ = (info, argv);
+    let ended = ready(run).map(|ready| {
+        ready.and_then(spawn).and_then(|mut begun| {
+            #[cfg(unix)]
+            recording.started(begun.child.id(), begun.init);
+            let status = begun.child.wait();
+            #[cfg(unix)]
+            eprint!("{}", Begun::said_by_the_sandbox(begun.said));
+            status
+        })
+    });
+    #[cfg(unix)]
+    recording.ended();
+    ended
 }
 
 fn run_hook(key: &str, info: &Instance, cwd: &Path, cmd: &LifecycleCommand) -> Result<()> {
     for argv in cmd.commands() {
         let Some(program) = argv.first() else { continue };
-        let status = command(key, info, &argv, cwd, |_| Logins::new())?
-            .and_then(|mut c| c.stdin(Stdio::null()).status())
+        let quietly = |mut ready: Ready| {
+            ready.command.stdin(Stdio::null());
+            ready.spawn()
+        };
+        let status = attend(info, &argv, |run| command(key, info, &argv, cwd, run, |_| Logins::new()), quietly)?
             .with_context(|| format!("cannot run `{program}`"))?;
         #[cfg(unix)]
         super::os_sandbox::after(info);
@@ -181,37 +242,55 @@ pub(super) fn kept_hint(instance: &str) -> String {
     )
 }
 
-pub(crate) fn exec(key: &str, info: &Instance, argv: &[String]) -> Result<i32> {
+pub(crate) fn enterable(key: &str, info: &Instance) -> Result<()> {
     if let Some(why) = nowhere_yet(key, info.phase_view().as_ref()) {
         bail!("{why}");
     }
     if !info.folder.is_dir() {
         bail!("`{key}`'s folder `{}` is gone: `devsandbox rm {key}` forgets the instance", info.folder.display());
     }
-    let shell: Vec<String>;
-    let argv = if argv.is_empty() {
-        shell = login_shell(std::env::var("SHELL").ok());
-        &shell
-    } else {
-        argv
-    };
+    Ok(())
+}
+
+pub(crate) fn or_shell(argv: &[String]) -> Vec<String> {
+    match argv.is_empty() {
+        true => login_shell(std::env::var("SHELL").ok()),
+        false => argv.to_vec(),
+    }
+}
+
+pub(crate) fn exec(key: &str, info: &Instance, argv: &[String]) -> Result<i32> {
+    enterable(key, info)?;
+    let argv = or_shell(argv);
     let program = argv.first().context("no command")?;
-    let started = command(key, info, argv, &info.folder, |base| logins(key, info, base, program))?;
     let bwraps = cfg!(target_os = "linux") && !info.os_sandbox.off;
-    let status = started.and_then(|mut child| status_past_interrupts(&mut child, !bwraps));
+    let mut interrupts = None;
+    let ready = |run: &str| command(key, info, &argv, &info.folder, run, |base| logins(key, info, base, program));
+    let status = attend(info, &argv, ready, |mut ready| {
+        let interrupts = interrupts.insert(Interrupts::ignored());
+        if !bwraps {
+            interrupts.restored_in(&mut ready.command);
+        }
+        ready.spawn()
+    });
+    drop(interrupts);
     #[cfg(unix)]
     super::os_sandbox::after(info);
-    match status {
+    match status? {
         Ok(status) => Ok(exit_code(status)),
         Err(e) => {
             crate::warning!("cannot run `{program}` in `{key}`: {e}");
-            Ok(if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 })
+            Ok(cannot_run_code(&e))
         }
     }
 }
 
+pub(super) fn cannot_run_code(e: &io::Error) -> i32 {
+    if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 }
+}
+
 #[cfg(unix)]
-fn logins(key: &str, info: &Instance, base: &BTreeMap<String, String>, program: &str) -> Logins {
+pub(super) fn logins(key: &str, info: &Instance, base: &BTreeMap<String, String>, program: &str) -> Logins {
     super::host_logins::env(key, info, base, program)
 }
 
@@ -244,31 +323,50 @@ fn exit_code(status: ExitStatus) -> i32 {
 }
 
 #[cfg(unix)]
-fn status_past_interrupts(child: &mut Command, child_sees_them: bool) -> io::Result<ExitStatus> {
-    use std::os::unix::process::CommandExt;
-    const KEYS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
-    let before = KEYS.map(|key| unsafe { libc::signal(key, libc::SIG_IGN) });
-    let restore = move || {
-        for (key, handler) in KEYS.into_iter().zip(before) {
+const KEYS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+
+#[cfg(unix)]
+struct Interrupts([libc::sighandler_t; 2]);
+
+#[cfg(unix)]
+impl Interrupts {
+    fn ignored() -> Interrupts {
+        Interrupts(KEYS.map(|key| unsafe { libc::signal(key, libc::SIG_IGN) }))
+    }
+
+    fn restored_in(&self, child: &mut Command) {
+        use std::os::unix::process::CommandExt;
+        let before = self.0;
+        unsafe {
+            child.pre_exec(move || {
+                for (key, handler) in KEYS.into_iter().zip(before) {
+                    libc::signal(key, handler);
+                }
+                Ok(())
+            })
+        };
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        for (key, handler) in KEYS.into_iter().zip(self.0) {
             unsafe { libc::signal(key, handler) };
         }
-    };
-    unsafe {
-        child.pre_exec(move || {
-            if child_sees_them {
-                restore();
-            }
-            Ok(())
-        })
-    };
-    let status = child.status();
-    restore();
-    status
+    }
 }
 
 #[cfg(not(unix))]
-fn status_past_interrupts(child: &mut Command, _: bool) -> io::Result<ExitStatus> {
-    child.status()
+struct Interrupts;
+
+#[cfg(not(unix))]
+impl Interrupts {
+    fn ignored() -> Interrupts {
+        Interrupts
+    }
+
+    fn restored_in(&self, _: &mut Command) {}
 }
 
 #[cfg(test)]
@@ -337,7 +435,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exit_codes_are_the_childs_a_signal_counted_from_128() {
-        let run = |script: &str| exit_code(status_past_interrupts(Command::new("sh").args(["-c", script]), true).unwrap());
+        let interrupts = Interrupts::ignored();
+        let run = |script: &str| {
+            let mut child = Command::new("sh");
+            interrupts.restored_in(child.args(["-c", script]));
+            exit_code(child.status().unwrap())
+        };
         assert_eq!((run("exit 7"), run("kill -TERM $$"), run("kill -INT $$")), (7, 143, 130), "Ctrl-C still reaches the child");
     }
 }

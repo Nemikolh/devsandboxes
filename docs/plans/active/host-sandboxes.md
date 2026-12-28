@@ -1,7 +1,7 @@
 # Host sandboxes: no container
 
 Status: agreed, in small steps. What exists (the key, worktree, record,
-row, `rm`, a plain `exec`):
+row, `rm`, `exec` and its sessions, `stop`):
 [lifecycle](../../architecture/instances/lifecycle.md#on-the-host), the OS's
 own sandbox around it:
 [os-sandbox](../../architecture/instances/os-sandbox.md), what it needs
@@ -21,23 +21,14 @@ isolation levels are in [isolation](isolation.md).
 
 | part | on the host |
 |---|---|
-| resumable sessions, tracked runs | need a host-side home (below) |
-| terminals from another machine or the web page | work once sessions do, but give a shell on this host: own permission (below) |
+| terminals from another machine or the web page | the sessions are there, but one gives a shell on this host: own permission (below) |
+| `logs` | what a lifecycle command or an `exec` prints isn't kept |
 | ports | already on the host: no forward, but two instances of one dev server collide |
 | services | kept where the host has a runtime, reached on published loopback ports instead of by name |
 | credentials | git and Claude Code in `exec`; not the lifecycle commands, nor tools that need a config dir (below) |
 | extra `folders` | their targets are container paths: needs a meaning on the host |
 | `autostart` | reruns `postStartCommand` after a boot |
 
-- **Liveness needs a definition** once something runs on its own. Proposed:
-  the row counts sessions and runs, and `stop` ends those. A process that
-  detached itself escapes `stop`: macOS has no cgroups to catch it.
-- **Sessions outlive the daemon**, which is replaceable, so they need a
-  process of their own. The helper's session and run code already compiles
-  and has tests on macOS, but the helper ships for Linux only and its paths
-  are fixed and root-owned (`/run/devsandbox`, `/var/lib/devsandbox`).
-  Proposed: the same code run by the `devsandbox` binary itself, one
-  process per instance, with a dir of its own under the data dir.
 - **Ports**: a port per instance handed out through an env var the config
   names, so parallel worktrees don't fight over 3000.
 
@@ -73,8 +64,6 @@ machines (macOS 26.7 with Xcode 26.6, Ubuntu 24.04 with bubblewrap 0.9):
   loads on Ubuntu 24.04 stops a `bwrap` inside ours; one that only allows
   `userns` lets it nest. 26.04 loads a profile for it, and 22.04 has the
   restriction off (`bwrap` itself wasn't run there).
-- **Sessions** (step 1). Without `--die-with-parent`, what runs inside
-  outlives a killed `bwrap`.
 - **The simulator.** Its service isn't on every Mac: Xcode's own package
   installs it, the Command Line Tools don't. An app builds for it inside the
   sandbox; its tests weren't seen to pass under the trial's rules, which
@@ -90,10 +79,18 @@ with an allowance of its own apart from the existing trust, since people
 granted that for containers. A dispatcher's child and placed work stay
 refused.
 
+[Sessions](../../architecture/instances/lifecycle.md#sessions-on-the-host)
+can be held by any caller already. But the daemon would then start their
+supervisors, and systemd ends every process of a service when it stops or
+restarts it (`KillMode`, `serve::install::render_systemd`): a session must be
+started outside the daemon's unit, or the unit say `KillMode=process`. On
+macOS launchd ends the job's process group, which a supervisor has left.
+Neither was tried.
+
 ## Steps
 
-1. Sessions and tracked runs, then terminals from other machines behind
-   their own allowance.
+1. Terminals from other machines and the web page, behind their own
+   allowance.
 2. Ports, services, and the tools that need a config dir.
 
 Each is usable alone.

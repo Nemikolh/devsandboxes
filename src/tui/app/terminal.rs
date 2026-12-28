@@ -404,9 +404,7 @@ impl App {
         let Some(Node::Instance(i)) = self.selected_node() else { return };
         let Some(row) = self.snapshot.as_ref().and_then(|s| s.instances.get(i)) else { return };
         let key = instance_key(row);
-        if row.on_host() {
-            self.status = Some(format!("attach: {}", on_this_host(&key, "it has no sessions")));
-        } else if let Err(msg) = instance_term_target(row, "attach") {
+        if let Err(msg) = instance_term_target(row, "attach") {
             self.status = Some(msg);
         } else if remote::unreachable(&self.machines, row.machine.as_deref()) {
             self.status = Some(format!("attach: `{key}`'s machine is unreachable"));
@@ -1200,6 +1198,19 @@ mod tests {
         let there = InstanceRow { machine: Some("a".into()), ..row };
         let why = instance_term_target(&there, "terminal").unwrap_err();
         assert!(why.contains("only its own user can start or enter it"), "{why}");
+    }
+
+    #[test]
+    fn sessions_on_the_host_are_listed_here_and_never_from_another_machine() {
+        for (machine, listed) in [(None, true), (Some("box".to_string()), false)] {
+            let mut snap = snapshot_with_status(1, ContainerStatus::Host);
+            (snap.instances[0].container, snap.instances[0].machine) = (None, machine);
+            let mut app = new_app();
+            app.set_snapshot(snap);
+            app.on_key(key(KeyCode::Down));
+            app.attach_session();
+            assert_eq!(app.pending_fetch.len(), usize::from(listed), "{:?}", app.status);
+        }
     }
 
     #[test]

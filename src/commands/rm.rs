@@ -78,6 +78,16 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         check_ask(action, plan, fail_on_ask)?;
     }
 
+    #[cfg(unix)]
+    if container.is_none() {
+        let ended = crate::on_host::end_for(&key, &instance_id);
+        crate::commands::run::os_sandbox::after(info);
+        let ended_some = matches!(&ended, Ok(ended) if !ended.is_empty());
+        tolerate(force, ended.map(drop))?;
+        if ended_some && !force {
+            check_worktrees().context("what ran in it was ended, and left this")?;
+        }
+    }
     if let Some(container) = &container {
         let rt = container.backend();
         remove_container(rt, &container.name, &project, &instance_id);

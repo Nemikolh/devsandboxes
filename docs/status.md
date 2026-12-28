@@ -21,11 +21,12 @@ limitation means editing this file in the same commit.
   → [plan](plans/active/isolation.md)
 - **instances** (host): sandboxes without a container, for work that must
   run on the host itself. Built: `isolation = "none"` on a sandbox, with its
-  worktree, record, row, lifecycle commands, `rm` and a plain `exec`, for
+  worktree, record, row, lifecycle commands, `rm`, `exec` with resumable
+  sessions, and `stop`, which ends what still runs, for
   this host's user only, inside the OS's own sandbox (bubblewrap,
-  Seatbelt), with devsandbox's git and Claude Code logins in that `exec`.
+  Seatbelt), with devsandbox's git and Claude Code logins in `exec`.
   `devsandbox install deps`, or a yes at a start, sets up what it needs on
-  Linux. Next: sessions and tracked runs.
+  Linux. Next: terminals from your other machines.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -239,7 +240,7 @@ is frozen: no new work on it.
   attach (output only, no takeover), a bounded replay of what a session
   printed while detached, an opt-in idle timeout, and printing the
   `exec --attach` line when a client is displaced.
-  → [Exec sessions](architecture/helper/decisions.md#exec-sessions); `devsbd` `sessions.rs`
+  → [Exec sessions](architecture/helper/decisions.md#exec-sessions); `src/devsbd/pty_session.rs`
 - **helper**: interactive runs and untracked processes over `RPC`
   (`run.attach`, `proc.spawn`, `fs.write`), worktree stand-ins against a
   container's `git worktree prune`, container → host `RPC`.
@@ -1168,9 +1169,13 @@ is frozen: no new work on it.
 - gVisor covers the sandbox's container only: image builds, feature
   installs and its services run on the engine's ordinary runtime.
   → [runtimes](architecture/runtimes.md#gvisor)
-- `isolation = "none"`: nothing tracks what its lifecycle commands or
-  `exec` leave running in the background, and `rm` doesn't end it.
-  `run::host::exec`
+- `isolation = "none"` with `os-sandbox = false`: a process that detached
+  itself (`setsid`, a daemon, a tmux server) isn't counted, and `stop` and
+  `rm` leave it running. `on_host::found_in`
+- `isolation = "none"`: what a lifecycle command or an `exec` without a
+  terminal prints isn't kept, so there is no `logs`. `on_host::Kept::record`
+- `isolation = "none"` on macOS: what is found there rests on a call Apple
+  doesn't document (`sandbox_check`). `on_host::process::in_sandbox_of`
 - `isolation = "none"` on Windows: refused at `run`.
   `run::host::check_asked_here`
 - [The OS's sandbox](architecture/instances/os-sandbox.md) around

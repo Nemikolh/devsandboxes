@@ -79,14 +79,16 @@ pub(crate) fn lifecycle_steps<'a>(features: &'a [ResolvedFeature], props: &'a Sa
     Hook::ALL.into_iter().flat_map(|hook| hook_steps(hook, features, props)).collect()
 }
 
-pub(super) fn run_host_commands(dir: &Path, cmd: &LifecycleCommand) -> Result<()> {
+pub(super) fn run_host_commands(
+    dir: &Path,
+    cmd: &LifecycleCommand,
+    mut run: impl FnMut(&[String], std::process::Command) -> Result<std::process::ExitStatus>,
+) -> Result<()> {
     for argv in cmd.commands() {
         let Some((program, rest)) = argv.split_first() else { continue };
-        let status = std::process::Command::new(program)
-            .args(rest)
-            .current_dir(dir)
-            .status()
-            .with_context(|| format!("cannot run `{program}`"))?;
+        let mut command = std::process::Command::new(program);
+        command.args(rest).current_dir(dir);
+        let status = run(&argv, command).with_context(|| format!("cannot run `{program}`"))?;
         if !status.success() {
             bail!("`{}` exited with status {}", argv.join(" "), status.code().unwrap_or(1));
         }

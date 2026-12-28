@@ -205,6 +205,47 @@ pub struct InstanceRow {
     /// host's rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// How much runs in it, for an instance with no container; absent for
+    /// any other, and when nothing does.
+    #[serde(default, skip_serializing_if = "HostActivity::is_empty")]
+    pub activity: HostActivity,
+}
+
+/// What still runs in an instance with no container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostActivity {
+    /// Its sessions, attached or not.
+    pub sessions: usize,
+    /// Its `exec`s without a terminal and its lifecycle commands of which
+    /// something still runs, a background process included.
+    pub runs: usize,
+}
+
+impl HostActivity {
+    pub fn is_empty(&self) -> bool {
+        *self == HostActivity::default()
+    }
+
+    pub fn text(self) -> String {
+        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        match self {
+            HostActivity { sessions, runs: 0 } => count(sessions, "session"),
+            HostActivity { sessions: 0, runs } => count(runs, "run"),
+            HostActivity { sessions, runs } => format!("{}, {}", count(sessions, "session"), count(runs, "run")),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn activities(state: &State) -> BTreeMap<String, HostActivity> {
+    let table = crate::on_host::Table::default();
+    let on_host = state.instances.values().filter(|i| i.on_host());
+    on_host.map(|i| (i.instance_id.clone(), crate::on_host::activity(&i.instance_id, &table))).collect()
+}
+
+#[cfg(not(unix))]
+fn activities(_: &State) -> BTreeMap<String, HostActivity> {
+    BTreeMap::new()
 }
 
 impl InstanceRow {
@@ -935,9 +976,12 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
     let sandbox_count = sandboxes.len();
 
     let mut instances = Vec::with_capacity(state.instances.len());
+    let activities = activities(&state);
     for (name, inst) in &state.instances {
         let phase = inst.phase_view().map(PhaseRow::from);
-        instances.push(instance_row(name, inst, phase, view, &resolved, now_unix));
+        let mut row = instance_row(name, inst, phase, view, &resolved, now_unix);
+        row.activity = activities.get(&inst.instance_id).copied().unwrap_or_default();
+        instances.push(row);
     }
 
     let services = match (&config, project_id(dir)) {
@@ -1071,6 +1115,7 @@ fn instance_row(
         root: inst.config_dir.as_ref().map(|d| d.display().to_string()),
         mesh_root: None,
         machine: None,
+        activity: HostActivity::default(),
     }
 }
 
@@ -1207,9 +1252,17 @@ mod tests {
             assert!(row.on_host() && row.drift.is_none() && row.cpu.is_none());
             assert_eq!(serde_json::to_value(&row.status).unwrap(), serde_json::json!({"state": "host"}));
             assert_eq!(row.status_label(), "host");
+            assert!(serde_json::to_value(&row).unwrap().get("activity").is_none(), "nothing runs");
         }
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(row(&RuntimeView::disk()).status, ContainerStatus::Missing);
+    }
+
+    #[test]
+    fn what_still_runs_reads_as_a_count() {
+        let text = |sessions, runs| HostActivity { sessions, runs }.text();
+        assert_eq!((text(1, 0), text(0, 2), text(2, 1)), ("1 session".into(), "2 runs".into(), "2 sessions, 1 run".into()));
+        assert!(HostActivity::default().is_empty());
     }
 
     #[test]

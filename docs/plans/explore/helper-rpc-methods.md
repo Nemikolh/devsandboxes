@@ -16,7 +16,7 @@ Interactive and untracked processes on the same wire shapes as runs:
 | `fs.write` | path, mode, owner, atomic; body in `stdin` | boot file, workspace file |
 
 - **PTY**: `run.attach` in TTY mode and `proc.spawn` with a PTY reuse the
-  pty code of `devsbd/src/sessions.rs`
+  pty code of `src/devsbd/pty_session.rs`
   ([libc by hand](../../architecture/helper/decisions.md#libc-by-hand)).
 - **Host policy** in `HelperClient` says who may ask: e.g. no
   `proc.spawn` for dispatcher-originated calls.

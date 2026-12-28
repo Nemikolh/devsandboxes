@@ -78,7 +78,8 @@ arrives on reader threads and only shows on the next draw.
   It isn't a session: no `Redial`, it just ends. A machine seen only
   through the fleet's control plane (its `via`, kind `routed`) gets the same tabs:
   the CLI's `PTY` dial goes over a route (`fleet::route::connect`).
-- An attach (`a` on a running instance row, Instances tab;
+- An attach (`a` on a running instance row, or on one of this host's with no
+  container, Instances tab;
   `App::attach_session`): the event loop asks the daemon for the
   instance's `sessions.list` (`Fetch::Sessions`, routed to its machine
   like the row's other reads), and `App::sessions_listed` applies the CLI's

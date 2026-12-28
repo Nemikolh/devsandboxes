@@ -40,6 +40,8 @@ mod nofollow;
 #[cfg(unix)]
 mod notifier;
 #[cfg(unix)]
+mod on_host;
+#[cfg(unix)]
 mod open;
 mod render;
 mod runtime;
@@ -233,13 +235,18 @@ enum Command {
         #[arg(long, hide = true)]
         fail_on_ask: bool,
     },
-    /// Stop a sandbox instance (docker stop; `start` restarts it)
+    /// Stop a sandbox instance (docker stop; `start` restarts it), or end
+    /// what runs in one with no container
     Stop {
         #[arg(help = NAME_HELP)]
         name: Option<String>,
         /// Stop every running instance
         #[arg(long, conflicts_with = "name")]
         all: bool,
+        /// Leave alone what has `isolation = "none"`: the daemon's `stop` for
+        /// a caller that isn't this host's own command line or dashboard
+        #[arg(long, hide = true)]
+        no_host: bool,
     },
     /// Start a stopped sandbox instance (services included)
     Start {
@@ -356,7 +363,8 @@ enum Command {
     },
     /// Run a command in a sandbox instance (a login shell when none is given)
     ///
-    /// With a TTY, on an instance with the devsbd helper, the command runs in
+    /// With a TTY, on an instance with the devsbd helper or with no container
+    /// (`isolation = "none"`), the command runs in
     /// a session that outlives this client: if the connection or terminal
     /// goes, it keeps running and `--attach` gets back to it.
     ///
@@ -386,11 +394,11 @@ enum Command {
         /// End session ID: SIGHUP to its program (SIGKILL if still there
         /// after 2 s), then the session is gone. Sessions have no idle
         /// timeout: they end this way, when their program exits, or with the
-        /// container
+        /// container (`stop`, where there is none)
         #[arg(long, value_name = "ID", conflicts_with_all = ["command", "session", "interactive", "tty"])]
         end: Option<String>,
         /// Run in session ID, attaching if it is live (even without a TTY);
-        /// without the helper, a plain exec
+        /// in a container without the helper, a plain exec
         #[arg(long, value_name = "ID")]
         session: Option<String>,
         /// Open a terminal in service NAME's container, the one this instance
@@ -1245,6 +1253,8 @@ fn run() -> Result<()> {
     #[cfg(unix)]
     credentials::host_logins::drop_inherited();
     exe::own_build_stamp();
+    #[cfg(unix)]
+    commands::run::host_session::supervise_if_asked();
     let cli = Cli::parse();
     deps::take_report_file(cli.in_process);
     style::set_choice(cli.color);
@@ -1421,7 +1431,7 @@ fn dispatch(
                 result => result,
             }
         }
-        Command::Stop { name, all } => commands::stop::stop(name, all),
+        Command::Stop { name, all, no_host } => commands::stop::stop(name, all, no_host),
         Command::Start { name, all, detach } => {
             if detach {
                 return Err(detach_refused());

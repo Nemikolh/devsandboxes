@@ -24,7 +24,8 @@ state and `Snapshot.error` says why.
   (`ContainerStatus`: `running`/`exited` with the runtime's text,
   `missing`, `host` for an instance
   [without a container](../instances/lifecycle.md#on-the-host), whose row
-  has `container` and `runtime` `null`, `unknown` while its runtime wasn't asked or has never
+  has `container` and `runtime` `null`, and `activity` with how many
+  sessions and runs there are, absent when none, `unknown` while its runtime wasn't asked or has never
   answered), `runtime` (the one its container is on), uptime, cpu/mem as
   the runtime's preformatted strings, folders, services, `drift`
   (`Drift`: `kind` `config`/`build`/`both` and the build `parts` that

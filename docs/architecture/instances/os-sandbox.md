@@ -105,6 +105,7 @@ nothing. `rm`, or a rolled back `run`, deletes it.
 | `claude` | Claude Code's config dir. `~/.claude` can't be writable, as its settings run commands outside, and its login is hidden. Seeded to skip the onboarding when devsandbox's login is wired |
 | `npm` | the empty user config |
 | `ca` | [the CA files](../credentials/host.md#the-ca-files), read-only inside |
+| `sessions`, `runs` | records and sockets of [what still runs](lifecycle.md#what-still-runs). Hidden inside, as the rest of the data dir, so code there can't list, forge or connect to them |
 
 ## Ways out
 
@@ -134,6 +135,10 @@ run outside, and the network.
 then the policy's rules from the outside in, as the last match wins
 (`seatbelt::profile`).
 
+- **Each start has a name**, `devsandbox.run.<id>`, that its profile alone
+  allows it to look up, so that
+  [what it left running](lifecycle.md#what-still-runs) is found from outside.
+  Nothing answers to that name.
 - `(target others)` means another process group, so a `deny signal` with it
   lets a process signal its terminal's other programs. `(deny signal)` and
   `(allow signal (target same-sandbox))` is the form that holds. "Same" is
@@ -179,6 +184,15 @@ never through `PATH`, which a config can set.
   behind. bwrap is started ignoring it, and what it starts first is
   `devsandbox` itself (`os_sandbox::enter_if_asked`), which takes the signals
   back and becomes the program.
+- **The caller's stdin, stdout and stderr go to the program alone**
+  (`os_sandbox::Handed`). A process of bwrap's lives as long as anything in
+  the namespace, and would keep a pipe open that its reader waits on. So
+  bwrap gets them under other numbers, which it closes itself, and
+  `devsandbox` inside puts them back. What bwrap itself says is kept in
+  memory and shown once the program has ended.
+- `bwrap` says on a pipe (`--info-fd`) which process is the namespace's first
+  (`os_sandbox::first_in_namespace`):
+  [what still runs](lifecycle.md#what-still-runs) is found and ended by it.
 - Ubuntu 24.04 and later refuse unprivileged user namespaces but to programs
   with an AppArmor profile that allows them. 26.04 loads one for bwrap; on
   24.04 [`devsandbox install deps`](missing-deps.md#bubblewrap) does.

@@ -29,6 +29,7 @@ use crate::commands::container_backend;
 use crate::devsbd::rpc::Obj;
 use crate::config_identity::ops as identity_ops;
 use crate::inbox::wire::{self, ThreadAddress, resolve};
+use crate::on_host::Kept;
 use crate::runtime::ContainerRef;
 use crate::inbox::{Inbox, Kind, Op, View, ops};
 use crate::web_devices::devices::{Device, Devices, InvalidName};
@@ -52,6 +53,7 @@ pub struct HostPaths<'a> {
     pub home: Option<&'a Path>,
     pub data: Option<&'a Path>,
     pub member: Option<&'a Path>,
+    pub user_here: bool,
 }
 
 pub trait Forwarding {
@@ -114,8 +116,11 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "instances.cancel" => {
             instances_cancel(parse(params)?, &host_state(ctx)?, crate::commands::run::cancel::interrupt)
         }
-        "instances.procs" => instances_procs(parse(params)?, &host_state(ctx)?, fetch_procs),
+        "instances.procs" => instances_procs(parse(params)?, &host_state(ctx)?, |i| fetch_procs(i, on_host(i, ctx))),
         "instances.signal" => instances_signal(parse(params)?, &host_state(ctx)?, |i, pid, n| {
+            if let Some(kept) = on_host(i, ctx) {
+                return kept.signal(pid.parse()?, n);
+            }
             let container = i.contained(&i.instance_id, NO_PROCS)?;
             container.backend().signal_proc(&container.name, pid, n)
         }),
@@ -123,8 +128,8 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "instances.setProfile" => instances_set_profile(parse(params)?, &host_state(ctx)?),
         "instances.done" => instances_done(parse(params)?, &host_state(ctx)?),
         "instances.buildLog" => instances_build_log(parse(params)?, &host_state(ctx)?),
-        "sessions.list" => sessions_list(parse(params)?, &host_state(ctx)?, |c, m, p| helper_rpc(c, m, p, ctx.client)),
-        "sessions.rm" => sessions_rm(parse(params)?, &host_state(ctx)?, |c, m, p| helper_rpc(c, m, p, ctx.client)),
+        "sessions.list" => sessions_list(parse(params)?, &host_state(ctx)?, |i| on_host(i, ctx), |c, m, p| helper_rpc(c, m, p, ctx.client)),
+        "sessions.rm" => sessions_rm(parse(params)?, &host_state(ctx)?, |i| on_host(i, ctx), |c, m, p| helper_rpc(c, m, p, ctx.client)),
         "containers.logs" => {
             let state = host_state(ctx).and_then(|path| load_state(&path)).unwrap_or_default();
             containers_logs(parse(params)?, |c, n| container_backend(&state, c).logs_tail(c, n).map_err(ApiError::internal))
@@ -719,7 +724,17 @@ pub struct SessionsList {
     pub sessions: Vec<String>,
 }
 
-fn session_container(state: &Path, root: &Path, name: &str) -> Result<ContainerRef, ApiError> {
+fn on_host(instance: &crate::state::Instance, ctx: &Ctx) -> Option<Kept> {
+    let host = ctx.host.filter(|host| host.user_here && instance.on_host())?;
+    Some(Kept::at(host.state.parent()?, &instance.instance_id))
+}
+
+enum Sessions {
+    Helper(ContainerRef),
+    OnHost(Kept),
+}
+
+fn sessions_of(state: &Path, root: &Path, name: &str, on_host: impl FnOnce(&crate::state::Instance) -> Option<Kept>) -> Result<Sessions, ApiError> {
     if !root.is_absolute() {
         return Err(ApiError::invalid(format!("`root` must be absolute, got `{}`", root.display())));
     }
@@ -733,25 +748,42 @@ fn session_container(state: &Path, root: &Path, name: &str) -> Result<ContainerR
     let Some((key, instance)) = found else {
         return Err(ApiError::not_found(format!("no instance `{name}` in {}", root.display())));
     };
-    let container = instance.contained(key, "it has no sessions").map_err(|e| ApiError::unsupported(e.to_string()))?;
+    if let Some(kept) = on_host(instance) {
+        return Ok(Sessions::OnHost(kept));
+    }
+    let container = instance.contained(key, "its sessions are only its own user's, from this host's command line or dashboard").map_err(|e| ApiError::unsupported(e.to_string()))?;
     if instance.devsbd_arch.is_none() {
         return Err(ApiError::unsupported(format!("`{key}` has no devsbd helper, so no sessions")));
     }
-    Ok(container)
+    Ok(Sessions::Helper(container))
 }
 
-fn sessions_list(p: SessionsParams, state: &Path, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
-    let container = session_container(state, &p.root, &p.instance)?;
+fn sessions_list(p: SessionsParams, state: &Path, on_host: impl FnOnce(&crate::state::Instance) -> Option<Kept>, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
+    let container = match sessions_of(state, &p.root, &p.instance, on_host)? {
+        Sessions::Helper(container) => container,
+        Sessions::OnHost(kept) => {
+            let listing = kept.sessions_listed().map_err(ApiError::internal)?;
+            return to_value(SessionsList { sessions: listing.lines().map(String::from).collect() });
+        }
+    };
     let result = rpc(&container, "session.ls", Obj::new())?;
     let sessions = result.strs("sessions").ok_or_else(|| ApiError::failed("session.ls answered no `sessions`"))?.to_vec();
     to_value(SessionsList { sessions })
 }
 
-fn sessions_rm(p: SessionRmParams, state: &Path, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
+fn sessions_rm(p: SessionRmParams, state: &Path, on_host: impl FnOnce(&crate::state::Instance) -> Option<Kept>, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
     if !crate::devsbd::control::valid_run_id(&p.id) {
         return Err(ApiError::invalid(format!("bad session id `{}`", p.id)));
     }
-    let container = session_container(state, &p.root, &p.instance)?;
+    let container = match sessions_of(state, &p.root, &p.instance, on_host)? {
+        Sessions::Helper(container) => container,
+        Sessions::OnHost(kept) => {
+            return match kept.end_session(&p.id).map_err(ApiError::internal)? {
+                true => ok(),
+                false => Err(ApiError::failed(format!("session.rm: no session `{}`", p.id))),
+            };
+        }
+    };
     rpc(&container, "session.rm", Obj::new().with("id", p.id.as_str()))?;
     ok()
 }
@@ -956,9 +988,12 @@ fn instances_procs(
     serde_json::to_value(answer).map_err(|e| ApiError::internal(e.into()))
 }
 
-const NO_PROCS: &str = "its processes are this host's, and aren't listed apart";
+const NO_PROCS: &str = "only its own user sees and ends what runs in it, from this host's command line or dashboard";
 
-fn fetch_procs(instance: &crate::state::Instance) -> Result<ProcsListing, String> {
+fn fetch_procs(instance: &crate::state::Instance, on_host: Option<Kept>) -> Result<ProcsListing, String> {
+    if let Some(kept) = on_host {
+        return kept.listing().map_err(|e| format!("{e:#}"));
+    }
     let container = instance.contained(&instance.instance_id, NO_PROCS).map_err(|e| e.to_string())?;
     procs_in(container.backend(), &container.name)
 }
@@ -2373,7 +2408,7 @@ mod tests {
             }
         };
         let lines = Obj::new().with("sessions", vec!["1700000000-ab12 running detached 2023-11-14T22:13:20Z sh".to_string()]);
-        let list = |params: Value, answer| sessions_list(parse(params)?, &state, rpc(answer));
+        let list = |params: Value, answer| sessions_list(parse(params)?, &state, |_| None, rpc(answer));
         assert_eq!(
             list(json!({"root": dir, "instance": "id-web"}), Ok(lines.clone())).unwrap(),
             json!({"sessions": ["1700000000-ab12 running detached 2023-11-14T22:13:20Z sh"]}),
@@ -2389,12 +2424,47 @@ mod tests {
         assert_eq!(asked.borrow().len(), 3, "refused before the helper");
 
         asked.borrow_mut().clear();
-        let rm = |params: Value| sessions_rm(parse(params)?, &state, rpc(Ok(Obj::new())));
+        let rm = |params: Value| sessions_rm(parse(params)?, &state, |_| None, rpc(Ok(Obj::new())));
         assert_eq!(rm(json!({"root": dir, "instance": "web", "id": "1700000000-ab12"})).unwrap(), json!({"ok": true}));
         assert_eq!(asked.borrow()[0].2, Obj::new().with("id", "1700000000-ab12"));
         assert_eq!(code(rm(json!({"root": dir, "instance": "web", "id": "../x"}))), "invalid");
         assert_eq!(code(rm(json!({"root": dir, "instance": "nope", "id": "1700000000-ab12"}))), "not-found");
         assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn what_runs_on_the_host_answers_its_own_user_here_and_nobody_else() {
+        let dir = std::env::temp_dir().join(format!("dsv-api-on-host-{}", std::process::id())).join("root");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.with_file_name("state.toml");
+        let record = format!(
+            "[instance.app]\nsandbox = \"app\"\ninstance_id = \"id-app\"\ncontainer = false\nfolder = {dir:?}\nworkspace = \"/w\"\n\
+             created_unix = 0\nconfig_dir = {dir:?}\n"
+        );
+        std::fs::write(&state, record).unwrap();
+        let asked = |user_here: bool, method: &str, params: Value| {
+            let host = HostPaths { state: &state, home: None, data: None, member: None, user_here };
+            let ctx = Ctx { inbox: &dir.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) };
+            call(method, params, &ctx)
+        };
+        let here = json!({"root": dir, "instance": "app"});
+        let procs = json!({"instances": ["app"]});
+        let signal = json!({"instance": "app", "pid": std::process::id().to_string(), "signal": "TERM"});
+        let end = json!({"root": dir, "instance": "app", "id": "1700000000-ab12"});
+        let mine = [asked(true, "sessions.list", here.clone()), asked(true, "instances.procs", procs.clone())];
+        let not_its_own = asked(true, "instances.signal", signal.clone());
+        let no_session = asked(true, "sessions.rm", end.clone());
+        let theirs = [asked(false, "sessions.list", here), asked(false, "sessions.rm", end), asked(false, "instances.signal", signal)];
+        let seen = asked(false, "instances.procs", procs).unwrap();
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        assert_eq!(mine[0].as_ref().unwrap(), &json!({"sessions": []}));
+        assert_eq!(mine[1].as_ref().unwrap(), &json!({"app": {"processes": [], "signalable": true, "runs": [], "sessions": []}}));
+        assert!(not_its_own.unwrap_err().message.contains("no process"), "this very test isn't one of its processes");
+        assert!(no_session.unwrap_err().message.contains("no session"));
+        for refused in theirs {
+            assert!(refused.unwrap_err().message.contains("only its own user"));
+        }
+        assert!(seen["app"]["error"].as_str().unwrap().contains("only its own user"), "{seen}");
     }
 
     #[test]
@@ -2555,7 +2625,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let home = base.join("home");
         let state = base.join("state.toml");
-        let host = HostPaths { state: &state, home: Some(&home), data: None, member: None };
+        let host = HostPaths { state: &state, home: Some(&home), data: None, member: None, user_here: false };
         let ctx = Ctx { inbox: &base.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) };
         let candidates = call("roots.list", Value::Null, &ctx).unwrap();
         assert_eq!(candidates, json!([]), "no state, no ~/.devsandboxes");
@@ -2735,7 +2805,7 @@ mod tests {
         let state = state_file("identity", "");
         let root = state.with_file_name("cfg");
         std::fs::create_dir_all(&root).unwrap();
-        let host = HostPaths { state: &state, home: None, data: None, member: None };
+        let host = HostPaths { state: &state, home: None, data: None, member: None, user_here: false };
         let run = |method: &str, params: Value| {
             call(method, params, &Ctx { inbox: &state.with_file_name("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) })
         };
@@ -3372,7 +3442,7 @@ mod tests {
         let (path, data, state) = access_fixture("access-ls");
         let registry = Registry::new(data.clone());
         Store::in_data(&data).put("gh", &Record::token(crate::credentials::store::Secret::new("ghp_REALSECRET".into()))).unwrap();
-        let host = HostPaths { state: &state, home: None, data: None, member: None };
+        let host = HostPaths { state: &state, home: None, data: None, member: None, user_here: false };
         let ls = |params: Value| {
             call("access.ls", params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: Some(host) })
         };

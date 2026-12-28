@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::tui::data::{ContainerStatus, Node};
+use crate::tui::data::{ContainerStatus, InstanceRow, Node};
 use crate::tui::procs::ProcState;
 use crate::tui::remote::{self, instance_key};
 
@@ -150,7 +150,7 @@ impl App {
         let idx = self.selected_instance_index()?;
         let row = snapshot.instances.get(idx)?;
         let reachable = !remote::unreachable(&self.machines, row.machine.as_deref());
-        (reachable && matches!(row.status, ContainerStatus::Running(_))).then(|| instance_key(row))
+        (reachable && has_processes(row)).then(|| instance_key(row))
     }
 
     pub fn take_needs_proc_fetch(&mut self) -> bool {
@@ -171,7 +171,7 @@ impl App {
                 Some(row) if remote::unreachable(&self.machines, row.machine.as_deref()) => {
                     not_running.push((name.clone(), "(machine unreachable)"));
                 }
-                Some(row) if matches!(row.status, ContainerStatus::Running(_)) => {
+                Some(row) if has_processes(row) => {
                     targets.push(name.clone());
                 }
                 _ => not_running.push((name.clone(), "(not running)")),
@@ -193,6 +193,10 @@ impl App {
     }
 }
 
+fn has_processes(row: &InstanceRow) -> bool {
+    matches!(row.status, ContainerStatus::Running(_)) || (row.status == ContainerStatus::Host && row.machine.is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +215,18 @@ mod tests {
         app.set_tab(Tab::Instances);
         assert!(app.take_needs_proc_fetch());
         assert_eq!(app.proc_fetch_targets().len(), 1);
+    }
+
+    #[test]
+    fn an_instance_on_this_host_has_processes_one_on_another_doesnt() {
+        for (machine, targets) in [(None, 1), (Some("box".to_string()), 0)] {
+            let mut snap = snapshot_with_status(1, ContainerStatus::Host);
+            (snap.instances[0].container, snap.instances[0].machine) = (None, machine);
+            let mut app = new_app();
+            app.set_snapshot(snap);
+            app.on_key(key(KeyCode::Down));
+            assert_eq!(app.proc_fetch_targets().len(), targets);
+        }
     }
 
     #[test]
@@ -381,6 +397,7 @@ mod tests {
             phase: None,
             root: None,
             mesh_root: None,
+            activity: Default::default(),
             machine: None,
         };
         let snap = Snapshot {
@@ -534,6 +551,7 @@ mod tests {
             phase: None,
             root: None,
             mesh_root: None,
+            activity: Default::default(),
             machine: None,
         };
         app.set_snapshot(Snapshot {

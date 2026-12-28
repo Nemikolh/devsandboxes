@@ -19,32 +19,23 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::control::{self, valid_run_id};
-use crate::escape::{escape, unescape};
 use crate::outbox;
+pub(crate) use crate::records::{
+    append, exit_line, init, is_real_dir, now, read_argv, render_argv, run_ids, Meta, Place, State, KILL_WAIT, MAX_LS_RUNS, POLL,
+};
+use crate::records;
 
 pub const DIR: &str = "/var/lib/devsandbox/runs";
 
 pub const MAX_CHUNK: u64 = 256 * 1024;
 
-pub(crate) const MAX_LS_RUNS: usize = 50;
-
-const MAX_LS_ARGV_CHARS: usize = 200;
-
-const MAX_ARGV_BYTES: u64 = 64 * 1024;
-const MAX_META_BYTES: u64 = 4 * 1024;
-
 pub(crate) const DEFAULT_WAIT: u64 = 60;
-pub(crate) const POLL: Duration = Duration::from_millis(100);
-
-pub(crate) const STARTING_GRACE: u64 = 10;
-
-pub(crate) const KILL_WAIT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage: devsbd run start [--cwd DIR] -- <cmd>...\n\
        devsbd run ls\n\
@@ -193,36 +184,12 @@ fn once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
     }
 }
 
-pub(crate) fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 pub(crate) fn run_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
     let dir = root.join(id);
     if !valid_run_id(id) || !is_real_dir(&dir) {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("no run `{id}`")));
     }
     Ok(dir)
-}
-
-pub(crate) fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-}
-
-pub(crate) fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a regular file", path.display())));
-    }
-    let mut buf = Vec::new();
-    File::open(path)?.take(cap + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > cap {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is over {cap} bytes", path.display())));
-    }
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-pub(crate) fn append(dir: &Path, text: &str) -> io::Result<()> {
-    OpenOptions::new().create(true).append(true).open(dir.join("meta"))?.write_all(text.as_bytes())
 }
 
 fn create(root: &Path, argv: &[String], now: u64) -> io::Result<String> {
@@ -241,17 +208,6 @@ fn create(root: &Path, argv: &[String], now: u64) -> io::Result<String> {
         return Ok(id);
     }
     Err(io::Error::other("no free run id"))
-}
-
-pub(crate) fn init(dir: &Path, argv: &[String], now: u64) -> io::Result<()> {
-    let mut text = String::new();
-    for arg in argv {
-        text.push_str("arg ");
-        escape(arg, &mut text);
-        text.push('\n');
-    }
-    fs::write(dir.join("argv"), text)?;
-    append(dir, &format!("started {now}\n"))
 }
 
 fn start(root: &Path, argv: &[String], cwd: Option<&str>) -> io::Result<String> {
@@ -299,17 +255,6 @@ pub(crate) fn start_with(
     }
 }
 
-pub(crate) fn read_argv(dir: &Path) -> io::Result<Vec<String>> {
-    let text = read_capped(&dir.join("argv"), MAX_ARGV_BYTES)?;
-    text.lines()
-        .map(|l| {
-            let v = l.strip_prefix("arg ").or((l == "arg").then_some("")).ok_or("bad argv line")?;
-            unescape(v)
-        })
-        .collect::<Result<_, _>>()
-        .map_err(io::Error::other)
-}
-
 fn supervise(root: &Path, id: &str) -> io::Result<()> {
     let dir = run_dir(root, id)?;
     let argv = read_argv(&dir)?;
@@ -338,94 +283,25 @@ fn supervise(root: &Path, id: &str) -> io::Result<()> {
     append(&dir, &format!("ended {}\n{end}\n", now()))
 }
 
-pub(crate) fn exit_line(status: ExitStatus) -> String {
-    match (status.code(), status.signal()) {
-        (Some(code), _) => format!("exit {code}"),
-        (None, Some(sig)) => format!("signal {sig}"),
-        (None, None) => "exit 1".to_string(),
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Meta {
-    pub(crate) started: Option<u64>,
-    pub(crate) supervisor: Option<u32>,
-    pub(crate) pid: Option<u32>,
-    pub(crate) pgid: Option<u32>,
-    pub(crate) ended: Option<u64>,
-    pub(crate) exit: Option<State>,
-    pub(crate) proto: Option<u8>,
-}
-
-pub(crate) fn parse_meta(text: &str) -> Meta {
-    let mut meta = Meta::default();
-    let complete = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
-    for line in complete.lines() {
-        let Some((key, value)) = line.split_once(' ') else { continue };
-        match key {
-            "started" => meta.started = value.parse().ok(),
-            "supervisor" => meta.supervisor = value.parse().ok(),
-            "pid" => meta.pid = value.parse().ok(),
-            "pgid" => meta.pgid = value.parse().ok(),
-            "ended" => meta.ended = value.parse().ok(),
-            "exit" => meta.exit = value.parse().ok().map(State::Exited),
-            "signal" => meta.exit = value.parse().ok().map(State::Killed),
-            "proto" => meta.proto = value.parse().ok(),
-            _ => {}
-        }
-    }
-    meta
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum State {
-    Running,
-    Exited(i32),
-    Killed(i32),
-    Lost,
-}
-
-impl State {
-    pub(crate) fn label(self) -> String {
-        match self {
-            State::Running => "running".into(),
-            State::Exited(code) => format!("exited {code}"),
-            State::Killed(sig) => format!("killed {sig}"),
-            State::Lost => "lost".into(),
-        }
-    }
-}
-
-pub(crate) fn state_of(meta: &Meta, now: u64, alive: impl Fn(u32) -> bool) -> State {
-    if meta.ended.is_some() {
-        return meta.exit.unwrap_or(State::Lost);
-    }
-    match meta.supervisor {
-        Some(pid) if alive(pid) => State::Running,
-        Some(_) => State::Lost,
-        None if now.saturating_sub(meta.started.unwrap_or(0)) < STARTING_GRACE => State::Running,
-        None => State::Lost,
-    }
-}
-
 pub(crate) fn is_supervisor(pid: u32, id: &str) -> bool {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     cmdline.split(|&b| b == 0).any(|w| w == id.as_bytes())
 }
 
+pub(crate) struct Container;
+
+impl Place for Container {
+    fn make_root(&self, root: &Path) -> io::Result<()> {
+        outbox::ensure_dir(root)
+    }
+
+    fn supervises(&self, pid: u32, id: &str, _: &Meta) -> bool {
+        is_supervisor(pid, id)
+    }
+}
+
 pub(crate) fn load_state(dir: &Path, id: &str) -> io::Result<(Meta, State)> {
-    let read = || read_capped(&dir.join("meta"), MAX_META_BYTES).map(|t| parse_meta(&t));
-    let meta = read()?;
-    let state = state_of(&meta, now(), |pid| is_supervisor(pid, id));
-    if state != State::Lost {
-        return Ok((meta, state));
-    }
-    if now().saturating_sub(meta.started.unwrap_or(0)) < STARTING_GRACE {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let meta = read()?;
-    let state = state_of(&meta, now(), |pid| is_supervisor(pid, id));
-    Ok((meta, state))
+    records::load_state(&Container, dir, id)
 }
 
 pub(crate) fn ls(root: &Path) -> io::Result<String> {
@@ -445,35 +321,6 @@ pub(crate) fn ls(root: &Path) -> io::Result<String> {
         out.push('\n');
     }
     Ok(out)
-}
-
-pub(crate) fn run_ids(root: &Path) -> io::Result<Vec<String>> {
-    let mut ids: Vec<String> = match fs::read_dir(root) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| valid_run_id(n) && is_real_dir(&root.join(n)))
-            .collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    ids.sort();
-    Ok(ids)
-}
-
-pub(crate) fn render_argv(argv: &[String]) -> String {
-    let mut text = String::new();
-    for arg in argv {
-        text.push(' ');
-        escape(arg, &mut text);
-    }
-    match text.char_indices().nth(MAX_LS_ARGV_CHARS + 1) {
-        Some((cut, _)) => {
-            text.truncate(cut);
-            text.push('…');
-            text
-        }
-        None => text,
-    }
 }
 
 pub(crate) fn read_chunk(root: &Path, id: &str, offset: u64, cap: u64) -> io::Result<Vec<u8>> {
@@ -585,36 +432,13 @@ pub(crate) fn signal_group(pgid: u32, sig: i32) -> io::Result<()> {
 }
 
 pub(crate) fn prune(root: &Path, keep: usize) -> io::Result<usize> {
-    prune_where(root, keep, |_| true)
-}
-
-pub(crate) fn prune_ended_before(root: &Path, cutoff: u64) -> io::Result<usize> {
-    prune_where(root, 0, |meta| meta.ended.is_none_or(|ended| ended < cutoff))
-}
-
-fn prune_where(root: &Path, keep: usize, pick: impl Fn(&Meta) -> bool) -> io::Result<usize> {
-    let ended: Vec<String> = run_ids(root)?
-        .into_iter()
-        .filter(|id| matches!(load_state(&root.join(id), id), Ok((m, s)) if s != State::Running && pick(&m)))
-        .collect();
-    let (mut removed, mut failed) = (0, None);
-    for id in &ended[..ended.len().saturating_sub(keep)] {
-        match fs::remove_dir_all(root.join(id)) {
-            Ok(()) => removed += 1,
-            Err(e) => {
-                failed.get_or_insert((id, e));
-            }
-        }
-    }
-    match failed {
-        None => Ok(removed),
-        Some((id, e)) => Err(io::Error::new(e.kind(), format!("removed {removed}; cannot remove run `{id}`: {e}"))),
-    }
+    records::prune_where(&Container, root, keep, |_| true)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::records::{parse_meta, state_of, MAX_ARGV_BYTES, MAX_LS_ARGV_CHARS, MAX_META_BYTES, STARTING_GRACE};
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -708,6 +532,7 @@ pub(crate) mod tests {
                 ended: Some(105),
                 exit: Some(State::Exited(3)),
                 proto: Some(1),
+                ..Meta::default()
             }
         );
         assert_eq!(state_of(&m, 200, |_| false), State::Exited(3));

@@ -342,6 +342,10 @@ yellow while some are detached) when the count is above zero. Only
 fetched instances (expanded or selected, running) have a count; the
 others show none, as with a helper predating sessions.
 
+An instance [with no container](../instances/lifecycle.md#on-the-host) on
+this host expands the same way (`has_processes`), its processes being those
+devsandbox started there, and `s` stops it when something runs in it.
+
 On a process row only navigation and signals apply: `t` SIGTERM, `K`
 SIGKILL, sent as `instances.signal`, and only when the rows are
 container-namespace pids (`signalable`). A session row
