@@ -19,7 +19,6 @@ use std::fmt::Display;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -191,6 +190,12 @@ fn found(program: &str) -> PathBuf {
     std::env::split_paths(&path).map(|dir| dir.join(program)).find(|p| p.is_file()).unwrap_or_else(|| panic!("no {program} on PATH"))
 }
 
+fn written_by_another_process(program: &Path, script: &str) {
+    let write = "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"";
+    let done = Command::new("/bin/sh").args(["-c", write, "sh"]).arg(program).arg(script).status().unwrap();
+    assert!(done.success(), "cannot write {}", program.display());
+}
+
 impl Host {
     fn new(test: &str, sandbox: &str) -> Host {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("host-{test}-{}", std::process::id()));
@@ -201,8 +206,7 @@ impl Host {
         let host = Host { root: root.canonicalize().unwrap() };
         for program in ["git", "sh"] {
             let wrapper = host.root.join("bin").join(program);
-            std::fs::write(&wrapper, format!("#!/bin/sh\nexec '{}' \"$@\"\n", found(program).display())).unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            written_by_another_process(&wrapper, &format!("#!/bin/sh\nexec '{}' \"$@\"\n", found(program).display()));
         }
         let config = format!("[sandbox.app]\nfolder = \"repo\"\nisolation = \"none\"\n{sandbox}\n");
         std::fs::write(host.root.join("cfg/devsandboxes.toml"), config).unwrap();
@@ -300,8 +304,7 @@ impl Host {
             "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in info) echo '{{\"Runtimes\":{{}},\"OSType\":\"linux\"}}' ;; ps) ;; *) exit 1 ;; esac\n",
             calls.display()
         );
-        std::fs::write(&docker, script).unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        written_by_another_process(&docker, &script);
         calls
     }
 
