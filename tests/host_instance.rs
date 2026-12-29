@@ -12,7 +12,8 @@
 //! [`Host::probe`], as [`in_the_sandbox`].
 //!
 //! A [`Terminal`] is a real one with the command on it. What a test leaves
-//! running ends with its [`Host`], and by itself within a minute.
+//! running ends with its [`Host`], and by itself within a minute. Only a
+//! [`Served`] host has a daemon and a web server, its own.
 #![cfg(unix)]
 
 use std::fmt::Display;
@@ -30,6 +31,9 @@ use serde_json::{json, Value};
 #[path = "../src/test_support/portable.rs"]
 #[allow(dead_code, reason = "shared with tests that need more of it")]
 mod portable;
+
+#[path = "support/browser.rs"]
+mod browser;
 
 mod test_support {
     use std::fmt::Display;
@@ -1108,4 +1112,155 @@ fn a_run_refused_for_want_of_gvisor_has_made_nothing_so_it_can_be_run_again() {
     assert!(!host.root.join("cfg/.worktrees").exists());
     let state = std::fs::read_to_string(host.root.join("data/devsandbox/state.toml")).unwrap_or_default();
     assert!(!state.contains("safe"), "{state}");
+}
+
+struct Served {
+    daemon: Child,
+    run: PathBuf,
+    host: Host,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.devsandbox(&["web", "stop"]);
+        unsafe { libc::kill(self.daemon.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(self.daemon.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        let _ = std::fs::remove_dir_all(&self.run);
+    }
+}
+
+const NOT_FOR_PROGRAMS: &str = "tskey-not-for-programs";
+
+impl Served {
+    fn new(host: Host) -> Served {
+        let run = PathBuf::from(format!("/tmp/dsv-{}", host.root.file_name().unwrap().display()));
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::DirBuilder::new().create(&run).unwrap();
+        std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::write(host.root.join("home/.zshrc"), "").unwrap();
+        let daemon = Served::on(&host, &run)
+            .arg("serve")
+            .env_remove("SHELL")
+            .env("TS_AUTHKEY", NOT_FOR_PROGRAMS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(host.root.join("serve.log")).unwrap())
+            .spawn()
+            .unwrap();
+        let served = Served { daemon, run, host };
+        soon("the daemon listens", || UnixStream::connect(served.run.join("devsandbox/serve.sock")).is_ok());
+        served
+    }
+
+    fn on(host: &Host, run: &Path) -> Command {
+        let mut cmd = host.within(Path::new(env!("CARGO_BIN_EXE_devsandbox")));
+        cmd.env("XDG_RUNTIME_DIR", run);
+        cmd
+    }
+
+    fn devsandbox(&self, args: &[&str]) -> Ran {
+        let out = Served::on(&self.host, &self.run).args(args).stdin(Stdio::null()).output().unwrap();
+        Ran {
+            what: format!("devsandbox {args:?}"),
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.host.root.join("serve.log")).unwrap()
+    }
+
+    fn browser(&self) -> browser::Browser {
+        browser::Browser::new(&|args| self.devsandbox(args).ok())
+    }
+
+    fn host_terminals(&self, page: &browser::Browser, on: &str) -> String {
+        self.devsandbox(&["web", "set", &page.id, "--host-terminals", on]).ok()
+    }
+}
+
+#[test_utils::host_test]
+fn a_paired_browser_opens_a_shell_in_the_sandbox_while_it_is_allowed_to() -> Result<(), String> {
+    let host = Host::new("web", "");
+    host.run();
+    let served = Served::new(host);
+    let page = served.browser();
+    let refused = |status: u16| page.terminal("app", ID).err() == Some(status);
+    soon("the page knows the instance and may not enter it", || refused(403));
+    assert_eq!(page.ends("app", ID).0, 403);
+    assert_eq!(served.host.sessions("app"), "", "nothing was started");
+    let devices: Value = serde_json::from_str(&served.devsandbox(&["web", "devices", "--json"]).ok()).unwrap();
+    assert_eq!(devices["data"]["devices"][0]["host_terminals"], json!(false));
+
+    let said = served.host_terminals(&page, "on");
+    assert!(said.contains("a shell on this host as you, inside the OS's sandbox"), "{said}");
+    let mut tab = None;
+    soon("the page may enter it", || {
+        tab = page.terminal("app", ID).ok();
+        tab.is_some()
+    });
+    let mut tab = tab.unwrap();
+    tab.types("x=kept; echo in-$DEVSANDBOX_INSIDE-$TERM-$COLORTERM\r");
+    tab.shows("in-app-xterm-256color-truecolor");
+    tab.types("echo key-${TS_AUTHKEY:-none}; pwd\r");
+    tab.shows("key-none");
+    tab.shows(served.host.repo().to_str().unwrap());
+    drop(tab);
+    soon("the session is let go", || served.host.sessions("app").contains(" running detached "));
+
+    let mut again = page.terminal("app", ID).ok().expect("the same session");
+    again.types("echo still-$x\r");
+    again.shows("still-kept");
+    served.host_terminals(&page, "off");
+    assert_eq!(again.closed(), (1008, "host terminals off".into()));
+    assert!(refused(403));
+    soon("its program goes on without it", || served.host.sessions("app").contains(" running detached "));
+    served.devsandbox(&["exec", "app", "--end", ID]).ok();
+
+    let log = served.log();
+    assert!(log.contains(&format!("device {} opened a terminal in `app`, on this host", page.id)), "{log}");
+    for secret in [page.token.as_str(), NOT_FOR_PROGRAMS, "still-"] {
+        assert!(!log.contains(secret), "{secret} is in the log:\n{log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn without_the_oss_sandbox_no_permission_opens_an_instance_from_elsewhere() {
+    let host = Host::new("web-bare", "os-sandbox = false");
+    host.run();
+    let served = Served::new(host);
+    let page = served.browser();
+    soon("the page knows the instance", || page.terminal("app", ID).err() == Some(403));
+    served.host_terminals(&page, "on");
+    soon("the page's permission changes nothing here", || page.terminal("app", ID).err() == Some(409));
+    let ended = page.ends("app", ID);
+    assert!(ended.0 == 500 && ended.1.to_string().contains("`os-sandbox = false`"), "{ended:?}");
+    for from in ["containers", "sandboxed"] {
+        for how in [&["--session", ID][..], &[]] {
+            let args = [&["exec", "--from-elsewhere", from][..], how, &["app", "--", "/bin/sh", "-c", "echo in > entered"]].concat();
+            served.host.devsandbox(&args).refused("`os-sandbox = false`");
+        }
+    }
+    assert!(!served.host.repo().join("entered").exists());
+}
+
+#[test_utils::host_test]
+fn an_exec_for_somebody_elsewhere_refuses_by_the_instances_own_record() -> Result<(), String> {
+    let host = Host::new("elsewhere", "");
+    host.run();
+    let enter = |from: &str| host.devsandbox(&["exec", "--from-elsewhere", from, "app", "--", "/bin/sh", "-c", "echo $DEVSANDBOX_INSIDE"]);
+    enter("containers").refused("terminals from elsewhere are off");
+    for list in [&["--sessions"][..], &["--end", ID], &["--attach=1700000000-ab12"]] {
+        host.devsandbox(&[&["exec", "--from-elsewhere", "containers", "app"][..], list].concat()).refused("terminals from elsewhere are off");
+    }
+    assert_eq!(enter("sandboxed").ok(), "app\n");
+    Ok(())
 }

@@ -695,7 +695,7 @@ mod tests {
             panic!("the waiter didn't get the token");
         };
         assert_eq!(device_id, device.id);
-        assert_eq!(rig.devices.verify(&token, super::super::unix_now()).unwrap(), Some(device.id));
+        assert_eq!(rig.devices.verify(&token, super::super::unix_now()).unwrap().map(|d| d.id), Some(device.id));
         assert_eq!(rig.pairings.wait(&opened.id, &opened.secret, Duration::ZERO), WaitOutcome::Unknown);
         assert!(matches!(rig.pairings.decide(&opened.id, Decision::Deny), Err(DecideError::NotFound)));
     }

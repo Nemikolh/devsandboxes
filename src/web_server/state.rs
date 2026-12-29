@@ -2,18 +2,20 @@
 //! instances and its daemon connection, the [`Jobs`], the [`Sessions`],
 //! and the [`Hub`] they all publish their changes to. [`Dashboard::state`]
 //! is the page's `State` (`web/shared/wire.ts`): `{daemon: {connected,
-//! error}, roots, instances, jobs, sessions}`.
+//! error}, roots, instances, jobs, sessions, hostTerminals}`, as one device
+//! may see it: what runs on this host only with its host terminals on.
 
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
 use super::daemon::Daemon;
-use super::devices::Devices;
+use super::devices::{Devices, Known};
 use super::events::Hub;
 use super::jobs::Jobs;
 use super::sessions::Sessions;
 use super::watcher::Watcher;
+use crate::host_terminals::Caller;
 
 pub struct Dashboard {
     pub hub: Arc<Hub>,
@@ -41,14 +43,20 @@ impl Dashboard {
         self.watcher.view().instances.into_iter().find(|row| row["name"] == name)
     }
 
-    pub fn state(&self) -> Value {
+    pub fn state(&self, device: &Known) -> Value {
         let view = self.watcher.view();
+        let shown = self.sessions.view();
+        let mut sessions = shown.in_containers;
+        if device.host_terminals {
+            sessions.extend(shown.on_host);
+        }
         json!({
             "daemon": self.watcher.daemon(),
             "roots": view.roots,
             "instances": view.instances,
             "jobs": self.jobs.list(),
-            "sessions": self.sessions.view(),
+            "sessions": sessions,
+            "hostTerminals": { "allowed": device.host_terminals, "command": Caller::Device(&device.id).command() },
         })
     }
 }

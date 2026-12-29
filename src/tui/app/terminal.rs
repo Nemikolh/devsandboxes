@@ -10,7 +10,8 @@ use ratatui::layout::Rect;
 use ratatui::widgets::Block;
 
 use crate::runtime::NAME_PREFIX;
-use crate::state::{on_this_host, NOT_FROM_ELSEWHERE};
+use crate::host_terminals::UNSANDBOXED;
+use crate::state::on_this_host;
 use crate::tui::data::{ContainerStatus, InstanceRow, Node};
 use crate::tui::kitty;
 use crate::tui::remote::{self, instance_key, qualify, service_key};
@@ -584,11 +585,13 @@ fn body_cell(body: Rect, ev: &MouseEvent) -> (u16, u16) {
 fn instance_term_target(row: &InstanceRow, what: &str) -> Result<(String, String, bool), String> {
     let key = instance_key(row);
     if row.on_host() {
-        return match (&row.machine, &row.status) {
-            (Some(_), _) => Err(format!("{what}: {}", on_this_host(&key, NOT_FROM_ELSEWHERE))),
-            (None, ContainerStatus::Missing) => Err(format!("{what}: `{key}`'s folder is gone")),
-            (None, _) => Ok((key.clone(), format!("host:{key}"), true)),
-        };
+        if row.machine.is_some() && row.os_sandbox == Some(false) {
+            return Err(format!("{what}: {}", on_this_host(&key, UNSANDBOXED)));
+        }
+        if row.status == ContainerStatus::Missing {
+            return Err(format!("{what}: `{key}`'s folder is gone"));
+        }
+        return Ok((key, qualify(row.machine.as_deref(), &format!("host:{}", row.name)), true));
     }
     if !matches!(row.status, ContainerStatus::Running(_)) {
         return Err(format!("{what}: `{key}` is not running"));
@@ -1189,25 +1192,29 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_on_the_host_opens_here_and_never_from_another_machine() {
+    fn a_terminal_on_a_host_opens_here_and_from_another_machine_unless_unsandboxed() {
         let mut row = snapshot_with_status(1, ContainerStatus::Host).instances.remove(0);
-        (row.container, row.runtime) = (None, None);
+        (row.container, row.runtime, row.os_sandbox) = (None, None, Some(false));
         assert_eq!(instance_term_target(&row, "terminal"), Ok(("inst0".into(), "host:inst0".into(), true)));
         let gone = InstanceRow { status: ContainerStatus::Missing, ..row.clone() };
         assert!(instance_term_target(&gone, "terminal").unwrap_err().contains("folder is gone"));
         let there = InstanceRow { machine: Some("a".into()), ..row };
         let why = instance_term_target(&there, "terminal").unwrap_err();
-        assert!(why.contains("only its own user can start or enter it"), "{why}");
+        assert!(why.starts_with("terminal: `a/inst0`") && why.contains("`os-sandbox = false`"), "{why}");
+        let sandboxed = InstanceRow { os_sandbox: Some(true), ..there };
+        assert_eq!(instance_term_target(&sandboxed, "terminal"), Ok(("a/inst0".into(), "a/host:inst0".into(), true)));
     }
 
     #[test]
-    fn sessions_on_the_host_are_listed_here_and_never_from_another_machine() {
-        for (machine, listed) in [(None, true), (Some("box".to_string()), false)] {
-            let mut snap = snapshot_with_status(1, ContainerStatus::Host);
-            (snap.instances[0].container, snap.instances[0].machine) = (None, machine);
-            let mut app = new_app();
+    fn sessions_on_a_host_are_listed_here_and_from_another_machine_unless_unsandboxed() {
+        for (row, os_sandbox, listed) in [(1, false, true), (5, true, true), (5, false, false)] {
+            let mut app = machine_app();
+            let mut snap = app.snapshot.take().unwrap();
+            let machine = if row == 5 { Some("box") } else { None };
+            let on_host = snap.instances.iter_mut().filter(|i| i.machine.as_deref() == machine);
+            on_host.for_each(|i| (i.container, i.status, i.os_sandbox) = (None, ContainerStatus::Host, Some(os_sandbox)));
             app.set_snapshot(snap);
-            app.on_key(key(KeyCode::Down));
+            app.selected[Tab::Instances.index()] = row;
             app.attach_session();
             assert_eq!(app.pending_fetch.len(), usize::from(listed), "{:?}", app.status);
         }

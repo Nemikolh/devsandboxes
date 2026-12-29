@@ -1,12 +1,12 @@
 //! Which device a browser's cookie belongs to: `webDevices.verify`, its
 //! answer cached per token until the daemon says the devices changed
 //! ([`Devices::changed`]). The event streams and terminals open under a
-//! token are tracked ([`Devices::track`]), so a revoked device's are closed
-//! at once, not at their next request. A verify that fails (no daemon) is
-//! an error: an unreachable daemon is not an unpaired browser; a re-check
-//! of an open stream or terminal that fails is tried again every `recheck`
-//! while it stays open, so a revocation the daemon couldn't confirm still
-//! closes it.
+//! token follow it ([`Devices::follow`]), so a revoked device's are closed
+//! at once, not at their next request, and so are its terminals on this
+//! host when it loses them ([`Known`]). A verify that fails (no daemon) is
+//! an error: an unreachable daemon is not an unpaired browser; a failed
+//! re-check of an open stream or terminal is tried again every `recheck`,
+//! so a revocation the daemon couldn't confirm still closes it.
 //!
 //! Anyone on the network can send cookies, so only one shaped like a device
 //! token reaches the daemon, at most [`MAX_VERIFIES_PER_ADDRESS`] at once
@@ -29,12 +29,18 @@ pub const MAX_VERIFIES_PER_ADDRESS: usize = 4;
 pub const RECHECK: Duration = Duration::from_secs(5);
 pub const NODE_NAME_CHARS: usize = 40;
 
-pub type Verify = Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
-type Closer = Arc<dyn Fn() + Send + Sync>;
+pub type Verify = Arc<dyn Fn(&str) -> Result<Option<Known>, String> + Send + Sync>;
+type Follower = Arc<dyn Fn(Option<&Known>) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    pub id: String,
+    pub host_terminals: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
-    pub device: Option<String>,
+    pub device: Option<Known>,
     pub generation: u64,
 }
 
@@ -55,17 +61,17 @@ impl std::fmt::Display for DeviceError {
 
 #[derive(Default)]
 struct Answer {
-    value: Mutex<Option<Result<Option<String>, String>>>,
+    value: Mutex<Option<Result<Option<Known>, String>>>,
     ready: Condvar,
 }
 
 impl Answer {
-    fn set(&self, value: Result<Option<String>, String>) {
+    fn set(&self, value: Result<Option<Known>, String>) {
         *self.value.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
         self.ready.notify_all();
     }
 
-    fn get(&self) -> Result<Option<String>, String> {
+    fn get(&self) -> Result<Option<Known>, String> {
         let mut value = self.value.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(v) = value.as_ref() {
@@ -85,7 +91,7 @@ struct Entry {
 #[derive(Default)]
 struct Inner {
     cache: HashMap<String, Entry>,
-    open: HashMap<String, HashMap<u64, Closer>>,
+    open: HashMap<String, HashMap<u64, Follower>>,
     in_flight: HashMap<String, usize>,
     generation: u64,
     clock: u64,
@@ -105,7 +111,7 @@ struct Flight<'a> {
     token: &'a str,
     address: &'a str,
     answer: Arc<Answer>,
-    verified: Option<Result<Option<String>, String>>,
+    verified: Option<Result<Option<Known>, String>>,
 }
 
 impl Drop for Flight<'_> {
@@ -138,9 +144,9 @@ pub struct Tracked {
 impl Drop for Tracked {
     fn drop(&mut self) {
         let mut inner = self.devices.lock();
-        if let Some(closers) = inner.open.get_mut(&self.token) {
-            closers.remove(&self.id);
-            if closers.is_empty() {
+        if let Some(followers) = inner.open.get_mut(&self.token) {
+            followers.remove(&self.id);
+            if followers.is_empty() {
                 inner.open.remove(&self.token);
             }
         }
@@ -207,16 +213,21 @@ impl Devices {
         verified.map(|device| Verified { device, generation }).map_err(DeviceError::Unreachable)
     }
 
-    pub fn track(&self, token: &str, verified: u64, close: impl Fn() + Send + Sync + 'static) -> Tracked {
+    pub fn follow(&self, token: &str, verified: u64, now: impl Fn(Option<&Known>) + Send + Sync + 'static) -> Tracked {
         let mut inner = self.lock();
         inner.clock += 1;
         let id = inner.clock;
-        inner.open.entry(token.to_string()).or_default().insert(id, Arc::new(close));
+        inner.open.entry(token.to_string()).or_default().insert(id, Arc::new(now));
         if verified != inner.generation {
             self.schedule_pass(&mut inner);
         }
         drop(inner);
         Tracked { devices: self.clone(), token: token.to_string(), id }
+    }
+
+    #[cfg(test)]
+    pub fn track(&self, token: &str, verified: u64, close: impl Fn() + Send + Sync + 'static) -> Tracked {
+        self.follow(token, verified, move |known| if known.is_none() { close() })
     }
 
     pub fn changed(&self) {
@@ -265,17 +276,19 @@ impl Devices {
 
     fn recheck(&self, token: &str) -> bool {
         let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.0.verify)(token)));
-        match verified {
-            Ok(Ok(Some(_))) => true,
-            Ok(Ok(None)) => {
-                let closers = self.lock().open.remove(token);
-                for close in closers.into_iter().flat_map(|c| c.into_values()) {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| close()));
-                }
-                true
+        let (known, followers) = match verified {
+            Ok(Ok(Some(known))) => {
+                let followers = self.lock().open.get(token).map(|f| f.values().cloned().collect());
+                (Some(known), followers.unwrap_or_default())
             }
-            Ok(Err(_)) | Err(_) => false,
+            Ok(Ok(None)) => (None, self.lock().open.remove(token).map(|f| f.into_values().collect()).unwrap_or_default()),
+            Ok(Err(_)) | Err(_) => return false,
+        };
+        let followers: Vec<Follower> = followers;
+        for tell in followers {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tell(known.as_ref())));
         }
+        true
     }
 }
 
@@ -389,7 +402,7 @@ mod tests {
 
     #[derive(Default)]
     struct Daemon {
-        known: Mutex<HashMap<String, String>>,
+        known: Mutex<HashMap<String, Known>>,
         asked: Mutex<Vec<String>>,
         down: AtomicBool,
         hold: Mutex<bool>,
@@ -400,7 +413,7 @@ mod tests {
     impl Daemon {
         fn new(known: &[(String, &str)]) -> Arc<Daemon> {
             let d = Daemon::default();
-            *d.known.lock().unwrap() = known.iter().map(|(t, id)| (t.clone(), id.to_string())).collect();
+            *d.known.lock().unwrap() = known.iter().map(|(t, id)| (t.clone(), Known { id: id.to_string(), host_terminals: false })).collect();
             Arc::new(d)
         }
 
@@ -409,7 +422,7 @@ mod tests {
             Devices::with_recheck(Arc::new(move |token: &str| d.verify(token)), recheck)
         }
 
-        fn verify(&self, token: &str) -> Result<Option<String>, String> {
+        fn verify(&self, token: &str) -> Result<Option<Known>, String> {
             self.asked.lock().unwrap().push(token.to_string());
             let mut hold = self.hold.lock().unwrap();
             if *hold {
@@ -440,7 +453,7 @@ mod tests {
     }
 
     fn device(d: &Devices, token: &str) -> Option<String> {
-        d.device(Some(token), IP).unwrap().device
+        d.device(Some(token), IP).unwrap().device.map(|k| k.id)
     }
 
     fn eventually(what: &str, check: impl Fn() -> bool) {
@@ -507,9 +520,9 @@ mod tests {
     #[test]
     fn it_evicts_the_least_recently_used_device_when_full() {
         let tokens: Vec<String> = (0..=MAX_CACHED).map(token).collect();
-        let known: Vec<(String, String)> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), format!("D-{i}"))).collect();
+        let known = tokens.iter().enumerate().map(|(i, t)| (t.clone(), Known { id: format!("D-{i}"), host_terminals: false }));
         let daemon = Daemon::default();
-        *daemon.known.lock().unwrap() = known.into_iter().collect();
+        *daemon.known.lock().unwrap() = known.collect();
         let daemon = Arc::new(daemon);
         let d = daemon.devices(RECHECK);
         for t in &tokens[..MAX_CACHED] {
@@ -640,7 +653,7 @@ mod tests {
         let counted = calls.clone();
         let d = Devices::with_recheck(
             Arc::new(move |_: &str| match counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => Ok(Some("D-1".to_string())),
+                0 => Ok(Some(Known { id: "D-1".into(), host_terminals: false })),
                 1 => panic!("verify blew up"),
                 _ => Ok(None),
             }),
@@ -651,6 +664,26 @@ mod tests {
         let _a = d.track(&a(), v.generation, closer("a"));
         d.changed();
         eventually("a closed after the retry", || *closed.lock().unwrap() == ["a"]);
+    }
+
+    #[test]
+    fn a_follower_hears_what_its_device_may_now_do_until_it_is_dropped() {
+        let daemon = Daemon::new(&[(a(), "D-1")]);
+        let d = daemon.devices(RECHECK);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        let following = d.follow(&a(), d.device(Some(&a()), IP).unwrap().generation, move |known| {
+            log.lock().unwrap().push(known.map(|k| k.host_terminals));
+        });
+        for (at, on) in [true, false].into_iter().enumerate() {
+            daemon.known.lock().unwrap().get_mut(&a()).unwrap().host_terminals = on;
+            d.changed();
+            eventually("the change", || heard.lock().unwrap().len() == at + 1);
+            assert_eq!(d.device(Some(&a()), IP).unwrap().device.unwrap().host_terminals, on);
+        }
+        assert_eq!(*heard.lock().unwrap(), [Some(true), Some(false)]);
+        drop(following);
+        assert!(d.lock().open.is_empty());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # Host sandboxes: no container
 
 Status: agreed, in small steps. What exists (the key, worktree, record,
-row, `rm`, `exec` and its sessions, `stop`):
+row, `rm`, `exec` and its sessions, from other machines and the web page too
+once allowed, `stop`):
 [lifecycle](../../architecture/instances/lifecycle.md#on-the-host), the OS's
 own sandbox around it:
 [os-sandbox](../../architecture/instances/os-sandbox.md), what it needs
@@ -13,7 +14,7 @@ proposed.
 For work a Linux container can't do (Xcode, the iOS simulator, macOS
 signing, a GPU through Metal), or that needs the Linux host itself (its GPU
 stack, KVM). It is a weaker boundary than a container, and only its own user,
-on its own host, may start or enter one:
+on its own host, may start one:
 [why](../../architecture/instances/decisions.md#no-container). The other
 isolation levels are in [isolation](isolation.md).
 
@@ -21,7 +22,6 @@ isolation levels are in [isolation](isolation.md).
 
 | part | on the host |
 |---|---|
-| terminals from another machine or the web page | the sessions are there, but one gives a shell on this host: own permission (below) |
 | `logs` | what a lifecycle command or an `exec` prints isn't kept |
 | ports | already on the host: no forward, but two instances of one dev server collide |
 | services | kept where the host has a runtime, reached on published loopback ports instead of by name |
@@ -71,35 +71,15 @@ machines (macOS 26.7 with Xcode 26.6, Ubuntu 24.04 with bubblewrap 0.9):
 - **Signing** with a real identity needs the keychain, which is closed. Not
   tried.
 
-## Terminals from elsewhere
-
-A terminal from a peer or a paired device reaches a container today; here it
-would be a shell on this host. It stays refused until this host allows it,
-with an allowance of its own apart from the existing trust, since people
-granted that for containers. A dispatcher's child and placed work stay
-refused.
-
-[Sessions](../../architecture/instances/lifecycle.md#sessions-on-the-host)
-can be held by any caller already. But the daemon would then start their
-supervisors, and systemd ends every process of a service when it stops or
-restarts it (`KillMode`, `serve::install::render_systemd`): a session must be
-started outside the daemon's unit, or the unit say `KillMode=process`. On
-macOS launchd ends the job's process group, which a supervisor has left.
-Neither was tried.
-
 ## Steps
 
-1. Terminals from other machines and the web page, behind their own
-   allowance.
-2. Ports, services, and the tools that need a config dir.
-
-Each is usable alone.
+1. Ports, services, and the tools that need a config dir.
 
 ## Open questions
 
-- Is the OS's sandbox boundary enough for some of what `"none"` refuses from
-  elsewhere (placed work, a peer's terminal, a dispatcher's child)? Built:
-  the same refusals.
+- Is the OS's sandbox boundary enough for more of what `"none"` refuses from
+  elsewhere (placed work, a dispatcher's child, a peer's `run`)? Built: the
+  same refusals.
 - On macOS, whether signing with a real identity can work with the keychain
   closed.
 - Whether the network can be cut on both, leaving the broker's listener.

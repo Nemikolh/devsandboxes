@@ -32,6 +32,8 @@ mod endpoints;
 mod exe;
 mod features;
 mod git_guard;
+#[cfg_attr(not(unix), allow(dead_code, reason = "nothing from elsewhere reaches a host with no daemon"))]
+mod host_terminals;
 mod inbox;
 mod json_stdout;
 mod key_guard;
@@ -411,6 +413,11 @@ enum Command {
         /// (`commands::exec::reported_code`)
         #[arg(long, hide = true)]
         reserve_255: bool,
+        /// Enter only what a caller from elsewhere may (a container, or an
+        /// instance in the OS's sandbox too): what the web server and the
+        /// fleet's terminals pass (`host_terminals::enter`)
+        #[arg(long, hide = true, value_name = "WHAT")]
+        from_elsewhere: Option<host_terminals::Elsewhere>,
         #[arg(help = NAME_HELP)]
         name: Option<String>,
         /// Command and arguments to run; omitted: a login shell (zsh, bash,
@@ -825,6 +832,21 @@ enum WebCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Change what a paired device may do
+    ///
+    ///     devsandbox web set D-7Q2M9XK4TB0D --host-terminals on
+    Set {
+        /// The device's id (`D-…`, as `web devices` lists them) or its name
+        device: String,
+        /// Let (on) its browser open terminals in this host's instances with
+        /// `isolation = "none"`: a shell on this host as you, inside the OS's
+        /// sandbox. Never in one with `os-sandbox = false`. Off at pairing;
+        /// off hangs up what it has open
+        #[arg(long, action = clap::ArgAction::Set, value_name = "on|off", value_parser = commands::machine::parse_on_off)]
+        host_terminals: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Revoke a paired device: its browser is let in no more
     Revoke {
         /// The device's id (`D-…`, as `web devices` lists them) or its name
@@ -942,11 +964,19 @@ enum MachineCommand {
     /// Change a machine's settings (registered, inbound or routed)
     ///
     ///     devsandbox machine set my-server --agent on
+    ///
+    ///     devsandbox machine set my-server --host-terminals on
     Set {
         name: String,
         /// Grant (on) or withdraw (off) this host's ssh-agent for the machine, by its member key
-        #[arg(long, required = true, action = clap::ArgAction::Set, value_name = "on|off", value_parser = commands::machine::parse_on_off)]
-        agent: bool,
+        #[arg(long, required_unless_present = "host_terminals", action = clap::ArgAction::Set, value_name = "on|off", value_parser = commands::machine::parse_on_off)]
+        agent: Option<bool>,
+        /// Let (on) the machine open terminals and run `exec` in this host's
+        /// instances with `isolation = "none"`: a shell on this host as you,
+        /// inside the OS's sandbox. Never in one with `os-sandbox = false`.
+        /// Off by default; off hangs up what it has open
+        #[arg(long, action = clap::ArgAction::Set, value_name = "on|off", value_parser = commands::machine::parse_on_off)]
+        host_terminals: Option<bool>,
     },
     /// Copy this devsandbox over a registered machine's, when its build differs
     ///
@@ -1523,7 +1553,7 @@ fn dispatch(
                 anyhow::bail!("`devsandbox install deps` on Windows: {NOT_SUPPORTED_YET}")
             }
         }
-        Command::Exec { interactive, tty, attach, sessions, end, session, service, reserve_255, name, command } => {
+        Command::Exec { interactive, tty, attach, sessions, end, session, service, reserve_255, from_elsewhere, name, command } => {
             use commands::exec::Exec;
             let what = match (&attach, sessions, &end, &service) {
                 (_, _, _, Some(service)) => Exec::Service { service, command: &command },
@@ -1532,7 +1562,7 @@ fn dispatch(
                 (None, false, Some(id), None) => Exec::End(id),
                 (None, false, None, None) => Exec::Run { interactive, tty, command: &command, session: session.as_deref() },
             };
-            commands::exec::exec(&name.expect("commands::target fills exec's name"), what, reserve_255)
+            commands::exec::exec(&name.expect("commands::target fills exec's name"), what, from_elsewhere, reserve_255)
         }
         Command::Port { name, service, address, ports } => {
             #[cfg(unix)]
@@ -1571,7 +1601,7 @@ fn dispatch(
                 commands::machine::add(&target, name.as_deref(), agent, control_plane, auto_install, yes, &allow)
             }
             MachineCommand::Ls { json } => commands::machine::ls(json),
-            MachineCommand::Set { name, agent } => commands::machine::set(&name, agent),
+            MachineCommand::Set { name, agent, host_terminals } => commands::machine::set(&name, agent, host_terminals),
             MachineCommand::Upgrade { name, yes } => commands::machine::upgrade(&name, yes),
             MachineCommand::Unlink { name } => commands::machine::unlink(&name),
             MachineCommand::Rm { name } => commands::machine::rm(&name),
@@ -1633,6 +1663,7 @@ fn dispatch(
             WebCommand::Status { json } => commands::web::status(json),
             WebCommand::Devices { json } => commands::web::devices(json),
             WebCommand::Rename { device, name, json } => commands::web::rename(&device, &name, json),
+            WebCommand::Set { device, host_terminals, json } => commands::web::set(&device, host_terminals, json),
             WebCommand::Revoke { device, json } => commands::web::revoke(&device, json),
             WebCommand::Pending { json } => commands::web::pending(json),
             WebCommand::Approve { code, json } => commands::web::approve(&code, json),

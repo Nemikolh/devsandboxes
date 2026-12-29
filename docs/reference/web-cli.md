@@ -14,7 +14,7 @@ Code: `src/main.rs` (`Command::Web`, `WebCommand`),
 `src/commands/web.rs` (`start_with`, `stop_with`, `status_with`,
 `status_text`, `node`, `node_settled`, `START_WAIT`, `devices_with`, `devices_text`, `pending_with`,
 `pending_text`, `pairing_code`, `approve_with`, `deny_with`, `resolve`,
-`rename_with`, `revoke_with`).
+`rename_with`, `set_with`, `revoke_with`).
 
 ```
 devsandbox web start [--port N] [--reach local|network|tailscale …] [--json]
@@ -22,6 +22,7 @@ devsandbox web stop [--json]
 devsandbox web status [--json]
 devsandbox web devices [--json]
 devsandbox web rename <device> <name> [--json]
+devsandbox web set <device> --host-terminals on|off [--json]
 devsandbox web revoke <device> [--json]
 devsandbox web pending [--json]
 devsandbox web approve <code> [--json]
@@ -155,15 +156,19 @@ changes nothing.
 ## Devices
 
 - **`devices`** (`webDevices.list`): a table of `ID` (`D-…`), `NAME`,
-  `PAIRED` and `LAST SEEN`, the last two as ages (`5m`, `3h`, `2d`, a
+  `HOST TERMINALS` (`on` or `off`), `PAIRED` and `LAST SEEN`, the last two as ages (`5m`, `3h`, `2d`, a
   date past a week; `crate::inbox::clock::short_age`); `last_seen` is
   written at most hourly. None: `no paired devices`.
 - **`<device>`** (`resolve`): a device's id, else its name, exact; a name
-  two devices share is refused, listing their ids. `rename` and `revoke`
+  two devices share is refused, listing their ids. `rename`, `set` and `revoke`
   list the devices first to resolve it.
 - **`rename <device> <name>`** (`webDevices.rename`): prints
   `renamed D-… to <name>`, the name as the daemon stored it (trimmed); a
   name the daemon refuses is its `invalid` message.
+- **`set <device> --host-terminals on|off`** (`webDevices.set`): whether its
+  browser may open terminals in this host's instances with `isolation =
+  "none"`, in the OS's sandbox only. Off at pairing. `on` prints what it
+  gives; `off` hangs up what the device has open, the sessions going on.
 - **`revoke <device>`** (`webDevices.revoke`): the device's token lets no
   one in any more. Prints `revoked D-… (<name>)`.
 

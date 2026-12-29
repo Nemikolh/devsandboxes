@@ -101,6 +101,11 @@ arrives on reader threads and only shows on the next draw.
   session is offered too, as in the picker: the attach takes it over
   (the other client gets `DETACHED_EXIT`).
 
+A machine's instance with no container opens and attaches the same way
+(`terminal::instance_term_target`): the machine decides, and its refusal,
+with the command to run there, is what the tab shows. One without the OS's
+sandbox is refused here, as it always would be there.
+
 ## Remote tabs reconnect
 
 A remote instance tab carries a `Redial` (`TermSession::redial`; local

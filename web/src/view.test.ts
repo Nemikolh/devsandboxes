@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { row } from '../shared/fixtures.ts';
+import { COMMAND, hostRow, OFF, ON, row } from '../shared/fixtures.ts';
 import type { Job, State } from '../shared/wire.ts';
 import { group, plain, rootLabel, usage } from './view.ts';
 
@@ -23,6 +23,7 @@ function state(extra: Partial<State> = {}): State {
     instances: [],
     jobs: [],
     sessions: {},
+    hostTerminals: OFF,
     ...extra,
   };
 }
@@ -40,6 +41,21 @@ describe('group', () => {
     const roots = group(state({ instances: [row('x', { root: '/other', sandbox: 'gone' })] }));
     expect(roots.map((r) => r.root)).toEqual(['/cfg', '/other']);
     expect(roots[1].sandboxes[0].name).toBe('gone');
+  });
+
+  it('opens a terminal on the host only with the permission, and says how to get it without', () => {
+    const shown = (hostTerminals: State['hostTerminals']) =>
+      group(state({ instances: [hostRow('app'), hostRow('bare', { os_sandbox: false }), row('web-1')], hostTerminals }))[0].sandboxes[1].instances;
+    expect(shown(OFF).map((i) => [i.name, i.terminal, i.noTerminal?.command])).toEqual([
+      ['app', false, COMMAND],
+      ['bare', false, null],
+      ['web-1', true, undefined],
+    ]);
+    expect(shown(ON).map((i) => [i.name, i.terminal, i.noTerminal === null])).toEqual([
+      ['app', true, true],
+      ['bare', false, false],
+      ['web-1', true, true],
+    ]);
   });
 
   it('attaches the running job, not a finished one', () => {

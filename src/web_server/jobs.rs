@@ -191,7 +191,7 @@ mod tests {
         fn waiter(&self) -> Result<Box<dyn Waiter>, DaemonError> {
             unreachable!()
         }
-        fn verify(&self, _: &str) -> Result<Option<String>, DaemonError> {
+        fn verify(&self, _: &str) -> Result<Option<crate::web_server::devices::Known>, DaemonError> {
             unreachable!()
         }
         fn link(&self) -> Result<Box<dyn Link>, DaemonError> {

@@ -150,6 +150,10 @@ pub struct InstanceRow {
     pub container: Option<String>,
     /// The runtime `container` is on, `null` without one.
     pub runtime: Option<Runtime>,
+    /// Without a container: whether what runs in it is in the OS's sandbox.
+    /// Absent with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_sandbox: Option<bool>,
     pub status: ContainerStatus,
     pub uptime_secs: u64,
     pub cpu: Option<String>,
@@ -1088,6 +1092,7 @@ fn instance_row(
         sandbox: inst.sandbox.clone(),
         container: container.as_ref().map(|c| c.name.clone()),
         runtime: container.as_ref().map(|c| c.runtime),
+        os_sandbox: inst.on_host().then_some(!inst.os_sandbox.off),
         status,
         uptime_secs: now_unix.saturating_sub(inst.created_unix),
         cpu,

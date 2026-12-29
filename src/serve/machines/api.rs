@@ -59,13 +59,19 @@ pub struct Ctx {
     pub log_from: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
 }
 
-pub fn call(method: &str, params: Value, ctx: &Ctx, from_a_local_client_not_a_peer: bool) -> Option<Answer> {
+#[derive(Clone, Copy)]
+pub struct Caller {
+    pub a_local_client_not_a_peer: bool,
+    pub this_hosts_command_line: bool,
+}
+
+pub fn call(method: &str, params: Value, ctx: &Ctx, from: Caller) -> Option<Answer> {
     let answer = match method {
         "machines.probe" => parse(params).and_then(|p| probe(p, ctx)),
-        "machines.add" => parse(params).and_then(|p| add(p, ctx, from_a_local_client_not_a_peer)),
+        "machines.add" => parse(params).and_then(|p| add(p, ctx, from.a_local_client_not_a_peer)),
         "machines.list" => list(ctx),
         "machines.get" => parse(params).and_then(|p| get(p, ctx)),
-        "machines.set" => parse(params).and_then(|p| set(p, ctx)),
+        "machines.set" => parse(params).and_then(|p| set(p, ctx, from)),
         "machines.unlink" => parse(params).and_then(|p| unlink(p, ctx)),
         "machines.cycle" => parse(params).and_then(|p| cycle(p, ctx)),
         "machines.rm" => super::leave::rm(params, ctx),
@@ -118,6 +124,9 @@ pub struct MachineRow {
     /// This host grants its agent to the member of this name, at its
     /// current key (`fleet::grants::granted_names`), whatever the kind.
     pub agent: bool,
+    /// This host lets the member of this name open terminals in its
+    /// instances with no container, at its current key.
+    pub host_terminals: bool,
     pub state: LinkState,
     pub error: Option<String>,
     pub version: Option<String>,
@@ -304,7 +313,7 @@ fn add(p: AddParams, ctx: &Ctx, from_a_local_client_not_a_peer: bool) -> Answer 
         links.reload();
     }
     if p.agent {
-        let granted = grants::grant(member_toml, &entry.name, p.key).map_err(|e| after(ApiError::internal(e), &written))?;
+        let granted = grants::grant(member_toml, grants::Of::Agent, &entry.name, p.key).map_err(|e| after(ApiError::internal(e), &written))?;
         if granted {
             (ctx.agent_changed)();
         }
@@ -392,7 +401,8 @@ fn after(mut e: ApiError, written: &[String]) -> ApiError {
 fn list(ctx: &Ctx) -> Answer {
     let stored = ctx.member.as_deref().and_then(|m| membership_api::load(m).ok().flatten());
     let exposed = (ctx.exposed)();
-    let granted = granted_here(ctx, stored.as_ref());
+    let granted = granted_here(ctx, stored.as_ref(), grants::Of::Agent);
+    let host_terminals = granted_here(ctx, stored.as_ref(), grants::Of::HostTerminals);
     let rows: Vec<MachineRow> = machines(ctx)?
         .into_iter()
         .map(|e| {
@@ -403,6 +413,7 @@ fn list(ctx: &Ctx) -> Answer {
                 introduced_by: introducer_of(stored.as_ref(), &e.name),
                 exposed_by: exposed.get(&e.name).cloned(),
                 agent: granted.contains(&e.name),
+                host_terminals: host_terminals.contains(&e.name),
                 name: e.name,
                 kind,
                 target,
@@ -424,6 +435,7 @@ fn list(ctx: &Ctx) -> Answer {
         introduced_by: introducer_of(stored.as_ref(), &r.name),
         exposed_by: exposed.get(&r.name).cloned(),
         agent: granted.contains(&r.name),
+        host_terminals: host_terminals.contains(&r.name),
         name: r.name,
         kind: MachineKind::Routed,
         target: None,
@@ -440,8 +452,8 @@ fn list(ctx: &Ctx) -> Answer {
     to_value(rows)
 }
 
-fn granted_here(ctx: &Ctx, stored: Option<&Stored>) -> BTreeSet<String> {
-    let grants = ctx.member.as_deref().and_then(|m| member::load(m).ok().flatten()).map(|m| m.agent).unwrap_or_default();
+fn granted_here(ctx: &Ctx, stored: Option<&Stored>, of: grants::Of) -> BTreeSet<String> {
+    let grants = ctx.member.as_deref().and_then(|m| member::load(m).ok().flatten()).map(|m| of.list(&m).clone()).unwrap_or_default();
     stored.map(|s| grants::granted_names(&grants, s)).unwrap_or_default()
 }
 
@@ -481,6 +493,8 @@ pub struct MachineInfo {
     pub listed: bool,
     /// As [`MachineRow::agent`].
     pub agent: bool,
+    /// As [`MachineRow::host_terminals`].
+    pub host_terminals: bool,
 }
 
 #[derive(Deserialize)]
@@ -502,7 +516,8 @@ fn get(p: GetParams, ctx: &Ctx) -> Answer {
         _ => None,
     };
     let stored = ctx.member.as_deref().and_then(|m| membership_api::load(m).ok().flatten());
-    let agent = granted_here(ctx, stored.as_ref()).contains(&p.name);
+    let agent = granted_here(ctx, stored.as_ref(), grants::Of::Agent).contains(&p.name);
+    let host_terminals = granted_here(ctx, stored.as_ref(), grants::Of::HostTerminals).contains(&p.name);
     if routed.is_none() && entry.is_none() {
         return Err(ApiError::not_found(format!("no machine named `{}`", p.name)));
     }
@@ -515,52 +530,74 @@ fn get(p: GetParams, ctx: &Ctx) -> Answer {
             _ => None,
         };
         let (kind, roots) = (MachineKind::Routed, r.roots);
-        return to_value(MachineInfo { name: r.name, kind, target: None, command: None, roots, default_root, listed: true, agent });
+        return to_value(MachineInfo { name: r.name, kind, target: None, command: None, roots, default_root, listed: true, agent, host_terminals });
     }
     let entry = entry.ok_or_else(|| ApiError::not_found(format!("no machine named `{}`", p.name)))?;
     let (kind, target) = entry.kind.wire();
     let live = ctx.links.as_ref().and_then(|l| l.remotes().get(&entry.name)).unwrap_or_default();
     let (roots, default_root, listed) = (live.roots, live.default_root, live.listed);
-    to_value(MachineInfo { name: entry.name, kind, target, command: entry.command, roots, default_root, listed, agent })
+    to_value(MachineInfo { name: entry.name, kind, target, command: entry.command, roots, default_root, listed, agent, host_terminals })
 }
 
 #[derive(Deserialize)]
 struct SetParams {
     name: String,
-    agent: bool,
+    #[serde(default)]
+    agent: Option<bool>,
+    #[serde(default)]
+    host_terminals: Option<bool>,
 }
 
-fn set(p: SetParams, ctx: &Ctx) -> Answer {
+fn set(p: SetParams, ctx: &Ctx, from: Caller) -> Answer {
+    if p.host_terminals.is_some() && !from.this_hosts_command_line {
+        return Err(ApiError::denied(crate::serve::api::host_terminals_only_here("machine set NAME")));
+    }
+    if p.agent.is_none() && p.host_terminals.is_none() {
+        return Err(ApiError::invalid("`machines.set` needs `agent` or `host_terminals`"));
+    }
+    for (of, on) in [(grants::Of::Agent, p.agent), (grants::Of::HostTerminals, p.host_terminals)] {
+        if let Some(on) = on {
+            set_grant(&p.name, of, on, ctx)?;
+        }
+    }
+    Ok(json!({ "ok": true }))
+}
+
+fn set_grant(name: &str, of: grants::Of, on: bool, ctx: &Ctx) -> Result<(), ApiError> {
     let Some(member_toml) = ctx.member.as_deref() else {
         return Err(ApiError::failed("this daemon has no member.toml (no data dir)"));
     };
+    let what = match of {
+        grants::Of::Agent => "agent",
+        grants::Of::HostTerminals => "host terminals",
+    };
     let stored = membership_api::load(member_toml)?;
-    let key = stored.as_ref().and_then(|s| proof::resolve(s, &p.name)).map(|(key, _)| key);
-    let changed = match (p.agent, key) {
-        (true, Some(key)) => grants::grant(member_toml, &p.name, key).map_err(ApiError::internal)?,
-        (false, _) if grants::withdraw(member_toml, &p.name).map_err(ApiError::internal)? => true,
+    let key = stored.as_ref().and_then(|s| proof::resolve(s, name)).map(|(key, _)| key);
+    let changed = match (on, key) {
+        (true, Some(key)) => grants::grant(member_toml, of, name, key).map_err(ApiError::internal)?,
+        (false, _) if grants::withdraw(member_toml, of, name).map_err(ApiError::internal)? => true,
         (false, Some(_)) => false,
         (_, None) => {
-            let is_machine = machines(ctx)?.iter().any(|e| e.name == p.name) || ctx.links.as_ref().is_some_and(|l| l.routed_one(&p.name).is_some());
+            let is_machine = machines(ctx)?.iter().any(|e| e.name == name) || ctx.links.as_ref().is_some_and(|l| l.routed_one(name).is_some());
             if !is_machine {
                 return Err(match &ctx.links {
-                    Some(links) => links.unknown(&p.name),
-                    None => ApiError::not_found(format!("no machine named `{}`", p.name)),
+                    Some(links) => links.unknown(name),
+                    None => ApiError::not_found(format!("no machine named `{name}`")),
                 });
             }
-            if !p.agent {
-                return Ok(json!({ "ok": true }));
+            if !on {
+                return Ok(());
             }
             return Err(ApiError::failed(match stored {
-                None => format!("this host is in no fleet's membership log: no key to grant `{}` agent by", p.name),
-                Some(_) => format!("`{}` isn't a member of this host's membership log nor a held introduction: no key to grant agent by", p.name),
+                None => format!("this host is in no fleet's membership log: no key to grant `{name}` {what} by"),
+                Some(_) => format!("`{name}` isn't a member of this host's membership log nor a held introduction: no key to grant {what} by"),
             }));
         }
     };
-    if changed {
+    if changed && of == grants::Of::Agent {
         (ctx.agent_changed)();
     }
-    Ok(json!({ "ok": true }))
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -956,11 +993,11 @@ mod tests {
         assert_eq!(
             rows,
             json!([
-                {"name": "box", "kind": "ssh", "target": "ssh://box:2200", "roots": [], "command": cmd, "agent": true, "version": null, "capacity": null, "introduced_by": null, "via": null, "behind": null, "behind_here": null},
+                {"name": "box", "kind": "ssh", "target": "ssh://box:2200", "roots": [], "command": cmd, "agent": true, "host_terminals": false, "version": null, "capacity": null, "introduced_by": null, "via": null, "behind": null, "behind_here": null},
             ])
         );
         let info = ok(&mut pair.local, "machines.get", json!({"name": "box"}));
-        let unlisted = json!({"name": "box", "kind": "ssh", "target": "ssh://box:2200", "command": cmd, "roots": [], "default_root": null, "listed": false, "agent": true});
+        let unlisted = json!({"name": "box", "kind": "ssh", "target": "ssh://box:2200", "command": cmd, "roots": [], "default_root": null, "listed": false, "agent": true, "host_terminals": false});
         assert_eq!(info, unlisted, "no link: nothing listed");
         assert_eq!(err(&mut pair.local, "machines.get", json!({"name": "nope"})).0, "not-found");
         assert_eq!(ok(&mut pair.local, "machines.cycle", json!({"name": "box"})), json!({"ok": true}));
@@ -1358,6 +1395,7 @@ mod tests {
             roots: vec![],
             command: None,
             agent: false,
+            host_terminals: false,
             state: LinkState::Idle,
             error: None,
             version: None,
@@ -1372,7 +1410,7 @@ mod tests {
         assert_matches("MachineRow", &row);
         assert_matches("Capacity", &row["capacity"]);
         let (roots, default_root) = (vec![PathBuf::from("/r")], Some(PathBuf::from("/r")));
-        let info = MachineInfo { name: "m".into(), kind: MachineKind::Ssh, target: Some("m".into()), command: None, roots, default_root, listed: true, agent: false };
+        let info = MachineInfo { name: "m".into(), kind: MachineKind::Ssh, target: Some("m".into()), command: None, roots, default_root, listed: true, agent: false, host_terminals: false };
         assert_matches("MachineInfo", &to_value(info).unwrap());
         assert_eq!(union_members("MachineKind"), ["'ssh'", "'inbound'", "'routed'"]);
         use super::super::leave::{Heard, Left, Missed, Removed, RmAnswer};

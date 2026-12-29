@@ -161,7 +161,7 @@ jobs:
       - run: cargo test --test service_manager --test host_instance
         env:
           DEVSANDBOX_SERVICE_MANAGER_E2E: "1"
-      - run: cargo test --bin devsandbox -- host_logins httpproxy login_listener os_sandbox on_host host_session pty_session devsbd::records
+      - run: cargo test --bin devsandbox -- host_logins httpproxy login_listener os_sandbox on_host host_session host_terminals pty_session devsbd::records
 
   build-windows:
     runs-on: windows-latest

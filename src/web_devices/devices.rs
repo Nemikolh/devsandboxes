@@ -25,6 +25,7 @@ pub struct Device {
     pub name: String,
     pub paired: u64,
     pub last_seen: u64,
+    pub host_terminals: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +83,20 @@ struct Stored {
     name: String,
     paired: u64,
     last_seen: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    host_terminals: bool,
     token_sha256: String,
 }
 
 impl Stored {
     fn view(&self) -> Device {
-        Device { id: self.id.clone(), name: self.name.clone(), paired: self.paired, last_seen: self.last_seen }
+        Device {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            paired: self.paired,
+            last_seen: self.last_seen,
+            host_terminals: self.host_terminals,
+        }
     }
 }
 
@@ -145,7 +154,7 @@ impl Devices {
         let name = device_name(name)?;
         let token = super::random_hex32()?;
         let id = crate::broker::fresh_id("D-").map_err(anyhow::Error::msg)?;
-        let stored = Stored { id, name, paired: now, last_seen: now, token_sha256: token_sha256(&token) };
+        let stored = Stored { id, name, paired: now, last_seen: now, host_terminals: false, token_sha256: token_sha256(&token) };
         let device = stored.view();
         self.update(|devices| devices.push(stored))?;
         Ok((device, token))
@@ -164,6 +173,14 @@ impl Devices {
         })
     }
 
+    pub fn set_host_terminals(&self, id: &str, on: bool) -> Result<Option<Device>> {
+        self.update(|devices| {
+            let device = devices.iter_mut().find(|d| d.id == id)?;
+            device.host_terminals = on;
+            Some(device.view())
+        })
+    }
+
     pub fn revoke(&self, id: &str) -> Result<bool> {
         self.update(|devices| {
             let before = devices.len();
@@ -172,18 +189,18 @@ impl Devices {
         })
     }
 
-    pub fn verify(&self, token: &str, now: u64) -> Result<Option<String>> {
+    pub fn verify(&self, token: &str, now: u64) -> Result<Option<Device>> {
         let hash = token_sha256(token);
         let Some(device) = load(&self.path)?.into_iter().find(|d| d.token_sha256 == hash) else {
             return Ok(None);
         };
         if now.saturating_sub(device.last_seen) <= LAST_SEEN_EVERY {
-            return Ok(Some(device.id));
+            return Ok(Some(device.view()));
         }
         self.update(|devices| {
             let device = devices.iter_mut().find(|d| d.token_sha256 == hash)?;
             device.last_seen = device.last_seen.max(now);
-            Some(device.id.clone())
+            Some(device.view())
         })
     }
 }
@@ -224,7 +241,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
         assert!(dir.join("web-devices.lock").exists());
         assert_eq!(devices.list().unwrap(), std::slice::from_ref(&device));
-        assert_eq!(devices.verify(&token, 100).unwrap(), Some(device.id));
+        assert_eq!(devices.verify(&token, 100).unwrap().map(|d| d.id), Some(device.id));
         assert_eq!(devices.verify(&token_sha256(&token), 100).unwrap(), None, "the hash isn't a token");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -235,11 +252,28 @@ mod tests {
         let (device, token) = devices.mint("phone", 1000).unwrap();
         let path = dir.join("web-devices.json");
         let written = std::fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(devices.verify(&token, 1000 + LAST_SEEN_EVERY).unwrap(), Some(device.id.clone()));
+        assert_eq!(devices.verify(&token, 1000 + LAST_SEEN_EVERY).unwrap().map(|d| d.id), Some(device.id.clone()));
         assert_eq!(devices.list().unwrap()[0].last_seen, 1000);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written);
-        assert_eq!(devices.verify(&token, 1001 + LAST_SEEN_EVERY).unwrap(), Some(device.id));
+        assert_eq!(devices.verify(&token, 1001 + LAST_SEEN_EVERY).unwrap().map(|d| d.id), Some(device.id));
         assert_eq!(devices.list().unwrap()[0].last_seen, 1001 + LAST_SEEN_EVERY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_terminals_are_off_at_pairing_and_one_devices_own() {
+        let (dir, devices) = fixture("host-terminals");
+        let (phone, token) = devices.mint("phone", 1).unwrap();
+        let (other, others) = devices.mint("phone", 1).unwrap();
+        assert!(!phone.host_terminals);
+        let allowed = |token: &str| devices.verify(token, 1).unwrap().unwrap().host_terminals;
+        assert!(!allowed(&token));
+        assert!(devices.set_host_terminals(&phone.id, true).unwrap().unwrap().host_terminals);
+        assert_eq!((allowed(&token), allowed(&others)), (true, false));
+        assert!(devices.rename(&other.id, "tablet").unwrap().is_some_and(|d| !d.host_terminals));
+        assert!(!devices.set_host_terminals(&phone.id, false).unwrap().unwrap().host_terminals);
+        assert!(!allowed(&token));
+        assert_eq!(devices.set_host_terminals("phone", true).unwrap(), None, "by id alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -278,7 +312,7 @@ mod tests {
         assert!(devices.revoke(&one.id).unwrap());
         assert!(!devices.revoke(&one.id).unwrap());
         assert_eq!(devices.verify(&one_token, 1).unwrap(), None);
-        assert_eq!(devices.verify(&two_token, 1).unwrap(), Some(two.id.clone()));
+        assert_eq!(devices.verify(&two_token, 1).unwrap().map(|d| d.id), Some(two.id.clone()));
         assert_eq!(devices.list().unwrap(), [two]);
         let _ = std::fs::remove_dir_all(&dir);
     }

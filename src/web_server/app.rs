@@ -13,10 +13,13 @@
 //! dropped, so no spelling reaches the API past the device check. A
 //! WebSocket handshake on `/api/terminal` gets a write's checks as bare
 //! HTTP statuses before any upgrade, then [`super::terminal`] runs it,
-//! tracked under the device's token so a revocation closes it.
+//! followed under the device's token so a revocation closes it. One into an
+//! instance on this host wants the device's host terminals on (403), and
+//! ends when they go off.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,21 +27,23 @@ use serde_json::{Value, json};
 
 use super::assets::{self, Asset};
 use super::daemon::{Daemon, DaemonError};
-use super::devices::{DeviceError, Devices, clean_node_name, device_name, node_device_name};
+use super::devices::{DeviceError, Devices, Known, clean_node_name, device_name, node_device_name};
 use super::events;
 use super::http::{Conn, EventStream, Handler, Request, Response, Via};
 use super::jobs::VERBS;
 use super::sessions::is_session_id;
 use super::state::Dashboard;
 use super::status;
-use super::terminal::{self, ChildSlot, Exec, Spawn, parse_terminal};
+use super::terminal::{self, ChildSlot, Exec, Place, Spawn, parse_terminal};
 use super::ws;
+use crate::host_terminals::Caller;
 use super::security::{
     COOKIE, PAIR_COOKIE, clear_pair_cookie, client_address, cookie, device_cookie, host_allowed, node_host, node_origin,
     pair_cookie, parse_pair_cookie, same_origin,
 };
 
 pub const MAX_WAITS_PER_ADDRESS: usize = 2;
+pub const HOST_TERMINALS_OFF: &str = "host terminals off";
 const BODY_LIMIT: usize = 4096;
 const PAIR_WAIT: Duration = Duration::from_secs(25);
 const WAIT_TICK: Duration = Duration::from_secs(1);
@@ -182,18 +187,18 @@ impl App {
         let get = request.method == "GET";
         if request.path == "/api/me" && get {
             return match verified.device {
-                Some(device) => Response::json(200, &json!({ "device": device })),
+                Some(device) => Response::json(200, &json!({ "device": device.id })),
                 None => Response::json(401, &json!({ "paired": false, "stale": token.is_some() })),
             }
             .send(conn);
         }
-        let (Some(_), Some(token)) = (verified.device, token) else {
+        let (Some(device), Some(token)) = (verified.device, token) else {
             return error(401, "this browser is not paired").send(conn);
         };
         match (write, request.path.as_str()) {
             (Some(Write::Action), _) => self.action(conn),
-            (Some(Write::End), _) => self.end(conn),
-            (_, "/api/events") if get => self.events(conn, token, verified.generation),
+            (Some(Write::End), _) => self.end(conn, token, &device),
+            (_, "/api/events") if get => self.events(conn, token, device, verified.generation),
             (_, "/api/address") if get => Response::json(200, &json!({ "url": (self.address)() })).send(conn),
             _ => error(404, "no such route").send(conn),
         }
@@ -207,37 +212,61 @@ impl App {
         let Ok(verified) = self.devices.device(token, &self.client(request)) else {
             return Response::new(503).send(conn);
         };
-        let (Some(_), Some(token)) = (verified.device, token) else {
+        let (Some(device), Some(token)) = (verified.device, token) else {
             return Response::new(401).send(conn);
         };
         let Ok(wanted) = parse_terminal(|name| request.param(name)) else {
             return Response::new(400).send(conn);
         };
-        if !self.dashboard.instance(&wanted.instance).is_some_and(|row| status::terminal_ready(&row)) {
+        let row = self.dashboard.instance(&wanted.instance);
+        let place = if row.as_ref().is_some_and(status::on_host) { Place::OnHost } else { Place::Container };
+        if place == Place::OnHost && !device.host_terminals {
+            return Response::new(403).send(conn);
+        }
+        if !row.is_some_and(|row| status::terminal_ready(&row)) {
             return Response::new(409).send(conn);
         }
         let (reader, writer) = ws::accept(request, conn)?.split();
         let slot = ChildSlot::default();
         let (closing, hanging) = (writer.clone(), slot.clone());
-        let _tracked = self.devices.track(token, verified.generation, move || {
-            let _ = closing.close(ws::POLICY, "device revoked");
+        let _following = self.devices.follow(token, verified.generation, move |known| {
+            let why = match known {
+                None => "device revoked",
+                Some(known) if place == Place::OnHost && !known.host_terminals => HOST_TERMINALS_OFF,
+                Some(_) => return,
+            };
+            let _ = closing.close(ws::POLICY, why);
             hanging.signal(libc::SIGHUP);
         });
-        terminal::attach(reader, writer, &*self.spawner, &wanted, slot, self.terminal_grace);
+        if place == Place::OnHost {
+            let _ = writeln!(io::stdout(), "device {} opened a terminal in `{}`, on this host", device.id, wanted.instance);
+        }
+        terminal::attach(reader, writer, &*self.spawner, &wanted, place, slot, self.terminal_grace);
         Ok(())
     }
 
-    fn events(&self, conn: Conn, token: &str, generation: u64) -> io::Result<()> {
+    fn events(&self, conn: Conn, token: &str, device: Known, generation: u64) -> io::Result<()> {
         let stream = EventStream::open(conn)?;
         let shutter = stream.shutter()?;
         let hub = &self.dashboard.hub;
         let (subscription, outputs) = self.dashboard.jobs.subscribe(hub);
         let (closing, id) = (hub.clone(), subscription.id);
-        let _tracked = self.devices.track(token, generation, move || {
-            shutter.shut();
-            closing.close(id);
+        let allowed = Arc::new(AtomicBool::new(device.host_terminals));
+        let (now, sessions) = (allowed.clone(), self.dashboard.sessions.clone());
+        let _following = self.devices.follow(token, generation, move |known| match known {
+            None => {
+                shutter.shut();
+                closing.close(id);
+            }
+            Some(known) if now.swap(known.host_terminals, Ordering::SeqCst) != known.host_terminals => {
+                sessions.refresh();
+                closing.changed();
+            }
+            Some(_) => {}
         });
-        events::stream(stream, hub, id, || self.dashboard.state(), outputs)
+        let _watching = self.dashboard.sessions.watch_host(token, allowed.clone());
+        let state = || self.dashboard.state(&Known { host_terminals: allowed.load(Ordering::SeqCst), ..device.clone() });
+        events::stream(stream, hub, id, state, outputs)
     }
 
     fn action(&self, mut conn: Conn) -> io::Result<()> {
@@ -259,7 +288,7 @@ impl App {
         }
     }
 
-    fn end(&self, mut conn: Conn) -> io::Result<()> {
+    fn end(&self, mut conn: Conn, token: &str, device: &Known) -> io::Result<()> {
         let (instance, session) = match json_body(&mut conn).and_then(|body| parse_end_session(&body).map_err(|why| error(400, &why))) {
             Ok(request) => request,
             Err(refused) => return refused.send(conn),
@@ -268,7 +297,14 @@ impl App {
             Ok(row) => row,
             Err(refused) => return refused.send(conn),
         };
-        let params = json!({ "root": row["root"], "instance": instance, "id": session });
+        let mut params = json!({ "root": row["root"], "instance": instance, "id": session });
+        if status::on_host(&row) {
+            if !device.host_terminals {
+                let command = Caller::Device(&device.id).command().unwrap_or_default();
+                return error(403, &format!("terminals in `{instance}` are off for this browser; on its host, `{command}` allows them")).send(conn);
+            }
+            params["device"] = json!(token);
+        }
         if let Err(e) = self.daemon.link().and_then(|mut link| link.call("sessions.rm", params)) {
             let why = match e {
                 DaemonError::Refused { message, .. } => format!("devsandbox sessions.rm: {message}"),

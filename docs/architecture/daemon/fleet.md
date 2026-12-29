@@ -1591,11 +1591,13 @@ there only through the trust table.
   `disk`, `instances`, each optional; `mem` and `disk` sizes like `16G`,
   checked by `capacity::parse_size`), and `[[agent]]` tables, the agent
   grants (`member::Grant`: `name`, `key` as `ed25519:<hex>`; none by
-  default; [AGENT](#agent)). Unknown keys are ignored.
+  default; [AGENT](#agent)), with `[[host-terminals]]` ones of the same
+  shape, who may open [terminals on this
+  host](../instances/lifecycle.md#terminals-from-elsewhere). Unknown keys are ignored.
   `member::check`: a `name` that's set is a valid member name, a `control_plane` that's set is
   `self` or a valid name, `roots` are absolute,
   `[caps]` and `[allow]` well-formed, each grant's `name` a valid member
-  name and one grant per name. The daemon is its only writer
+  name and one grant per name in each. The daemon is its only writer
   ([Member: `member.*`](#member-member)), with `member::update`, a
   read-modify-write under the sibling `member.lock`, written to a temp
   file and renamed (`locked_file::update`, which `machines.toml` and
@@ -1603,9 +1605,9 @@ there only through the trust table.
   don't survive it); `[allow]` is written by `member.set {allow}`
   (`devsandbox machine allow`, or `machine add`'s on the machine it
   adds, over the add's ssh session) or by hand, `dev-builds` and `[caps]` by
-  hand only (no call changes them), all read at each use; the grants are written by `machines.set {agent}` and
+  hand only (no call changes them), all read at each use; the grants are written by `machines.set` and, the agent's,
   `machines.add {agent}` (`fleet::grants::grant` / `withdraw`, through
-  `member::update`) and read per `AGENT` stream.
+  `member::update`) and read per stream.
 - **`member.key`** (next to `member.toml`, `member::key_path`) is this
   member's private key ([Member identity](#member-identity)).
 - **A peer's fleet root** is `<data>/devsandbox/fleet/<peer>/`
@@ -2996,7 +2998,8 @@ credentials with their permission requests, and its web dashboard's
 server, devices and pairing requests are its local clients' only.
 A call naming an instance [on the host](../instances/lifecycle.md#on-the-host)
 is `denied` as well (`lent::refuse_on_host`; `not-found` when the peer
-doesn't reach its root), and a peer's `run` can't make one.
+doesn't reach its root), but for `sessions.*` from one with
+[the permission](#host-terminals), and a peer's `run` can't make one.
 A peer's `run` with `place` is `denied` too (`lent::admit_placed`): only
 this member's own user places, so a peer never makes this host the home
 of a placement, whose credentials would be this host's. A peer's `run`
@@ -3383,6 +3386,27 @@ exec (a script's, an agent's: no user at it). The calling CLI holds the
 matching record on its own host for the dial's length; a piped one
 records nothing there either (`machines::cli::records_attach`), so the
 two sides always agree.
+
+### Host terminals
+
+A terminal or an `exec` in an instance [on the
+host](../instances/lifecycle.md#terminals-from-elsewhere), while this host's
+`member.toml` has a `[[host-terminals]]` grant for the peer's key
+(`fleet::grants::holds`, over `Peer::key`: the key its link proved, a routed
+stream's its origin's, so neither a relay nor an introducer lends its own).
+
+- **The gate** is `pty::gate`'s, then `host_terminals::check`: `denied` with
+  what would allow it, or that nothing does without the OS's sandbox. It
+  opens a `pty::Target::OnHost`.
+- **The program** is this binary's `exec --from-elsewhere sandboxed`
+  (`pty::on_host_exec`), which decides again from the record: under a pty for
+  a session, new or attached, its stdio piped for a pipe. Records, exit and
+  hang-up are those of the *Tty fallback* and of *Pipe mode*; the session
+  outlives the stream.
+- **Withdrawal.** `pty::Allowed` follows `member.toml` and `membership.json`
+  while the stream runs. Once the grant no longer holds, the `exec` is
+  killed, the caller gets `denied`, and the stream is closed.
+- `serve.log` gets who and which instance.
 
 ### Last attach
 

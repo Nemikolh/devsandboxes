@@ -262,6 +262,7 @@ services = ["cache"]
             trust: crate::worker_policy::Trust::Worker,
             fleet_root: Some(root.to_path_buf()),
             own: own.iter().map(|p| p.to_path_buf()).collect(),
+            host_terminals: false,
         }
     }
 

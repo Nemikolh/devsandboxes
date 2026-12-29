@@ -218,6 +218,7 @@ mod tests {
             sandbox: "web".into(),
             container: Some(format!("devsandbox-{name}")),
             runtime: Some(crate::runtime::default_runtime()),
+            os_sandbox: None,
             status,
             uptime_secs: 0,
             cpu: None,

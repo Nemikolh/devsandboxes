@@ -23,6 +23,7 @@ use anyhow::{bail, Context, Result};
 
 use super::resolve_instance;
 use crate::devsbd::control::valid_run_id;
+use crate::host_terminals::Elsewhere;
 use crate::runtime::procs::{parse_session, Session};
 use crate::runtime::ContainerRef;
 use crate::state::{Instance, State};
@@ -41,21 +42,24 @@ pub enum Exec<'a> {
     Service { service: &'a str, command: &'a [String] },
 }
 
-pub fn exec(name: &str, what: Exec, reserve_255: bool) -> Result<()> {
-    std::process::exit(reported_code(exec_status(name, what)?, reserve_255));
+pub fn exec(name: &str, what: Exec, from: Option<Elsewhere>, reserve_255: bool) -> Result<()> {
+    std::process::exit(reported_code(exec_status(name, what, from)?, reserve_255));
 }
 
 pub(crate) fn reported_code(code: i32, reserve_255: bool) -> i32 {
     if reserve_255 && code == 255 { 254 } else { code }
 }
 
-pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
+pub fn exec_status(name: &str, what: Exec, from: Option<Elsewhere>) -> Result<i32> {
     let state = State::load()?;
     let key = resolve_instance(&state, name)?;
     let instance = state.instances.get(&key).expect("key came from state");
     let stdin_tty = std::io::stdin().is_terminal();
     let terminal = stdin_tty && std::io::stdout().is_terminal();
-    let Some(container) = instance.container_ref() else { return on_host(&key, instance, what, stdin_tty, terminal) };
+    let Some(container) = instance.container_ref() else {
+        crate::host_terminals::enter(&key, instance, from)?;
+        return on_host(&key, instance, what, from, stdin_tty, terminal);
+    };
     if let Some(why) = super::no_container_yet(&key, instance.phase_view().as_ref()) {
         bail!("{why}");
     }
@@ -138,12 +142,12 @@ pub fn exec_status(name: &str, what: Exec) -> Result<i32> {
 }
 
 #[cfg(unix)]
-fn on_host(key: &str, instance: &Instance, what: Exec, stdin_tty: bool, terminal: bool) -> Result<i32> {
-    super::run::host_session::exec(key, instance, what, stdin_tty, terminal)
+fn on_host(key: &str, instance: &Instance, what: Exec, from: Option<Elsewhere>, stdin_tty: bool, terminal: bool) -> Result<i32> {
+    super::run::host_session::exec(key, instance, what, from, stdin_tty, terminal)
 }
 
 #[cfg(not(unix))]
-fn on_host(key: &str, instance: &Instance, what: Exec, _: bool, _: bool) -> Result<i32> {
+fn on_host(key: &str, instance: &Instance, what: Exec, _: Option<Elsewhere>, _: bool, _: bool) -> Result<i32> {
     match what {
         Exec::Run { command, session: None, .. } => super::run::host::exec(key, instance, command),
         _ => bail!("sessions on Windows: {}", crate::NOT_SUPPORTED_YET),

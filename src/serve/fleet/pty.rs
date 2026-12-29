@@ -8,12 +8,15 @@
 //! helper's records back unchanged, then exactly one end record, `exit` or
 //! `error` ([`code`]); an attach that ends without one is [`code::LOST`].
 //! The caller closing the stream detaches: the session runs on in the
-//! container. Only the instance and root the link's reach lends are served. Where the helper can't attach, the terminal is the helper's
-//! session client under a host pty, still resumable, else a plain tty exec
-//! that says it isn't ([`TTY_NOTE`]); a `pipe` header is a non-tty exec,
-//! a `service` header a tty exec into a service container the instance
-//! uses. Everything but [`serve`] is pure (`gate` canonicalizes the
-//! header's root).
+//! container. Only what the link's reach lends is served. Where the helper
+//! can't attach, the terminal is the helper's session client under a host
+//! pty, else a plain tty exec that says it isn't resumable ([`TTY_NOTE`]);
+//! a `pipe` header is a non-tty exec, a `service` header a tty exec into a
+//! service container the instance uses.
+//!
+//! In an instance with no container all of it is this host's own `exec`
+//! ([`OnHost`]), for a peer holding the host-terminals grant only; losing
+//! the grant hangs up what it has open ([`Allowed`]).
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -27,6 +30,7 @@ use super::lent::{self, Files, Peer, Reach};
 use crate::commands::exec::{SHELL_FALLBACK_CMD, exec_argv_with, exec_context, session_attach_command, session_new_command};
 use crate::devsbd::control::valid_run_id;
 use crate::devsbd::rpc::{self, Exit, Json, Obj, Record};
+use crate::host_terminals::{self, Caller, Elsewhere};
 use crate::runtime::ContainerRef;
 use crate::serve::attaches::{Attaches, Origin};
 use crate::serve::endpoint::Stream;
@@ -144,7 +148,13 @@ pub fn parse_header(rec: Record) -> Result<Header, Record> {
     Ok(Header { root, instance, mode: Mode::Session { id, create } })
 }
 
-pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach) -> Result<(&'a str, &'a Instance, ContainerRef), Record> {
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    In(ContainerRef),
+    OnHost,
+}
+
+pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach, peer: &str) -> Result<(&'a str, &'a Instance, Place), Record> {
     let root = lent::confine_path(reach, &h.root, true).map_err(|e| match e.code {
         "invalid" => bad(e.message),
         code => Record::error(code, e.message),
@@ -157,8 +167,8 @@ pub fn gate<'a>(h: &Header, state: &'a State, reach: &Reach) -> Result<(&'a str,
     let Some((name, instance)) = found else {
         return Err(Record::error(code::NOT_FOUND, format!("no instance `{}` in {}", h.instance, root.display())));
     };
-    let container = instance.contained(name, crate::state::NOT_FROM_ELSEWHERE).map_err(|e| Record::error(code::DENIED, e.to_string()))?;
-    Ok((name.as_str(), instance, container))
+    host_terminals::check(name, instance, reach.host_terminals, &Caller::Machine(peer)).map_err(|why| Record::error(code::DENIED, why))?;
+    Ok((name.as_str(), instance, instance.container_ref().map_or(Place::OnHost, Place::In)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +238,32 @@ pub fn attach_params(id: &str, create: Option<&[String]>, instance: &Instance, h
 pub enum Target<'a> {
     Instance { container: &'a ContainerRef, instance: &'a Instance, interactive: bool, tty: bool, argv: &'a [String], host_agent: bool },
     Service { container: &'a ContainerRef, argv: &'a [String] },
+    OnHost { instance: &'a Instance, what: OnHost<'a> },
+}
+
+pub enum OnHost<'a> {
+    New { id: &'a str, argv: &'a [String] },
+    Attach(&'a str),
+    Plain(&'a [String]),
+}
+
+fn on_host_exec(instance: &Instance, what: &OnHost) -> Vec<String> {
+    let binary = crate::exe::devsandbox().map_or("devsandbox".into(), |path| path.to_string_lossy().into_owned());
+    let mut args = vec![binary, "exec".into(), "--from-elsewhere".into(), Elsewhere::Sandboxed.as_str().into()];
+    let command: &[String] = match what {
+        OnHost::New { id, argv } => {
+            args.extend(["--session", id, "-i", "-t"].map(String::from));
+            argv
+        }
+        OnHost::Attach(id) => {
+            args.push(format!("--attach={id}"));
+            &[]
+        }
+        OnHost::Plain(argv) => argv,
+    };
+    args.extend(["--".into(), format!("@/{}", instance.instance_id)]);
+    args.extend(command.iter().cloned());
+    args
 }
 
 pub type ExecCommand = fn(&Target) -> Vec<String>;
@@ -235,6 +271,7 @@ pub type ExecCommand = fn(&Target) -> Vec<String>;
 pub fn runtime_exec(t: &Target) -> Vec<String> {
     let rt = match t {
         Target::Instance { container, .. } | Target::Service { container, .. } => container.backend(),
+        Target::OnHost { instance, what } => return on_host_exec(instance, what),
     };
     let (program, leading) = rt.engine();
     let mut argv = vec![program];
@@ -247,6 +284,7 @@ pub fn runtime_exec(t: &Target) -> Vec<String> {
             argv.extend(["exec", "-i", "-t", &container.name].map(String::from));
             argv.extend(command.iter().cloned());
         }
+        Target::OnHost { .. } => unreachable!("returned above"),
     }
     argv
 }
@@ -307,11 +345,65 @@ pub fn spawn_tty(argv: Vec<String>) -> anyhow::Result<Tty> {
     let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })?;
     let mut cmd = CommandBuilder::from_argv(argv.into_iter().map(Into::into).collect());
     cmd.env("TERM", "xterm-256color");
+    crate::daemon_config::AUTH_KEY_ENV.iter().for_each(|name| cmd.env_remove(name));
     let child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
     let reader = pair.master.try_clone_reader()?;
     let writer = pair.master.take_writer()?;
     Ok(Tty { master: pair.master, child, reader, writer })
+}
+
+struct Allowed<'a> {
+    files: &'a Files,
+    peer: &'a Peer,
+    seen: Stamps,
+}
+
+type Stamps = [Option<(std::time::SystemTime, u64)>; 2];
+
+impl<'a> Allowed<'a> {
+    fn as_of_now(files: &'a Files, peer: &'a Peer) -> Allowed<'a> {
+        Allowed { files, peer, seen: Allowed::stamps(files) }
+    }
+
+    fn stamps(files: &Files) -> Stamps {
+        let Some(member) = files.member.as_deref() else { return [None; 2] };
+        [member, &super::membership::path(member)].map(crate::inbox::store::stamp_at)
+    }
+
+    fn still(&mut self) -> bool {
+        let now = Allowed::stamps(self.files);
+        if now == self.seen {
+            return true;
+        }
+        self.seen = now;
+        super::grants::holds(self.files.member.as_deref(), super::grants::Of::HostTerminals, &self.peer.name, self.peer.key.as_ref())
+    }
+}
+
+const TURNED_OFF: &str = "terminals from this machine were turned off on that host";
+
+fn still(allowed: &mut Option<Allowed>) -> bool {
+    allowed.as_mut().is_none_or(Allowed::still)
+}
+
+fn say_turned_off(link: &Stream, one_writer_at_a_time: &Mutex<()>) {
+    if let Ok(_held) = one_writer_at_a_time.try_lock() {
+        let _ = link.set_write_timeout(Some(Duration::from_secs(1)));
+        let _ = rpc::write_record(&mut &*link, &Record::error(code::DENIED, TURNED_OFF));
+    }
+    let _ = link.shutdown(Shutdown::Both);
+}
+
+fn hang_up(child: &mut Child, own_group: bool) {
+    if own_group {
+        let group = -(child.id() as libc::pid_t);
+        unsafe { libc::kill(group, libc::SIGHUP) };
+        std::thread::sleep(PIPE_TICK);
+        unsafe { libc::kill(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 enum Started {
@@ -341,13 +433,13 @@ pub fn serve(
         Err(e) => Err(bad(format!("no PTY header: {e}"))),
     };
     match started {
-        Ok((started, instance_id)) => {
+        Ok((started, instance_id, allowed)) => {
             let _attach = (!matches!(started, Started::Pipe(_)))
                 .then(|| attaches.begin_in(&instance_id, Origin::Member(peer.name.clone())));
             match started {
                 Started::Attach(call, input) => pump(&link, call, input),
-                Started::Pipe(child) => run_pipe(&link, child),
-                Started::Tty(tty, note, end) => run_tty(&link, tty, note.as_deref(), end),
+                Started::Pipe(child) => run_pipe(&link, child, allowed),
+                Started::Tty(tty, note, end) => run_tty(&link, tty, note.as_deref(), end, allowed),
             }
         }
         Err(rec) => {
@@ -363,26 +455,68 @@ pub fn serve(
 }
 
 #[allow(clippy::too_many_arguments, reason = "decodes the first record, then needs everything `start_in` does")]
-fn start(
+fn start<'a>(
     first: Record,
     link: &Stream,
     helper: &HelperClient,
-    files: &Files,
-    peer: &Peer,
+    files: &'a Files,
+    peer: &'a Peer,
     host_agent: fn() -> bool,
     exec: ExecCommand,
     caller: &str,
     log: fn(&str),
-) -> Result<(Started, String), Record> {
+) -> Result<(Started, String, Option<Allowed<'a>>), Record> {
     let h = parse_header(first)?;
     let state = State::load_at(&files.state).map_err(|e| Record::error(code::FAILED, format!("{e:#}")))?;
-    let (reach, warning) = Reach::load(files, peer.fleet_root.as_deref());
+    let allowed = Allowed::as_of_now(files, peer);
+    let (reach, warning) = Reach::of_peer(files, peer);
     if let Some(w) = warning {
         log(&format!("fleet: a PTY stream from {}: {w}", peer.name));
     }
-    let (name, instance, container) = gate(&h, &state, &reach)?;
+    let (name, instance, place) = gate(&h, &state, &reach, &peer.name)?;
     let id = instance.instance_id.clone();
-    start_in(&h, &state, name, instance, &container, link, helper, host_agent, exec, caller).map(|s| (s, id))
+    let container = match place {
+        Place::In(container) => container,
+        Place::OnHost => {
+            let started = start_on_host(&h.mode, name, instance, exec)?;
+            let what = if matches!(started, Started::Pipe(_)) { "ran a command" } else { "opened a terminal" };
+            log(&format!("fleet: {} {what} in `{name}`, on this host", peer.name));
+            return Ok((started, id, Some(allowed)));
+        }
+    };
+    start_in(&h, &state, name, instance, &container, link, helper, host_agent, exec, caller).map(|s| (s, id, None))
+}
+
+fn start_on_host(mode: &Mode, name: &str, instance: &Instance, exec: ExecCommand) -> Result<Started, Record> {
+    let tty = |what: OnHost| spawn_tty(exec(&Target::OnHost { instance, what })).map(|t| Started::Tty(t, None, client_exit_record));
+    let cannot = |e: anyhow::Error| Record::error(code::FAILED, format!("cannot run a terminal in `{name}`: {e:#}"));
+    match mode {
+        Mode::Session { id, create: Some(argv) } => tty(OnHost::New { id, argv }).map_err(cannot),
+        Mode::Session { id, create: None } => tty(OnHost::Attach(id)).map_err(cannot),
+        Mode::Pipe { argv, interactive } => {
+            let attached = argv.last().filter(|id| valid_run_id(id) && *argv == session_attach_command(id));
+            let what = attached.map_or(OnHost::Plain(argv), |id| OnHost::Attach(id));
+            pipe(exec(&Target::OnHost { instance, what }), *interactive, true, name)
+        }
+        Mode::Service { .. } => Err(Record::error(code::DENIED, crate::state::on_this_host(name, "it has no services"))),
+    }
+}
+
+fn pipe(argv: Vec<String>, interactive: bool, own_group: bool, name: &str) -> Result<Started, Record> {
+    let (program, args) = argv.split_first().ok_or_else(|| Record::error(code::FAILED, "an empty exec"))?;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(if interactive { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if own_group {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    }
+    for name in crate::daemon_config::AUTH_KEY_ENV {
+        command.env_remove(name);
+    }
+    command.spawn().map(Started::Pipe).map_err(|e| Record::error(code::FAILED, format!("cannot run an exec in `{name}`: {e}")))
 }
 
 #[allow(clippy::too_many_arguments, reason = "the header, the resolved instance and the hooks to start its session")]
@@ -406,18 +540,7 @@ fn start_in(
     let (id, create) = match &h.mode {
         Mode::Pipe { argv, interactive } => {
             let target = Target::Instance { container, instance, interactive: *interactive, tty: false, argv, host_agent: host_agent() };
-            let argv = exec(&target);
-            let (program, args) = argv.split_first().ok_or_else(|| Record::error(code::FAILED, "an empty exec"))?;
-            let mut command = std::process::Command::new(program);
-            command
-                .args(args)
-                .stdin(if *interactive { Stdio::piped() } else { Stdio::null() })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            return command
-                .spawn()
-                .map(Started::Pipe)
-                .map_err(|e| Record::error(code::FAILED, format!("cannot run an exec in `{name}`: {e}")));
+            return pipe(exec(&target), *interactive, false, name);
         }
         Mode::Service { name: service, argv } => {
             let container = service_container(instance, name, state, service)?;
@@ -445,7 +568,8 @@ fn start_in(
     Ok(Started::Attach(call, input))
 }
 
-fn run_pipe(link: &Stream, mut child: Child) {
+fn run_pipe(link: &Stream, mut child: Child, mut allowed: Option<Allowed>) {
+    let own_group = allowed.is_some();
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let one_writer_at_a_time = Mutex::new(());
     let send = |rec: &Record| {
@@ -470,9 +594,14 @@ fn run_pipe(link: &Stream, mut child: Child) {
             }
             if gone.load(Ordering::SeqCst) || crate::serve::daemon::hung_up(link, PIPE_TICK) {
                 gone.store(true, Ordering::SeqCst);
-                let _ = child.kill();
-                let _ = child.wait();
+                hang_up(&mut child, own_group);
                 break Err(std::io::Error::other("the caller hung up"));
+            }
+            if !still(&mut allowed) {
+                gone.store(true, Ordering::SeqCst);
+                hang_up(&mut child, own_group);
+                say_turned_off(link, &one_writer_at_a_time);
+                break Err(std::io::Error::other(TURNED_OFF));
             }
         };
         for drained in [out, err].into_iter().flatten() {
@@ -496,7 +625,7 @@ fn run_pipe(link: &Stream, mut child: Child) {
 
 type EndOf = fn(&portable_pty::ExitStatus) -> Record;
 
-fn run_tty(link: &Stream, tty: Tty, note: Option<&str>, end: EndOf) {
+fn run_tty(link: &Stream, tty: Tty, note: Option<&str>, end: EndOf, mut allowed: Option<Allowed>) {
     let Tty { master, mut child, reader, writer } = tty;
     let master = Mutex::new(master);
     let one_writer_at_a_time = Mutex::new(());
@@ -525,6 +654,13 @@ fn run_tty(link: &Stream, tty: Tty, note: Option<&str>, end: EndOf) {
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(std::io::Error::other("the caller hung up"));
+            }
+            if !still(&mut allowed) {
+                gone.store(true, Ordering::SeqCst);
+                let _ = child.kill();
+                let _ = child.wait();
+                say_turned_off(link, &one_writer_at_a_time);
+                break Err(std::io::Error::other(TURNED_OFF));
             }
         };
         let _ = out.join();
@@ -819,31 +955,32 @@ mod tests {
         let state = state_with(&b, &root);
         let cfg = root.join("cfg");
         let h = |root: &Path, instance: &str| Header { root: root.to_path_buf(), instance: instance.into(), mode: session(None) };
-        let reach = |own: &[PathBuf]| Reach { trust: crate::worker_policy::Trust::Worker, fleet_root: Some(root.clone()), own: own.iter().cloned().collect() };
+        let reach = |own: &[PathBuf]| Reach { trust: crate::worker_policy::Trust::Worker, fleet_root: Some(root.clone()), own: own.iter().cloned().collect(), host_terminals: false };
         let mine = b.join("mine");
         std::fs::create_dir_all(mine.join("nested")).unwrap();
         let with_own = reach(&[mine.clone()]);
-        assert_eq!(gate(&h(&mine, "own"), &state, &with_own).unwrap().0, "own", "an own root's");
-        assert_eq!(gate(&h(&mine, "id-own"), &state, &with_own).unwrap().0, "own", "by id");
-        assert_eq!(code_of(gate(&h(&mine.join("nested"), "own"), &state, &with_own)), code::DENIED, "not what's nested in it");
-        assert_eq!(code_of(gate(&h(&cfg, "own"), &state, &with_own)), code::NOT_FOUND, "not another root's");
+        assert_eq!(gate(&h(&mine, "own"), &state, &with_own, "lap").unwrap().0, "own", "an own root's");
+        assert_eq!(gate(&h(&mine, "id-own"), &state, &with_own, "lap").unwrap().0, "own", "by id");
+        assert_eq!(code_of(gate(&h(&mine.join("nested"), "own"), &state, &with_own, "lap")), code::DENIED, "not what's nested in it");
+        assert_eq!(code_of(gate(&h(&cfg, "own"), &state, &with_own, "lap")), code::NOT_FOUND, "not another root's");
         let full = Reach { trust: crate::worker_policy::Trust::Full, ..reach(&[]) };
-        assert_eq!(gate(&h(&mine, "own"), &state, &full).unwrap().0, "own", "`full`: any root");
+        assert_eq!(gate(&h(&mine, "own"), &state, &full, "lap").unwrap().0, "own", "`full`: any root");
         let r = reach(&[]);
-        let (name, _, c) = gate(&h(&cfg, "web-1"), &state, &r).unwrap();
+        let (name, _, c) = gate(&h(&cfg, "web-1"), &state, &r, "lap").unwrap();
+        let Place::In(c) = c else { panic!("{c:?}") };
         assert_eq!((name, c.name.as_str()), ("web-1", "devsandbox-web-1"));
-        assert_eq!(gate(&h(&cfg, "id-web-1"), &state, &r).unwrap().0, "web-1", "by id");
-        assert_eq!(gate(&h(&root, "web-1"), &state, &r).unwrap().0, "web-1", "the fleet root holds it too");
-        assert_eq!(code_of(gate(&h(&cfg, "web"), &state, &r)), code::NOT_FOUND, "exact names only");
-        assert_eq!(code_of(gate(&h(&cfg, "own"), &state, &r)), code::NOT_FOUND, "not lent");
-        assert_eq!(code_of(gate(&h(&root.join("other"), "web-1"), &state, &r)), code::NOT_FOUND, "another root's");
-        assert_eq!(code_of(gate(&h(&b.join("mine"), "own"), &state, &r)), code::DENIED, "outside the fleet root");
-        assert_eq!(code_of(gate(&h(&root.join("gone"), "web-1"), &state, &r)), code::NOT_FOUND);
-        assert_eq!(code_of(gate(&h(Path::new("rel"), "web-1"), &state, &r)), code::BAD_REQUEST);
-        assert_eq!(gate(&h(&cfg, "bare"), &state, &r).unwrap().0, "bare", "no helper: `decide`'s to say");
+        assert_eq!(gate(&h(&cfg, "id-web-1"), &state, &r, "lap").unwrap().0, "web-1", "by id");
+        assert_eq!(gate(&h(&root, "web-1"), &state, &r, "lap").unwrap().0, "web-1", "the fleet root holds it too");
+        assert_eq!(code_of(gate(&h(&cfg, "web"), &state, &r, "lap")), code::NOT_FOUND, "exact names only");
+        assert_eq!(code_of(gate(&h(&cfg, "own"), &state, &r, "lap")), code::NOT_FOUND, "not lent");
+        assert_eq!(code_of(gate(&h(&root.join("other"), "web-1"), &state, &r, "lap")), code::NOT_FOUND, "another root's");
+        assert_eq!(code_of(gate(&h(&b.join("mine"), "own"), &state, &r, "lap")), code::DENIED, "outside the fleet root");
+        assert_eq!(code_of(gate(&h(&root.join("gone"), "web-1"), &state, &r, "lap")), code::NOT_FOUND);
+        assert_eq!(code_of(gate(&h(Path::new("rel"), "web-1"), &state, &r, "lap")), code::BAD_REQUEST);
+        assert_eq!(gate(&h(&cfg, "bare"), &state, &r, "lap").unwrap().0, "bare", "no helper: `decide`'s to say");
         let pipe = |instance: &str| Header { mode: Mode::Pipe { argv: vec!["ls".into()], interactive: false }, ..h(&cfg, instance) };
-        assert_eq!(gate(&pipe("bare"), &state, &r).unwrap().0, "bare", "a pipe needs no helper");
-        assert_eq!(code_of(gate(&pipe("own"), &state, &r)), code::NOT_FOUND, "but the same reach");
+        assert_eq!(gate(&pipe("bare"), &state, &r, "lap").unwrap().0, "bare", "a pipe needs no helper");
+        assert_eq!(code_of(gate(&pipe("own"), &state, &r, "lap")), code::NOT_FOUND, "but the same reach");
         let _ = std::fs::remove_dir_all(&b);
     }
 
@@ -887,21 +1024,104 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_opens_no_terminal_on_this_host_whatever_the_trust() {
+    fn the_gate_opens_a_terminal_on_this_host_with_the_permission_whatever_the_trust() {
         let b = scratch("gate-host");
         let root = b.join("fleet/control_plane");
         let cfg = root.join("cfg");
         std::fs::create_dir_all(&cfg).unwrap();
         let mut state = state_with(&b, &root);
         state.instances.get_mut("web-1").unwrap().container = crate::state::Container::OnHost;
-        for trust in [crate::worker_policy::Trust::Worker, crate::worker_policy::Trust::Full] {
-            let reach = Reach { trust, fleet_root: Some(root.clone()), own: Default::default() };
-            for mode in [session(None), session(Some(vec![]))] {
-                let h = Header { root: cfg.clone(), instance: "web-1".into(), mode };
-                assert_eq!(code_of(gate(&h, &state, &reach)), code::DENIED);
+        for off in [false, true] {
+            state.instances.get_mut("web-1").unwrap().os_sandbox.off = off;
+            for trust in [crate::worker_policy::Trust::Worker, crate::worker_policy::Trust::Full] {
+                for host_terminals in [false, true] {
+                    let reach = Reach { trust, fleet_root: Some(root.clone()), own: Default::default(), host_terminals };
+                    for mode in [session(None), session(Some(vec![])), Mode::Pipe { argv: vec!["id".into()], interactive: false }] {
+                        let h = Header { root: cfg.clone(), instance: "web-1".into(), mode };
+                        let why = match gate(&h, &state, &reach, "lap") {
+                            Ok((_, _, place)) => {
+                                assert!(host_terminals && !off && place == Place::OnHost, "{place:?}");
+                                continue;
+                            }
+                            Err(Record::Error { code, message }) if code == code::DENIED => message,
+                            Err(other) => panic!("{other:?}"),
+                        };
+                        assert!(off || !host_terminals, "{why}");
+                        let want = if off { "`os-sandbox = false`" } else { "`devsandbox machine set lap --host-terminals on`" };
+                        assert!(why.contains(want), "{why}");
+                    }
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn on_this_host_the_exec_refuses_the_rest_itself_and_reads_no_flag_from_the_caller() {
+        let b = scratch("host-argv");
+        let root = b.join("fleet/control_plane");
+        let state = state_with(&b, &root);
+        let instance = &state.instances["web-1"];
+        let argv = ["--from-elsewhere".to_string(), "x".into()];
+        let args = |what| runtime_exec(&Target::OnHost { instance, what })[1..].join(" ");
+        assert_eq!(
+            args(OnHost::New { id: SESSION, argv: &argv }),
+            format!("exec --from-elsewhere sandboxed --session {SESSION} -i -t -- @/id-web-1 --from-elsewhere x")
+        );
+        assert_eq!(args(OnHost::New { id: SESSION, argv: &[] }), format!("exec --from-elsewhere sandboxed --session {SESSION} -i -t -- @/id-web-1"));
+        assert_eq!(args(OnHost::Attach(SESSION)), format!("exec --from-elsewhere sandboxed --attach={SESSION} -- @/id-web-1"));
+        assert_eq!(args(OnHost::Plain(&argv)), "exec --from-elsewhere sandboxed -- @/id-web-1 --from-elsewhere x");
+        for what in [OnHost::New { id: SESSION, argv: &argv }, OnHost::Attach(SESSION), OnHost::Plain(&argv)] {
+            let parsed = <crate::Cli as clap::Parser>::try_parse_from(runtime_exec(&Target::OnHost { instance, what })).unwrap();
+            let Some(crate::Command::Exec { from_elsewhere, name, .. }) = parsed.command else { panic!() };
+            assert_eq!((from_elsewhere, name.as_deref()), (Some(Elsewhere::Sandboxed), Some("@/id-web-1")));
+        }
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn withdrawing_the_grant_hangs_up_what_the_machine_has_open_here() {
+        use crate::serve::fleet::grants::{self, Of};
+        use crate::serve::fleet::identity::{Signer, SigningKey};
+        let mut w = world("host-withdraw");
+        crate::state::State::update_at(&w.state, |s| {
+            s.instances.get_mut("web-1").unwrap().container = crate::state::Container::OnHost;
+            Ok(())
+        })
+        .unwrap();
+        let (mine, lap, stranger) = (SigningKey::from_seed([1; 32]), SigningKey::from_seed([2; 32]), SigningKey::from_seed([3; 32]));
+        let member = w.base.join("member.toml");
+        let stored = crate::serve::fleet::membership_api::test_support::fleet("here", &mine, "here", &[("lap", lap.public_key())]);
+        crate::serve::fleet::membership_api::test_support::write(&member, &stored);
+        w.member = Some(member.clone());
+        let refused = |w: &World, key: &SigningKey| {
+            let (link, t) = open_as(w, tty_header(w, "web-1", "echo in"), w.helper.clone(), "lap", Some(key.public_key()));
+            let recs = rest(&link);
+            t.join().unwrap();
+            matches!(recs.as_slice(), [Record::Error { code, .. }] if code == code::DENIED)
+        };
+        assert!(refused(&w, &lap), "not granted yet");
+        for header in [tty_header(&w, "web-1", "echo $$; exec sleep 30"), pipe_header(&w, "web-1", "echo $$; exec sleep 30", true)] {
+            grants::grant(&member, Of::HostTerminals, "lap", lap.public_key()).unwrap();
+            assert!(refused(&w, &stranger), "the name with another key");
+            let (link, t) = open_as(&w, header, w.helper.clone(), "lap", Some(lap.public_key()));
+            let mut out = String::new();
+            while !out.contains('\n') {
+                match rpc::read_record(&mut &link) {
+                    Ok(Some(Record::Stdout(b))) => out.push_str(&String::from_utf8_lossy(&b)),
+                    other => panic!("{other:?} after {out:?}"),
+                }
+            }
+            let pid: libc::pid_t = out.trim().parse().unwrap_or_else(|_| panic!("{out:?}"));
+            grants::withdraw(&member, Of::HostTerminals, "lap").unwrap();
+            let last = rest(&link).pop();
+            assert_eq!(last, Some(Record::error(code::DENIED, TURNED_OFF)));
+            t.join().unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "killed and reaped");
+            assert!(refused(&w, &lap));
+        }
+        assert!(logged("fleet: lap opened a terminal in `web-1`, on this host"));
+        assert!(logged("fleet: lap ran a command in `web-1`, on this host"));
     }
 
     #[test]
@@ -1007,6 +1227,7 @@ mod tests {
 
     struct World {
         base: PathBuf,
+        member: Option<PathBuf>,
         root: PathBuf,
         state: PathBuf,
         helper: HelperClient,
@@ -1032,13 +1253,23 @@ mod tests {
         let fake = Fake::default();
         fake.add("devsandbox-web-1", caps::RPC, 1, sessions);
         let helper = HelperClient::new(fake.clone(), log);
-        World { state: base.join("state.toml"), base, root, helper, attaches: Attaches::default() }
+        World { state: base.join("state.toml"), member: None, base, root, helper, attaches: Attaches::default() }
     }
 
     fn open(w: &World, header: Record, helper: HelperClient) -> (UnixStream, std::thread::JoinHandle<()>) {
+        open_as(w, header, helper, "me@control_plane", None)
+    }
+
+    fn open_as(
+        w: &World,
+        header: Record,
+        helper: HelperClient,
+        name: &str,
+        key: Option<crate::serve::fleet::identity::PublicKey>,
+    ) -> (UnixStream, std::thread::JoinHandle<()>) {
         let (control_plane, ours) = UnixStream::pair().unwrap();
-        let peer = Peer { name: "me@control_plane".into(), fleet_root: Some(w.root.clone()), env: None, agent: None, key: None, introduced_by: None };
-        let files = Files { state: w.state.clone(), member: None, home: None };
+        let peer = Peer { name: name.into(), fleet_root: Some(w.root.clone()), env: None, agent: None, key, introduced_by: None };
+        let files = Files { state: w.state.clone(), member: w.member.clone(), home: None };
         let attaches = w.attaches.clone();
         let t = std::thread::spawn(move || serve(ours, &helper, &files, &peer, &attaches, || false, sh, log));
         rpc::write_record(&mut &control_plane, &header).unwrap();
@@ -1140,6 +1371,8 @@ mod tests {
             },
             Target::Instance { argv, .. } => argv[0].clone(),
             Target::Service { container, argv } => format!("echo {container}; {}", argv[0]),
+            Target::OnHost { what: OnHost::New { argv, .. } | OnHost::Plain(argv), .. } => argv[0].clone(),
+            Target::OnHost { what: OnHost::Attach(id), .. } => format!("echo attach {id}"),
         };
         vec!["sh".into(), "-c".into(), script]
     }
@@ -1374,7 +1607,7 @@ mod tests {
                 let argv = runtime_exec(&Target::Instance { container: &on, instance: &inst, interactive: true, tty: true, argv: &argv, host_agent: false });
                 let tty = spawn_tty(argv).unwrap();
                 let (control_plane, ours) = UnixStream::pair().unwrap();
-                let t = std::thread::spawn(move || run_tty(&ours, tty, None, client_exit_record));
+                let t = std::thread::spawn(move || run_tty(&ours, tty, None, client_exit_record, None));
                 control_plane.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
                 (control_plane, t)
             };

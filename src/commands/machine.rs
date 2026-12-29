@@ -38,7 +38,7 @@ use crate::serve::machines::changes::{Approved, ControlPlaneMove, Proposed, Rota
 use crate::serve::machines::leave::{Heard, Removed, RmAnswer};
 use crate::serve::machines::install::{self, Dest, Plan, Remote, Upgrade};
 
-const HEADERS: [&str; 7] = ["NAME", "TARGET", "ROOTS", "AGENT", "STATE", "VERSION", "CAPACITY"];
+const HEADERS: [&str; 8] = ["NAME", "TARGET", "ROOTS", "AGENT", "HOST TERMINALS", "STATE", "VERSION", "CAPACITY"];
 
 fn say(text: &str) {
     eprintln!("{}", Style::stderr().lines(text));
@@ -490,7 +490,7 @@ pub fn ls(json: bool) -> Result<()> {
     }
     let member: Option<MemberInfo> = call(&mut conn, "member.get", Value::Null).ok();
     let notes = ls_notes(&rows, member.as_ref().and_then(|m| m.pin_skipped.as_deref()));
-    let cells: Vec<[Cell; 7]> = rows.into_iter().map(styled_cells).collect();
+    let cells: Vec<[Cell; 8]> = rows.into_iter().map(styled_cells).collect();
     print!("{}", table(Style::stdout(), &HEADERS, &cells));
     for note in notes {
         say(&format!("note: {note}"));
@@ -510,11 +510,22 @@ fn ls_notes(rows: &[MachineRow], pin_skipped: Option<&str>) -> Vec<String> {
     notes
 }
 
-pub fn set(name: &str, agent: bool) -> Result<()> {
+pub fn set(name: &str, agent: Option<bool>, host_terminals: Option<bool>) -> Result<()> {
     let mut conn = connect()?;
-    let _: Value = call(&mut conn, "machines.set", json!({ "name": name, "agent": agent }))?;
-    println!("{name}: agent {}", on_off(agent));
+    let _: Value = call(&mut conn, "machines.set", json!({ "name": name, "agent": agent, "host_terminals": host_terminals }))?;
+    for line in set_lines(name, agent, host_terminals) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+fn set_lines(name: &str, agent: Option<bool>, host_terminals: Option<bool>) -> Vec<String> {
+    let agent = agent.map(|on| format!("{name}: agent {}", on_off(on)));
+    let host = host_terminals.map(|on| match on {
+        true => format!("{name}: host terminals on: it can open {}", crate::host_terminals::GIVES),
+        false => format!("{name}: host terminals off: what it had open is hung up, its sessions keep running here"),
+    });
+    agent.into_iter().chain(host).collect()
 }
 
 pub fn trust(to: Option<Trust>) -> Result<()> {
@@ -904,18 +915,18 @@ pub(crate) fn call<T: DeserializeOwned>(conn: &mut Conn, method: &str, params: V
     serde_json::from_value(r.result.unwrap_or(Value::Null)).with_context(|| format!("unexpected {method} answer"))
 }
 
-fn styled_cells(r: MachineRow) -> [Cell; 7] {
+fn styled_cells(r: MachineRow) -> [Cell; 8] {
     let state = match (r.state, &r.behind) {
         (LinkState::Connected, None) => Role::Ok,
         (LinkState::Connected, Some(_)) | (LinkState::Unreachable, _) => Role::Warn,
         (LinkState::Connecting, _) => Role::Note,
         (LinkState::Idle, _) => Role::Dim,
     };
-    let [name, target, roots, agent, link, version, room] = cells(r);
-    [Cell::new(name, Role::Name), target.into(), roots.into(), agent.into(), Cell::new(link, state), version.into(), room.into()]
+    let [name, target, roots, agent, host, link, version, room] = cells(r);
+    [Cell::new(name, Role::Name), target.into(), roots.into(), agent.into(), host.into(), Cell::new(link, state), version.into(), room.into()]
 }
 
-fn cells(r: MachineRow) -> [String; 7] {
+fn cells(r: MachineRow) -> [String; 8] {
     let notes: Vec<String> = r
         .introduced_by
         .as_ref()
@@ -945,6 +956,7 @@ fn cells(r: MachineRow) -> [String; 7] {
         target,
         roots,
         agent.into(),
+        on_off(r.host_terminals).into(),
         match &r.behind {
             Some(why) => format!("{} (behind: {why})", r.state.as_str()),
             None => r.state.as_str().into(),
@@ -1413,6 +1425,14 @@ mod tests {
     }
 
     #[test]
+    fn set_says_what_host_terminals_give() {
+        assert_eq!(set_lines("box", Some(true), None), ["box: agent on"]);
+        let on = set_lines("box", None, Some(true)).join("\n");
+        assert!(on.contains("a shell on this host as you, inside the OS's sandbox"), "{on}");
+        assert_eq!(set_lines("box", Some(false), Some(false)).len(), 2);
+    }
+
+    #[test]
     fn ls_cells_show_the_first_root() {
         let row = |roots: &[&str], version: Option<&str>| MachineRow {
             name: "m".into(),
@@ -1421,6 +1441,7 @@ mod tests {
             roots: roots.iter().map(Into::into).collect(),
             command: None,
             agent: false,
+            host_terminals: false,
             state: crate::serve::snapshots::LinkState::Idle,
             error: None,
             version: version.map(String::from),
@@ -1431,8 +1452,8 @@ mod tests {
             behind: None,
             behind_here: None,
         };
-        assert_eq!(cells(row(&["/a"], None)), ["m", "me@m", "/a", "off", "idle", "-", "-"].map(String::from));
-        assert_eq!(cells(row(&["/a", "/b", "/c"], Some("0.7.0")))[2..6], ["/a +2", "off", "idle", "0.7.0"].map(String::from));
+        assert_eq!(cells(row(&["/a"], None)), ["m", "me@m", "/a", "off", "off", "idle", "-", "-"].map(String::from));
+        assert_eq!(cells(row(&["/a", "/b", "/c"], Some("0.7.0")))[2..7], ["/a +2", "off", "off", "idle", "0.7.0"].map(String::from));
         let g = 1u64 << 30;
         let capacity = crate::serve::capacity::Capacity {
             cpus: Some(8),
@@ -1443,8 +1464,9 @@ mod tests {
             ..Default::default()
         };
         let full = cells(MachineRow { capacity: Some(capacity), ..row(&[], None) });
-        assert_eq!(full[6], "8 cpu · 18/32G · 3 run (over cap: mem 18G/16G)");
-        assert_eq!(cells(MachineRow { agent: true, ..row(&[], None) })[3], "on");
+        assert_eq!(full[7], "8 cpu · 18/32G · 3 run (over cap: mem 18G/16G)");
+        assert_eq!(cells(MachineRow { agent: true, ..row(&[], None) })[3..5], ["on", "off"].map(String::from));
+        assert_eq!(cells(MachineRow { host_terminals: true, ..row(&[], None) })[3..5], ["off", "on"].map(String::from));
         assert_eq!(cells(row(&[], None))[2], "-");
         let inbound = MachineRow { kind: crate::serve::machines::MachineKind::Inbound, target: None, ..row(&[], None) };
         assert_eq!(cells(inbound)[1], "inbound");
@@ -1458,10 +1480,10 @@ mod tests {
         assert_eq!(cells(both)[0], "m (introduced by lap, exposed via k)");
         let connected = crate::serve::snapshots::LinkState::Connected;
         let behind = MachineRow { state: connected, behind: Some("dev build: not taken".into()), ..row(&[], None) };
-        assert_eq!(cells(behind)[4], "connected (behind: dev build: not taken)");
+        assert_eq!(cells(behind)[5], "connected (behind: dev build: not taken)");
         let here = |why: &str| MachineRow { state: connected, behind_here: Some(why.into()), ..row(&[], None) };
         let rows = [here("dev build: can't run on macos/aarch64"), row(&[], None), here("dev build: can't run on macos/aarch64")];
-        assert_eq!(cells(here("x"))[4], "connected");
+        assert_eq!(cells(here("x"))[5], "connected");
         assert_eq!(ls_notes(&rows, None), ["this host is behind: dev build: can't run on macos/aarch64"], "once");
         let skipped = "dev build 0.9.0 (dev, 1a2b) not pinned: it runs on linux/x86_64, the control plane on macos/aarch64";
         assert_eq!(ls_notes(&rows[1..2], Some(skipped)), [skipped]);

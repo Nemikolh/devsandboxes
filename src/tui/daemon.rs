@@ -1360,7 +1360,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let registry = crate::broker::asks::Registry::new(dir.join("data"));
         let (inbox, state) = (dir.join("inbox.json"), dir.join("state.toml"));
-        let host = HostPaths { state: &state, home: None, data: None, member: None, user_here: true };
+        let host = HostPaths { state: &state, home: None, data: None, member: None, caller: api::HostCaller::Dashboard };
         let ctx = Ctx { inbox: &inbox, client: "tui", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: Some(host) };
         let ask = |(method, params): (&str, Value)| match api::call(method, params, &ctx) {
             Ok(v) => Answer::Ok(v),

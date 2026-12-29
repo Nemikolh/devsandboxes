@@ -25,6 +25,8 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::serve::api::ApiError;
+use crate::host_terminals::{self, Caller};
+use crate::serve::fleet::grants;
 use crate::serve::fleet::identity::PublicKey;
 use crate::serve::fleet::member::{self, Member};
 use crate::serve::fleet::membership::Stored;
@@ -153,6 +155,7 @@ pub struct Reach {
     pub trust: Trust,
     pub fleet_root: Option<PathBuf>,
     pub own: BTreeSet<PathBuf>,
+    pub host_terminals: bool,
 }
 
 pub fn own_roots(state: &State, home: Option<&Path>, data: Option<&Path>) -> BTreeSet<PathBuf> {
@@ -174,7 +177,7 @@ impl Reach {
     pub fn of(member: Option<&Member>, state: &State, home: Option<&Path>, data: Option<&Path>, fleet_root: Option<&Path>) -> Reach {
         let own = listed_roots(member, state, home, data);
         let trust = member.map(|m| m.trust).unwrap_or_default();
-        Reach { trust, fleet_root: fleet_root.map(Path::to_path_buf), own }
+        Reach { trust, fleet_root: fleet_root.map(Path::to_path_buf), own, host_terminals: false }
     }
 
     pub fn load(files: &Files, fleet_root: Option<&Path>) -> (Reach, Option<String>) {
@@ -193,6 +196,12 @@ impl Reach {
         });
         let data = files.member.as_deref().and_then(Path::parent);
         (Reach::of(member.as_ref(), &state, files.home.as_deref(), data, fleet_root), warning)
+    }
+
+    pub fn of_peer(files: &Files, peer: &Peer) -> (Reach, Option<String>) {
+        let (reach, warning) = Reach::load(files, peer.fleet_root.as_deref());
+        let host_terminals = grants::holds(files.member.as_deref(), grants::Of::HostTerminals, &peer.name, peer.key.as_ref());
+        (Reach { host_terminals, ..reach }, warning)
     }
 
     pub fn admits(&self, real: &Path) -> bool {
@@ -450,7 +459,7 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
     if method == "run" {
         admit_placed(&params, peer, reach)?;
     }
-    refuse_on_host(method, &params, reach, state)?;
+    refuse_on_host(method, &params, peer, reach, state)?;
     if reach.trust == Trust::Full {
         if verbs::is_verb(method)
             && let Some(obj) = params.as_object_mut()
@@ -551,7 +560,7 @@ pub fn admit(method: &str, mut params: Value, peer: &Peer, reach: &Reach, state:
     Ok(params)
 }
 
-fn refuse_on_host(method: &str, params: &Value, reach: &Reach, state: &Path) -> Result<(), ApiError> {
+fn refuse_on_host(method: &str, params: &Value, peer: &Peer, reach: &Reach, state: &Path) -> Result<(), ApiError> {
     let one = params.get("instance").and_then(Value::as_str);
     let many = params.get("instances").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let named: Vec<&str> = one.into_iter().chain(many).collect();
@@ -564,10 +573,17 @@ fn refuse_on_host(method: &str, params: &Value, reach: &Reach, state: &Path) -> 
         let on_host = state.instances.iter().find(|(key, i)| i.on_host() && (matched.contains(key) || i.instance_id == name));
         let Some((key, instance)) = on_host else { continue };
         let shown = reach.trust == Trust::Full || instance.config_dir.as_deref().is_some_and(|d| reach.admits_recorded(d));
-        return Err(match shown {
-            true => ApiError::denied(format!("`{method}`: {}", on_this_host(key, NOT_FROM_ELSEWHERE))),
-            false => ApiError::not_found(format!("no instance `{name}`")),
-        });
+        if !shown {
+            return Err(ApiError::not_found(format!("no instance `{name}`")));
+        }
+        let why = match method {
+            "sessions.list" | "sessions.rm" => match host_terminals::check(key, instance, reach.host_terminals, &Caller::Machine(&peer.name)) {
+                Ok(()) => continue,
+                Err(why) => why,
+            },
+            _ => on_this_host(key, NOT_FROM_ELSEWHERE),
+        };
+        return Err(ApiError::denied(format!("`{method}`: {why}")));
     }
     Ok(())
 }
@@ -712,7 +728,7 @@ mod tests {
     }
 
     fn worker(root: &Path, own: &[&Path]) -> Reach {
-        Reach { trust: Trust::Worker, fleet_root: Some(root.to_path_buf()), own: own.iter().map(|p| p.to_path_buf()).collect() }
+        Reach { trust: Trust::Worker, fleet_root: Some(root.to_path_buf()), own: own.iter().map(|p| p.to_path_buf()).collect(), host_terminals: false }
     }
 
     fn fleet(root: &Path) -> Reach {
@@ -936,10 +952,29 @@ mod tests {
                 for reach in [&worker, &full] {
                     let e = admit(method, params.clone(), &s, reach, &state).unwrap_err();
                     assert_eq!(e.code, "denied", "{method} {name}: {}", e.message);
-                    assert!(e.message.contains("without a container: only its own user"), "{method}: {}", e.message);
+                    let why = if method.starts_with("sessions.") { "terminals from elsewhere are off" } else { "only its own user" };
+                    assert!(e.message.contains(&format!("without a container: {why}")), "{method}: {}", e.message);
                 }
             }
         }
+        let allowed = [Reach { host_terminals: true, ..worker.clone() }, Reach { host_terminals: true, ..full.clone() }];
+        for (method, params) in calls("in") {
+            for reach in &allowed {
+                assert_eq!(admit(method, params.clone(), &s, reach, &state).is_ok(), method == "sessions.list", "{method}: the permission is for sessions alone");
+            }
+        }
+        let end = json!({"root": cfg, "instance": "in", "id": "1700000000-ab12"});
+        assert!(admit("sessions.rm", end.clone(), &s, &allowed[0], &state).is_ok());
+        assert_eq!(admit("sessions.list", json!({"root": cfg, "instance": "own"}), &s, &allowed[0], &state).unwrap_err().code, "not-found", "nor what it can't reach");
+        let sandboxed = std::fs::read_to_string(&state).unwrap();
+        crate::state::State::update_at(&state, |s| {
+            s.instances.get_mut("in").unwrap().os_sandbox.off = true;
+            Ok(())
+        })
+        .unwrap();
+        let e = admit("sessions.rm", end, &s, &allowed[1], &state).unwrap_err();
+        assert!(e.message.contains("`os-sandbox = false`"), "{}", e.message);
+        std::fs::write(&state, sandboxed).unwrap();
         for (method, params) in calls("own") {
             assert_eq!(admit(method, params.clone(), &s, &worker, &state).unwrap_err().code, "not-found", "{method}: not told it exists");
             assert_eq!(admit(method, params, &s, &full, &state).unwrap_err().code, "denied", "{method}");
@@ -1347,7 +1382,7 @@ mod tests {
         }
         let e = admit_fleet("fleet.report", &p, Some(&proved("new", 9)), on("box")).unwrap_err();
         assert_eq!(e.code, "denied");
-        let r = Reach { trust: Trust::Full, fleet_root: None, own: BTreeSet::new() };
+        let r = Reach { trust: Trust::Full, fleet_root: None, own: BTreeSet::new(), host_terminals: false };
         let e = admit("graph.get", json!({}), &proved("pi", 3), &r, Path::new("/nonexistent")).unwrap_err();
         assert_eq!(e.code, "denied");
     }

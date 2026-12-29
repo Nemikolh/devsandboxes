@@ -39,7 +39,7 @@ checks the typings against the wire structs).
 | bridges, forwards | `bridges.ensure`, `helper.call`, `forwards.list\|add\|rm` | no |
 | endpoints | `endpoint.open` (local clients only) | its own (a fleet `ENDPOINT` stream, never forwarded) |
 | access | `access.pending\|decide\|claimDecide\|ls\|revoke` (local only) | no |
-| web | `web.status\|start\|stop`, `webPairing.open\|wait\|pending\|decide`, `webDevices.list\|rename\|revoke\|verify` (local only) | no |
+| web | `web.status\|start\|stop`, `webPairing.open\|wait\|pending\|decide`, `webDevices.list\|rename\|set\|revoke\|verify` (local only) | no |
 | verbs | `run`, `rebuild`, `start`, `stop`, `rm`, `services.rebuild`, `gc` | yes (own `API` stream) |
 | machines | `machines.probe\|add\|list\|get\|rm`, `member.get\|set`, `membership.get\|adopt\|sign\|propose\|pending\|approve\|deny\|rotate\|controlPlane`, `graph.get`, `capacity.get`, `code.haves`, `instances.fetch` and `open.deliver` (peers only), `mesh.folders`, `placements.fetch` (local only) | no (`placements.fetch` names the machine it fetches from) |
 
@@ -406,7 +406,8 @@ installed has an `error` (in the snapshot's `error` too), and its
 containers are `unknown`, or in a watched root's pushes their last known
 status, never `missing`. An instance made with `isolation = "none"` has no
 container: its `container` and `runtime` are `null` and its status `host`,
-or `missing` when its folder is gone; `activity` says how many `sessions`
+or `missing` when its folder is gone; `os_sandbox`, on these rows only, is
+whether it is in the OS's sandbox; `activity` says how many `sessions`
 and `runs` it has, absent when none; what needs a container answers an
 error for it. Each other instance row says its `runtime`, and a
 service's `containers` are `[name, status, runtime]`: an isolated one has
@@ -739,8 +740,13 @@ methods are root only: an instance whose helper daemon isn't root
 (`containerUser`), or an older helper, answers `unsupported`.
 
 An instance with `isolation = "none"` has no helper: devsandbox answers
-itself, in the same shape, to this user's own command line and dashboard, and
-`unsupported` to anyone else.
+itself, in the same shape, to this user's own command line and dashboard. A
+machine or a paired device with the [host terminals
+permission](../architecture/instances/lifecycle.md#terminals-from-elsewhere)
+gets the same for one in the OS's sandbox: a machine by its link's key, a
+device by its token in `device`, which only the web server sends. Else
+`denied`, the message saying what would allow it, or `unsupported` for
+another client of the API.
 
 Errors of both: `invalid` (a missing param, a relative `root`),
 `not-found` (no directory `root`; no such instance in it; no live bridge
@@ -751,13 +757,13 @@ one not offering the method), `failed` (the helper's `error`, as
 
 ### `sessions.list`
 
-Params: `{"root": "/abs/config/root", "instance": "<name or id>"}`.
-Result: `{"sessions": ["<line>", …]}`, the helper's `session ls` lines
+Params: `{"root": "/abs/config/root", "instance": "<name or id>",
+"device"?: "<token>"}`. Result: `{"sessions": ["<line>", …]}`, the helper's `session ls` lines
 (`<id> <state> <attached|detached|-> <started> <argv…>`), oldest first.
 
 ### `sessions.rm`
 
-Params: `{"root": …, "instance": …, "id": "<session id>"}`. Ends
+Params: `{"root": …, "instance": …, "id": "<session id>", "device"?: …}`. Ends
 session `id` as `devsbd session rm` does (SIGHUP to its command's group,
 SIGKILL if it's still there after a grace period). Result: `{"ok":
 true}`. Also `invalid` for an id not in a session id's shape
@@ -1390,6 +1396,13 @@ Params: `{"id": "D-…", "name": "…"}`. Result: the device as renamed.
 Errors: `not-found` (no such device), `invalid` (a name as
 `webPairing.open` refuses it).
 
+### `webDevices.set`
+
+Params: `{"id": "D-…", "host_terminals": true | false}`: whether the device
+may open terminals in this host's instances without a container, in the OS's
+sandbox only. Off hangs up what it has open. Result: the device. Errors:
+`denied` for any caller but this host's command line, `not-found`.
+
 ### `webDevices.revoke`
 
 Params: `{"id": "D-…"}`. Deletes the device: its token lets no one in
@@ -1397,8 +1410,9 @@ any more. Result: `{"ok": true}`. Errors: `not-found`.
 
 ### `webDevices.verify`
 
-Params: `{"token": "…"}`. Result: `{"device": "D-…"}`, the device the
-token belongs to, or `{"device": null}`. Writes the device's
+Params: `{"token": "…"}`. Result: `{"device": "D-…", "host_terminals":
+false}`, the device the token belongs to and what `webDevices.set` gave it,
+or `{"device": null, "host_terminals": false}`. Writes the device's
 `last_seen` when it is over an hour old; no notification.
 
 ## Verbs
@@ -1649,8 +1663,8 @@ roots = ["/home/me/.devsandboxes"] # config roots there, canonical
 command = "~/bin/devsandbox"       # optional: the remote devsandbox, shell text
 ```
 
-Agent grants aren't the registry's: they're `member.toml`'s `[[agent]]`
-(`machines.set`); an older file's `agent` key is ignored.
+Grants aren't the registry's: they're `member.toml`'s `[[agent]]` and
+`[[host-terminals]]` (`machines.set`); an older file's `agent` key is ignored.
 
 An entry with `offered = true` (an older build's fleet worker) fails the
 file, naming it: delete it by hand. A machine's `kind` is `ssh` (a
@@ -1741,9 +1755,9 @@ what picks a machine's default root (`machines.get`, below).
 |---|---|---|---|
 | `machines.probe` | `{"target", "command"?}` (`command`: the machine's devsandbox as shell text, default `devsandbox`) | `{"version", "protocol", "key", "fingerprint", "trust", "allow"}`: the machine's devsandbox and its member key and fingerprint (its `member.get`'s), for the user to confirm; its `trust` and `allow` (its `member.get`'s, as *`member.*`*), what it lends placed work now | `invalid` (bad target, empty `command`), `failed` (ssh, the hello or the protocol) |
 | `machines.add` | `{"target", "name"?, "control_plane", "key", "agent"?, "command"?, "allow"?}` (no roots: a machine's are what its own daemon lists; `control_plane` mandatory, `true` to make the machine the control plane of the new fleet (`machine add --control-plane`); `key` mandatory, the machine's key as the user confirmed it (`probe`'s); `agent` default `false`, `true` grants this host's agent to the machine by `key` once it's added (`member.toml`'s `[[agent]]`); `command` as `probe`'s, saved as the machine's; `allow` a `member.set`'s `allow`, checked before the ssh and set on the machine as its own `member.set {allow}` over the probe once every check passed, right after its `member.set {name}`: the user's ssh session, never a link, sets a machine's allowances) | `{"name", "version", "warning", "fleet": {"control_plane", "joined"}, "proposed", "configs", "allow"}`: `name` the machine's member name (its `member.get`'s) unless `name` renamed it as it joined, `warning` set when its semver differs from ours, `fleet` the fleet both ends are in after the add: `control_plane` its control plane's member name, `joined` `target` (the machine joined this host's fleet), `this` (this host joined the machine's), `new` (a fleet of two, this host the control plane, or the machine under `control_plane: true`) or `same` (both were in it: the membership logs exchanged, nothing else written but the entry). Both ends' membership logs are written (*`membership.*`*): a new fleet's signed here, a joining machine's `add` or introduction signed here, this host's signed on the machine (`membership.sign` there); each end's `control_plane` from the log it adopts. `proposed`: when this host, not the authority, introduced the machine, that introduction proposed to the authority over any path (`fleet.propose`, best effort); when the machine, not the authority, introduced this host, that introduction proposed by the machine (`membership.propose` over the probe, best effort, `name` this host's): `{"name", "authority", "id", "error"}`, `id` its id there or `error` why not; `null` otherwise. `configs`: on the fleet's authority, from a local client (never a link peer), this host's `~/.devsandboxes` and `member.toml` `roots` signed as config versions before the links reload (as a `run` there signs its root; the machine installs them at its first link-up), their `note:` lines (``note: signed config `<name>` v<N>``, a push miss, or ``note: config `<name>` not signed: <why>``, never a failed add); `[]` elsewhere or with nothing new to sign. `allow`: the machine's allowances after the add's `allow` (its `member.set`'s answer's `allow`), `null` when none was given | `invalid` (bad target or name, a bad `allow` (as `member.set`'s), a name taken in the registry or the fleet, a `name` that isn't the member name of a machine already in a fleet, empty `command`; no `key`; a name or key the fleet's log knows), `denied` (the machine's key isn't `key`, naming both fingerprints; the name is a live inbound neighbor's; the two ends are in different fleets, naming both control planes; `control_plane: true` with either end in a fleet whose control plane the machine isn't; another fleet's log or a fork; the end letting a host in is capped or in no log; an extra link to an end the log doesn't list), `failed` (as `probe`, or this host without a member name or `member.toml`; an end in a fleet with no membership log: make the fleet again), `internal` (`machines.toml`, `member.toml`, `member.key` or `membership.json` doesn't read or write); a write that fails after an earlier one says what was already written |
-| `machines.list` | `{}` | `[{"name", "kind", "target", "roots", "command", "agent", "state", "error", "version", "capacity", "introduced_by", "via", "exposed_by", "behind", "behind_here"}]`, the registry's by name, then the inbound neighbors up now by name, then the routed machines by name (fleet members with no link of their own here, reached over a route: this host's link graph's members it has a path to, and the machines its control plane's view lists); `kind` `ssh` \| `inbound` \| `routed`, `target` `null` for an inbound or routed one; `state`, `error` and `version` (from the last hello) its held link's, whatever its kind; `agent`, on every kind, whether this host grants its agent to the member now (a `[[agent]]` grant whose key, followed through the log's rotations, is its current key); `roots`, on an ssh or inbound one, what its last `roots.list` over the link answered, in that order (empty until it has; on a control plane, the ones `remotes.json` restored until then); an inbound one has `command` `null`; `capacity` the machine's [capacity](#capacity) from its last pushed snapshot (`null` before one carried it); `introduced_by` its introducer while this host's membership holds the machine's name as an introduction (capped: it introduces no one), else `null`; a routed one has `command` `null`, `via` the first hop of its first path that starts with a link up here (else the control plane whose view lists it; `null` on every other kind), `state` `connected` while there is such a path, else `unreachable` with `error` saying why, `roots`, `version` and `capacity` as the control plane's view has them; `exposed_by`, on every kind, the chain from the control plane while the machine is `worker` and exposed through another machine as this host's link graph says (each member dials, or reaches a `full` one, the next; its last but one dials it: a shell there `worker` doesn't stop), else `null`; `behind`, while its link is `connected`, why the machine is behind the fleet's pinned build (it can't or won't take it; the link works: [fleet: Versions](../architecture/daemon/fleet.md#versions)), and `behind_here` why this host is, as that link decided, each else `null` (`null` on a routed one) | `internal` (`machines.toml` doesn't parse) |
-| `machines.get` | `{"name", "agent"?}` (`agent`: the caller's `SSH_AUTH_SOCK`) | `{"name", "kind", "target", "command", "roots", "default_root", "listed", "agent"}`, a registered machine's, an inbound or a routed one's: what an ssh command to it needs (no argv on the wire: build it from `target` and `command`; an inbound or routed one has none; `roots` as in `list`; `default_root` the root a command on it with no root given takes: from its last `roots.list`, the one `copy` row (of several, the one named `.devsandboxes`), else the `home` row, else its only root (a routed one: its only root), else `null`, as restored from `remotes.json` on a control plane until it lists; `listed` whether its link has answered `roots.list` since this daemon started (always `true` for a routed one); `agent` as in `list`; the caller's `agent` is reported to this daemon for any kind) | `not-found`, `invalid` (`agent` not absolute), `internal` (as `list`) |
-| `machines.set` | `{"name", "agent"}` | `{"ok": true}`; `agent: true` grants this host's agent to `name` at the key `name` has in this host's membership log (or a held introduction), for a machine of any kind (registered, inbound, routed), written to `member.toml`'s `[[agent]]` (replacing an earlier grant for `name`); `false` withdraws `name`'s grant (whatever its member's state). No link changes; a change makes this host's link report due at once | `not-found` (neither a member with a key nor a machine), `failed` (a machine with no key to grant by: not in the membership log nor a held introduction, or no log; no `member.toml`), `invalid` (no `agent`), `internal` (`member.toml` or `membership.json` doesn't read or write) |
+| `machines.list` | `{}` | `[{"name", "kind", "target", "roots", "command", "agent", "host_terminals", "state", "error", "version", "capacity", "introduced_by", "via", "exposed_by", "behind", "behind_here"}]`, the registry's by name, then the inbound neighbors up now by name, then the routed machines by name (fleet members with no link of their own here, reached over a route: this host's link graph's members it has a path to, and the machines its control plane's view lists); `kind` `ssh` \| `inbound` \| `routed`, `target` `null` for an inbound or routed one; `state`, `error` and `version` (from the last hello) its held link's, whatever its kind; `agent`, on every kind, whether this host grants its agent to the member now (a `[[agent]]` grant whose key, followed through the log's rotations, is its current key); `host_terminals` the same of its `[[host-terminals]]` grant; `roots`, on an ssh or inbound one, what its last `roots.list` over the link answered, in that order (empty until it has; on a control plane, the ones `remotes.json` restored until then); an inbound one has `command` `null`; `capacity` the machine's [capacity](#capacity) from its last pushed snapshot (`null` before one carried it); `introduced_by` its introducer while this host's membership holds the machine's name as an introduction (capped: it introduces no one), else `null`; a routed one has `command` `null`, `via` the first hop of its first path that starts with a link up here (else the control plane whose view lists it; `null` on every other kind), `state` `connected` while there is such a path, else `unreachable` with `error` saying why, `roots`, `version` and `capacity` as the control plane's view has them; `exposed_by`, on every kind, the chain from the control plane while the machine is `worker` and exposed through another machine as this host's link graph says (each member dials, or reaches a `full` one, the next; its last but one dials it: a shell there `worker` doesn't stop), else `null`; `behind`, while its link is `connected`, why the machine is behind the fleet's pinned build (it can't or won't take it; the link works: [fleet: Versions](../architecture/daemon/fleet.md#versions)), and `behind_here` why this host is, as that link decided, each else `null` (`null` on a routed one) | `internal` (`machines.toml` doesn't parse) |
+| `machines.get` | `{"name", "agent"?}` (`agent`: the caller's `SSH_AUTH_SOCK`) | `{"name", "kind", "target", "command", "roots", "default_root", "listed", "agent", "host_terminals"}`, a registered machine's, an inbound or a routed one's: what an ssh command to it needs (no argv on the wire: build it from `target` and `command`; an inbound or routed one has none; `roots` as in `list`; `default_root` the root a command on it with no root given takes: from its last `roots.list`, the one `copy` row (of several, the one named `.devsandboxes`), else the `home` row, else its only root (a routed one: its only root), else `null`, as restored from `remotes.json` on a control plane until it lists; `listed` whether its link has answered `roots.list` since this daemon started (always `true` for a routed one); `agent` and `host_terminals` as in `list`; the caller's `agent` is reported to this daemon for any kind) | `not-found`, `invalid` (`agent` not absolute), `internal` (as `list`) |
+| `machines.set` | `{"name", "agent"?, "host_terminals"?}` (at least one) | `{"ok": true}`; `agent: true` grants this host's agent to `name` at the key `name` has in this host's membership log (or a held introduction), for a machine of any kind (registered, inbound, routed), written to `member.toml`'s `[[agent]]` (replacing an earlier grant for `name`); `false` withdraws `name`'s grant (whatever its member's state). `host_terminals` alike, in `[[host-terminals]]`: whether `name` may open terminals in this host's instances without a container, in the OS's sandbox only; this host's command line only; `false` hangs up what it has open. No link changes; a change of `agent` makes this host's link report due at once | `not-found` (neither a member with a key nor a machine), `failed` (a machine with no key to grant by: not in the membership log nor a held introduction, or no log; no `member.toml`), `invalid` (neither), `denied` (`host_terminals` from any caller but this host's command line), `internal` (`member.toml` or `membership.json` doesn't read or write) |
 | `machines.unlink` | `{"name"}` | `{"ok": true}`; this host's entry goes, its link stops and its rows go. Nothing on the machine changes: it stays a fleet member | `not-found`, `denied` (an inbound machine: it goes with its link, `machine unlink <this host>` run on it), `internal` (`machines.toml` doesn't read or write) |
 | `machines.cycle` | `{"name"}` | `{"ok": true}`; this host's link to ssh machine `name` ends and redials at once, with no backoff (`service::Handle::cycle_one`): `machine upgrade` calls it after copying a new binary there, so the far end's `fleet-link` runs it | `not-found` (no ssh machine by that name here), `denied` (an inbound machine: its link is dialed from there), `failed` (this daemon holds no machine links) |
 | `machines.rm` | `{"name"}` | the machine out of the fleet, or this host leaving it when `name` is its own member name (*`fleet.*`*). `{"type": "revoked", "name", "change", "pushed", "unpushed", "removed", "error"}`, on the fleet's authority: `name`'s key revoked (signed here, unless the log already revokes it: a retry), the log pushed (`fleet.sync`) to every machine here, `pushed` those it reached, `unpushed` `[{"name", "error"}]` the rest (they catch up on their next link); then the removal, `removed` as `fleet.rm` answers it, run here on the control plane or the control plane's answer to this host's `fleet.rm` (`null` with `error` saying why when the control plane didn't). `{"type": "proposed", "name", "authority", "id", "error"}`, on another member: the revoke proposed to the authority over any path (`fleet.propose`: its direct link while up, else a route over the link graph), `id` its id there (`devsandbox machine approve <id>` there). `{"type": "left", "name", "control_plane", "removed", "error", "dropped", "proposed"}`: this host left `control_plane`'s fleet (`control_plane` its own name when it was the control plane, alone); `removed` the control plane's answer to its `fleet.rm` (`null` on the control plane, or with the control plane not reached: `error` says why), `dropped` its registry entries, gone with its `control_plane`; `proposed` its own revoke proposed to the authority first, best effort, as above (`null` on the authority) | `not-found` (neither a machine here, nor in the log, nor a routed one), `denied` (the control plane: move the role first, `membership.controlPlane`; the authority; the control plane leaving while it has machines; on the authority, a member only introduced: no key in the log to revoke), `failed` (no path to the authority, naming it and why, or it refused the proposal; this host in no fleet, or in one with no membership log), `internal` |
@@ -2131,7 +2145,7 @@ between.
 | `access.changed` | `access` (local only) | `{}` | what `access.pending` lists changed: a request opened, a call joined or left it (answered, its hold ended), it was answered, or it left past its late window (seen within a container poll, at most 60 s); or `credentials.toml` or `access.json` (the kept answers) changed (its mtime or size, seen within 500 ms, [host poll](../architecture/daemon/host-poll.md)) |
 | `web.changed` | `web` (local only) | web status | the web server started, was spawned, began listening, died, or stopped (wanted or not) |
 | `webPairing.changed` | `web` (local only) | `{}` | what `webPairing.pending` lists changed: a request opened, was decided, or expired (noticed by the next call on the requests) |
-| `webDevices.changed` | `web` (local only) | `{}` | a web device was paired (an approval), renamed or revoked; a `webDevices.verify` is none |
+| `webDevices.changed` | `web` (local only) | `{}` | a web device was paired (an approval), renamed, revoked or its host terminals set; a `webDevices.verify` is none |
 | `closing` | any | `{"reason": "handoff" \| "idle" \| "shutdown"}` | the daemon is exiting; reconnect (which starts a new one) |
 
 Notifications coalesce: many changes before one is written are one line.

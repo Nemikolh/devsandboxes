@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::daemon::{Daemon, DaemonError, Link, OnNote, VerbFailed, Waiter};
+use super::devices::Known;
 use super::terminal::{Spawn, Spawned, open_pty};
 use crate::serve::api::{PairingOpened, PairingWaited};
 
@@ -30,7 +31,7 @@ pub type Answer = Arc<dyn Fn(&Value) -> Result<Value, DaemonError> + Send + Sync
 pub type Verb = Arc<dyn Fn(&str, &Value, &mut OnNote) -> Result<(), VerbFailed> + Send + Sync>;
 
 pub struct Fake {
-    pub known: Mutex<HashMap<String, String>>,
+    pub known: Mutex<HashMap<String, Known>>,
     pub down: AtomicBool,
     pub calls: Mutex<Vec<(String, Value)>>,
     pub link_calls: Mutex<Vec<(String, Value)>>,
@@ -49,7 +50,7 @@ pub struct Fake {
 impl Fake {
     pub fn new() -> Arc<Fake> {
         Arc::new(Fake {
-            known: Mutex::new([(token(), "D-1".to_string())].into()),
+            known: Mutex::new([(token(), Known { id: "D-1".into(), host_terminals: false })].into()),
             down: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
             link_calls: Mutex::new(Vec::new()),
@@ -177,7 +178,7 @@ impl Daemon for Arc<Fake> {
         Ok(Box::new(FakeWaiter(self.clone())))
     }
 
-    fn verify(&self, token: &str) -> Result<Option<String>, DaemonError> {
+    fn verify(&self, token: &str) -> Result<Option<Known>, DaemonError> {
         self.reachable()?;
         self.log("webDevices.verify", json!({ "token": token }));
         let mut hold = self.hold_verify.lock().unwrap();

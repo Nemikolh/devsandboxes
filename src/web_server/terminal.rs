@@ -4,7 +4,10 @@
 //! so closing the tab leaves the shell (and zidane in it) running in the
 //! container and the same id reattaches. The runtime's `exec` gives the
 //! container `TERM=xterm` (8 colours) whatever the PTY here says, so the
-//! program starts under `env` with what xterm.js renders ([`TERMINAL_ENV`]).
+//! program starts under `env` with what xterm.js renders ([`TERMINAL_ENV`]);
+//! on this host it is the user's own login shell, with the PTY's env. `exec`
+//! is told it is for somebody elsewhere, so it enters no more than the
+//! device may whatever the name now leads to.
 //!
 //! The route checks the upgrade first (`app`); [`attach`] spawns
 //! ([`Spawn`], a trait so tests run a script on a real PTY) and pumps both
@@ -23,6 +26,7 @@ use std::time::Duration;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::Value;
 
+use crate::host_terminals::Elsewhere;
 use super::ws::{INTERNAL, Message, NORMAL, Reader, Writer};
 
 pub use crate::commands::exec::SHELL_FALLBACK_CMD as LOGIN_SHELL;
@@ -42,6 +46,12 @@ pub struct TerminalRequest {
     pub rows: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Container,
+    OnHost,
+}
+
 fn side(text: Option<&str>) -> Option<u16> {
     text.and_then(|t| t.trim().parse::<u16>().ok()).filter(|n| (1..=MAX_SIDE).contains(n))
 }
@@ -57,10 +67,19 @@ pub fn parse_terminal(param: impl Fn(&str) -> Option<String>) -> Result<Terminal
     Ok(TerminalRequest { instance, session, program, cols, rows })
 }
 
-pub fn exec_args(request: &TerminalRequest) -> Vec<String> {
-    let command: &[&str] = if request.program == "zidane" { &["zidane"] } else { &LOGIN_SHELL };
-    let head = ["exec", "--session", &request.session, "-i", "-t", "--", &request.instance, "env"];
-    head.iter().chain(TERMINAL_ENV.iter()).chain(command).map(|s| s.to_string()).collect()
+pub fn exec_args(request: &TerminalRequest, place: Place) -> Vec<String> {
+    let zidane = request.program == "zidane";
+    let (from, command): (_, Vec<&str>) = match place {
+        Place::OnHost if zidane => (Elsewhere::Sandboxed, vec!["zidane"]),
+        Place::OnHost => (Elsewhere::Sandboxed, vec![]),
+        Place::Container => {
+            let program: &[&str] = if zidane { &["zidane"] } else { &LOGIN_SHELL };
+            (Elsewhere::Containers, ["env"].iter().chain(&TERMINAL_ENV).chain(program).copied().collect())
+        }
+    };
+    let here = format!("@/{}", request.instance);
+    let head = ["exec", "--from-elsewhere", from.as_str(), "--session", &request.session, "-i", "-t", "--", &here];
+    head.into_iter().chain(command).map(String::from).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +121,7 @@ pub fn open_pty(argv: Vec<String>, cols: u16, rows: u16, cwd: Option<PathBuf>) -
 
 fn pty_command(argv: Vec<String>, cwd: Option<PathBuf>) -> CommandBuilder {
     let mut cmd = CommandBuilder::from_argv(argv.into_iter().map(Into::into).collect());
-    cmd.env("TERM", "xterm-256color");
+    TERMINAL_ENV.iter().filter_map(|set| set.split_once('=')).for_each(|(name, value)| cmd.env(name, value));
     without_auth_key(&mut cmd);
     if let Some(cwd) = cwd {
         cmd.cwd(cwd);
@@ -178,12 +197,12 @@ impl ChildSlot {
     }
 }
 
-pub fn attach(mut reader: Reader, writer: Writer, spawner: &dyn Spawn, request: &TerminalRequest, slot: ChildSlot, grace: Duration) {
+pub fn attach(mut reader: Reader, writer: Writer, spawner: &dyn Spawn, request: &TerminalRequest, place: Place, slot: ChildSlot, grace: Duration) {
     if writer.is_closed() {
         while let Ok(Some(_)) = reader.recv() {}
         return;
     }
-    let Spawned { master, mut child, output, mut input } = match spawner.spawn(exec_args(request), request.cols, request.rows) {
+    let Spawned { master, mut child, output, mut input } = match spawner.spawn(exec_args(request, place), request.cols, request.rows) {
         Ok(spawned) => spawned,
         Err(why) => {
             let reason: String = format!("can't start devsandbox exec: {why}").chars().take(MAX_REASON).collect();

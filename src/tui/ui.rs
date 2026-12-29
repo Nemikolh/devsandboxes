@@ -3317,6 +3317,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
                 sandbox: "s".into(),
                 container: Some(format!("devsandbox-{name}")),
                 runtime: Some(crate::runtime::default_runtime()),
+                os_sandbox: None,
                 status,
                 uptime_secs: 0,
                 cpu: None,
@@ -3730,7 +3731,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert!(empty.contains("No paired devices. Open the web dashboard in a browser"), "{empty}");
 
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        app.set_web_devices(vec![WebDevice { id: "D-1".into(), name: "Mac · Firefox".into(), paired: now - 3 * 3600, last_seen: now - 120 }]);
+        app.set_web_devices(vec![WebDevice { id: "D-1".into(), name: "Mac · Firefox".into(), paired: now - 3 * 3600, last_seen: now - 120, host_terminals: false }]);
         app.set_pairings(vec![PairingRequest { id: "P-1".into(), name: "iPhone · Safari".into(), address: "10.0.0.2".into(), age: 5 }]);
         assert!(matches!(app.modal, Modal::None), "a request opens nothing by itself");
         app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));

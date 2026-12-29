@@ -107,8 +107,11 @@ attaches to a live session with that id, else starts one
   goes to that instance's tab for the program, else opens a new session
   (`tabFor`). A terminal route whose session isn't a tab yet (a bookmark,
   another browser's link) becomes one, its program from the instance's
-  sessions, else `shell`. Closing a tab only detaches: the session runs
-  on in the container, and a closed shown tab gives way to the next one,
+  sessions, else `shell`. A row [on the host](../instances/lifecycle.md#terminals-from-elsewhere)
+  has the same buttons while this browser may (`terminalReady`); else it
+  says why not, with the command to run on the host when there is one
+  (`noTerminal`, from the state's `hostTerminals`). Closing a tab only detaches: the session runs
+  on, and a closed shown tab gives way to the next one,
   else the previous, else the dashboard (`closeTab`). An exited session
   doesn't restart under its id: "Start again" swaps a new one into the
   tab (`replaceSession`). "End" is

@@ -53,7 +53,25 @@ pub struct HostPaths<'a> {
     pub home: Option<&'a Path>,
     pub data: Option<&'a Path>,
     pub member: Option<&'a Path>,
-    pub user_here: bool,
+    pub caller: HostCaller<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCaller<'a> {
+    CommandLine,
+    Dashboard,
+    Machine { name: &'a str, allowed: bool },
+    Other,
+}
+
+impl HostCaller<'_> {
+    fn user_here(self) -> bool {
+        matches!(self, HostCaller::CommandLine | HostCaller::Dashboard)
+    }
+}
+
+pub fn host_terminals_only_here(verb: &str) -> String {
+    format!("host terminals are given on this host's own command line only: `devsandbox {verb} --host-terminals on|off`")
 }
 
 pub trait Forwarding {
@@ -128,8 +146,8 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "instances.setProfile" => instances_set_profile(parse(params)?, &host_state(ctx)?),
         "instances.done" => instances_done(parse(params)?, &host_state(ctx)?),
         "instances.buildLog" => instances_build_log(parse(params)?, &host_state(ctx)?),
-        "sessions.list" => sessions_list(parse(params)?, &host_state(ctx)?, |i| on_host(i, ctx), |c, m, p| helper_rpc(c, m, p, ctx.client)),
-        "sessions.rm" => sessions_rm(parse(params)?, &host_state(ctx)?, |i| on_host(i, ctx), |c, m, p| helper_rpc(c, m, p, ctx.client)),
+        "sessions.list" => sessions_list(parse(params)?, &host_state(ctx)?, |key, i, device| host_sessions(key, i, device, ctx), |c, m, p| helper_rpc(c, m, p, ctx.client)),
+        "sessions.rm" => sessions_rm(parse(params)?, &host_state(ctx)?, |key, i, device| host_sessions(key, i, device, ctx), |c, m, p| helper_rpc(c, m, p, ctx.client)),
         "containers.logs" => {
             let state = host_state(ctx).and_then(|path| load_state(&path)).unwrap_or_default();
             containers_logs(parse(params)?, |c, n| container_backend(&state, c).logs_tail(c, n).map_err(ApiError::internal))
@@ -187,6 +205,7 @@ pub fn call(method: &str, params: Value, ctx: &Ctx) -> Answer {
         "webPairing.decide" => web_pairing_decide(parse(params)?, ctx),
         "webDevices.list" => web_devices_list(ctx),
         "webDevices.rename" => web_devices_rename(parse(params)?, ctx),
+        "webDevices.set" => web_devices_set(parse(params)?, ctx),
         "webDevices.revoke" => web_devices_revoke(parse(params)?, ctx),
         "webDevices.verify" => web_devices_verify(parse(params)?, ctx),
         other => Err(ApiError::unknown_method(other)),
@@ -708,6 +727,8 @@ fn instances_done(p: DoneParams, state: &Path) -> Answer {
 struct SessionsParams {
     root: PathBuf,
     instance: String,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -715,6 +736,8 @@ struct SessionRmParams {
     root: PathBuf,
     instance: String,
     id: String,
+    #[serde(default)]
+    device: Option<String>,
 }
 
 /// `sessions.list`'s answer: the helper's `session ls` lines, `<id>
@@ -725,8 +748,25 @@ pub struct SessionsList {
 }
 
 fn on_host(instance: &crate::state::Instance, ctx: &Ctx) -> Option<Kept> {
-    let host = ctx.host.filter(|host| host.user_here && instance.on_host())?;
+    let host = ctx.host.filter(|host| host.caller.user_here() && instance.on_host())?;
     Some(Kept::at(host.state.parent()?, &instance.instance_id))
+}
+
+fn host_sessions(key: &str, instance: &crate::state::Instance, device: Option<&str>, ctx: &Ctx) -> Result<Kept, ApiError> {
+    use crate::host_terminals::{self, Caller};
+    let host = ctx.host.ok_or_else(|| ApiError::internal(anyhow::anyhow!("no state in this context")))?;
+    let checked = |allowed: bool, caller: Caller| host_terminals::check(key, instance, allowed, &caller).map_err(ApiError::denied);
+    match (host.caller, device) {
+        (HostCaller::CommandLine | HostCaller::Dashboard, _) => {}
+        (HostCaller::Machine { name, allowed }, _) => checked(allowed, Caller::Machine(name))?,
+        (HostCaller::Other, Some(token)) => match pairing(ctx)?.devices().verify(token, crate::web_devices::unix_now()).map_err(ApiError::internal)? {
+            Some(device) => checked(device.host_terminals, Caller::Device(&device.id))?,
+            None => checked(false, Caller::Unnamed)?,
+        },
+        (HostCaller::Other, None) => checked(false, Caller::Unnamed)?,
+    }
+    let data = host.state.parent().ok_or_else(|| ApiError::internal(anyhow::anyhow!("no data dir")))?;
+    Ok(Kept::at(data, &instance.instance_id))
 }
 
 enum Sessions {
@@ -734,7 +774,7 @@ enum Sessions {
     OnHost(Kept),
 }
 
-fn sessions_of(state: &Path, root: &Path, name: &str, on_host: impl FnOnce(&crate::state::Instance) -> Option<Kept>) -> Result<Sessions, ApiError> {
+fn sessions_of(state: &Path, root: &Path, name: &str, on_host: impl FnOnce(&str, &crate::state::Instance) -> Result<Kept, ApiError>) -> Result<Sessions, ApiError> {
     if !root.is_absolute() {
         return Err(ApiError::invalid(format!("`root` must be absolute, got `{}`", root.display())));
     }
@@ -748,18 +788,17 @@ fn sessions_of(state: &Path, root: &Path, name: &str, on_host: impl FnOnce(&crat
     let Some((key, instance)) = found else {
         return Err(ApiError::not_found(format!("no instance `{name}` in {}", root.display())));
     };
-    if let Some(kept) = on_host(instance) {
-        return Ok(Sessions::OnHost(kept));
-    }
-    let container = instance.contained(key, "its sessions are only its own user's, from this host's command line or dashboard").map_err(|e| ApiError::unsupported(e.to_string()))?;
+    let Some(container) = instance.container_ref() else {
+        return on_host(key, instance).map(Sessions::OnHost);
+    };
     if instance.devsbd_arch.is_none() {
         return Err(ApiError::unsupported(format!("`{key}` has no devsbd helper, so no sessions")));
     }
     Ok(Sessions::Helper(container))
 }
 
-fn sessions_list(p: SessionsParams, state: &Path, on_host: impl FnOnce(&crate::state::Instance) -> Option<Kept>, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
-    let container = match sessions_of(state, &p.root, &p.instance, on_host)? {
+fn sessions_list(p: SessionsParams, state: &Path, on_host: impl FnOnce(&str, &crate::state::Instance, Option<&str>) -> Result<Kept, ApiError>, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
+    let container = match sessions_of(state, &p.root, &p.instance, |key, i| on_host(key, i, p.device.as_deref()))? {
         Sessions::Helper(container) => container,
         Sessions::OnHost(kept) => {
             let listing = kept.sessions_listed().map_err(ApiError::internal)?;
@@ -771,11 +810,11 @@ fn sessions_list(p: SessionsParams, state: &Path, on_host: impl FnOnce(&crate::s
     to_value(SessionsList { sessions })
 }
 
-fn sessions_rm(p: SessionRmParams, state: &Path, on_host: impl FnOnce(&crate::state::Instance) -> Option<Kept>, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
+fn sessions_rm(p: SessionRmParams, state: &Path, on_host: impl FnOnce(&str, &crate::state::Instance, Option<&str>) -> Result<Kept, ApiError>, rpc: impl FnOnce(&ContainerRef, &str, Obj) -> Result<Obj, ApiError>) -> Answer {
     if !crate::devsbd::control::valid_run_id(&p.id) {
         return Err(ApiError::invalid(format!("bad session id `{}`", p.id)));
     }
-    let container = match sessions_of(state, &p.root, &p.instance, on_host)? {
+    let container = match sessions_of(state, &p.root, &p.instance, |key, i| on_host(key, i, p.device.as_deref()))? {
         Sessions::Helper(container) => container,
         Sessions::OnHost(kept) => {
             return match kept.end_session(&p.id).map_err(ApiError::internal)? {
@@ -1495,11 +1534,14 @@ pub struct WebDevice {
     pub paired: u64,
     /// Unix seconds, written at most hourly.
     pub last_seen: u64,
+    /// It may open terminals in this host's instances with no container
+    /// (`webDevices.set`); off at pairing.
+    pub host_terminals: bool,
 }
 
 impl WebDevice {
     fn new(d: Device) -> WebDevice {
-        WebDevice { id: d.id, name: d.name, paired: d.paired, last_seen: d.last_seen }
+        WebDevice { id: d.id, name: d.name, paired: d.paired, last_seen: d.last_seen, host_terminals: d.host_terminals }
     }
 }
 
@@ -1697,6 +1739,23 @@ fn web_devices_rename(p: DeviceRenameParams, ctx: &Ctx) -> Answer {
 }
 
 #[derive(Deserialize)]
+struct DeviceSetParams {
+    id: String,
+    host_terminals: bool,
+}
+
+fn web_devices_set(p: DeviceSetParams, ctx: &Ctx) -> Answer {
+    if ctx.host.is_none_or(|host| host.caller != HostCaller::CommandLine) {
+        return Err(ApiError::denied(host_terminals_only_here("web set DEVICE")));
+    }
+    let web = pairing(ctx)?;
+    let device = web.devices().set_host_terminals(&p.id, p.host_terminals).map_err(ApiError::internal)?;
+    let device = device.ok_or_else(|| no_device(&p.id))?;
+    web.devices_changed();
+    to_value(WebDevice::new(device))
+}
+
+#[derive(Deserialize)]
 struct DeviceIdParams {
     id: String,
 }
@@ -1717,7 +1776,8 @@ struct DeviceVerifyParams {
 
 fn web_devices_verify(p: DeviceVerifyParams, ctx: &Ctx) -> Answer {
     let device = pairing(ctx)?.devices().verify(&p.token, crate::web_devices::unix_now()).map_err(ApiError::internal)?;
-    Ok(json!({ "device": device }))
+    let host_terminals = device.as_ref().is_some_and(|d| d.host_terminals);
+    Ok(json!({ "device": device.map(|d| d.id), "host_terminals": host_terminals }))
 }
 
 #[cfg(test)]
@@ -2408,7 +2468,7 @@ mod tests {
             }
         };
         let lines = Obj::new().with("sessions", vec!["1700000000-ab12 running detached 2023-11-14T22:13:20Z sh".to_string()]);
-        let list = |params: Value, answer| sessions_list(parse(params)?, &state, |_| None, rpc(answer));
+        let list = |params: Value, answer| sessions_list(parse(params)?, &state, |_, _, _| panic!("none is on the host"), rpc(answer));
         assert_eq!(
             list(json!({"root": dir, "instance": "id-web"}), Ok(lines.clone())).unwrap(),
             json!({"sessions": ["1700000000-ab12 running detached 2023-11-14T22:13:20Z sh"]}),
@@ -2424,7 +2484,7 @@ mod tests {
         assert_eq!(asked.borrow().len(), 3, "refused before the helper");
 
         asked.borrow_mut().clear();
-        let rm = |params: Value| sessions_rm(parse(params)?, &state, |_| None, rpc(Ok(Obj::new())));
+        let rm = |params: Value| sessions_rm(parse(params)?, &state, |_, _, _| panic!("none is on the host"), rpc(Ok(Obj::new())));
         assert_eq!(rm(json!({"root": dir, "instance": "web", "id": "1700000000-ab12"})).unwrap(), json!({"ok": true}));
         assert_eq!(asked.borrow()[0].2, Obj::new().with("id", "1700000000-ab12"));
         assert_eq!(code(rm(json!({"root": dir, "instance": "web", "id": "../x"}))), "invalid");
@@ -2443,7 +2503,8 @@ mod tests {
         );
         std::fs::write(&state, record).unwrap();
         let asked = |user_here: bool, method: &str, params: Value| {
-            let host = HostPaths { state: &state, home: None, data: None, member: None, user_here };
+            let caller = if user_here { HostCaller::Dashboard } else { HostCaller::Other };
+            let host = HostPaths { state: &state, home: None, data: None, member: None, caller };
             let ctx = Ctx { inbox: &dir.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) };
             call(method, params, &ctx)
         };
@@ -2461,9 +2522,10 @@ mod tests {
         assert_eq!(mine[1].as_ref().unwrap(), &json!({"app": {"processes": [], "signalable": true, "runs": [], "sessions": []}}));
         assert!(not_its_own.unwrap_err().message.contains("no process"), "this very test isn't one of its processes");
         assert!(no_session.unwrap_err().message.contains("no session"));
-        for refused in theirs {
-            assert!(refused.unwrap_err().message.contains("only its own user"));
-        }
+        let [list, end, signal] = theirs.map(|refused| refused.unwrap_err());
+        assert_eq!((list.code, end.code), ("denied", "denied"));
+        assert!(list.message.contains("terminals from elsewhere are off"), "{}", list.message);
+        assert!(signal.message.contains("only its own user"), "{}", signal.message);
         assert!(seen["app"]["error"].as_str().unwrap().contains("only its own user"), "{seen}");
     }
 
@@ -2625,7 +2687,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let home = base.join("home");
         let state = base.join("state.toml");
-        let host = HostPaths { state: &state, home: Some(&home), data: None, member: None, user_here: false };
+        let host = HostPaths { state: &state, home: Some(&home), data: None, member: None, caller: HostCaller::Other };
         let ctx = Ctx { inbox: &base.join("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) };
         let candidates = call("roots.list", Value::Null, &ctx).unwrap();
         assert_eq!(candidates, json!([]), "no state, no ~/.devsandboxes");
@@ -2805,7 +2867,7 @@ mod tests {
         let state = state_file("identity", "");
         let root = state.with_file_name("cfg");
         std::fs::create_dir_all(&root).unwrap();
-        let host = HostPaths { state: &state, home: None, data: None, member: None, user_here: false };
+        let host = HostPaths { state: &state, home: None, data: None, member: None, caller: HostCaller::Other };
         let run = |method: &str, params: Value| {
             call(method, params, &Ctx { inbox: &state.with_file_name("inbox.json"), client: "api:test", bridges: None, forwards: None, access: None, web: None, web_server: None, host: Some(host) })
         };
@@ -3021,6 +3083,7 @@ mod tests {
             ("webPairing.decide", "PairingDecided"),
             ("webDevices.list", "WebDevicesList"),
             ("webDevices.rename", "WebDevice"),
+            ("webDevices.set", "WebDevice"),
             ("webDevices.revoke", "OkResult"),
             ("webDevices.verify", "WebDeviceVerified"),
             ("access.claimDecide", "ClaimDecided"),
@@ -3442,7 +3505,7 @@ mod tests {
         let (path, data, state) = access_fixture("access-ls");
         let registry = Registry::new(data.clone());
         Store::in_data(&data).put("gh", &Record::token(crate::credentials::store::Secret::new("ghp_REALSECRET".into()))).unwrap();
-        let host = HostPaths { state: &state, home: None, data: None, member: None, user_here: false };
+        let host = HostPaths { state: &state, home: None, data: None, member: None, caller: HostCaller::Other };
         let ls = |params: Value| {
             call("access.ls", params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: Some(&registry), web: None, web_server: None, host: Some(host) })
         };
@@ -3614,8 +3677,8 @@ mod tests {
 
         let verified = api("webDevices.verify", json!({"token": token})).unwrap();
         assert_matches("WebDeviceVerified", &verified);
-        assert_eq!(verified, json!({"device": device}));
-        assert_eq!(api("webDevices.verify", json!({"token": "nope"})).unwrap(), json!({"device": null}));
+        assert_eq!(verified, json!({"device": device, "host_terminals": false}));
+        assert_eq!(api("webDevices.verify", json!({"token": "nope"})).unwrap(), json!({"device": null, "host_terminals": false}));
         assert_eq!(web.changed.get(), 1, "a verify is no change");
 
         let listed = api("webDevices.list", json!({})).unwrap();
@@ -3635,11 +3698,73 @@ mod tests {
         assert_eq!(api("webDevices.revoke", json!({"id": device})).unwrap(), json!({"ok": true}));
         assert_eq!(web.changed.get(), 3);
         assert_eq!(code(api("webDevices.revoke", json!({"id": device}))), "not-found");
-        assert_eq!(api("webDevices.verify", json!({"token": token})).unwrap(), json!({"device": null}));
+        assert_eq!(api("webDevices.verify", json!({"token": token})).unwrap(), json!({"device": null, "host_terminals": false}));
         assert_eq!(api("webDevices.list", json!({})).unwrap(), json!({"devices": []}));
 
         assert_eq!(code(run(&path, "webDevices.list", json!({}))), "internal", "no web pairing in this context");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn host_terminals_are_given_on_the_command_line_and_open_a_sandboxed_instances_sessions() {
+        let path = store_path("web-host-terminals");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let state = dir.join("state.toml");
+        let record = |name: &str, more: &str| {
+            format!(
+                "[instance.{name}]\nsandbox = \"app\"\ninstance_id = \"id-{name}\"\ncontainer = false\nfolder = {dir:?}\nworkspace = \"/w\"\n\
+                 created_unix = 0\nconfig_dir = {dir:?}\n{more}"
+            )
+        };
+        std::fs::write(&state, record("app", "") + &record("bare", "[instance.bare.os_sandbox]\noff = true\n")).unwrap();
+        let web = FakeWeb::new(&dir);
+        let (device, token) = web.devices.mint("phone", 1).unwrap();
+        let api = |caller: HostCaller, method: &str, params: Value| {
+            let host = HostPaths { state: &state, home: None, data: None, member: None, caller };
+            call(method, params, &Ctx { inbox: &path, client: "api:test", bridges: None, forwards: None, access: None, web: Some(&web), web_server: None, host: Some(host) })
+        };
+        let machine = |allowed| HostCaller::Machine { name: "box", allowed };
+        let set = |caller, on: bool| api(caller, "webDevices.set", json!({"id": device.id, "host_terminals": on}));
+        for caller in [HostCaller::Dashboard, machine(false), machine(true), HostCaller::Other] {
+            let e = set(caller, true).unwrap_err();
+            assert_eq!(e.code, "denied", "{caller:?}");
+            assert!(e.message.contains("`devsandbox web set DEVICE --host-terminals on|off`"), "{}", e.message);
+        }
+        assert_eq!(web.changed.get(), 0);
+
+        let list = |caller, instance: &str, device: Option<&str>| {
+            let params = json!({"root": dir, "instance": instance, "device": device});
+            let end = json!({"root": dir, "instance": instance, "device": device, "id": "1700000000-ab12"});
+            let ended = api(caller, "sessions.rm", end).unwrap_err();
+            let listed = api(caller, "sessions.list", params).map_err(|e| e.message);
+            assert_eq!(ended.code == "failed", listed.is_ok(), "`rm` goes by the same rule as `list`: {}", ended.message);
+            listed
+        };
+        let refused = |answer: Result<Value, String>, why: &str| {
+            let message = answer.unwrap_err();
+            assert!(message.contains(why), "{message}");
+        };
+        let command = format!("`devsandbox web set {} --host-terminals on`", device.id);
+        refused(list(HostCaller::Other, "app", Some(&token)), &command);
+        let row = set(HostCaller::CommandLine, true).unwrap();
+        crate::serve::dts::assert_matches("WebDevice", &row);
+        assert_eq!((&row["host_terminals"], web.changed.get()), (&json!(true), 1));
+        assert_eq!(api(HostCaller::Other, "webDevices.verify", json!({"token": token})).unwrap(), json!({"device": device.id, "host_terminals": true}));
+        assert_eq!(list(HostCaller::Other, "app", Some(&token)), Ok(json!({"sessions": []})));
+        refused(list(HostCaller::Other, "bare", Some(&token)), "`os-sandbox = false`");
+        refused(list(HostCaller::Other, "app", Some("nope")), "terminals from elsewhere are off");
+        refused(list(HostCaller::Other, "app", None), "terminals from elsewhere are off");
+        refused(list(machine(false), "app", Some(&token)), "`devsandbox machine set box --host-terminals on`");
+        assert_eq!(list(machine(true), "app", None), Ok(json!({"sessions": []})));
+        refused(list(machine(true), "bare", None), "`os-sandbox = false`");
+        assert_eq!(list(HostCaller::Dashboard, "bare", None), Ok(json!({"sessions": []})), "its own user's");
+        set(HostCaller::CommandLine, false).unwrap();
+        refused(list(HostCaller::Other, "app", Some(&token)), &command);
+        assert_eq!(set(HostCaller::CommandLine, true).unwrap()["id"], json!(device.id));
+        assert_eq!(code(api(HostCaller::CommandLine, "webDevices.set", json!({"id": "phone", "host_terminals": true}))), "not-found", "by id");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

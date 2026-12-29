@@ -620,7 +620,10 @@ and re-publishes the federated snapshots. Whether this host grants a
 member now (`grants::granted_names`) is `agent` in `machines.list` /
 `get` and the federated snapshot's `machines`, shown in the Machines
 tab's AGENT column and `machine ls`, and marked `(agent)` in the
-dashboard's header note.
+dashboard's header note. `[[host-terminals]]` grants, for [terminals on
+this host](../instances/lifecycle.md#terminals-from-elsewhere), are kept and
+end the same way; `machine set <name> --host-terminals on|off` alone writes
+them, and the link report doesn't list them.
 
 ## The CLI: `cli.rs`
 
@@ -934,10 +937,11 @@ until this host's writes are done and asks the machine to propose it
 failed add), and the CLI prints `proposed this host's join to
 <authority>: …` (`added_proposal_line`). `add --agent` grants the machine agent by its
 confirmed key ([Agent](#agent)); a name the registry or an inbound
-neighbor has is refused. `set <name> --agent on|off` (`machines.set`;
-`--agent` is required) grants or withdraws it for a machine of any kind
-and prints `<name>: agent on|off`. `ls` shows the grant in an `AGENT`
-column, and `inbound` as an inbound machine's `TARGET`, `routed via
+neighbor has is refused. `set <name> --agent on|off` and `--host-terminals
+on|off` (`machines.set`; at least one) grant or withdraw each for a machine
+of any kind and print `<name>: agent on|off`, `<name>: host terminals on|off`,
+on with what it gives. `ls` shows the grants in the `AGENT` and `HOST
+TERMINALS` columns, and `inbound` as an inbound machine's `TARGET`, `routed via
 <hop>` as a [routed](#routed-machines) one's; `CAPACITY` is the
 machine's last [capacity report](fleet.md#capacity)
 (`machines.list`'s `capacity`, `-` before one came), the over-cap note in

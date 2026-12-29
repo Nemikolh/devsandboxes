@@ -7,7 +7,9 @@
 //! as any other `exec` ([`super::host::command`]), so it works out the logins
 //! itself: nothing secret is on its command line or in the record. It has no
 //! terminal, so what preparing the program says on stderr is shown to the
-//! session's client.
+//! session's client. A session outlives whoever opened it, devsandbox's own
+//! service included ([`supervisor`]), and one opened from elsewhere is
+//! checked again here, from the record the program is started by.
 
 use std::fs::File;
 use std::io;
@@ -21,6 +23,7 @@ use super::os_sandbox::Begun;
 use super::host::{cannot_run_code, command, enterable, logins, or_shell};
 use crate::commands::exec::{Exec, checked_session_id, choose_session, command_flags, mint_session_id, shell_flags};
 use crate::devsbd::pty_session::{NotStarted, put_on};
+use crate::host_terminals::{self, Elsewhere};
 use crate::on_host::session::{Started, terminal};
 use crate::on_host::Kept;
 use crate::state::{Instance, State};
@@ -29,7 +32,11 @@ const SUPERVISE_ARG: &str = "__host-session";
 
 const WHO: &str = "devsandbox";
 
-pub(crate) fn exec(key: &str, info: &Instance, what: Exec, stdin_tty: bool, terminal: bool) -> Result<i32> {
+const OWN_SCOPE: [&str; 6] = ["--user", "--scope", "--collect", "--quiet", "--description=devsandbox session", "--"];
+
+const ONLY_THE_SERVICES: [&str; 5] = ["INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MANAGERPID", "NOTIFY_SOCKET"];
+
+pub(crate) fn exec(key: &str, info: &Instance, what: Exec, from: Option<Elsewhere>, stdin_tty: bool, terminal: bool) -> Result<i32> {
     let kept = Kept::of(&info.instance_id)?;
     match what {
         Exec::Service { .. } => bail!("{}", crate::state::on_this_host(key, "it has no services")),
@@ -68,12 +75,12 @@ pub(crate) fn exec(key: &str, info: &Instance, what: Exec, stdin_tty: bool, term
                 None if tty && stdin_tty => mint_session_id(Instance::now()),
                 None => return super::host::exec(key, info, command),
             };
-            create(key, info, &kept, &id, command)
+            create(key, info, &kept, &id, from, command)
         }
     }
 }
 
-fn create(key: &str, info: &Instance, kept: &Kept, id: &str, argv: &[String]) -> Result<i32> {
+fn create(key: &str, info: &Instance, kept: &Kept, id: &str, from: Option<Elsewhere>, argv: &[String]) -> Result<i32> {
     if kept.session_exists(id) {
         return Ok(attach(kept, id, None));
     }
@@ -82,11 +89,44 @@ fn create(key: &str, info: &Instance, kept: &Kept, id: &str, argv: &[String]) ->
         super::os_sandbox::check().with_context(|| format!("nothing was started in `{key}`"))?;
     }
     let mut child = kept.create_session(id, &or_shell(argv), || {
-        let mut cmd = Command::new(crate::exe::devsandbox()?);
-        cmd.args([SUPERVISE_ARG, &info.instance_id, id]);
-        Ok(cmd)
+        let own_scope = in_own_service(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default()) && scope_works();
+        Ok(supervisor(&crate::exe::devsandbox()?, own_scope, &info.instance_id, id, from))
     })?;
     Ok(attach(kept, id, child.as_mut()))
+}
+
+fn supervisor(binary: &Path, own_scope: bool, instance_id: &str, id: &str, from: Option<Elsewhere>) -> Command {
+    let mut cmd = match own_scope {
+        true => {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(OWN_SCOPE).arg(binary);
+            cmd
+        }
+        false => Command::new(binary),
+    };
+    cmd.args([SUPERVISE_ARG, instance_id, id]).args(from.map(Elsewhere::as_str));
+    for name in ONLY_THE_SERVICES.iter().chain(&crate::daemon_config::AUTH_KEY_ENV) {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+fn in_own_service(cgroups: &str) -> bool {
+    cgroups.lines().any(|line| line.split('/').any(|part| part == crate::serve::install::SYSTEMD_UNIT))
+}
+
+fn scope_works() -> bool {
+    let null = std::process::Stdio::null;
+    let tried = Command::new("systemd-run").args(OWN_SCOPE).arg("true").stdin(null()).stdout(null()).stderr(null()).status();
+    let why = match tried {
+        Ok(status) if status.success() => return true,
+        Ok(status) => format!("systemd-run: {status}"),
+        Err(e) => format!("systemd-run: {e}"),
+    };
+    if let Ok(mut log) = crate::serve::endpoint::log_path().and_then(|path| Ok(File::options().append(true).create(true).open(path)?)) {
+        let _ = io::Write::write_all(&mut log, format!("a session can't leave the service's cgroup, so it ends with the service ({why})\n").as_bytes());
+    }
+    false
 }
 
 fn attach(kept: &Kept, id: &str, child: Option<&mut std::process::Child>) -> i32 {
@@ -99,16 +139,18 @@ pub(crate) fn supervise_if_asked() {
         return;
     }
     let (Some(instance_id), Some(id)) = (args.next(), args.next()) else { std::process::exit(2) };
-    let done = supervise(&instance_id, &id);
+    let from = args.next().map(|from| <Elsewhere as clap::ValueEnum>::from_str(&from, false));
+    let Ok(from) = from.transpose() else { std::process::exit(2) };
+    let done = supervise(&instance_id, &id, from);
     std::process::exit(if done.is_ok() { 0 } else { 1 });
 }
 
-fn supervise(instance_id: &str, id: &str) -> Result<()> {
+fn supervise(instance_id: &str, id: &str, from: Option<Elsewhere>) -> Result<()> {
     let state = State::load()?;
     let (key, info) = state.instances.iter().find(|(_, i)| i.instance_id == instance_id).context("the instance is gone")?;
     let sandbox_said = std::cell::Cell::new(None);
     let start = |dir: &Path, terminal: &File, argv: &[String]| {
-        let (started, said) = overheard(dir, || start(key, info, id, terminal, argv));
+        let (started, said) = overheard(dir, || start(key, info, id, from, terminal, argv));
         match started {
             Ok(begun) => {
                 sandbox_said.set(begun.said);
@@ -121,8 +163,9 @@ fn supervise(instance_id: &str, id: &str) -> Result<()> {
     Ok(Kept::of(instance_id)?.supervise_session(id, start, after)?)
 }
 
-fn start(key: &str, info: &Instance, id: &str, terminal: &File, argv: &[String]) -> Result<Begun, NotStarted> {
+fn start(key: &str, info: &Instance, id: &str, from: Option<Elsewhere>, terminal: &File, argv: &[String]) -> Result<Begun, NotStarted> {
     let refused = |e: anyhow::Error| NotStarted { message: format!("Error: {e:#}\n"), code: 1 };
+    host_terminals::enter(key, info, from).map_err(refused)?;
     let program = argv.first().context("no command").map_err(refused)?;
     let cannot = |e: io::Error| NotStarted { message: format!("warning: cannot run `{program}` in `{key}`: {e}\n"), code: cannot_run_code(&e) };
     let ready = command(key, info, argv, &info.folder, id, |base| logins(key, info, base, program)).map_err(refused)?;
@@ -160,4 +203,33 @@ fn overheard<T>(dir: &Path, f: impl FnOnce() -> T) -> (T, String) {
     let mut text = Vec::new();
     let _ = io::Seek::rewind(&mut said).and_then(|()| io::Read::read_to_end(&mut said, &mut text));
     (got, String::from_utf8_lossy(&text).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_leaves_devsandboxs_own_service_and_no_other() {
+        let own = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/devsandbox.service\n";
+        assert!(in_own_service(own));
+        assert!(in_own_service("1:name=systemd:/x\n0::/app.slice/devsandbox.service/web\n"), "nor what is below it");
+        for other in ["", "0::/\n", "0::/user.slice/session-2.scope\n", "0::/app.slice/my-devsandbox.service\n", "0::/app.slice/devsandbox.service.d\n"] {
+            assert!(!in_own_service(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_supervisor_carries_who_asked_and_neither_a_secret_nor_the_command() {
+        let argv = |own_scope, from| {
+            let cmd = supervisor(Path::new("/bin/devsandbox"), own_scope, "id-1", "1700000000-ab12", from);
+            let gone: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_str().unwrap().to_string()).collect();
+            assert!(["TS_AUTHKEY", "INVOCATION_ID"].iter().all(|n| gone.iter().any(|g| g == n)), "{gone:?}");
+            std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let plain = ["/bin/devsandbox", SUPERVISE_ARG, "id-1", "1700000000-ab12"];
+        assert_eq!(argv(false, None), plain);
+        assert_eq!(argv(false, Some(Elsewhere::Sandboxed)), [&plain[..], &["sandboxed"]].concat());
+        assert_eq!(argv(true, None), [&["systemd-run"], &OWN_SCOPE[..], &plain].concat());
+    }
 }

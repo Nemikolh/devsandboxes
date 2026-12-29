@@ -65,6 +65,8 @@ export interface InstanceRow {
   container: string | null;
   /** The runtime `container` is on, `null` without one. */
   runtime: Runtime | null;
+  /** Without a container: whether what runs in it is in the OS's sandbox. Absent with one. */
+  os_sandbox?: boolean;
   status: ContainerStatus;
   /** What runs in an instance with no container; absent when nothing does, and for one with a container. */
   activity?: HostActivity;
@@ -1360,6 +1362,8 @@ export interface MachineInfo {
   listed: boolean;
   /** This host grants its ssh-agent to this member, at its current key (`machines.set {agent}`, `member.toml`'s `[[agent]]`), whatever its kind. */
   agent: boolean;
+  /** As {@link MachineRow.host_terminals}. */
+  host_terminals: boolean;
 }
 
 /**
@@ -1378,6 +1382,8 @@ export interface MachineRow {
   command: string | null;
   /** This host grants its ssh-agent to this member, at its current key (`machines.set {agent}`, `member.toml`'s `[[agent]]`), whatever its kind. */
   agent: boolean;
+  /** This host lets this member open terminals in its instances without a container, in the OS's sandbox only (`machines.set {host_terminals}`, `member.toml`'s `[[host-terminals]]`), at its current key. */
+  host_terminals: boolean;
   state: LinkState;
   /** Why it's `unreachable` (or a root it refused). */
   error: string | null;
@@ -2076,6 +2082,8 @@ export interface WebDevice {
   paired: number;
   /** Unix seconds, written at most hourly. */
   last_seen: number;
+  /** It may open terminals in this host's instances without a container, in the OS's sandbox only (`webDevices.set`). */
+  host_terminals: boolean;
 }
 
 /** `webDevices.list`'s answer. */
@@ -2083,9 +2091,10 @@ export interface WebDevicesList {
   devices: WebDevice[];
 }
 
-/** `webDevices.verify`'s answer: the token's device, or `null`. */
+/** `webDevices.verify`'s answer: the token's device, or `null`, and its {@link WebDevice.host_terminals}. */
 export interface WebDeviceVerified {
   device: string | null;
+  host_terminals: boolean;
 }
 
 /** `webPairing.open`'s answer. */
@@ -2451,11 +2460,13 @@ export interface ApiMethods {
   'instances.done': { params: { instance: string; done: boolean; machine?: string }; result: InstanceDone };
   /**
    * The instance's resumable sessions (exact name or instance id, its config root `root`); `unsupported` without a
-   * helper, or when its daemon isn't root.
+   * helper, or when its daemon isn't root. Of an instance without a container: this host's command line and
+   * dashboard, a machine or web device with its permission (`device`: that device's token), and only one in the
+   * OS's sandbox for the last two; `denied` for others.
    */
-  'sessions.list': { params: { root: string; instance: string; machine?: string }; result: SessionsList };
+  'sessions.list': { params: { root: string; instance: string; machine?: string; device?: string }; result: SessionsList };
   /** End session `id` (SIGHUP, then SIGKILL); params as `sessions.list`'s. */
-  'sessions.rm': { params: { root: string; instance: string; id: string; machine?: string }; result: OkResult };
+  'sessions.rm': { params: { root: string; instance: string; id: string; machine?: string; device?: string }; result: OkResult };
   /** `devsandbox-…` containers only; `lines` default 50, at most 10000. */
   'containers.logs': { params: { container: string; lines?: number; machine?: string }; result: ContainerLogs };
   /** `devsandbox-…` containers only: the runtime's inspect JSON (docker's: an array of one object). */
@@ -2494,10 +2505,11 @@ export interface ApiMethods {
   /**
    * Grant (`agent: true`) or withdraw this host's ssh-agent for a machine of any kind (registered, inbound,
    * routed), by the key its name has in this host's membership log; `not-found` for an unknown name, `failed`
-   * for a machine with no key there (or no log).
+   * for a machine with no key there (or no log). `host_terminals` alike, for terminals in this host's instances
+   * without a container: `denied` for any caller but this host's command line. At least one of the two.
    * @experimental
    */
-  'machines.set': { params: { name: string; agent: boolean }; result: OkResult };
+  'machines.set': { params: { name: string; agent?: boolean; host_terminals?: boolean }; result: OkResult };
   /**
    * Drop this host's link to a registered machine (it stays a fleet member); `not-found` for an unknown name,
    * `denied` for an inbound one (its link is dialed from there).
@@ -2740,6 +2752,11 @@ export interface ApiMethods {
   'webDevices.rename': { params: { id: string; name: string }; result: WebDevice };
   /** `not-found` for an unknown device. Local clients only. */
   'webDevices.revoke': { params: { id: string }; result: OkResult };
+  /**
+   * Let a device open terminals in this host's instances without a container, or stop it, which hangs up what it
+   * has open; `not-found` for an unknown device. This host's command line only, `denied` for any other caller.
+   */
+  'webDevices.set': { params: { id: string; host_terminals: boolean }; result: WebDevice };
   /** Local clients only. */
   'webDevices.verify': { params: { token: string }; result: WebDeviceVerified };
   /**

@@ -14,11 +14,18 @@ fn request(program: &'static str) -> TerminalRequest {
 #[test]
 fn the_exec_argv_has_dashdash_before_the_name_so_neither_parses_as_a_flag() {
     assert_eq!(
-        exec_args(&request("zidane")),
-        ["exec", "--session", SESSION, "-i", "-t", "--", "-x", "env", "TERM=xterm-256color", "COLORTERM=truecolor", "zidane"]
+        exec_args(&request("zidane"), Place::Container),
+        ["exec", "--from-elsewhere", "containers", "--session", SESSION, "-i", "-t", "--", "@/-x", "env", "TERM=xterm-256color", "COLORTERM=truecolor", "zidane"]
     );
-    let shell = exec_args(&request("shell"));
+    let shell = exec_args(&request("shell"), Place::Container);
     assert_eq!(shell[shell.len() - 3..], crate::commands::exec::SHELL_FALLBACK_CMD, "exec's own login shell");
+}
+
+#[test]
+fn on_the_host_the_exec_enters_a_sandboxed_instance_only_and_picks_the_shell_itself() {
+    let head = ["exec", "--from-elsewhere", "sandboxed", "--session", SESSION, "-i", "-t", "--", "@/-x"];
+    assert_eq!(exec_args(&request("shell"), Place::OnHost), head);
+    assert_eq!(exec_args(&request("zidane"), Place::OnHost), [&head[..], &["zidane"]].concat());
 }
 
 #[test]
@@ -78,7 +85,7 @@ fn a_socket_closed_before_the_spawn_spawns_nothing() {
             Arc::new(move |request: Request, conn: Conn| {
                 let (reader, writer) = ws::accept(&request, conn).unwrap().split();
                 writer.close(ws::POLICY, "device revoked").unwrap();
-                attach(reader, writer, &*spawner, &self::request("shell"), ChildSlot::default(), Duration::from_millis(100));
+                attach(reader, writer, &*spawner, &self::request("shell"), Place::Container, ChildSlot::default(), Duration::from_millis(100));
                 done.lock().unwrap().send(()).unwrap();
             }),
         )

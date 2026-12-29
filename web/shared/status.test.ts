@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { row } from './fixtures.ts';
-import { actions, status, terminalReady } from './status.ts';
+import { COMMAND, hostRow, OFF, ON, row } from './fixtures.ts';
+import { actions, noTerminal, status, terminalReady } from './status.ts';
 
 describe('status and actions', () => {
   it('offers what each container state can take', () => {
@@ -13,13 +13,25 @@ describe('status and actions', () => {
     expect([status(unknown).label, actions(unknown)]).toEqual(['checking', []]);
   });
 
-  it('offers nothing on an instance that runs on the host', () => {
-    const host = row('a', { container: null, runtime: null, status: { state: 'host' } });
-    expect([status(host).label, actions(host), terminalReady(host)]).toEqual(['host', [], false]);
-    const gone = row('a', { container: null, runtime: null, status: { state: 'missing' } });
-    expect([status(gone).label, actions(gone)]).toEqual(['folder gone', []]);
+  it('offers no action on an instance that runs on the host', () => {
+    const host = hostRow('a');
+    expect([status(host).label, actions(host)]).toEqual(['host', []]);
+    const gone = hostRow('a', { status: { state: 'missing' } });
+    expect([status(gone).label, actions(gone), terminalReady(gone, ON), noTerminal(gone, OFF)]).toEqual(['folder gone', [], false, null]);
     const failed = row('a', { container: null, runtime: null, phase: { state: 'failed', step: 'x', error: 'y' } });
     expect(actions(failed)).toEqual([]);
+  });
+
+  it("opens a terminal on the host with this browser's permission, in the OS's sandbox only", () => {
+    const [sandboxed, bare] = [hostRow('a'), hostRow('a', { os_sandbox: false })];
+    expect([terminalReady(sandboxed, ON), noTerminal(sandboxed, ON)]).toEqual([true, null]);
+    expect([terminalReady(sandboxed, OFF), noTerminal(sandboxed, OFF)?.command]).toEqual([false, COMMAND]);
+    for (const may of [ON, OFF]) {
+      expect([terminalReady(bare, may), noTerminal(bare, may)?.command]).toEqual([false, null]);
+      expect(noTerminal(bare, may)?.why).toContain('os-sandbox = false');
+    }
+    expect([terminalReady(row('a'), OFF), noTerminal(row('a'), OFF)]).toEqual([true, null]);
+    expect(terminalReady(hostRow('a', { phase: { state: 'in-flight', step: 'preparing' } }), ON)).toBe(false);
   });
 
   it('lets a phase win over the container status', () => {

@@ -1420,7 +1420,7 @@ impl Shared {
     }
 
     fn agent_granted(&self) -> BTreeSet<String> {
-        self.member.as_deref().map(fleet::grants::load_granted).unwrap_or_default()
+        self.member.as_deref().map(|m| fleet::grants::load_granted(m, fleet::grants::Of::Agent)).unwrap_or_default()
     }
 
     fn routed_reach(&self) -> Vec<(String, Result<String, String>)> {
@@ -2234,10 +2234,7 @@ type ConfigStamps = BTreeMap<PathBuf, Vec<Option<(std::time::SystemTime, u64)>>>
 type RootsInputs = (Option<(std::time::SystemTime, u64)>, Option<Option<(std::time::SystemTime, u64)>>, Option<Option<(std::time::SystemTime, u64)>>, bool);
 
 fn agent_for(member: Option<&Path>, peer: &str, key: Option<&fleet::identity::PublicKey>, host_agent: &HostAgent) -> Option<PathBuf> {
-    let (member, key) = (member?, key?);
-    let grants = fleet::member::load(member).ok()??.agent;
-    let stored = fleet::membership_api::load(member).ok()??;
-    fleet::grants::granted(&grants, &stored, peer, key).then(|| host_agent()).flatten()
+    fleet::grants::holds(member, fleet::grants::Of::Agent, peer, key).then(|| host_agent()).flatten()
 }
 
 struct Handoff {
@@ -2368,7 +2365,7 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
     }
     let reach = match &conn.table {
         Table::Peer(peer) => {
-            let (reach, warning) = lent::Reach::load(&shared.reach_files(), peer.fleet_root.as_deref());
+            let (reach, warning) = lent::Reach::of_peer(&shared.reach_files(), peer);
             if let Some(w) = warning {
                 log(&format!("{}: {w}", conn.label()));
             }
@@ -2506,8 +2503,11 @@ fn handle(line: &[u8], shared: &Shared, conn: &mut ConnState) -> Option<Response
         },
         method if method.starts_with("machines.") && shared.machines.is_some() => {
             let ctx = shared.machines.as_ref().expect("checked");
-            let local = matches!(conn.table, Table::Full);
-            machines::api::call(method, req.params, ctx, local).unwrap_or_else(|| Err(api::ApiError::unknown_method(method)))
+            let from = machines::api::Caller {
+                a_local_client_not_a_peer: matches!(conn.table, Table::Full),
+                this_hosts_command_line: host_caller(&conn.table, conn.own_user, &conn.client, None) == api::HostCaller::CommandLine,
+            };
+            machines::api::call(method, req.params, ctx, from).unwrap_or_else(|| Err(api::ApiError::unknown_method(method)))
         }
         method => local_call(method, req.params, shared, conn),
     };
@@ -2983,7 +2983,7 @@ fn local_call(method: &str, params: Value, shared: &Shared, conn: &ConnState) ->
     let bridges = shared.bridges.get().map(|w| w as &dyn api::Bridging);
     let forwards = shared.forwards.get().map(|h| h as &dyn api::Forwarding);
     let data = shared.data_dir().filter(|_| (shared.installed)());
-    let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref(), user_here: conn.is_the_user_here() });
+    let host = Some(api::HostPaths { state: &shared.state, home: shared.home.as_deref(), data, member: shared.member.as_deref(), caller: host_caller(&conn.table, conn.own_user, &conn.client, shared.member.as_deref()) });
     let answer = api::call(method, params, &api::Ctx { inbox: &shared.inbox, client: &conn.audit, bridges, forwards, access: Some(&shared.asks), web: Some(shared), web_server: Some(shared), host });
     if matches!(method, "access.claimDecide" | "access.revoke") {
         shared.check_credentials();
@@ -3395,6 +3395,19 @@ fn fetch_placement(shared: &Shared, entry: &fleet::placements::Entry) -> anyhow:
 
 fn own_command_line(table: &Table, own_user: bool, client: &str) -> bool {
     matches!(table, Table::Full) && own_user && matches!(client, "cli" | "tui")
+}
+
+fn host_caller<'a>(table: &'a Table, own_user: bool, client: &str, member: Option<&Path>) -> api::HostCaller<'a> {
+    use api::HostCaller;
+    match table {
+        Table::Peer(peer) => HostCaller::Machine {
+            name: &peer.name,
+            allowed: fleet::grants::holds(member, fleet::grants::Of::HostTerminals, &peer.name, peer.key.as_ref()),
+        },
+        Table::Full if !own_command_line(table, own_user, client) => HostCaller::Other,
+        Table::Full if client == "cli" => HostCaller::CommandLine,
+        Table::Full => HostCaller::Dashboard,
+    }
 }
 
 fn placement_from(method: &str, params: &Value, table: &Table) -> std::result::Result<(), String> {
@@ -3933,6 +3946,23 @@ pub(crate) mod tests {
             assert!(!brings_folders(method, &Table::Full), "{method}");
         }
         assert!(!brings_folders("run", &peer));
+    }
+
+    #[test]
+    fn host_terminals_are_given_by_this_users_command_line_and_no_other_connection() {
+        use api::HostCaller;
+        let peer = Table::Peer(Arc::new(lent::Peer { name: "lap".into(), fleet_root: None, env: None, agent: None, key: None, introduced_by: None }));
+        for (table, own_user, client, caller) in [
+            (&Table::Full, true, "cli", HostCaller::CommandLine),
+            (&Table::Full, true, "tui", HostCaller::Dashboard),
+            (&Table::Full, true, "web", HostCaller::Other),
+            (&Table::Full, true, "api:mine", HostCaller::Other),
+            (&Table::Full, true, "", HostCaller::Other),
+            (&Table::Full, false, "cli", HostCaller::Other),
+            (&peer, true, "cli", HostCaller::Machine { name: "lap", allowed: false }),
+        ] {
+            assert_eq!(host_caller(table, own_user, client, None), caller, "`{client}`, own user {own_user}");
+        }
     }
 
     #[test]
@@ -6749,22 +6779,22 @@ pub(crate) mod tests {
         let (mut stream, got) = attached();
         assert_eq!(got, NOT_SERVING, "nothing");
         assert!(closed(&mut stream));
-        grants::grant(&member, "control_plane", pk(7)).unwrap();
+        grants::grant(&member, grants::Of::Agent, "control_plane", pk(7)).unwrap();
         let (mut stream, got) = attached();
         assert_eq!(got, NOT_SERVING, "a grant but no log");
         assert!(closed(&mut stream));
-        grants::withdraw(&member, "control_plane").unwrap();
+        grants::withdraw(&member, grants::Of::Agent, "control_plane").unwrap();
         test_support::write(&member, &test_support::fleet("me", &SigningKey::from_seed([9; 32]), "me", &[("control_plane", pk(7)), ("other", pk(8))]));
         for (name, key) in [(None, 0), (Some("other"), 8), (Some("control_plane"), 8)] {
             if let Some(name) = name {
-                grants::grant(&member, name, pk(key)).unwrap();
+                grants::grant(&member, grants::Of::Agent, name, pk(key)).unwrap();
             }
             let (mut stream, got) = attached();
             assert_eq!(got, NOT_SERVING, "{name:?} {key}");
             assert!(closed(&mut stream));
         }
 
-        grants::grant(&member, "control_plane", pk(7)).unwrap();
+        grants::grant(&member, grants::Of::Agent, "control_plane", pk(7)).unwrap();
         let (mut stream, _) = attach_raw(&dir, json!({"peer": "control_plane", "channel": "agent", "key": attach_key()}), b"");
         assert_eq!(status(&mut stream), SERVING);
         stream.write_all(b"ping").unwrap();

@@ -120,8 +120,12 @@ it). `ps` counts what runs in it, `host (1 session, 2 runs)`: a run is an
 `exec` without a terminal or a lifecycle command that still runs or left
 something in the background. `stop` ends all of it (`stop --all` too) and
 succeeds when nothing runs; `rm` ends it first. With `os-sandbox = false`, a
-process that detached itself (`setsid`) is neither counted nor ended. It only works from that host's own command line or dashboard, not over
-the fleet. To apply a config change, or after a failed lifecycle command,
+process that detached itself (`setsid`) is neither counted nor ended. It is made, stopped and removed from that host's own
+command line or dashboard only. Another machine can `exec` in it, and a paired
+browser open terminals, once the user allowed it there by name (`machine set
+<name> --host-terminals on`, `web set <device> --host-terminals on`), never with
+`os-sandbox = false`; the refusal names the command, the user's to run, never an
+agent's. To apply a config change, or after a failed lifecycle command,
 `rm` it and `run` again.
 
 1. **`exec [-i] [-t] <name> [cmd…]`** — run a command inside the instance. Runs in
@@ -397,7 +401,11 @@ the fleet. To apply a config change, or after a failed lifecycle command,
      `482 913`), `deny` that code or the request's id (`P-…`).
    - **`web devices [--json]`**, **`web rename <device> <name>`**, **`web
      revoke <device>`** — the paired browsers: id (`D-…`), name, when each
-     paired and was last seen; `<device>` is an id or a unique name. Every
+     paired and was last seen; `<device>` is an id or a unique name.
+   - **`web set <device> --host-terminals on|off`** — let that browser open
+     terminals in this host's `isolation = "none"` instances: a shell on this
+     host as the user, inside the OS's sandbox. Off by default; off hangs up
+     what it has open. The user's choice, never an agent's. Every
      `web` command takes `--json` and goes through devsandbox serve. Local
      only.
    - **`guard ls [--json]`** — what the git guard set aside from the
@@ -497,8 +505,9 @@ devsandbox machine add me@my-server            # link it; its config roots are t
 devsandbox machine add ssh://me@box:2200 --name box
 devsandbox machine add me@my-server --agent    # with `agent` on
 devsandbox machine add me@my-server --allow gpus,publish   # what placed work may use there
-devsandbox machine ls [--json]                 # NAME TARGET ROOTS AGENT STATE VERSION CAPACITY
+devsandbox machine ls [--json]                 # NAME TARGET ROOTS AGENT HOST TERMINALS STATE VERSION CAPACITY
 devsandbox machine set box --agent on|off      # change a machine's `agent`
+devsandbox machine set box --host-terminals on|off   # let it `exec` in this host's `isolation = "none"` instances
 devsandbox machine upgrade box [--yes]         # copy this build over its devsandbox (ssh), its daemon and link follow
 devsandbox machine unlink box                  # drop this host's link only (it stays in the fleet)
 devsandbox machine rm box                      # take it out of the fleet (this host's own name: leave)

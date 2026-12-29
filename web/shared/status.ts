@@ -1,7 +1,7 @@
 // How an instance row reads and which verbs it offers; the server enforces the same list.
 
 import type { InstanceRow } from 'devsandboxes';
-import type { Verb } from './wire.ts';
+import type { HostTerminals, Verb } from './wire.ts';
 
 export type Tone = 'ok' | 'off' | 'busy' | 'bad' | 'unknown';
 
@@ -28,8 +28,24 @@ export function status(row: InstanceRow): Status {
   }
 }
 
-export function terminalReady(row: InstanceRow): boolean {
-  return row.container !== null && row.phase === undefined && row.status.state === 'running';
+export interface NoTerminal {
+  why: string;
+  command: string | null;
+}
+
+export function terminalReady(row: InstanceRow, onHost: HostTerminals): boolean {
+  if (row.phase !== undefined) return false;
+  if (row.container !== null) return row.status.state === 'running';
+  return onHost.allowed && row.os_sandbox === true && row.status.state === 'host';
+}
+
+export function noTerminal(row: InstanceRow, onHost: HostTerminals): NoTerminal | null {
+  if (row.container !== null || row.status.state !== 'host') return null;
+  if (row.os_sandbox !== true) {
+    return { why: "No terminals from a browser here: `os-sandbox = false` leaves it without the OS's sandbox.", command: null };
+  }
+  if (onHost.allowed) return null;
+  return { why: 'Terminals on this host are off for this browser. To allow them, run on the host:', command: onHost.command };
 }
 
 export function actions(row: InstanceRow): Verb[] {

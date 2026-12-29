@@ -462,13 +462,37 @@ that nothing suggests more. Mechanism: [lifecycle](lifecycle.md#on-the-host),
   the case doesn't compile, and a verb with nothing to do there says so.
   Rejected: a backend answering "not applicable"; an empty container name,
   which docker would be asked about.
-- **Only this host's user, from this host, starts or enters one.** Its own
-  command line and dashboard do; a dispatcher's child, placed work, a fleet
-  member (whatever its trust), a client of the API, the web page and a
-  paired device are refused, with no allowance, sandboxed or not. Why: a
-  shell in it is a shell on the host, and those were trusted with containers. The default is
-  to refuse: the daemon passes `--no-host` to `run` and `stop` for every caller it doesn't
-  know as this user's own `cli` or `tui`.
+- **Only this host's user, from this host, starts one.** Its own command
+  line and dashboard do; a dispatcher's child, placed work, a fleet member
+  (whatever its trust), a client of the API, the web page and a paired device
+  are refused, with no allowance. The default is to refuse: the daemon passes
+  `--no-host` to `run` and `stop` for every caller it doesn't know as this
+  user's own `cli` or `tui`.
+- **Terminals from elsewhere are a permission of their own**, off by default,
+  given by name to one machine or one paired device, from this host's command
+  line only. Why: a shell in it is a shell on the host, and the machines and
+  devices were trusted with containers. It is given where the user is known to
+  be, so a stolen phone or a taken-over member can't widen itself. Rejected: a
+  higher `Trust` or an `[allow]` entry, which would give it to every member at
+  once, and to those trusted before it existed; a config key, which a
+  repository's branch could carry; a request the web page sends for approval,
+  which trains one to say yes; the dashboard, which a session on this host's
+  screen drives, for a choice made once.
+- **It never opens an instance with `os-sandbox = false`.** Why: that is all
+  the user can do on this host, for whoever holds the phone. Checked from the
+  record where the program starts, not only in front, since a name can be
+  looked up twice. Rejected: a second permission for those.
+- **A machine is known by its member key**, a device by its token's record,
+  never by a name. Why: a name can be given again. The grant follows the
+  log's rotations and ends with the member, as the agent's does.
+- **A machine's permission covers `exec` without a terminal**: it is the same
+  power. Processes, signals, `stop` and `rm` stay refused: nothing asked for
+  them, and each is one more way in.
+- **A session leaves the service through a scope of its own.** Why: systemd
+  ends a unit's whole cgroup, and a session must outlive an upgrade. Rejected:
+  `KillMode=process`, which would also leave the web server, its Tailscale
+  sidecar and the engines' clients behind at every stop and restart, and only
+  takes effect once the unit is installed again.
 - **What that check is worth**: the client's name is its own word, so it
   separates honest callers. A process of this user that lies about it could
   as well run `devsandbox` itself; one of another user can't connect as this

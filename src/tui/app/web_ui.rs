@@ -570,7 +570,7 @@ mod tests {
     use crate::tui::prompt::PromptAction;
 
     fn device(id: &str, name: &str) -> WebDevice {
-        WebDevice { id: id.into(), name: name.into(), paired: 1, last_seen: 2 }
+        WebDevice { id: id.into(), name: name.into(), paired: 1, last_seen: 2, host_terminals: false }
     }
 
     fn pairing(id: &str) -> PairingRequest {

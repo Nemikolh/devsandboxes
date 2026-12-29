@@ -8,8 +8,15 @@
 //! (after a session ended); asked mid-poll, one more runs after it.
 //! `session ls`'s attached column isn't kept: a client a runtime left
 //! behind stays "attached" until the next attach displaces it.
+//!
+//! What runs in the instances on this host is kept apart
+//! ([`Shown::on_host`]), for the event streams whose device may open
+//! terminals there: [`Sessions::watch_host`] says a stream's may, and it is
+//! asked for with that device's token, which the daemon checks, and only
+//! while one is open.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +26,7 @@ use serde_json::{Value, json};
 
 use super::daemon::Daemon;
 use super::events::Hub;
-use super::status::terminal_ready;
+use super::status::{on_host, terminal_ready};
 use super::terminal::{LOGIN_SHELL, TERMINAL_ENV};
 
 pub const POLL: Duration = Duration::from_secs(3);
@@ -35,26 +42,63 @@ pub struct SessionInfo {
 pub type View = BTreeMap<String, Vec<SessionInfo>>;
 pub type Rows = Arc<dyn Fn() -> Vec<Value> + Send + Sync>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub in_containers: View,
+    pub on_host: View,
+}
+
+struct HostWatch {
+    token: String,
+    allowed: Arc<AtomicBool>,
+}
+
+pub struct WatchingHost<'a> {
+    sessions: &'a Sessions,
+    allowed: Arc<AtomicBool>,
+}
+
+impl Drop for WatchingHost<'_> {
+    fn drop(&mut self) {
+        self.sessions.watches().retain(|w| !Arc::ptr_eq(&w.allowed, &self.allowed));
+    }
+}
+
 pub struct Sessions {
     daemon: Arc<dyn Daemon>,
     rows: Rows,
     hub: Arc<Hub>,
-    view: Mutex<View>,
+    view: Mutex<Shown>,
+    watching_host: Mutex<Vec<HostWatch>>,
     again: Mutex<bool>,
     wake: Condvar,
 }
 
 impl Sessions {
     pub fn new(daemon: Arc<dyn Daemon>, rows: Rows, hub: Arc<Hub>) -> Sessions {
-        Sessions { daemon, rows, hub, view: Mutex::new(View::new()), again: Mutex::new(false), wake: Condvar::new() }
+        Sessions { daemon, rows, hub, view: Mutex::default(), watching_host: Mutex::default(), again: Mutex::new(false), wake: Condvar::new() }
     }
 
-    fn view_lock(&self) -> MutexGuard<'_, View> {
+    fn view_lock(&self) -> MutexGuard<'_, Shown> {
         self.view.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn view(&self) -> View {
+    pub fn view(&self) -> Shown {
         self.view_lock().clone()
+    }
+
+    fn watches(&self) -> MutexGuard<'_, Vec<HostWatch>> {
+        self.watching_host.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn watch_host(&self, token: &str, allowed: Arc<AtomicBool>) -> WatchingHost<'_> {
+        self.watches().push(HostWatch { token: token.into(), allowed: allowed.clone() });
+        self.refresh();
+        WatchingHost { sessions: self, allowed }
+    }
+
+    fn device_for_host(&self) -> Option<String> {
+        self.watches().iter().find(|w| w.allowed.load(Ordering::SeqCst)).map(|w| w.token.clone())
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -75,27 +119,36 @@ impl Sessions {
     }
 
     pub fn poll(&self) {
-        let targets: Vec<(String, String)> = (self.rows)()
+        let device = self.device_for_host();
+        let targets: Vec<(String, String, bool)> = (self.rows)()
             .iter()
-            .filter(|r| terminal_ready(r))
-            .filter_map(|r| Some((r["root"].as_str()?.to_string(), r["name"].as_str()?.to_string())))
+            .filter(|r| terminal_ready(r) && (!on_host(r) || device.is_some()))
+            .filter_map(|r| Some((r["root"].as_str()?.to_string(), r["name"].as_str()?.to_string(), on_host(r))))
             .collect();
         let mut listed: BTreeMap<&str, Option<Vec<String>>> = BTreeMap::new();
         if !targets.is_empty() {
             let Ok(mut link) = self.daemon.link() else { return };
-            for (root, name) in &targets {
-                let lines = link.call("sessions.list", json!({ "root": root, "instance": name })).ok().and_then(|answer| {
+            for (root, name, on_host) in &targets {
+                let mut params = json!({ "root": root, "instance": name });
+                if *on_host {
+                    params["device"] = json!(device);
+                }
+                let lines = link.call("sessions.list", params).ok().and_then(|answer| {
                     answer["sessions"].as_array().map(|lines| lines.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
                 });
                 listed.insert(name, lines);
             }
         }
         let mut view = self.view_lock();
-        let mut next = View::new();
-        for (_, name) in &targets {
+        let mut next = Shown::default();
+        for (_, name, on_host) in &targets {
+            let (last, next, read): (_, _, fn(&[String]) -> Vec<SessionInfo>) = match on_host {
+                true => (&view.on_host, &mut next.on_host, running_on_host),
+                false => (&view.in_containers, &mut next.in_containers, running),
+            };
             let sessions = match listed.get(name.as_str()) {
-                Some(Some(lines)) => running(lines),
-                _ => view.get(name).cloned().unwrap_or_default(),
+                Some(Some(lines)) => read(lines),
+                _ => last.get(name).cloned().unwrap_or_default(),
             };
             if !sessions.is_empty() {
                 next.insert(name.clone(), sessions);
@@ -131,6 +184,18 @@ fn running_line(line: &str) -> Option<SessionInfo> {
 
 pub fn running(lines: &[String]) -> Vec<SessionInfo> {
     lines.iter().filter_map(|l| running_line(l)).collect()
+}
+
+pub fn running_on_host(lines: &[String]) -> Vec<SessionInfo> {
+    running(lines).into_iter().map(|s| SessionInfo { program: program_on_host(&s.command), ..s }).collect()
+}
+
+fn program_on_host(command: &str) -> &'static str {
+    match command.strip_suffix(" -l") {
+        _ if command == "zidane" => "zidane",
+        Some(shell) if shell.starts_with('/') && !shell.contains(char::is_whitespace) => "shell",
+        _ => "other",
+    }
 }
 
 pub fn program_of(command: &str) -> &'static str {
@@ -212,7 +277,8 @@ mod tests {
     impl Link for ListingLink {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, DaemonError> {
             assert_eq!(method, "sessions.list");
-            self.0.asked.lock().unwrap().last_mut().unwrap().push(params["instance"].as_str().unwrap().to_string());
+            let device = params["device"].as_str().map(|d| format!(" for {d}")).unwrap_or_default();
+            self.0.asked.lock().unwrap().last_mut().unwrap().push(params["instance"].as_str().unwrap().to_string() + &device);
             match &self.1[params["instance"].as_str().unwrap()] {
                 Value::Null => Err(DaemonError::Refused { code: "internal".into(), message: "no helper".into() }),
                 lines => Ok(json!({ "sessions": lines })),
@@ -230,7 +296,7 @@ mod tests {
         fn waiter(&self) -> Result<Box<dyn Waiter>, DaemonError> {
             unreachable!()
         }
-        fn verify(&self, _: &str) -> Result<Option<String>, DaemonError> {
+        fn verify(&self, _: &str) -> Result<Option<crate::web_server::devices::Known>, DaemonError> {
             unreachable!()
         }
         fn link(&self) -> Result<Box<dyn Link>, DaemonError> {
@@ -277,7 +343,38 @@ mod tests {
         sessions.poll();
         assert!(!changes(&hub, sub.id));
         assert_eq!(*listing.asked.lock().unwrap(), [vec!["a".to_string()], vec!["a".to_string()]]);
-        assert_eq!(sessions.view().keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(sessions.view().in_containers.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn what_runs_on_the_host_is_asked_for_a_permitted_device_only_and_kept_apart() {
+        let on_host = |name: &str, os_sandbox: bool| row(name, json!({"container": null, "os_sandbox": os_sandbox, "status": {"state": "host"}}));
+        let rows = vec![on_host("h", true), on_host("bare", false)];
+        let shell = "1797321982-0921 running detached 2026-12-15T08:06:22Z /bin/zsh -l";
+        let (sessions, listing, _) = setup(Arc::new(Mutex::new(rows)), vec![json!({ "h": [shell] })]);
+        let allowed = Arc::new(AtomicBool::new(false));
+        let watching = sessions.watch_host("t", allowed.clone());
+        sessions.poll();
+        assert!(listing.asked.lock().unwrap().is_empty(), "nobody may see it");
+        allowed.store(true, Ordering::SeqCst);
+        sessions.poll();
+        assert_eq!(*listing.asked.lock().unwrap(), [["h for t"]]);
+        let view = sessions.view();
+        assert!(view.in_containers.is_empty());
+        assert_eq!(view.on_host["h"][0].program, "shell");
+        drop(watching);
+        sessions.poll();
+        assert_eq!(sessions.view(), Shown::default(), "forgotten with the last that may");
+        assert_eq!(listing.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_hosts_login_shell_is_the_pages_shell_and_an_argument_makes_it_another_program() {
+        for (command, program) in
+            [("/bin/zsh -l", "shell"), ("/opt/homebrew/bin/fish -l", "shell"), ("zidane", "zidane"), ("zsh -l", "other"), ("/bin/sh -c x -l", "other"), ("", "other")]
+        {
+            assert_eq!(program_on_host(command), program, "{command}");
+        }
     }
 
     #[test]
@@ -287,10 +384,10 @@ mod tests {
         let (sessions, _, _) = setup(rows.clone(), answers);
         sessions.poll();
         sessions.poll();
-        assert_eq!(sessions.view().keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(sessions.view().in_containers.keys().collect::<Vec<_>>(), ["a"]);
         rows.lock().unwrap()[0] = row("a", json!({"status": {"state": "exited", "text": "Exited"}}));
         sessions.poll();
-        assert!(sessions.view().is_empty());
+        assert_eq!(sessions.view(), Shown::default());
     }
 
     #[test]

@@ -254,7 +254,7 @@ pub(crate) fn enterable(key: &str, info: &Instance) -> Result<()> {
 
 pub(crate) fn or_shell(argv: &[String]) -> Vec<String> {
     match argv.is_empty() {
-        true => login_shell(std::env::var("SHELL").ok()),
+        true => login_shell(std::env::var("SHELL").ok().filter(|s| !s.is_empty()).or_else(shell_of_the_account)),
         false => argv.to_vec(),
     }
 }
@@ -308,6 +308,23 @@ fn nowhere_yet(key: &str, view: Option<&PhaseView>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+#[cfg(unix)]
+fn shell_of_the_account() -> Option<String> {
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut text = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let failed = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, text.as_mut_ptr(), text.len(), &mut found) };
+    if failed != 0 || found.is_null() || entry.pw_shell.is_null() {
+        return None;
+    }
+    unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) }.to_str().ok().map(String::from)
+}
+
+#[cfg(not(unix))]
+fn shell_of_the_account() -> Option<String> {
+    None
 }
 
 fn login_shell(shell: Option<String>) -> Vec<String> {
@@ -416,6 +433,8 @@ mod tests {
 
     #[test]
     fn the_login_shell_is_the_users_own() {
+        #[cfg(unix)]
+        assert!(shell_of_the_account().is_none_or(|s| s.is_empty() || s.starts_with('/')));
         assert_eq!(login_shell(Some("/bin/zsh".into())), ["/bin/zsh", "-l"]);
         for unset in [None, Some(String::new())] {
             assert_eq!(login_shell(unset), ["/bin/sh", "-l"]);

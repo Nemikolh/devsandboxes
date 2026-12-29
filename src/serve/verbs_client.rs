@@ -1840,7 +1840,7 @@ mod tests {
 
         let resolved = || ("instances.resolve", ok(json!({"matches": ["w"], "found": [{"name": "w", "machine": null, "root": null}]})));
         let info = |default: Value| {
-            let info = json!({"name": "a", "kind": "ssh", "target": "me@a", "command": null, "roots": ["/r1", "/r2"], "default_root": default, "listed": true, "agent": false});
+            let info = json!({"name": "a", "kind": "ssh", "target": "me@a", "command": null, "roots": ["/r1", "/r2"], "default_root": default, "listed": true, "agent": false, "host_terminals": false});
             ("machines.get", ok(info))
         };
         let rm = CliVerb::Rm { name: "a/w".into(), delete_branch: None, force: true };
@@ -1858,7 +1858,7 @@ mod tests {
 
     #[test]
     fn a_machines_all_verbs_go_by_its_roots_once_for_stop_and_start_each_for_rebuild() {
-        let machine = || ("machines.get", ok(json!({"name": "a", "kind": "ssh", "target": "a", "command": null, "roots": ["/r1", "/r2"], "agent": false})));
+        let machine = || ("machines.get", ok(json!({"name": "a", "kind": "ssh", "target": "a", "command": null, "roots": ["/r1", "/r2"], "agent": false, "host_terminals": false})));
         let get = [machine()];
         for verb in [CliVerb::Stop { target: None }, CliVerb::Start { target: None, detach: false }] {
             let p = sent(prep_fed(&verb, &on("a"), false, None, &get, 0).0);
@@ -2069,7 +2069,7 @@ mod tests {
         let out = prep_all(&rebuild, &Fed::default(), true, None, &answers, 0, Some("s"));
         assert_eq!(sent(out.prep).instance.as_deref(), Some("web-2"));
         assert!(out.said[0].contains("remove remoteUser"), "{:?}", out.said);
-        let machine = ("machines.get", ok(json!({"name": "a", "kind": "ssh", "target": "a", "command": null, "roots": ["/r1", "/r2"], "agent": false})));
+        let machine = ("machines.get", ok(json!({"name": "a", "kind": "ssh", "target": "a", "command": null, "roots": ["/r1", "/r2"], "agent": false, "host_terminals": false})));
         let answers = [
             machine,
             ("config.findings /r1", findings_answer("toml")),

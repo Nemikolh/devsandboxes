@@ -631,6 +631,89 @@ pub(crate) mod tests {
         pair.finish();
     }
 
+    fn on_this_host(t: &crate::serve::fleet::pty::Target) -> Vec<String> {
+        use crate::serve::fleet::pty::{OnHost, Target};
+        let script = match t {
+            Target::OnHost { what: OnHost::Plain(argv) | OnHost::New { argv, .. }, .. } => argv[0].clone(),
+            _ => panic!("not an exec on the host"),
+        };
+        vec!["sh".into(), "-c".into(), script]
+    }
+
+    #[test]
+    fn a_machine_opens_terminals_on_the_host_over_its_link_while_its_grant_lasts() {
+        use crate::serve::fleet::pty::{Mode, code};
+        use crate::serve::fleet::pty_client::{self, End};
+        let pair = Pair::with(
+            "dial-host",
+            Vec::new(),
+            |k| {
+                k.helper = Some(crate::serve::helper::HelperClient::new(crate::serve::helper::tests::Fake::default(), |_| {}));
+                k.pty_exec = Some(on_this_host);
+                crate::state::State::update_at(k.state.as_ref().unwrap(), |s| {
+                    s.instances.get_mut("web-1").unwrap().container = crate::state::Container::OnHost;
+                    Ok(())
+                })
+                .unwrap();
+            },
+            |_| {},
+        );
+        pair.wait_box("box connected", connected);
+        let asked = |mode: Mode| {
+            let request = pty_client::Request { root: pair.k_own.clone(), instance: "web-1".into(), mode };
+            let stream = link::connect(&endpoint::fleet_socket(&pair.l_dir, "box"), channel::PTY).unwrap();
+            (stream, pty_client::header(&request))
+        };
+        let run = |script: &str| {
+            let (stream, header) = asked(Mode::Pipe { argv: vec![script.into()], interactive: false });
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let end = pty_client::attach(stream, &header, pty_client::Terminal { input: None, output: &mut out, errors: &mut err, size: &|| None });
+            (end, String::from_utf8(out).unwrap())
+        };
+        let sessions = |method: &str| {
+            let params = json!({"root": pair.k_own, "instance": "web-1", "id": "1700000000-ab12", "machine": "box"});
+            connect(&pair.l_dir).call(method, params).unwrap().error.map(|e| (e.code, e.message))
+        };
+        let set = |client: &str, on: bool| {
+            let mut conn = client::connect_with(&pair.k_dir, client, &Version { semver: "0.6.0".into(), build: 1 }, client::START_TIMEOUT, &|_, _| Ok(())).unwrap();
+            conn.call("machines.set", json!({"name": "lap", "host_terminals": on})).unwrap().error.map(|e| e.code)
+        };
+        let command = "`devsandbox machine set lap --host-terminals on`";
+        let refused = |end: End| match end {
+            End::Error { code, message } if code == code::DENIED && message.contains(command) => true,
+            other => panic!("{other:?}"),
+        };
+
+        assert!(refused(run("echo in").0));
+        for method in ["sessions.list", "sessions.rm"] {
+            let (code, message) = sessions(method).unwrap();
+            assert!(code == "denied" && message.contains(command), "{method}: {message}");
+        }
+        for client in ["tui", "web", "api:x"] {
+            assert_eq!(set(client, true).as_deref(), Some("denied"), "{client}");
+        }
+        assert!(refused(run("echo in").0));
+
+        assert_eq!(set("cli", true), None);
+        assert_eq!(run("echo in; exit 3"), (End::Exit(crate::devsbd::rpc::Exit::Code(3)), "in\n".into()));
+        assert_eq!(sessions("sessions.list"), None);
+        let (stream, header) = asked(Mode::Session { id: "1700000000-ab12".into(), create: Some(vec!["echo ready; exec sleep 60".into()]) });
+        crate::devsbd::rpc::write_record(&mut &stream, &header).unwrap();
+        let mut shown = Vec::new();
+        while !String::from_utf8_lossy(&shown).contains("ready") {
+            match crate::devsbd::rpc::read_record(&mut &stream).unwrap() {
+                Some(crate::devsbd::rpc::Record::Stdout(b)) => shown.extend(b),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(set("cli", false), None);
+        let ended = std::iter::from_fn(|| crate::devsbd::rpc::read_record(&mut &stream).ok().flatten()).last();
+        assert!(matches!(ended, Some(crate::devsbd::rpc::Record::Error { code, .. }) if code == code::DENIED), "hung up");
+        assert!(refused(run("echo in").0));
+        assert!(sessions("sessions.list").is_some());
+        pair.finish();
+    }
+
     #[test]
     fn the_machines_agent_streams_follow_the_entrys_agent() {
         let base = scratch("dial-agent-sock");
@@ -719,7 +802,7 @@ pub(crate) mod tests {
         let info = k.call("machines.get", json!({"name": "lap"})).unwrap().result.unwrap();
         assert_eq!(
             info,
-            json!({"name": "lap", "kind": "inbound", "target": null, "command": null, "roots": [fleet_root], "default_root": fleet_root, "listed": true, "agent": false}),
+            json!({"name": "lap", "kind": "inbound", "target": null, "command": null, "roots": [fleet_root], "default_root": fleet_root, "listed": true, "agent": false, "host_terminals": false}),
             "its only root is its default"
         );
         let e = k.call("machines.unlink", json!({"name": "lap"})).unwrap().error.unwrap();
@@ -1556,7 +1639,7 @@ pub(crate) mod tests {
         let info = connect(&pair.l_dir).call("machines.get", json!({"name": "x"})).unwrap().result.unwrap();
         assert_eq!(
             info,
-            json!({"name": "x", "kind": "routed", "target": null, "command": null, "roots": [], "default_root": null, "listed": true, "agent": false})
+            json!({"name": "x", "kind": "routed", "target": null, "command": null, "roots": [], "default_root": null, "listed": true, "agent": false, "host_terminals": false})
         );
         let e = connect(&pair.l_dir).call("machines.set", json!({"name": "x", "agent": true})).unwrap().error.unwrap();
         assert!(e.code == "failed" && e.message.contains("no key to grant agent by"), "{e:?}");

@@ -24,9 +24,10 @@ limitation means editing this file in the same commit.
   worktree, record, row, lifecycle commands, `rm`, `exec` with resumable
   sessions, and `stop`, which ends what still runs, for
   this host's user only, inside the OS's own sandbox (bubblewrap,
-  Seatbelt), with devsandbox's git and Claude Code logins in `exec`.
+  Seatbelt), terminals also for a machine or paired browser allowed by
+  name, with devsandbox's git and Claude Code logins in `exec`.
   `devsandbox install deps`, or a yes at a start, sets up what it needs on
-  Linux. Next: terminals from your other machines.
+  Linux. Next: ports, services, tools that need a config dir.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1178,6 +1179,19 @@ is frozen: no new work on it.
   doesn't document (`sandbox_check`). `on_host::process::in_sandbox_of`
 - `isolation = "none"` on Windows: refused at `run`.
   `run::host::check_asked_here`
+- Terminals on the host from a machine or a browser
+  ([allowed by name](architecture/instances/lifecycle.md#terminals-from-elsewhere)):
+  - On macOS, one started by the installed service has the service's
+    permissions under Privacy & Security, not your terminal app's: a folder
+    in Documents or Desktop may be refused there and open here (not tried).
+  - On Linux, when `systemd-run --user --scope` doesn't work, a session ends
+    with the service. `serve.log` says so. `run::host_session::scope_works`
+  - It has the daemon's env, not your shell's: what your shell's startup
+    files don't set is missing.
+  - On macOS, after a machine's permission is withdrawn, what its `exec`
+    without a terminal left in the background goes on, until `stop`.
+  - The dashboard gives no permission and shows none: `machine ls` and
+    `web devices` do.
 - [The OS's sandbox](architecture/instances/os-sandbox.md) around
   `isolation = "none"`, on both systems:
   - The network is open, the host's own loopback ports included: what can be

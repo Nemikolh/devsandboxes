@@ -367,6 +367,12 @@ function Instance({ instance: i, act, sessions }: { instance: InstanceView } & O
         </div>
       )}
       {running.length > 0 && <SessionList instance={i.name} running={running} sessions={sessions} />}
+      {i.noTerminal && (
+        <p class="no-terminal">
+          {i.noTerminal.why}
+          {i.noTerminal.command && <code>{i.noTerminal.command}</code>}
+        </p>
+      )}
       {(terminal || i.actions.length > 0) && (
         <div class="card-actions">
           {terminal && (

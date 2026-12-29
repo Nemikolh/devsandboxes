@@ -5,7 +5,7 @@
 //! binary it names, respawns a crash, and does *not* respawn a handoff's
 //! clean exit (the newer client restarts the unit itself, which the test's
 //! hello doesn't). Install brings a stopped unit back and restarts a
-//! running one.
+//! running one, which a session it started in a host sandbox outlives.
 //!
 //! The unit name is fixed and the manager is per user, so this replaces the
 //! user's daemon: it only runs with `DEVSANDBOX_SERVICE_MANAGER_E2E=1` (CI
@@ -26,9 +26,14 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+#[path = "support/browser.rs"]
+mod browser;
+
 const OPT_IN: &str = "DEVSANDBOX_SERVICE_MANAGER_E2E";
 const SYSTEMD_UNIT: &str = "devsandbox.service";
 const LAUNCHD_LABEL: &str = "dev.devsandbox.serve";
+const INSTANCE: &str = "dsv-sm-app";
+const SESSION: &str = "1700000000-ab12";
 
 const RESPAWN_WAIT_PAST_THROTTLE: Duration = Duration::from_secs(30);
 
@@ -154,6 +159,27 @@ impl Sandbox {
         assert!(out.status.success(), "serve install: {}\n{}", String::from_utf8_lossy(&out.stderr), self.log());
     }
 
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.devsandbox(args);
+        assert!(out.status.success(), "{args:?}: {}\n{}", String::from_utf8_lossy(&out.stderr), self.log());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn opens_a_terminal_in_a_host_sandbox(&self) -> browser::Tab {
+        let config = self.root.canonicalize().unwrap().join("cfg");
+        std::fs::create_dir_all(config.join("repo")).unwrap();
+        std::fs::write(config.join("devsandboxes.toml"), format!("[sandbox.{INSTANCE}]\nfolder = \"repo\"\nisolation = \"none\"\n")).unwrap();
+        self.ok(&["-C", config.to_str().unwrap(), "run", INSTANCE]);
+        let page = browser::Browser::new(&|args| self.ok(args));
+        self.ok(&["web", "set", &page.id, "--host-terminals", "on"]);
+        let mut tab = None;
+        wait_for("the page may open a terminal", Duration::from_secs(20), || {
+            tab = page.terminal(INSTANCE, SESSION).ok();
+            tab.is_some()
+        });
+        tab.unwrap()
+    }
+
     fn log(&self) -> String {
         let log = self.root.join("state dir/devsandbox/serve.log");
         format!("serve.log:\n{}", std::fs::read_to_string(log).unwrap_or_default())
@@ -179,6 +205,8 @@ struct UninstallOnDrop<'a>(&'a Sandbox);
 
 impl Drop for UninstallOnDrop<'_> {
     fn drop(&mut self) {
+        let _ = self.0.devsandbox(&["--in-process", "exec", INSTANCE, "--end", SESSION]);
+        let _ = self.0.devsandbox(&["web", "stop"]);
         let _ = self.0.devsandbox(&["serve", "uninstall"]);
         let _ = std::fs::remove_dir_all(&self.0.root);
     }
@@ -236,10 +264,17 @@ fn e2e() -> Result<(), String> {
 
     sb.install();
     let again = m.pid().expect("reinstalled, but nothing runs");
+    let mut tab = sb.opens_a_terminal_in_a_host_sandbox();
+    tab.types("echo up-$((40+2))\r");
+    tab.shows("up-42");
     sb.install();
     wait_for("a reinstall restarts the daemon", Duration::from_secs(10), || {
         m.pid().is_some_and(|p| p != again) && sb.answers()
     });
+    drop(tab);
+    let sessions = || sb.ok(&["exec", INSTANCE, "--sessions"]);
+    wait_for("the session goes on without the service", Duration::from_secs(10), || sessions().contains(" running detached "));
+    sb.ok(&["exec", INSTANCE, "--end", SESSION]);
 
     let out = sb.devsandbox(&["serve", "uninstall"]);
     assert!(out.status.success(), "serve uninstall: {}", String::from_utf8_lossy(&out.stderr));

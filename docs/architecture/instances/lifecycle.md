@@ -293,19 +293,56 @@ in VS Code, with nothing attached. `stop` and `rm` end
 sessions and runs there are (`InstanceRow::activity`, absent when none): `ps`
 prints `host (1 session, 2 runs)`. It has no drift.
 
-**Who may**: this host's user, from its command line or dashboard. The
-refusals, each on its own:
+**Who may**: this host's user, from its command line or dashboard, and for
+terminals only, one machine or one paired device that user
+[allowed by name](#terminals-from-elsewhere). The refusals, each on its own:
 
 | from | refused in |
 |---|---|
 | a dispatcher | `commands::dispatch::handle_with`, `run::host::check_asked_here` |
 | placed work, `run --place` | `worker_policy::Policy::config_refusals`, `run::host::check_asked_here` |
 | a fleet member or linked machine: a `run` | `serve::daemon::own_command_line`, as `--no-host` |
-| the same: any call naming the instance | `serve::fleet::lent::refuse_on_host` |
-| the same: a terminal, an `exec` | `serve::fleet::pty::gate` |
+| the same: any call naming the instance but `sessions.*` | `serve::fleet::lent::refuse_on_host` |
+| the same, without the permission: `sessions.*`, a terminal, an `exec` | `serve::api::host_sessions`, `serve::fleet::pty::gate` |
 | a client of the API: a `run`, a `stop` | `serve::daemon::own_command_line`, as `--no-host` |
-| the same: `sessions.*`, `instances.procs`, `instances.signal` | `serve::api::on_host` (`HostPaths::user_here`) |
-| the web page, a paired device | `web_server::status::terminal_ready`, `web_server::status::actions` |
+| the same: `sessions.*`, `instances.procs`, `instances.signal` | `serve::api::host_sessions`, `serve::api::on_host` (`HostCaller`) |
+| the web page: start, stop, rebuild | `web_server::status::actions` |
+| the same, on a device without the permission: a terminal, the sessions | `web_server::app`, `serve::api::host_sessions` |
+
+### Terminals from elsewhere
+
+`devsandbox machine set <name> --host-terminals on` and `devsandbox web set
+<device> --host-terminals on` let one machine or one paired device open
+terminals here. Off for everyone until then
+([why](decisions.md#no-container)).
+
+| | a machine | a paired device |
+|---|---|---|
+| kept in | `member.toml`'s `[[host-terminals]]`, by member key (`fleet::grants`, as [the agent's](../daemon/machines.md#agent)) | `host_terminals` in the device's record in `web-devices.json` |
+| given by | `machines.set {host_terminals}` | `webDevices.set` |
+| gives | sessions: open, attach, list, end; `exec` without a terminal | sessions: open, attach, list, end |
+| checked at | each stream and `sessions.*` call, by the key its link proved | each terminal and `sessions.*` call, by the device's token |
+
+- **One decision**, `host_terminals::check`: the instance is in the OS's
+  sandbox, and the caller has the permission. An instance with `os-sandbox =
+  false` is refused first, whatever the permission, saying so. Every other
+  refusal names the command to run on this host.
+- **Checked again where the program starts.** Who comes from elsewhere runs
+  the hidden `exec --from-elsewhere containers|sandboxed`, naming the
+  instance `@/<name>`, so never another machine's. `exec`, then the session's
+  supervisor, read the instance's own record and refuse
+  (`host_terminals::enter`): one on the host under `containers`, one without
+  the OS's sandbox under both. The flag only narrows; without it `exec` is
+  this user's own.
+- **Only the command line gives it**: the API takes it from
+  `HostCaller::CommandLine` and refuses every other caller, a `full` member
+  and the dashboard included.
+- **Withdrawing** it, revoking the device or the member, hangs up what is
+  open: `pty::Allowed` looks at the grant while a machine's stream runs,
+  `web_server::devices::Devices::follow` tells a device's terminals. The
+  sessions go on, for this host's user.
+- Each one opened leaves a line in `serve.log`: who and which instance,
+  never the command.
 
 ### Sessions on the host
 
@@ -326,6 +363,14 @@ socket is reached.
 - **Nothing secret is passed to it.** It has the client's env, `TERM`
   included, and works out the logins itself. Its command line holds two ids;
   the record holds the command, as a container's.
+- **It leaves devsandbox's own service.** Started by the daemon's children, it
+  would be in the unit's cgroup, which systemd ends whole at each stop or
+  restart. There (`run::host_session::in_own_service`) it is started through
+  `systemd-run --user --scope`, which becomes it, so its pid and env stay. When that doesn't work it is started plainly, and
+  `serve.log` says it ends with the service. launchd ends a process group,
+  which it has left.
+- **Without `SHELL`**, as under a service, the login shell is the account's
+  (`run::host::shell_of_the_account`).
 - What preparing the program says on stderr, which the supervisor doesn't
   have, is collected in a file with no name and shown to the client
   (`run::host_session::overheard`).

@@ -1,7 +1,8 @@
 //! How an instance row reads and which verbs it offers, as the page's
 //! `web/shared/status.ts` reads them: `POST /api/actions` refuses a verb the
 //! page wouldn't offer, and sessions are listed only where a terminal can
-//! open. Rows stay the daemon's JSON (`InstanceRow`), read here by field;
+//! open: on this host, to a device with the permission only, which is
+//! [`super::app`]'s to check. Rows stay the daemon's JSON (`InstanceRow`), read here by field;
 //! a `phase` absent or `null` is none.
 
 use serde_json::Value;
@@ -18,7 +19,7 @@ fn phase(row: &Value) -> Option<(&str, &Value)> {
     Some((phase["state"].as_str().unwrap_or(""), phase))
 }
 
-fn on_host(row: &Value) -> bool {
+pub fn on_host(row: &Value) -> bool {
     row["container"].is_null()
 }
 
@@ -48,7 +49,7 @@ pub fn status(row: &Value) -> Status {
 }
 
 pub fn terminal_ready(row: &Value) -> bool {
-    !on_host(row) && phase(row).is_none() && state(row) == "running"
+    phase(row).is_none() && if on_host(row) { row["os_sandbox"] == true && state(row) == "host" } else { state(row) == "running" }
 }
 
 pub fn actions(row: &Value) -> &'static [&'static str] {
@@ -118,6 +119,20 @@ mod tests {
             assert_eq!(label_and_actions(&row), (label.into(), &[][..]));
             assert!(!terminal_ready(&row), "{label}");
         }
+    }
+
+    #[test]
+    fn a_terminal_on_the_host_opens_only_in_the_os_sandbox_with_its_folder_there() {
+        let on_host = |state: &str, extra: Value| {
+            let mut on_host = json!({"container": null, "status": {"state": state}});
+            on_host.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            terminal_ready(&row("a", on_host))
+        };
+        assert!(on_host("host", json!({"os_sandbox": true})));
+        assert!(!on_host("host", json!({"os_sandbox": false})));
+        assert!(!on_host("host", json!({})), "unknown is no");
+        assert!(!on_host("missing", json!({"os_sandbox": true})));
+        assert!(!on_host("host", json!({"os_sandbox": true, "phase": {"state": "in-flight", "step": "preparing"}})));
     }
 
     #[test]

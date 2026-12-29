@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read, Write as _};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +42,12 @@ impl Drop for Rig {
 fn snapshot() -> Value {
     json!({
         "dir": "/cfg",
-        "instances": [row("web-1", json!({})), row("web-2", json!({"status": {"state": "exited", "text": "Exited (0)"}}))],
+        "instances": [
+            row("web-1", json!({})),
+            row("web-2", json!({"status": {"state": "exited", "text": "Exited (0)"}})),
+            row("host-1", json!({"container": null, "os_sandbox": true, "status": {"state": "host"}})),
+            row("host-2", json!({"container": null, "os_sandbox": false, "status": {"state": "host"}})),
+        ],
         "error": null,
     })
 }
@@ -77,7 +82,7 @@ fn rig_with(spawner: Arc<Script>) -> Rig {
     eventually("the watcher's first change", || devices.device(None, "-").unwrap().generation == 1);
     eventually("the watch", || fake.link_calls().iter().any(|(m, _)| m == "instances.watch"));
     fake.emit("instances.snapshot", snapshot());
-    eventually("the instances", || dashboard.watcher.view().instances.len() == 2);
+    eventually("the instances", || dashboard.watcher.view().instances.len() == 4);
     Rig { addr, fake, devices, dashboard, tailnet, node, handler }
 }
 
@@ -694,7 +699,7 @@ fn the_event_stream_sends_the_state_first() {
     let (name, state) = events.next().unwrap();
     assert_eq!(name, "state");
     let names: Vec<&str> = state["instances"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["web-1", "web-2"]);
+    assert_eq!(names, ["host-1", "host-2", "web-1", "web-2"]);
     assert_eq!(state["daemon"], json!({"connected": true, "error": null}));
     assert_eq!(state["roots"], json!([{"root": "/cfg", "sandboxes": ["web"], "error": null, "snapshotError": null}]));
     assert_eq!((state["jobs"].clone(), state["sessions"].clone()), (json!([]), json!({})));
@@ -947,7 +952,7 @@ fn a_terminal_runs_exec_in_the_named_session_on_a_pty_of_the_page_size_and_relay
     let rig = rig_with(script.clone());
     let mut conn = upgrade(&rig, &terminal_query(""), &[]).unwrap();
     read_until(&mut conn, "$ ");
-    let mut want: Vec<String> = ["exec", "--session", SESSION, "-i", "-t", "--", "web-1", "env", "TERM=xterm-256color", "COLORTERM=truecolor"]
+    let mut want: Vec<String> = ["exec", "--from-elsewhere", "containers", "--session", SESSION, "-i", "-t", "--", "@/web-1", "env", "TERM=xterm-256color", "COLORTERM=truecolor"]
         .map(String::from)
         .to_vec();
     want.extend(crate::commands::exec::SHELL_FALLBACK_CMD.map(String::from));
@@ -1154,4 +1159,97 @@ fn on_the_node_a_terminal_wants_its_https_origin() {
     plain.push(("Origin", "http://devsandbox-mac.tail1.ts.net"));
     assert_eq!(on_node(&rig, SAM_PHONE, "GET", &stopped, &plain).status, 403);
     assert!(script.spawned().is_empty());
+}
+
+fn host_terminals(rig: &Rig, on: bool) {
+    rig.fake.known.lock().unwrap().get_mut(&token()).unwrap().host_terminals = on;
+    rig.fake.emit("webDevices.changed", json!({}));
+    let verified = || rig.devices.device(Some(&token()), "127.0.0.1").ok().and_then(|v| v.device);
+    eventually("the change", || verified().is_some_and(|k| k.host_terminals == on));
+}
+
+fn host_query(instance: &str, extra: &str) -> String {
+    format!("instance={instance}&session={SESSION}&cols=80&rows=24{extra}")
+}
+
+#[test]
+fn a_terminal_on_the_host_wants_the_devices_permission_and_the_os_sandbox() {
+    let script = Script::new("echo ready; sleep 30");
+    let rig = rig_with(script.clone());
+    assert_eq!(upgrade(&rig, &host_query("host-1", ""), &[]).err(), Some(403));
+    assert_eq!(upgrade(&rig, &host_query("host-2", ""), &[]).err(), Some(403));
+    assert!(script.spawned().is_empty());
+    host_terminals(&rig, true);
+    assert_eq!(upgrade(&rig, &host_query("host-2", ""), &[]).err(), Some(409), "never without the OS's sandbox");
+    for (extra, command) in [("", None), ("&program=zidane", Some("zidane"))] {
+        let mut conn = upgrade(&rig, &host_query("host-1", extra), &[]).unwrap();
+        read_until(&mut conn, "ready");
+        let head = ["exec", "--from-elsewhere", "sandboxed", "--session", SESSION, "-i", "-t", "--", "@/host-1"];
+        let want: Vec<&str> = head.into_iter().chain(command).collect();
+        assert_eq!(script.spawned().last().unwrap().0, want);
+    }
+}
+
+#[test]
+fn withdrawing_the_permission_hangs_up_the_terminals_on_the_host_and_no_other() {
+    let script = Script::new("echo ready; read line; echo \"got:$line\"; sleep 30");
+    let rig = rig_with(script.clone());
+    host_terminals(&rig, true);
+    let mut on_host = upgrade(&rig, &host_query("host-1", ""), &[]).unwrap();
+    read_until(&mut on_host, "ready");
+    let pid = script.spawned()[0].3.unwrap();
+    let mut in_container = upgrade(&rig, &terminal_query(""), &[]).unwrap();
+    read_until(&mut in_container, "ready");
+    host_terminals(&rig, false);
+    assert_eq!(read_close(&mut on_host), (1008, HOST_TERMINALS_OFF.into()));
+    ws_send(&on_host, OPCODE_CLOSE, &1008u16.to_be_bytes());
+    eventually("the reap", || reaped(pid));
+    input(&in_container, json!({"type": "input", "data": "still\r"}));
+    read_until(&mut in_container, "got:still");
+    assert_eq!(upgrade(&rig, &host_query("host-1", ""), &[]).err(), Some(403));
+}
+
+#[test]
+fn a_device_without_the_permission_never_hears_of_what_runs_on_the_host() {
+    let rig = rig();
+    rig.fake.known.lock().unwrap().insert("f".repeat(64), Known { id: "D-2".into(), host_terminals: true });
+    rig.fake.answer("sessions.list", |params| {
+        let secret = if params["instance"] == "host-1" { "psql postgres://me:hunter2@db" } else { "zidane" };
+        Ok(json!({ "sessions": [format!("1797262784-0a1f running detached 2026-12-15T08:06:22Z {secret}")] }))
+    });
+    let mut plain = Events::open(&rig);
+    let (_, state) = plain.next().unwrap();
+    assert_eq!(state["hostTerminals"], json!({"allowed": false, "command": "devsandbox web set D-1 --host-terminals on"}));
+    rig.dashboard.sessions.poll();
+    let asked = |instance: &str| rig.fake.link_calls().iter().filter(|(m, p)| m == "sessions.list" && p["instance"] == instance).count();
+    assert_eq!(asked("host-1"), 0, "with nobody to show it to it isn't asked for");
+
+    let _permitted = rig.dashboard.sessions.watch_host(&"f".repeat(64), Arc::new(AtomicBool::new(true)));
+    rig.dashboard.sessions.poll();
+    assert_eq!(asked("host-1"), 1);
+    assert!(rig.fake.link_calls().iter().any(|(_, p)| p["instance"] == "host-1" && p["device"] == "f".repeat(64)));
+    rig.dashboard.hub.changed();
+    let state = plain.until("the state", |name, data| name == "state" && data["sessions"]["web-1"].is_array());
+    assert!(!state.to_string().contains("hunter2") && state["sessions"]["host-1"].is_null(), "{state}");
+
+    host_terminals(&rig, true);
+    let state = plain.until("the permission", |name, data| name == "state" && data["hostTerminals"]["allowed"] == true);
+    assert_eq!(state["sessions"]["host-1"][0]["program"], "other");
+    host_terminals(&rig, false);
+    let state = plain.until("its end", |name, data| name == "state" && data["hostTerminals"]["allowed"] == false);
+    assert!(!state.to_string().contains("hunter2"), "{state}");
+}
+
+#[test]
+fn ending_a_session_on_the_host_wants_the_permission_and_sends_whose_device_asks() {
+    let rig = rig();
+    let body = json!({"instance": "host-1", "session": "1797262784-0a1f"});
+    let refused = post_json(&rig, "/api/sessions/end", &body, &[]);
+    assert_eq!(refused.status, 403);
+    assert!(refused.json()["error"].as_str().unwrap().contains("`devsandbox web set D-1 --host-terminals on`"));
+    host_terminals(&rig, true);
+    assert_eq!(post_json(&rig, "/api/sessions/end", &body, &[]).status, 200);
+    let ended = rig.fake.link_calls().into_iter().filter(|(m, _)| m == "sessions.rm").collect::<Vec<_>>();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].1["device"], json!(token()));
 }

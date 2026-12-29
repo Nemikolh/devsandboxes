@@ -314,7 +314,7 @@ mod tests {
         let root = b.join("fleet/control_plane");
         let text = instance("web-1", Some(&root.join("cfg"))) + &instance("own", Some(&b.join("mine"))) + &instance("bare", None);
         let state: State = toml::from_str(&text).unwrap();
-        let reach = |trust: Trust, own: &[&Path]| Reach { trust, fleet_root: Some(root.clone()), own: own.iter().map(|p| p.to_path_buf()).collect() };
+        let reach = |trust: Trust, own: &[&Path]| Reach { trust, fleet_root: Some(root.clone()), own: own.iter().map(|p| p.to_path_buf()).collect(), host_terminals: false };
         let worker = reach(Trust::Worker, &[]);
         let code = |r: Result<Target, ApiError>| r.unwrap_err().code;
 

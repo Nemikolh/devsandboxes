@@ -1,4 +1,4 @@
-//! `devsandbox web start|stop|status|devices|rename|revoke|pending|approve|deny`
+//! `devsandbox web start|stop|status|devices|rename|set|revoke|pending|approve|deny`
 //! (docs/reference/web-cli.md): the web dashboard's server, run by the
 //! daemon, its paired devices and the pairing requests waiting for their
 //! code, through the daemon's `web.*`, `webDevices.*` and `webPairing.*`
@@ -6,7 +6,7 @@
 //! and, with `tailscale` on, for its node to ask for a login or be ready.
 //! Approving takes the 6 digits the device shows, never a yes/no
 //! (docs/architecture/web/devices.md).
-//! `rename` and `revoke` take a device id or a unique device name.
+//! `rename`, `set` and `revoke` take a device id or a unique device name.
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -91,6 +91,10 @@ pub fn deny(request: &str, json: bool) -> Result<()> {
 
 pub fn rename(device: &str, name: &str, json: bool) -> Result<()> {
     run(|call, view| rename_with(call, device, name, json, view))
+}
+
+pub fn set(device: &str, host_terminals: bool, json: bool) -> Result<()> {
+    run(|call, view| set_with(call, device, host_terminals, json, view))
 }
 
 pub fn revoke(device: &str, json: bool) -> Result<()> {
@@ -213,9 +217,14 @@ fn devices_text(view: View, list: &[WebDevice]) -> String {
         return "no paired devices\n".into();
     }
     let age = |at| Cell::new(crate::inbox::clock::short_age(at, view.now, view.utc_offset), Role::Dim);
-    let cells: Vec<[Cell; 4]> =
-        list.iter().map(|d| [d.id.as_str().into(), Cell::new(d.name.as_str(), Role::Name), age(d.paired), age(d.last_seen)]).collect();
-    crate::render::table(view.style, &["ID", "NAME", "PAIRED", "LAST SEEN"], &cells)
+    let cells: Vec<[Cell; 5]> = list
+        .iter()
+        .map(|d| {
+            let host_terminals = if d.host_terminals { Cell::from("on") } else { Cell::new("off", Role::Dim) };
+            [d.id.as_str().into(), Cell::new(d.name.as_str(), Role::Name), host_terminals, age(d.paired), age(d.last_seen)]
+        })
+        .collect();
+    crate::render::table(view.style, &["ID", "NAME", "HOST TERMINALS", "PAIRED", "LAST SEEN"], &cells)
 }
 
 fn pending_with(call: &mut Call, json: bool, view: View) -> Result<String> {
@@ -303,6 +312,18 @@ fn rename_with(call: &mut Call, arg: &str, name: &str, json: bool, view: View) -
     shown(json, &renamed, "rename", || view.style.ok(&format!("renamed {} to {}", renamed.id, renamed.name)) + "\n")
 }
 
+fn set_with(call: &mut Call, arg: &str, host_terminals: bool, json: bool, view: View) -> Result<String> {
+    let device = resolve(call, arg)?;
+    let set: WebDevice = result(call("webDevices.set", json!({ "id": device.id, "host_terminals": host_terminals }))?, "webDevices.set")?;
+    shown(json, &set, "set", || {
+        let line = match set.host_terminals {
+            true => format!("{} ({}): host terminals on: it can open {}", set.id, set.name, crate::host_terminals::GIVES),
+            false => format!("{} ({}): host terminals off: what it had open is hung up, its sessions keep running here", set.id, set.name),
+        };
+        view.style.ok(&line) + "\n"
+    })
+}
+
 fn revoke_with(call: &mut Call, arg: &str, json: bool, view: View) -> Result<String> {
     let device = resolve(call, arg)?;
     let answer: Value = result(call("webDevices.revoke", json!({ "id": device.id }))?, "webDevices.revoke")?;
@@ -320,7 +341,7 @@ mod tests {
     }
 
     fn device(id: &str, name: &str) -> WebDevice {
-        WebDevice { id: id.into(), name: name.into(), paired: NOW - 3 * 86_400, last_seen: NOW - 2 * 3600 }
+        WebDevice { id: id.into(), name: name.into(), paired: NOW - 3 * 86_400, last_seen: NOW - 2 * 3600, host_terminals: false }
     }
 
     fn request() -> PairingRequest {
@@ -539,14 +560,14 @@ mod tests {
         let mut d = Daemon::new(vec![device("D-AAAAAAAAAAAA", "iPhone · Safari"), device("D-BBBBBBBBBBBB", "Mac · Firefox")], Response::ok(None, Value::Null));
         let text = devices_with(&mut d.call(), false, view()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0].split_whitespace().collect::<Vec<_>>(), ["ID", "NAME", "PAIRED", "LAST", "SEEN"], "{text}");
-        for want in ["D-AAAAAAAAAAAA", "iPhone · Safari", "3d", "2h"] {
+        assert_eq!(lines[0].split_whitespace().collect::<Vec<_>>(), ["ID", "NAME", "HOST", "TERMINALS", "PAIRED", "LAST", "SEEN"], "{text}");
+        for want in ["D-AAAAAAAAAAAA", "iPhone · Safari", "off", "3d", "2h"] {
             assert!(lines[1].contains(want), "{want}: {text}");
         }
         assert!(lines[2].contains("Mac · Firefox"), "{text}");
 
         let out = devices_with(&mut d.call(), true, view()).unwrap();
-        assert_eq!(data(&out)["devices"][1], json!({"id": "D-BBBBBBBBBBBB", "name": "Mac · Firefox", "paired": NOW - 3 * 86_400, "last_seen": NOW - 7200}));
+        assert_eq!(data(&out)["devices"][1], json!({"id": "D-BBBBBBBBBBBB", "name": "Mac · Firefox", "paired": NOW - 3 * 86_400, "last_seen": NOW - 7200, "host_terminals": false}));
 
         let mut none = Daemon::new(vec![], Response::ok(None, Value::Null));
         assert_eq!(devices_with(&mut none.call(), false, view()).unwrap(), "no paired devices\n");
@@ -652,6 +673,20 @@ mod tests {
         assert_eq!(d.sent, [("webDevices.revoke".to_string(), json!({"id": "D-BBBBBBBBBBBB"}))]);
         let out = revoke_with(&mut Daemon::new(two_iphones(), Response::ok(None, json!({"ok": true}))).call(), "Mac · Firefox", true, view()).unwrap();
         assert_eq!(data(&out), json!({"ok": true}));
+    }
+
+    #[test]
+    fn setting_host_terminals_names_the_device_by_id_and_says_what_it_gives() {
+        for (on, says) in [
+            (true, "on: it can open a shell on this host as you, inside the OS's sandbox, in every instance with `isolation = \"none\"`"),
+            (false, "off: what it had open is hung up, its sessions keep running here"),
+        ] {
+            let answer = WebDevice { host_terminals: on, ..device("D-CCCCCCCCCCCC", "Mac · Firefox") };
+            let mut d = Daemon::new(two_iphones(), Response::ok(None, serde_json::to_value(answer).unwrap()));
+            let out = set_with(&mut d.call(), "Mac · Firefox", on, false, view()).unwrap();
+            assert_eq!(out, format!("D-CCCCCCCCCCCC (Mac · Firefox): host terminals {says}\n"));
+            assert_eq!(d.sent, [("webDevices.set".to_string(), json!({"id": "D-CCCCCCCCCCCC", "host_terminals": on}))]);
+        }
     }
 
     #[test]

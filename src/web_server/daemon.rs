@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use super::devices::Known;
 use crate::serve::api::{PairingOpened, PairingWaited};
 use crate::serve::client::{self, Conn, Streamed};
 use crate::serve::endpoint;
@@ -48,7 +49,7 @@ pub type OnNote<'a> = dyn FnMut(&str, &Value) + 'a;
 pub trait Daemon: Send + Sync {
     fn open(&self, name: &str, address: &str) -> Result<PairingOpened, DaemonError>;
     fn waiter(&self) -> Result<Box<dyn Waiter>, DaemonError>;
-    fn verify(&self, token: &str) -> Result<Option<String>, DaemonError>;
+    fn verify(&self, token: &str) -> Result<Option<Known>, DaemonError>;
     fn link(&self) -> Result<Box<dyn Link>, DaemonError>;
     fn run_verb(&self, verb: &str, params: Value, on: &mut OnNote) -> Result<(), VerbFailed>;
 }
@@ -88,6 +89,7 @@ fn call<T: DeserializeOwned>(conn: &mut Conn, method: &str, params: Value) -> Re
 #[derive(Deserialize)]
 struct DeviceVerified {
     device: Option<String>,
+    host_terminals: bool,
 }
 
 impl Daemon for Socket {
@@ -99,9 +101,9 @@ impl Daemon for Socket {
         Ok(Box::new(SocketWaiter(connect()?)))
     }
 
-    fn verify(&self, token: &str) -> Result<Option<String>, DaemonError> {
+    fn verify(&self, token: &str) -> Result<Option<Known>, DaemonError> {
         let verified: DeviceVerified = call(&mut connect()?, "webDevices.verify", json!({ "token": token }))?;
-        Ok(verified.device)
+        Ok(verified.device.map(|id| Known { id, host_terminals: verified.host_terminals }))
     }
 
     fn link(&self) -> Result<Box<dyn Link>, DaemonError> {

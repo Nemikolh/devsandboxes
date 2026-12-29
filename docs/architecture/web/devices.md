@@ -18,7 +18,8 @@ Code: `src/web_devices/devices.rs` (`Devices`, `Device`, `device_name`,
 `<data>/devsandbox/web-devices.json` (`daemon_config::WEB_DEVICES`), a
 versioned JSON document: per device an `id` (`D-` and 12 Crockford
 characters, `broker::fresh_id`), a `name`, `paired` and `last_seen` (unix
-seconds) and `token_sha256`. A device's token is 32 random bytes,
+seconds), `token_sha256` and, when on, `host_terminals`: it may open
+[terminals on the host](../instances/lifecycle.md#terminals-from-elsewhere). A device's token is 32 random bytes,
 hex-encoded, handed out once by `Devices::mint` as the browser's cookie;
 the file keeps only its SHA-256, so reading the file lets no one in.
 
@@ -38,9 +39,9 @@ the file keeps only its SHA-256, so reading the file lets no one in.
   (`InvalidName`, which `Devices::mint` and `Devices::rename` return
   through their error).
 - **Calls.** `mint` adds a device and returns it with its token; `list`
-  returns `Device`s, which carry no hash; `rename` and `revoke` find a
+  returns `Device`s, which carry no hash; `rename`, `set_host_terminals` and `revoke` find a
   device by id (`None` / `false` when there is none); `verify` hashes a
-  token and returns the matching device's id. A verify writes `last_seen`
+  token and returns the matching device. A verify writes `last_seen`
   only when it is more than `LAST_SEEN_EVERY` (an hour) old, so most only
   read.
 - **Out of every container.** The file and its lock are among
@@ -123,7 +124,7 @@ daemon.
 
 - **Topic `web`.** `Pairings::on_change` publishes `webPairing.changed`
   (`publish_web_pairing`) and wakes the Inbox mirror (below); the API publishes `webDevices.changed` after an
-  approval, a rename or a revoke (`WebPairing::devices_changed`), never
+  approval, a rename, a `webDevices.set` or a revoke (`WebPairing::devices_changed`), never
   after a verify: the web server drops its cached verifies on it, so a
   verify's `last_seen` write announcing itself would flush them over and
   over.
@@ -156,6 +157,9 @@ daemon.
 - **Local only.** `lent::admit` refuses `webPairing.*`, `webDevices.*`
   and a `subscribe` to `web` to every fleet peer, under either trust, and
   none of them takes a `machine`: the devices are this host's.
+  `webDevices.set` is this host's command line's alone
+  (`HostCaller::CommandLine`): not the dashboard's, the web server's or another
+  client's.
 
 ## Approving surfaces
 

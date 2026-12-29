@@ -1164,7 +1164,7 @@ mod tests {
             let call = &mut |_: &str, _| Ok(crate::serve::proto::Response { id: None, result: answer.take(), error: None });
             machine_info(call, "box").unwrap()
         };
-        let base = json!({"name": "box", "kind": "ssh", "target": "box", "command": null, "agent": false});
+        let base = json!({"name": "box", "kind": "ssh", "target": "box", "command": null, "agent": false, "host_terminals": false});
         let with = |extra: Value| {
             let mut v = base.clone();
             v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());

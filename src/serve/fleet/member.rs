@@ -4,10 +4,10 @@
 //!
 //! Only the daemon writes it: `member.set` ([`call`]) and [`set_fleet`] (an
 //! accepted membership log), both through [`update`]. `[caps]`, `dev-builds`
-//! and the `[[agent]]` grants have no `member.*` call. `member.*` is local
-//! only: `[allow]` is this host's own grant, never a peer's or the control
-//! plane's to set. Everything is re-read at each use, so nothing is cached
-//! to invalidate.
+//! and the `[[agent]]` and `[[host-terminals]]` grants have no `member.*`
+//! call. `member.*` is local only: `[allow]` is this host's own grant, never
+//! a peer's or the control plane's to set. Everything is re-read at each
+//! use, so nothing is cached to invalidate.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ pub struct Member {
     pub caps: SoftCaps,
     #[serde(rename = "agent", skip_serializing_if = "Vec::is_empty")]
     pub agent: Vec<Grant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub host_terminals: Vec<Grant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,11 +175,13 @@ pub fn check(member: &Member) -> Result<()> {
         bail!("`roots`: `{}` is not an absolute path", bad.display());
     }
     member.caps.check()?;
-    let mut names = std::collections::BTreeSet::new();
-    for g in &member.agent {
-        check_member_name(&g.name).with_context(|| format!("`agent`: `{}`", g.name))?;
-        if !names.insert(&g.name) {
-            bail!("`agent`: two grants for `{}`", g.name);
+    for (what, grants) in [("agent", &member.agent), ("host-terminals", &member.host_terminals)] {
+        let mut names = std::collections::BTreeSet::new();
+        for g in grants {
+            check_member_name(&g.name).with_context(|| format!("`{what}`: `{}`", g.name))?;
+            if !names.insert(&g.name) {
+                bail!("`{what}`: two grants for `{}`", g.name);
+            }
         }
     }
     member.allow.check()

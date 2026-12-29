@@ -1,6 +1,6 @@
 // The state grouped as the page shows it: config root, then sandbox, then instance.
 
-import { actions, status, terminalReady, type Status } from '../shared/status.ts';
+import { actions, noTerminal, status, terminalReady, type NoTerminal, type Status } from '../shared/status.ts';
 import type { Job, State, Verb } from '../shared/wire.ts';
 
 export interface InstanceView {
@@ -9,6 +9,7 @@ export interface InstanceView {
   drift: boolean;
   actions: Verb[];
   terminal: boolean;
+  noTerminal: NoTerminal | null;
   running: Job | null;
   cpu: Gauge | null;
   mem: Gauge | null;
@@ -58,7 +59,8 @@ export function group(state: State): RootView[] {
       status: status(row),
       drift: row.drift,
       actions: actions(row),
-      terminal: terminalReady(row),
+      terminal: terminalReady(row, state.hostTerminals),
+      noTerminal: noTerminal(row, state.hostTerminals),
       running: running.get(row.name) ?? null,
       ...(row.status.state === 'running' ? usage(row) : { cpu: null, mem: null }),
     });

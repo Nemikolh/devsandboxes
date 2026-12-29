@@ -34,6 +34,12 @@ export interface State {
   instances: InstanceRow[];
   jobs: Job[];
   sessions: Record<string, SessionInfo[]>;
+  hostTerminals: HostTerminals;
+}
+
+export interface HostTerminals {
+  allowed: boolean;
+  command: string;
 }
 
 export interface SessionInfo {

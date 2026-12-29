@@ -391,9 +391,11 @@ Only a browser that is one of the daemon's paired devices gets past it
   address (429, `retryAfter: 1`); concurrent requests with one token
   share one verify, and one that fails in any way (a panic too) answers
   them an error and frees its slot (`Flight`); tokens that verified cached, least recently used out
-  past 1000, never those that didn't; a daemon that can't answer is 503
-  (`the devsandbox daemon: …`), never 401. `track` registers what is
-  open under a token (an event stream, a terminal) with a closer; a
+  past 1000, never those that didn't, each with whether it has the
+  [host terminals permission](../instances/lifecycle.md#terminals-from-elsewhere) (`Known`); a daemon that can't answer is 503
+  (`the devsandbox daemon: …`), never 401. `follow` registers what is
+  open under a token (an event stream, a terminal) with a follower, told
+  at each re-check who the token is now, or that it is no one; a
   generation counter re-verifies one verified before a change. Re-checks
   run on one worker thread, a token at a time, a pass per change (a
   change during a pass schedules one more), so a change never blocks
@@ -401,8 +403,8 @@ Only a browser that is one of the daemon's paired devices gets past it
   5 s, or at the next pass, while its token stays open.
 - **Changes.** The `Watcher`'s connection (*State*) is subscribed to
   topic `web`: every `webDevices.changed`, and every (re)connect, calls
-  `Devices::changed` (cache cleared, open tokens re-verified, a revoked
-  one's closers run: an event stream's socket is shut).
+  `Devices::changed` (cache cleared, open tokens re-verified, their
+  followers told: a revoked one's event stream is shut).
 - **Cookies.** `devsandbox_web` holds a device's token (`device_cookie`:
   `HttpOnly`, `SameSite=Strict`, `Path=/`, a 400-day `Max-Age`, the
   longest browsers keep); `devsandbox_pair` a pairing request's id and
@@ -485,7 +487,9 @@ event streams read:
   count from 1.
 - **Sessions.** `Sessions` polls `sessions.list` every 3 s, on one
   connection per poll, for the rows `status::terminal_ready` (running,
-  no phase) with a root; `running` keeps a listing's `running` lines
+  no phase) with a root. Those on the host are asked for with the token of
+  a device that has the permission, while one's event stream is open, and
+  kept apart (`Shown`); `running` keeps a listing's `running` lines
   and `program_of`
   names what the page starts (`env TERM=… COLORTERM=…` then `zidane`, or
   the login shell's first 24 characters), else `other`. `state`'s
@@ -495,21 +499,24 @@ event streams read:
   in UTC); an instance without any is absent. A failed listing
   keeps that instance's last sessions; a poll that can't connect changes
   nothing. `POST /api/sessions/end {instance, session}` (an id
-  `<10 digits>-<4 hex>`, 400 otherwise; 404 an unknown instance) calls
+  `<10 digits>-<4 hex>`, 400 otherwise; 404 an unknown instance; 403 one on
+  the host, without the permission) calls
   `sessions.rm {root, instance, id}` (500 with its error) and asks for a
   poll at once (`refresh`; asked mid-poll, one more runs after it); 200
   `{ok: true}`. Both write bodies are JSON (400 otherwise) of at most
   4096 bytes (413).
 - **The stream.** `GET /api/events` (`events::stream`): `state` with
-  `{daemon: {connected, error}, roots, instances, jobs, sessions}`
-  (`Dashboard::state`, the page's `State`), each job's output so far
+  `{daemon: {connected, error}, roots, instances, jobs, sessions,
+  hostTerminals: {allowed, command}}` (`Dashboard::state`, the page's
+  `State`), made for the stream's own device: `sessions` has those on the
+  host only while it has the permission, each job's output so far
   (`output`, `{job, data}`), then live: each output chunk at once, and
   `state` again 50 ms after the first change of a burst, once; `: ping`
   every 25 s. A stream subscribes to the `Hub` under the jobs' lock
   (`Jobs::subscribe`), as output is published under it, so each chunk
   arrives once. One that falls 4 MiB of output behind is ended (the
-  page reconnects and gets it whole). It is `track`ed under its token:
-  a revocation shuts its socket (`EventStream::shutter`) and ends it;
+  page reconnects and gets it whole). It `follow`s its token:
+  a changed permission sends `state` again, a revocation shuts its socket (`EventStream::shutter`) and ends it;
   a client gone is noticed within a second (`EventStream::hung_up`).
 
 ## Terminals
@@ -521,12 +528,14 @@ HTTP status before any upgrade: `Host` (421), `Origin` as for a write
 (401; 503 when it can't be verified, too many verifies included),
 `parse_terminal` (`instance`, `session` a session id, `program` `shell`
 or `zidane`, `cols` and `rows` 1 to 1000; 400), and a watched instance
-`status::terminal_ready` (409). Then `ws::accept`, and `attach`:
+`status::terminal_ready` (409; 403 one on the host, without the
+permission). Then `ws::accept`, and `attach`:
 
-- **The program.** `Exec` runs `<this binary> exec --session <id> -i
-  -t -- <instance> env TERM=xterm-256color COLORTERM=truecolor
+- **The program.** `Exec` runs `<this binary> exec --from-elsewhere
+  containers --session <id> -i -t -- @/<instance> env TERM=xterm-256color COLORTERM=truecolor
   <program>` (`exec_args`; `--` so neither the instance nor the program
-  parses as a flag) on a PTY (`open_pty`, portable-pty) of the page's
+  parses as a flag, `@/` so it is never another machine's; on the host
+  `sandboxed`, and the program without the `env`, the PTY's own reaching it) on a PTY (`open_pty`, portable-pty) of the page's
   size, with this process's environment but `TS_AUTHKEY` and
   `TS_AUTH_KEY` (`pty_command`) plus `TERM=xterm-256color`, in
   `$HOME`. `<program>` is `zidane` or `exec`'s own login shell
@@ -548,8 +557,9 @@ or `zidane`, `cols` and `rows` 1 to 1000; 400), and a watched instance
   closes the socket 1000 `exit <code>`. The page closing (or the socket
   failing) sends `exec` SIGHUP, then SIGKILL if it is still there after
   5 s (`GRACE`), and waits for the reader thread, which reaps it. A
-  revoked device's terminal (`track`ed under its token) is closed 1008
-  `device revoked` and its `exec` hung up the same way; from the close
+  revoked device's terminal is closed 1008
+  `device revoked`, one on the host 1008 `host terminals off` once the
+  permission is withdrawn, and its `exec` hung up the same way; from the close
   on, nothing the page sends reaches the PTY. A spawn that fails closes
   1011 `can't start devsandbox exec: …` (120 characters at most).
 - **Signals.** They go through `ChildSlot` to `exec`'s process group
