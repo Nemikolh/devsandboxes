@@ -118,8 +118,7 @@ impl Kept {
         };
         let on_its_terminal = || -> Result<Vec<Process>> {
             let meta = meta_in(&dir)?;
-            let found = found(&meta, id, &Table::default());
-            Ok(found.inside.into_iter().filter(|p| Some(p.sid) == meta.pid).collect())
+            Ok(found(&meta, id, &Table::default()).on_terminal_of(&meta))
         };
         if running()? {
             ask_to_end(&on_its_terminal()?, libc::SIGHUP);

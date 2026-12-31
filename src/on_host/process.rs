@@ -20,6 +20,10 @@ pub(super) struct Process {
 }
 
 impl Process {
+    pub(super) fn started(&self) -> u64 {
+        self.stamp.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
+    }
+
     pub(super) fn came_from(&self, stamp: &str) -> bool {
         let number = |stamp: &str| -> Option<(u64, String)> {
             let (at, boot) = stamp.split_once('@')?;

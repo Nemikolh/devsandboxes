@@ -612,6 +612,20 @@ fn bwrap_refused(said: &str, restricted: bool, obstacle: impl FnOnce() -> Option
 #[cfg(not(target_os = "macos"))]
 const ENTER_ARG: &str = "__os-sandbox-enter";
 
+const TERMINAL_VAR: &str = "DEVSANDBOX_TAKES_TERMINAL";
+
+pub(super) fn hand_terminal(bwrap: &mut Command, terminal: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    bwrap.stdin(terminal.try_clone()?).stdout(terminal.try_clone()?).stderr(terminal.try_clone()?).env(TERMINAL_VAR, "1");
+    unsafe {
+        bwrap.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        })
+    };
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn enter_if_asked() {
     use std::os::unix::process::CommandExt;
@@ -630,7 +644,13 @@ pub(crate) fn enter_if_asked() {
     for key in [libc::SIGINT, libc::SIGQUIT] {
         unsafe { libc::signal(key, libc::SIG_DFL) };
     }
-    let e = Command::new(&program).args(args).exec();
+    if std::env::var_os(TERMINAL_VAR).is_some() {
+        unsafe {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+        }
+    }
+    let e = Command::new(&program).args(args).env_remove(TERMINAL_VAR).exec();
     eprintln!("cannot run `{}`: {e}", program.display());
     std::process::exit(if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 });
 }

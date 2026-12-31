@@ -19,7 +19,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use super::os_sandbox::Begun;
+use super::os_sandbox::{self, Begun};
 use super::host::{cannot_run_code, command, enterable, logins, or_shell};
 use crate::commands::exec::{Exec, checked_session_id, choose_session, command_flags, mint_session_id, shell_flags};
 use crate::devsbd::pty_session::{NotStarted, put_on};
@@ -170,23 +170,11 @@ fn start(key: &str, info: &Instance, id: &str, from: Option<Elsewhere>, terminal
     let cannot = |e: io::Error| NotStarted { message: format!("warning: cannot run `{program}` in `{key}`: {e}\n"), code: cannot_run_code(&e) };
     let ready = command(key, info, argv, &info.folder, id, |base| logins(key, info, base, program)).map_err(refused)?;
     let mut ready = ready.map_err(cannot)?;
-    put_on(&mut ready.command, terminal).map_err(cannot)?;
-    if cfg!(target_os = "linux") && !info.os_sandbox.off {
-        deaf_to_the_keyboard(&mut ready.command);
+    match cfg!(target_os = "linux") && !info.os_sandbox.off {
+        true => os_sandbox::hand_terminal(&mut ready.command, terminal).map_err(cannot)?,
+        false => put_on(&mut ready.command, terminal).map_err(cannot)?,
     }
     ready.spawn().map_err(cannot)
-}
-
-fn deaf_to_the_keyboard(bwrap: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        bwrap.pre_exec(|| {
-            for key in [libc::SIGINT, libc::SIGQUIT] {
-                libc::signal(key, libc::SIG_IGN);
-            }
-            Ok(())
-        })
-    };
 }
 
 fn overheard<T>(dir: &Path, f: impl FnOnce() -> T) -> (T, String) {

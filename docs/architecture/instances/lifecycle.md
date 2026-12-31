@@ -455,6 +455,10 @@ before, and never pid 0 or 1 or a group (`on_host::process::signal`).
   SIGTERM to the rest, each with SIGCONT, then SIGKILL after 2 s (to the
   namespace's first process on Linux, which takes all with it). It prints
   how many ended; nothing running is a success that says so.
+- **`exec --end <id>`** (`Kept::end_session`) ends what is on the session's
+  terminal and leaves what detached from it. On Linux that terminal is the
+  program's own, inside: the first process there to lead a session
+  (`Found::on_terminal_of`).
 - **`stop --all`** means every instance with something running, so it takes
   these too.
 - `stop` and `rm` typed in one of the instance's own processes, possible

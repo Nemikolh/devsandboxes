@@ -242,6 +242,13 @@ never through `PATH`, which a config can set.
   behind. bwrap is started ignoring it, and what it starts first is
   `devsandbox` itself (`os_sandbox::enter_if_asked`), which takes the signals
   back and becomes the program.
+- **A session's terminal belongs to the program**, not to bwrap
+  (`os_sandbox::hand_terminal`): bwrap leads a session without a terminal, and
+  `devsandbox` inside starts another, takes the terminal and becomes the
+  program, as in a container. With bwrap leading, the terminal's process group
+  is one that can't be seen from inside, and `dash` ends with an error when it
+  gives the terminal back. A process group alone wouldn't do: Ctrl-Z would
+  stop a program that nothing resumes.
 - **The caller's stdin, stdout and stderr go to the program alone**
   (`os_sandbox::Handed`). A process of bwrap's lives as long as anything in
   the namespace, and would keep a pipe open that its reader waits on. So

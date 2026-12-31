@@ -54,6 +54,14 @@ struct Found {
     inside: Vec<Process>,
 }
 
+impl Found {
+    fn on_terminal_of(self, meta: &Meta) -> Vec<Process> {
+        let leads = |p: &&Process| Some(p.ppid) == self.first && p.sid == p.pid;
+        let program = self.inside.iter().filter(leads).min_by_key(|p| (p.started(), p.pid)).map(|p| p.pid);
+        self.inside.into_iter().filter(|p| Some(p.sid) == meta.pid || Some(p.sid) == program).collect()
+    }
+}
+
 struct Facts<'a> {
     all: &'a [Process],
     marked: &'a dyn Fn(&Process) -> bool,
@@ -416,6 +424,24 @@ mod tests {
         assert_eq!(inside(meta, &all, &[]), (Some(11), vec![12, 13, 14]), "detached or not, and never bwrap or the first one");
         let reused = meta.replace("born 11 11.0/11@b", "born 11 3.0/3@b");
         assert_eq!(inside(&reused, &all, &[]), (None, vec![]), "another process has its pid now");
+    }
+
+    #[test]
+    fn a_sessions_terminal_is_its_programs_and_not_what_detached_from_it() {
+        let on = |all: &[Process], meta: &str| {
+            let found = found_in(&records::parse_meta(meta), &Facts { all, marked: &|_| false });
+            found.on_terminal_of(&records::parse_meta(meta)).iter().map(|p| p.pid).collect::<Vec<_>>()
+        };
+        let contained = "born 11 11.0/11@b\ninit 11\nborn 10 10.0/10@b\npid 10\npgid 10\n";
+        let detached = process(14, 11, 14);
+        let program = process(12, 11, 12);
+        let all = [process(10, 5, 10), process(11, 10, 10), detached.clone(), program, process(13, 12, 12), process(15, 14, 14)];
+        assert_eq!(on(&all, contained), [12, 13], "the first to lead a session inside is the program");
+        let wrapped = [process(20, 11, 20), Process { stamp: "9.0/9@b".into(), ..process(30, 11, 30) }, process(11, 10, 10)];
+        assert_eq!(on(&wrapped, contained), [30], "first by its start, as pids are given again");
+        assert_eq!(on(&[process(11, 10, 10), process(12, 11, 10)], contained), [12], "before it took the terminal");
+        let bare = "born 10 10.0/10@b\npid 10\npgid 10\n";
+        assert_eq!(on(&[process(10, 9, 10), process(12, 10, 10)], bare), [10, 12]);
     }
 
     #[test]

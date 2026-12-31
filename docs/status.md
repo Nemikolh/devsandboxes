@@ -1251,6 +1251,8 @@ is frozen: no new work on it.
     `exec`s already open: the new one isn't mounted over.
   - Only x86_64 and aarch64. A git dir whose `config` or `hooks` is a symlink
     is refused.
+  - An interactive `sh` (dash) that isn't in a session, as in `exec app -- sh |
+    tee log`, ends with exit code 2: its terminal is led from outside.
 - Logins with `isolation = "none"`: git and Claude Code only, and only in
   `exec`: lifecycle commands don't get them.
   → [host](architecture/credentials/host.md)

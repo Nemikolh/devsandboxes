@@ -795,6 +795,26 @@ fn a_session_lasts_without_the_oss_sandbox_too() {
 }
 
 #[test_utils::host_test]
+fn a_plain_shell_and_its_exit_code_survive_the_oss_sandbox() -> Result<(), String> {
+    let host = Host::new("plain-shell", "");
+    host.run();
+    for (typed, code) in [("exit\r", 0), ("exit 7\r", 7)] {
+        let mut shell = host.terminal(&["exec", "app", "--", "/bin/sh"]);
+        shell.types("echo in$((1+1))\r");
+        shell.shows("in2");
+        shell.types(typed);
+        assert_eq!(shell.code(), Some(code), "{typed:?}");
+    }
+    let mut alone = host.terminal(&["exec", "app", "--", "/bin/sh", "-c", "echo ready; read -r line; echo got-$line; exit 3"]);
+    alone.shows("ready");
+    alone.types("\x1a");
+    alone.types("more\r");
+    alone.shows("got-more");
+    assert_eq!(alone.code(), Some(3), "Ctrl-Z stops nothing that nobody could resume");
+    Ok(())
+}
+
+#[test_utils::host_test]
 fn the_keyboard_and_the_size_reach_the_program_of_a_session() -> Result<(), String> {
     let host = Host::new("keys", "");
     host.run();
