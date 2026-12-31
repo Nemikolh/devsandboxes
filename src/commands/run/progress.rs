@@ -127,6 +127,12 @@ pub(crate) fn rollback(instance_id: &str, branch_start: Option<&str>) {
         }
         crate::commands::rm::forget_own_dir(&key, instance_id);
     }
+    if let Some(rt) = info.services_on.map(crate::runtime::of) {
+        match rt.list(false, crate::runtime::NAME_PREFIX) {
+            Ok(_) => crate::commands::rm::remove_services(rt, &info.project, instance_id),
+            Err(e) => warn(&format!("{} is not reachable, any service of `{key}` and its network stay there", rt.name()), e),
+        }
+    }
     crate::commands::rm::remove_bind_dirs(&info.bind_dirs, info.config_dir.as_deref(), &info.instance_id, |_| {});
     if let Err(e) = crate::commands::rm::remove_folder_worktrees(&info.folders, true) {
         warn("`folders` worktrees", e);

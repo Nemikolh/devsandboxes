@@ -151,8 +151,9 @@ fn fits(row: &InstanceRow, want: Want) -> bool {
         return match want {
             Want::Any => true,
             Want::Live => row.machine.is_none(),
-            Want::Running => row.machine.is_none() && !row.activity.is_empty() && !in_flight,
-            Want::Stopped | Want::Rebuild => false,
+            Want::Running => row.machine.is_none() && !in_flight && !(row.activity.is_empty() && row.services.is_empty()),
+            Want::Stopped => row.machine.is_none() && !in_flight && !row.services.is_empty(),
+            Want::Rebuild => false,
         };
     }
     match want {
@@ -297,13 +298,14 @@ mod tests {
             there.activity.sessions = 1;
             let mut busy = host("busy", None);
             busy.activity.runs = 1;
-            vec![host("here", None), busy, there, up("web", None), down("old", None)]
+            let with_db = InstanceRow { services: vec!["db".into()], ..host("with-db", None) };
+            vec![host("here", None), busy, there, with_db, up("web", None), down("old", None)]
         };
         let offered = |verb: &str| run(&[verb], None, true, rows(), Some(0), None).asked[0].1.clone();
-        assert_eq!(offered("exec"), ["@/busy", "@/here", "@/web"]);
-        assert_eq!(offered("rm"), ["@/busy", "@/here", "@/old", "@/web", "a/there"]);
-        assert_eq!(offered("stop"), ["@/busy", "@/web"]);
-        assert_eq!(offered("start"), ["@/old"]);
+        assert_eq!(offered("exec"), ["@/busy", "@/here", "@/web", "@/with-db"]);
+        assert_eq!(offered("rm"), ["@/busy", "@/here", "@/old", "@/web", "@/with-db", "a/there"]);
+        assert_eq!(offered("stop"), ["@/busy", "@/web", "@/with-db"]);
+        assert_eq!(offered("start"), ["@/old", "@/with-db"]);
         assert_eq!(offered("rebuild"), ["@/old", "@/web"]);
     }
 

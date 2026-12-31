@@ -417,6 +417,8 @@ that nothing suggests more. Mechanism: [lifecycle](lifecycle.md#on-the-host),
   onto the host; an image or a mount that is silently ignored reads as if it
   applied. `SandboxProperties::needing_a_container` destructures every
   field, so a new one has to be sorted.
+- **Services are containers still**, as a database has no reason to run on
+  the host, and only a sandbox that lists some needs a runtime.
 - **Never a fallback.** A host with no runtime refuses a sandbox without the
   key: a sandbox written for a container trusts it to be there.
 - **The OS's sandbox is on by default, and a requirement.** Why: a host
@@ -540,6 +542,28 @@ Each `port-env` entry is chosen once, at `run`, and recorded until `rm`
   hash of the name, which collides, may be taken and moves with a name;
   forwards, since the server itself binds the host's port here and two still
   meet on it; holding the port open, which the server would then find taken.
+
+## A host instance reaches a service by a port
+
+With `isolation = "none"` a service's port is published on 127.0.0.1 and
+given in an env var, `port-env = { DB_PORT = "db:5432" }`
+([mechanism](lifecycle.md#services-on-the-host)).
+
+- **A port, not a name.** Why: two instances each have a `db`, and this host
+  has one namespace for names. The port is the instance's own, and it
+  is found the way its other ports are. Rejected: writing `/etc/hosts`,
+  which needs root and is shared by both; the daemon's forwards, which stop with it
+  and need its helper in the service's container.
+- **A global service needs a fixed port in its own `ports`.** Why: it is one
+  container, made by whichever instance comes first, and a port can't be
+  added to a container that exists. Rejected: choosing one per instance; a
+  port chosen at the first `run`, which would then need a record of its own.
+- **The services' runtime is recorded in a field of its own**
+  (`services_on`). Why: `runtime` means a container of the instance's to
+  every reader: status, stats, moves, boot. Rejected: `runtime` with
+  `container = false`.
+- **Published on loopback only**, whatever a container's `ports` default is,
+  as nobody asked for it to be seen from the network.
 
 ## Only known dependencies are installed
 

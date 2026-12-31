@@ -363,6 +363,7 @@ mod tests {
             project: project.into(),
             container: "devsandbox-web".into(),
             runtime: None,
+            services_on: None,
             folder: "/home/u/site".into(),
             base_folder: "/home/u/site".into(),
             checkout: None,

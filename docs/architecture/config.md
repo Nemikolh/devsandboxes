@@ -75,7 +75,9 @@ A fourth table, `[profiles.*]`, is typed at parse.
   ([host](credentials/host.md)), and `os-sandbox` and `os-sandbox-write`
   are allowed, which every other sandbox refuses
   ([os-sandbox](instances/os-sandbox.md)), as is `port-env`
-  (`check_port_env`; [ports](instances/lifecycle.md#ports)).
+  (`check_port_env`, `Config::check_service_ports`;
+  [ports](instances/lifecycle.md#ports)). `runtime` goes with it only when
+  the sandbox has `services`.
 - **Profiles**: `[profiles.*]` deserialize into `Profile` (no fields yet,
   `deny_unknown_fields`); `Config::validate`, run by both parsers, checks
   their names.

@@ -115,8 +115,11 @@ bubblewrap, which `devsandbox install deps` sets up; the error says so. After
 instance's own GitHub repos only) and Claude Code by env; without, they have
 no login, or the user's own with `os-sandbox = false`. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
 `ps` and `logs --build` work on it, `code` opens its folder, and
-`start`, `rebuild`, `logs`, `inspect` and `port` are refused (`--all` skips
-it). When its sandbox has `port-env`, each instance has ports of its own in
+`rebuild`, `logs`, `inspect` and `port` without `--service` are refused, and so
+is `start` when it has no services (`--all` skips it). Its `services` run in
+containers, stopped by `stop`; `start` brings them back, after a reboot too, and
+runs no lifecycle command. They have no hostname there: use
+`127.0.0.1` and the port in the variable its `port-env` names (`$DB_PORT`). When its sandbox has `port-env`, each instance has ports of its own in
 those env vars, the same until `rm`: start servers on `$PORT`, not on a fixed
 port. `run` prints them (`port: PORT=3001 (3000 is taken)`), and `ports` in
 `run --json` and `ps --json` has them. `ps` counts what runs in it, `host (1 session, 2 runs)`: a run is an

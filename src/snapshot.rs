@@ -811,7 +811,7 @@ impl Engines for HostEngines {
 }
 
 pub fn runtimes_in_use(default: Runtime, state: &State) -> Vec<Runtime> {
-    let recorded: BTreeSet<Runtime> = state.instances.values().filter_map(Instance::runtime).filter(|rt| *rt != default).collect();
+    let recorded: BTreeSet<Runtime> = state.instances.values().filter_map(Instance::services_runtime).filter(|rt| *rt != default).collect();
     std::iter::once(default).chain(recorded).collect()
 }
 
@@ -1002,7 +1002,7 @@ fn join(dir: &Path, state: anyhow::Result<State>, view: &RuntimeView) -> Snapsho
                     Some(ServiceUser {
                         instance: name.clone(),
                         id: inst.instance_id.clone(),
-                        runtime: inst.runtime()?,
+                        runtime: inst.services_runtime()?,
                         services: resolved.get(&inst.sandbox).map(|f| f.services.clone()).unwrap_or_default(),
                     })
                 })
@@ -1254,6 +1254,10 @@ mod tests {
         .unwrap();
         let here = default_runtime();
         assert_eq!(runtimes_in_use(here, &state), [here], "the default one only, for the header");
+        let elsewhere = Runtime::ALL.into_iter().find(|rt| *rt != here).unwrap();
+        let mut with_services = State::default();
+        with_services.instances.insert("a".into(), Instance { services_on: Some(elsewhere), ..state.instances["a"].clone() });
+        assert_eq!(runtimes_in_use(here, &with_services), [here, elsewhere], "its services are there");
         let resolved = BTreeMap::from([("web".to_string(), facts(&[], &[]))]);
         let row = |view: &RuntimeView| instance_row("a", &state.instances["a"], None, view, &resolved, 0);
         for view in [listing(&[ps_labeled("devsandbox-a", "other", "")]), RuntimeView::disk()] {

@@ -137,6 +137,29 @@ containerEnv = { APP_URL = "http://localhost:${containerEnv:PORT}" }
 
 The first instance gets 3000 and the next one 3001, or the next port that is free. `run` prints it, and it stays the same until `rm`, so bookmarks keep working. Your server has to read the variable: `vite --port $PORT`, for example. A changed `port-env` applies to new instances.
 
+### Services
+
+A database or a cache still runs in a container, on your container runtime. List it in `services` and name a variable for its port:
+
+```toml title="devsandboxes.toml"
+[services.db]
+image = "postgres:17"
+env = { POSTGRES_HOST_AUTH_METHOD = "trust" }
+
+[sandbox.web]
+folder = "../my-app"
+isolation = "none"
+services = ["db"]
+port-env = { PORT = 3000, DB_PORT = "db:5432" }
+containerEnv = { DATABASE_URL = "postgres://postgres@127.0.0.1:${containerEnv:DB_PORT}/postgres" }
+```
+
+Each instance has a database of its own, on a port of its own. The name `db` means nothing on your host, so connect to `127.0.0.1` and that port. It isn't open to your network, but every program on your host can reach it.
+
+A service with `scope = "global"` is shared by all instances, so its port has to be fixed: `ports = ["127.0.0.1:5432:5432"]` on the service.
+
+`devsandbox stop` stops an instance's services too. `devsandbox start` brings them back, also after a reboot.
+
 ### Letting it write more
 
 Other paths outside the folder are read-only, the caches of tools such as Gradle and Maven included. Name those you need:
@@ -160,10 +183,10 @@ Signing with your own identity needs the keychain, and some tools need more than
 
 ### What you get
 
-What you get is the rest of devsandbox: a worktree and branch per instance, the lifecycle commands, `containerEnv` and `remoteEnv`, `devsandbox exec` in the right folder, and a row in `ps` and the dashboard, whose status reads `host`. No container runtime needs to be installed.
+What you get is the rest of devsandbox: a worktree and branch per instance, the lifecycle commands, `containerEnv` and `remoteEnv`, `devsandbox exec` in the right folder, and a row in `ps` and the dashboard, whose status reads `host`. No container runtime needs to be installed, unless it lists `services`.
 
 - The sandbox has to say it itself. A template can't, and a host without a container runtime never falls back to it.
-- Anything that needs a container is refused with it: `image`, `features`, `mounts`, `services` and so on.
+- Anything that needs a container is refused with it: `image`, `features`, `mounts` and so on.
 - `devsandbox exec` logs in git, for the sandbox's own GitHub repos, and Claude Code with your [devsandbox logins](/docs/security/agent-secrets). The process never sees the real tokens. Without a devsandbox login those tools have none in there, as yours are hidden: `devsandbox login github` and `devsandbox login anthropic` give them one. With `os-sandbox = false`, they use your own.
 - Claude Code starts with a config dir of its own, without your settings.
 - git can't write its config in there: `git push -u` pushes, then fails to record the upstream.
@@ -172,5 +195,5 @@ What you get is the rest of devsandbox: a worktree and branch per instance, the 
 - Terminals from another machine or a paired browser are off. You turn them on for one of them, on that host: `devsandbox machine set my-laptop --host-terminals on` or `devsandbox web set my-phone --host-terminals on`. **It gives a shell on your host as you, inside the OS's sandbox.** `off` hangs up what is open, and the sessions go on. An instance with `os-sandbox = false` never opens from elsewhere.
 - A terminal opened with `devsandbox exec` is a session: it goes on when you close it, and `devsandbox exec <instance> --attach` gets back to it.
 - `ps` and the dashboard count what still runs, as in `host (1 session, 2 runs)`. `devsandbox stop` ends it, and so does `rm`, what you left in the background included. With `os-sandbox = false`, a process that detached itself is missed.
-- `start` and `rebuild` don't apply. After changing its config, `devsandbox rm` it and `devsandbox run` it again.
+- `rebuild` doesn't apply, and `start` only starts its services. After changing its config, `devsandbox rm` it and `devsandbox run` it again.
 - Windows isn't supported yet.

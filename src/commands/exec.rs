@@ -446,6 +446,7 @@ mod tests {
             project: "abc12345".into(),
             container: "devsandbox-repo-abc1".into(),
             runtime: None,
+            services_on: None,
             folder: PathBuf::from("/home/u/repository-1"),
             base_folder: PathBuf::from("/home/u/repository-1"),
             checkout: None,

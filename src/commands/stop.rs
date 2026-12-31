@@ -1,15 +1,15 @@
 //! `devsandbox stop`: an instance's container and its services, or, for one
-//! with no container, the sessions and runs that `on_host` finds
-//! (docs/architecture/instances/lifecycle.md, *What still runs*). `--all` is
+//! with no container, the sessions and runs that `on_host` finds, then its
+//! services (docs/architecture/instances/lifecycle.md, *What still runs*). `--all` is
 //! every instance with something running, of either kind. `--no-host`, the
 //! daemon's `stop` for a caller that isn't this user's own command line or
 //! dashboard, leaves the second kind alone.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::resolve_instance;
-use crate::runtime::{default_runtime, Backend, ContainerRow, NAME_PREFIX};
-use crate::state::State;
+use crate::runtime::{default_runtime, of, Backend, ContainerRow, NAME_PREFIX};
+use crate::state::{Instance, State};
 
 pub fn stop(name: Option<String>, all: bool, no_host: bool) -> Result<()> {
     let state = State::load()?;
@@ -83,19 +83,40 @@ pub fn stop(name: Option<String>, all: bool, no_host: bool) -> Result<()> {
     Ok(())
 }
 
+fn end_on_host(key: &str, info: &Instance) -> Result<bool> {
+    let ended = end_processes(key, info)?;
+    if let Some(ended) = &ended {
+        println!("{}", crate::style::Style::stdout().ok(&format!("stopped {key}: ended {ended}")));
+    }
+    let stopped = stop_services(info).with_context(|| format!("cannot stop the services of `{key}`"))?;
+    if !stopped.is_empty() {
+        println!("{}", crate::style::Style::stdout().ok(&format!("stopped the services of {key}: {}", stopped.join(", "))));
+    }
+    Ok(ended.is_some() || !stopped.is_empty())
+}
+
 #[cfg(unix)]
-fn end_on_host(key: &str, info: &crate::state::Instance) -> Result<bool> {
+fn end_processes(key: &str, info: &Instance) -> Result<Option<String>> {
     let ended = crate::on_host::end_for(key, &info.instance_id)?;
     super::run::os_sandbox::after(info);
-    if !ended.is_empty() {
-        println!("{}", crate::style::Style::stdout().ok(&format!("stopped {key}: ended {}", ended.text())));
-    }
-    Ok(!ended.is_empty())
+    Ok((!ended.is_empty()).then(|| ended.text()))
 }
 
 #[cfg(not(unix))]
-fn end_on_host(_: &str, _: &crate::state::Instance) -> Result<bool> {
-    Ok(false)
+fn end_processes(_: &str, _: &Instance) -> Result<Option<String>> {
+    Ok(None)
+}
+
+fn stop_services(info: &Instance) -> Result<Vec<String>> {
+    let Some(rt) = info.services_on.map(of) else { return Ok(Vec::new()) };
+    let mut stopped = Vec::new();
+    for row in rt.list(true, NAME_PREFIX)? {
+        if own_service(&row, &info.project, &info.instance_id) && row.is_running() {
+            rt.run_checked(&["stop", &row.name])?;
+            stopped.push(row.label("devsandbox.service").unwrap_or(&row.name).to_string());
+        }
+    }
+    Ok(stopped)
 }
 
 pub(crate) fn own_service(row: &ContainerRow, project: &str, instance_id: &str) -> bool {

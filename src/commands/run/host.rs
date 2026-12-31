@@ -22,7 +22,9 @@ use anyhow::{bail, Context, Result};
 use super::lifecycle::{lifecycle_steps, run_host_commands};
 use super::worktree::{copy_worktree_includes, link_shared_files, lock_worktree};
 use super::{link_store, notes, remotes, RunExtras, Tracker};
-use crate::config::{substitute, ContainerEnv, LifecycleCommand, MountContext, SandboxProperties};
+use crate::commands::services;
+use crate::config::{substitute, Config, ContainerEnv, LifecycleCommand, MountContext, ResolvedSandbox, SandboxProperties};
+use crate::runtime::Runtime;
 use crate::state::{Instance, OsSandbox, Phase, PhaseView};
 
 pub(super) fn check_asked_here(sandbox: &str, extras: &RunExtras) -> Result<()> {
@@ -57,8 +59,15 @@ pub(super) fn settle_sandbox(_: &str, _: &SandboxProperties, _: &MountContext, _
     Ok(OsSandbox::default())
 }
 
+pub(super) fn services_on(sandbox: &ResolvedSandbox, default: Runtime) -> Option<Runtime> {
+    let props = &sandbox.properties;
+    let has_some = sandbox.on_host() && props.services.as_ref().is_some_and(|names| !names.is_empty());
+    has_some.then(|| props.runtime.unwrap_or(default))
+}
+
 pub(super) struct Made<'a> {
     pub dir: &'a Path,
+    pub config: &'a Config,
     pub instance: &'a str,
     pub folder: &'a Path,
     pub source: &'a Path,
@@ -102,6 +111,7 @@ pub(super) fn materialize(made: &Made, props: &SandboxProperties, ctx: &MountCon
     if let Some(worktree) = made.worktree {
         lock_worktree(made.folder, worktree);
     }
+    services::ensure_for_host(made.config, made.dir, &info, props)?;
 
     let workspace = made.source.to_string_lossy().into_owned();
     let host = std::env::vars_os().filter_map(utf8_pair).chain(info.port_env()).collect();
@@ -242,6 +252,11 @@ pub(super) fn kept_hint(instance: &str) -> String {
     format!(
         "instance `{instance}` kept as failed: `devsandbox rm {instance}` removes it, and `devsandbox run` tries again"
     )
+}
+
+pub(crate) fn not_enterable(key: &str, info: &Instance) -> Option<String> {
+    crate::commands::in_flight(key, info.progress.as_ref(), info.phase_view().as_ref())
+        .or_else(|| enterable(key, info).err().map(|e| format!("{e:#}")))
 }
 
 pub(crate) fn enterable(key: &str, info: &Instance) -> Result<()> {
@@ -413,6 +428,19 @@ mod tests {
         let elsewhere = refused(RunExtras { no_host: true, ..Default::default() });
         assert!(elsewhere.contains("a web page, a client of the API or `--place` can't start it"), "{elsewhere}");
         assert_eq!(check_asked_here("web", &RunExtras::default()).is_ok(), !cfg!(windows));
+    }
+
+    #[test]
+    fn only_services_need_a_runtime_and_it_is_the_pinned_one_or_the_default() {
+        let on = |sandbox: &str| {
+            let config = format!("[services.db]\nimage = \"i\"\n[sandbox.app]\nfolder = \".\"\n{sandbox}\n");
+            services_on(&Config::parse(&config).unwrap().resolve_sandbox("app").unwrap(), Runtime::Docker)
+        };
+        assert_eq!(on("isolation = \"none\""), None);
+        assert_eq!(on("isolation = \"none\"\nservices = []"), None);
+        assert_eq!(on("isolation = \"none\"\nservices = [\"db\"]"), Some(Runtime::Docker));
+        assert_eq!(on("isolation = \"none\"\nservices = [\"db\"]\nruntime = \"podman\""), Some(Runtime::Podman));
+        assert_eq!(on("image = \"i\"\nservices = [\"db\"]"), None, "its container's runtime is recorded as such");
     }
 
     #[test]

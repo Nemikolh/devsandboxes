@@ -6,6 +6,7 @@
 use crate::commands::vscode::Goto;
 use crate::commands::NOT_STOPPED_FROM_ELSEWHERE;
 use crate::deps::Dep;
+use crate::runtime::NAME_PREFIX;
 use crate::snapshot::{InstanceRow, PhaseRow};
 use crate::state::on_this_host;
 use crate::tui::data::ContainerStatus;
@@ -193,7 +194,12 @@ impl App {
                 (Some(_), _) => format!("{name} failed: remove it (d), then run it again"),
                 (None, ContainerStatus::Missing) => format!("{name}: its folder is gone; remove it (d)"),
                 (None, _) if row.machine.is_some() => on_this_host(&name, NOT_STOPPED_FROM_ELSEWHERE),
-                (None, _) if row.activity.is_empty() => format!("nothing runs in {name}"),
+                (None, _) if row.activity.is_empty() && self.own_services_up(row) == Some(false) => {
+                    self.starting.insert(name.clone());
+                    self.pending_action = Some(PromptAction::Start { instance: name.clone() });
+                    format!("starting the services of {name}…")
+                }
+                (None, _) if row.activity.is_empty() && self.own_services_up(row).is_none() => format!("nothing runs in {name}"),
                 (None, _) => {
                     self.stopping.insert(name.clone());
                     self.pending_action = Some(PromptAction::Stop { instance: name.clone() });
@@ -232,6 +238,22 @@ impl App {
         }
     }
 
+    fn own_services_up(&self, row: &InstanceRow) -> Option<bool> {
+        let own = |container: &str, service: &str| {
+            let name = container.strip_prefix(NAME_PREFIX).and_then(|rest| rest.strip_prefix("svc-")?.split_once('-'));
+            name.is_some_and(|(_project, rest)| rest.strip_suffix(service).and_then(|r| r.strip_suffix('-')) == Some(row.instance_id.as_str()))
+        };
+        let services = self.snapshot.iter().flat_map(|s| &s.services).filter(|s| s.scope == "isolated");
+        services
+            .flat_map(|s| s.containers.iter().filter(|(container, ..)| own(container, &s.name)))
+            .filter_map(|(_, status, _)| match status {
+                ContainerStatus::Running(_) => Some(true),
+                ContainerStatus::Exited(_) | ContainerStatus::Missing => Some(false),
+                ContainerStatus::Unknown | ContainerStatus::Host => None,
+            })
+            .reduce(|one, another| one || another)
+    }
+
     pub fn run_rename_hint(&self) -> &'static str {
         if self.selected_instance_index().is_some() {
             "rename"
@@ -244,7 +266,12 @@ impl App {
         let row = self.selected_instance_index().and_then(|i| self.snapshot.as_ref()?.instances.get(i));
         match row {
             Some(InstanceRow { phase: Some(PhaseRow::InFlight { .. }), .. }) => "wait",
-            Some(row) if row.on_host() && (row.phase.is_some() || row.machine.is_some() || row.activity.is_empty()) => "on the host",
+            Some(row) if row.on_host() && (row.phase.is_some() || row.machine.is_some()) => "on the host",
+            Some(row) if row.on_host() && row.activity.is_empty() => match self.own_services_up(row) {
+                Some(true) => "stop",
+                Some(false) => "start",
+                None => "on the host",
+            },
             Some(InstanceRow { phase: Some(PhaseRow::Failed { .. }), .. }) => "rebuild",
             Some(row) if matches!(row.status, ContainerStatus::Exited(_) | ContainerStatus::Missing) => "start",
             _ => "stop",
@@ -287,7 +314,7 @@ mod tests {
     use crate::tui::app::test_support::*;
     use crate::tui::app::*;
 
-    use super::{profile_switch, ProfileSwitch};
+    use super::{profile_switch, ProfileSwitch, NAME_PREFIX};
 
     #[test]
     fn d_on_ports_sets_pending_unport() {
@@ -808,6 +835,30 @@ mod tests {
         assert!(matches!(app.modal, Modal::None));
         app.on_key(key(KeyCode::Char('d')));
         assert_eq!(app.take_pending_action(), Some(PromptAction::Rm { instance: "inst0".into(), force: false, delete_branch: None }));
+    }
+
+    #[test]
+    fn s_stops_or_starts_the_services_of_an_instance_on_the_host() {
+        let with = |id: &str, status: ContainerStatus| {
+            let mut snap = snapshot_with_status(1, ContainerStatus::Host);
+            let row = &mut snap.instances[0];
+            (row.container, row.runtime, row.instance_id) = (None, None, "app".into());
+            let container = format!("{NAME_PREFIX}svc-0123abcd-{id}-svc");
+            snap.services = service_snapshot(vec![(container, status, crate::runtime::default_runtime())]).services;
+            let mut app = new_app();
+            app.set_snapshot(snap);
+            app.on_key(key(KeyCode::Down));
+            let hint = app.stop_start_hint();
+            app.on_key(key(KeyCode::Char('s')));
+            (hint, app.take_pending_action())
+        };
+        let instance = || "inst0".to_string();
+        assert_eq!(with("app", running()), ("stop", Some(PromptAction::Stop { instance: instance() })));
+        for down in [ContainerStatus::Exited("Exited (0)".into()), ContainerStatus::Missing] {
+            assert_eq!(with("app", down), ("start", Some(PromptAction::Start { instance: instance() })));
+        }
+        assert_eq!(with("app", ContainerStatus::Unknown), ("on the host", None));
+        assert_eq!(with("my-app", running()), ("on the host", None), "another instance's");
     }
 
     #[test]

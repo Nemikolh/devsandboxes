@@ -344,7 +344,8 @@ others show none, as with a helper predating sessions.
 
 An instance [with no container](../instances/lifecycle.md#on-the-host) on
 this host expands the same way (`has_processes`), its processes being those
-devsandbox started there, and `s` stops it when something runs in it.
+devsandbox started there, and `s` stops it when something runs in it or one
+of its own services does, else starts those (`App::own_services_up`).
 
 On a process row only navigation and signals apply: `t` SIGTERM, `K`
 SIGKILL, sent as `instances.signal`, and only when the rows are

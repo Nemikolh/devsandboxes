@@ -103,7 +103,8 @@ OrbStack and Docker Desktop are just the `docker` backend.
 ## Pinning
 
 `runtime = "docker" | "podman" | "apple"` on a sandbox names the engine its
-instances are made on. It says nothing about safety
+instances are made on, or, with `isolation = "none"`, their `services`
+([on the host](instances/lifecycle.md#services-on-the-host)). It says nothing about safety
 ([why](decisions.md#isolation-is-a-requirement)). `run::pin::runtime_for`
 orders what decides: the pin, else the runtime the instance is recorded on
 (`rebuild` only), else the default. So `DEVSANDBOX_RUNTIME` overrides
@@ -112,7 +113,7 @@ neither a pin nor a record.
 - **At load**, `resolve_sandbox` refuses it with an `isolation` that engine
   never gives: `"gvisor"` on Apple `container`
   (`gvisor::never_on`, the reason `gvisor_support` answers there too) and
-  `"none"` on any.
+  `"none"` on any when the sandbox has no `services`.
 - **At `run`**, `run::pin::check` refuses one that isn't on `PATH` or
   doesn't list its containers within 10 s, before anything is made. There
   is no fallback. A sandbox without a pin pays for none of this.

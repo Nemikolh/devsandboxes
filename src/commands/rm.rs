@@ -56,10 +56,11 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         }
         check_folder_worktrees(&folders)
     };
-    match container.as_ref().map(ContainerRef::backend) {
+    let services_on = info.services_on.map(crate::runtime::of);
+    match container.as_ref().map(ContainerRef::backend).or(services_on) {
         Some(rt) => {
             let reach = || rt.list(false, NAME_PREFIX).map(drop);
-            if let Some(left) = preflight(&key, rt.name(), force, never_had_a_container(info), check_worktrees, reach)? {
+            if let Some(left) = preflight(&key, rt.name(), force, Holds::of(info), check_worktrees, reach)? {
                 crate::warning!("{left}");
             }
         }
@@ -87,6 +88,9 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
         if ended_some && !force {
             check_worktrees().context("what ran in it was ended, and left this")?;
         }
+    }
+    if let Some(rt) = services_on {
+        remove_services(rt, &project, &instance_id);
     }
     if let Some(container) = &container {
         let rt = container.backend();
@@ -149,15 +153,28 @@ pub fn rm(name: &str, delete_branch: Option<bool>, force: bool, fail_on_ask: boo
     Ok(())
 }
 
-fn never_had_a_container(info: &Instance) -> bool {
-    matches!(info.phase_view(), Some(PhaseView::Failed { at, .. }) if at == Phase::Preparing.label())
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Holds {
+    Container,
+    NoContainerYet,
+    ServicesOnly,
+}
+
+impl Holds {
+    fn of(info: &Instance) -> Holds {
+        match info.phase_view() {
+            _ if info.on_host() => Holds::ServicesOnly,
+            Some(PhaseView::Failed { at, .. }) if at == Phase::Preparing.label() => Holds::NoContainerYet,
+            _ => Holds::Container,
+        }
+    }
 }
 
 fn preflight(
     key: &str,
     runtime: &str,
     force: bool,
-    never_had_a_container: bool,
+    holds: Holds,
     check_worktrees: impl FnOnce() -> Result<()>,
     reach: impl FnOnce() -> Result<()>,
 ) -> Result<Option<String>> {
@@ -166,16 +183,20 @@ fn preflight(
     }
     match reach() {
         Ok(()) => Ok(None),
-        Err(e) if never_had_a_container => Ok(Some(format!(
+        Err(e) if holds == Holds::NoContainerYet => Ok(Some(format!(
             "{runtime} is not reachable ({e:#}): `{key}` never got a container, any service started for it stays there"
         ))),
-        Err(e) if force => Ok(Some(format!(
-            "{runtime} is not reachable ({e:#}): the container, services, network and volumes of `{key}` stay there"
-        ))),
-        Err(e) => Err(e.context(format!(
-            "cannot reach {runtime} to remove `{key}`, nothing was removed (`devsandbox rm --force {key}` forgets it, \
-             leaves its container there and discards any uncommitted changes in its worktrees)"
-        ))),
+        Err(e) if force => {
+            let left = if holds == Holds::ServicesOnly { "services and network" } else { "container, services, network and volumes" };
+            Ok(Some(format!("{runtime} is not reachable ({e:#}): the {left} of `{key}` stay there")))
+        }
+        Err(e) => {
+            let left = if holds == Holds::ServicesOnly { "its services" } else { "its container" };
+            Err(e.context(format!(
+                "cannot reach {runtime} to remove `{key}`, nothing was removed (`devsandbox rm --force {key}` forgets it, \
+                 leaves {left} there and discards any uncommitted changes in its worktrees)"
+            )))
+        }
     }
 }
 
@@ -625,21 +646,27 @@ mod tests {
     #[test]
     fn a_runtime_that_does_not_answer_stops_rm_unless_forced() {
         let down = || anyhow::bail!("podman ps: no socket");
-        let check = |force: bool, never: bool, reach: fn() -> Result<()>| preflight("web", "podman", force, never, || Ok(()), reach);
-        assert_eq!(check(false, false, || Ok(())).unwrap(), None);
-        assert_eq!(check(true, false, || Ok(())).unwrap(), None);
+        let check = |force: bool, holds: Holds, reach: fn() -> Result<()>| preflight("web", "podman", force, holds, || Ok(()), reach);
+        assert_eq!(check(false, Holds::Container, || Ok(())).unwrap(), None);
+        assert_eq!(check(true, Holds::Container, || Ok(())).unwrap(), None);
         assert_eq!(
-            format!("{:#}", check(false, false, down).unwrap_err()),
+            format!("{:#}", check(false, Holds::Container, down).unwrap_err()),
             "cannot reach podman to remove `web`, nothing was removed (`devsandbox rm --force web` forgets it, leaves its \
              container there and discards any uncommitted changes in its worktrees): podman ps: no socket"
         );
         assert_eq!(
-            check(true, false, down).unwrap().unwrap(),
+            check(true, Holds::Container, down).unwrap().unwrap(),
             "podman is not reachable (podman ps: no socket): the container, services, network and volumes of `web` stay there"
         );
         assert_eq!(
-            check(false, true, down).unwrap().unwrap(),
+            check(false, Holds::NoContainerYet, down).unwrap().unwrap(),
             "podman is not reachable (podman ps: no socket): `web` never got a container, any service started for it stays there"
+        );
+        let kept = format!("{:#}", check(false, Holds::ServicesOnly, down).unwrap_err());
+        assert!(kept.contains("nothing was removed") && kept.contains("leaves its services there"), "{kept}");
+        assert_eq!(
+            check(true, Holds::ServicesOnly, down).unwrap().unwrap(),
+            "podman is not reachable (podman ps: no socket): the services and network of `web` stay there"
         );
     }
 
@@ -647,20 +674,22 @@ mod tests {
     fn a_dirty_worktree_is_told_before_the_runtime_is_asked_and_only_force_skips_it() {
         let dirty = || anyhow::bail!("uncommitted changes");
         let unasked = || -> Result<()> { panic!("asked the runtime first") };
-        assert_eq!(preflight("web", "podman", false, true, dirty, unasked).unwrap_err().to_string(), "uncommitted changes");
-        assert_eq!(preflight("web", "podman", true, false, || panic!("checked"), || Ok(())).unwrap(), None);
+        assert_eq!(preflight("web", "podman", false, Holds::NoContainerYet, dirty, unasked).unwrap_err().to_string(), "uncommitted changes");
+        assert_eq!(preflight("web", "podman", true, Holds::Container, || panic!("checked"), || Ok(())).unwrap(), None);
     }
 
     #[test]
     fn only_a_run_that_failed_while_preparing_never_had_a_container() {
-        let failed = |at: &str| -> bool {
+        let holds = |container: &str, at: &str| -> Holds {
             let state: State = toml::from_str(&format!(
-                "[instance.a]\nsandbox = \"s\"\ncontainer = \"c\"\nfolder = \"/a\"\nbase_folder = \"/a\"\nworkspace = \"\"\ncreated_unix = 0\n\
+                "[instance.a]\nsandbox = \"s\"\ncontainer = {container}\nfolder = \"/a\"\nbase_folder = \"/a\"\nworkspace = \"\"\ncreated_unix = 0\n\
                  [instance.a.progress]\nphase = \"failed\"\nstep = \"{at}\"\npid = 1\n"
             ))
             .unwrap();
-            never_had_a_container(&state.instances["a"])
+            Holds::of(&state.instances["a"])
         };
+        let failed = |at: &str| holds("\"c\"", at) == Holds::NoContainerYet;
+        assert_eq!(holds("false", "preparing"), Holds::ServicesOnly, "they are made while it prepares");
         assert!(failed("preparing"));
         assert!(!failed("building"), "a rebuild fails there too");
         assert!(!failed("creating"));

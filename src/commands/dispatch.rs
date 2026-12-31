@@ -1392,6 +1392,7 @@ folder = "."
             project: "proj".into(),
             container: format!("devsandbox-{id}").into(),
             runtime: None,
+            services_on: None,
             folder: format!("/w/{id}").into(),
             base_folder: "/w".into(),
             checkout: None,

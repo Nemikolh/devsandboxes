@@ -21,11 +21,11 @@ use anyhow::{bail, Context, Result};
 
 use super::{container_drift, listings, subnet, LISTING_GRACE};
 use crate::commands::Envelope;
-use crate::config::{build_inputs, short_hash, Build, Config, ResolvedService, ServiceScope};
+use crate::config::{build_inputs, short_hash, Build, Config, ResolvedService, SandboxProperties, ServiceScope};
 use crate::render::Cell;
 use crate::style::{Role, Style};
 use crate::runtime::installed::installed_on;
-use crate::runtime::{default_runtime, of, Backend, ContainerRef, ContainerRow, Runtime, ServiceEndpoint, NAME_PREFIX};
+use crate::runtime::{default_runtime, of, Backend, ContainerRow, Runtime, ServiceEndpoint, NAME_PREFIX};
 use crate::state::{Instance, PhaseView, State};
 
 pub fn project_id(dir: &Path) -> Result<String> {
@@ -151,9 +151,60 @@ pub fn ensure_services(
     instance_id: &str,
     service_names: &[String],
 ) -> Result<(Vec<String>, Vec<ServiceEndpoint>)> {
-    ensure_beside(rt, config, dir, project, instance_id, service_names, &OtherRuntimes::default())
+    ensure_beside(rt, config, dir, project, instance_id, service_names, &[], &OtherRuntimes::default())
 }
 
+pub(crate) fn ensure_for_host(config: &Config, dir: &Path, info: &Instance, sandbox: &SandboxProperties) -> Result<()> {
+    let (Some(on), Some(names)) = (info.services_on, &sandbox.services) else { return Ok(()) };
+    let given = given_ports(config, sandbox, &info.ports)?;
+    ensure_beside(of(on), config, dir, &info.project, &info.instance_id, names, &given, &OtherRuntimes::default()).map(drop)
+}
+
+pub(crate) fn containers_of(config: &Config, info: &Instance, names: &[String]) -> Result<Vec<(String, String)>> {
+    let container = |name: &String| Ok((name.clone(), service_container_of(&info.project, info, &config.resolve_service(name)?)));
+    names.iter().map(container).collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct GivenPort {
+    service: String,
+    container: u16,
+    host: u16,
+}
+
+fn given_ports(config: &Config, sandbox: &SandboxProperties, recorded: &BTreeMap<String, u16>) -> Result<Vec<GivenPort>> {
+    let mut given = Vec::new();
+    for (var, wanted) in sandbox.port_env.iter().flatten() {
+        let (Some(service), Some(host)) = (&wanted.service, recorded.get(var)) else { continue };
+        if config.resolve_service(service)?.spec.scope == ServiceScope::Isolated {
+            given.push(GivenPort { service: service.clone(), container: wanted.port, host: *host });
+        }
+    }
+    Ok(given)
+}
+
+fn with_given(service: &str, ports: &[String], given: &[GivenPort]) -> Vec<String> {
+    let own: Vec<&GivenPort> = given.iter().filter(|g| g.service == service).collect();
+    let replaced = |spec: &&String| {
+        BarePort::parse(spec).is_some_and(|bare| !bare.udp() && own.iter().any(|g| g.container == bare.port))
+    };
+    let kept = ports.iter().filter(|spec| !replaced(spec)).cloned();
+    kept.chain(own.iter().map(|g| format!("127.0.0.1:{}:{}", g.host, g.container))).collect()
+}
+
+pub(crate) fn fixed_port(ports: &[String], container: u16) -> Option<u16> {
+    ports.iter().find_map(|spec| {
+        let host = BarePort::host_side(spec).filter(|host| !host.udp() && matches!(host.ip, None | Some("127.0.0.1" | "0.0.0.0")))?;
+        let inside = spec.split('/').next()?.rsplit(':').next()?;
+        (inside.parse() == Ok(container)).then_some(host.port)
+    })
+}
+
+pub(crate) fn fixed_host_ports(ports: &[String]) -> impl Iterator<Item = u16> + '_ {
+    ports.iter().filter_map(|spec| BarePort::host_side(spec)).filter(|host| !host.udp()).map(|host| host.port)
+}
+
+#[allow(clippy::too_many_arguments, reason = "one instance's services: the runtime, the config, its names, the ports it was given and its neighbours")]
 fn ensure_beside(
     rt: &dyn Backend,
     config: &Config,
@@ -161,6 +212,7 @@ fn ensure_beside(
     project: &str,
     instance_id: &str,
     service_names: &[String],
+    given: &[GivenPort],
     others: &OtherRuntimes,
 ) -> Result<(Vec<String>, Vec<ServiceEndpoint>)> {
     let mut endpoints = Vec::with_capacity(service_names.len());
@@ -180,7 +232,7 @@ fn ensure_beside(
                     used_global = true;
                 }
                 let container = service_container(project, name);
-                ensure_service(rt, dir, project, &container, &global_net, &service, &global_labels(project, &service), others)?;
+                ensure_service(rt, dir, project, &container, &global_net, &service, &global_labels(project, &service), &[], others)?;
                 endpoints.push(ServiceEndpoint { alias: name.clone(), container });
             }
             ServiceScope::Isolated => {
@@ -196,7 +248,7 @@ fn ensure_beside(
                     "devsandbox.scope=isolated".to_string(),
                     format!("devsandbox.config_hash={}", service.config_hash),
                 ];
-                ensure_service(rt, dir, project, &container, &instance_net, &service, &labels, others)?;
+                ensure_service(rt, dir, project, &container, &instance_net, &service, &labels, given, others)?;
                 endpoints.push(ServiceEndpoint { alias: name.clone(), container });
             }
         }
@@ -212,7 +264,7 @@ fn ensure_beside(
     Ok((networks, endpoints))
 }
 
-#[allow(clippy::too_many_arguments, reason = "one service container's runtime, names, definition, labels and its neighbours")]
+#[allow(clippy::too_many_arguments, reason = "one service container's runtime, names, definition, labels, given ports and its neighbours")]
 fn ensure_service(
     rt: &dyn Backend,
     dir: &Path,
@@ -221,6 +273,7 @@ fn ensure_service(
     network: &str,
     service: &ResolvedService,
     labels: &[String],
+    given: &[GivenPort],
     others: &OtherRuntimes,
 ) -> Result<()> {
     let policy = crate::worker_policy::Policy::for_dir(dir)?;
@@ -255,7 +308,7 @@ fn ensure_service(
                 Some(_) => service.spec.ports.iter().map(|p| crate::worker_policy::loopback_publish(p)).collect(),
                 None => service.spec.ports.clone(),
             };
-            let ports = prefer_same_host_ports(rt, container, &ports)?;
+            let ports = prefer_same_host_ports(rt, container, &with_given(&service.name, &ports, given))?;
             check_port_conflicts(rt, container, &ports)?;
             if let Some(why) = port_taken_elsewhere(rt.runtime(), container, &ports, host_port_free, || others.listed(rt.runtime())) {
                 bail!(why);
@@ -445,10 +498,15 @@ fn prefer_same_host_ports(rt: &dyn Backend, container: &str, ports: &[String]) -
         .filter(|r| r.name != container)
         .flat_map(|r| r.host_ports.iter().map(String::as_str))
         .collect();
+    let kept_for_an_instance: BTreeSet<u16> = State::load()?.instance_ports().collect();
     Ok(ports
         .iter()
         .map(|spec| match BarePort::parse(spec) {
-            Some(bare) if !published.contains(bare.port.to_string().as_str()) && host_port_free(&bare) => {
+            Some(bare)
+                if !published.contains(bare.port.to_string().as_str())
+                    && !kept_for_an_instance.contains(&bare.port)
+                    && host_port_free(&bare) =>
+            {
                 bare.pinned()
             }
             _ => spec.clone(),
@@ -572,7 +630,7 @@ fn service_refs(config: &Config, state: &State, project: &str, running: &Running
             match config.resolve_service(service).map(|s| s.spec.scope) {
                 Ok(ServiceScope::Global) if !instance.in_project(project) => {}
                 Ok(ServiceScope::Global) => {
-                    let users = on.iter().filter_map(|rt| Some(ContainerRef::new(*rt, instance.container.name()?)));
+                    let users = on.iter().map(|rt| GlobalUser { runtime: *rt, container: instance.container.name().map(String::from) });
                     refs.global.entry(service.clone()).or_default().extend(users);
                 }
                 Ok(ServiceScope::Isolated) => {
@@ -588,27 +646,32 @@ fn service_refs(config: &Config, state: &State, project: &str, running: &Running
     refs
 }
 
+struct GlobalUser {
+    runtime: Runtime,
+    container: Option<String>,
+}
+
 #[derive(Default)]
 struct ServiceRefs {
-    global: BTreeMap<String, Vec<ContainerRef>>,
+    global: BTreeMap<String, Vec<GlobalUser>>,
     isolated: BTreeMap<String, BTreeSet<String>>,
     live_instances: BTreeSet<String>,
 }
 
 impl ServiceRefs {
     fn uses_global(&self, rt: Runtime, rows: &[ContainerRow], service: Option<&str>) -> bool {
-        let same_engine_under_two_names = |c: &ContainerRef| holds(rows, &c.name);
+        let maybe_one_engine_under_two_names = |user: &GlobalUser| user.container.as_ref().is_none_or(|c| holds(rows, c));
         self.global
             .iter()
             .filter(|(name, _)| service.is_none_or(|s| s == name.as_str()))
             .flat_map(|(_, users)| users)
-            .any(|user| user.runtime == rt || same_engine_under_two_names(user))
+            .any(|user| user.runtime == rt || maybe_one_engine_under_two_names(user))
     }
 }
 
 pub(crate) fn project_runtimes(state: &State, project: &str, default: Runtime) -> Vec<Runtime> {
     let recorded: BTreeSet<Runtime> =
-        state.instances.values().filter(|i| i.project == project).filter_map(Instance::runtime).filter(|rt| *rt != default).collect();
+        state.instances.values().filter(|i| i.project == project).filter_map(Instance::services_runtime).filter(|rt| *rt != default).collect();
     std::iter::once(default).chain(recorded).collect()
 }
 
@@ -673,7 +736,7 @@ type Running = BTreeMap<String, BTreeSet<Runtime>>;
 
 fn may_be_on(i: &Instance, swept: &[Runtime]) -> Vec<Runtime> {
     if i.on_host() {
-        return Vec::new();
+        return i.services_on.into_iter().collect();
     }
     i.runtime.map_or_else(|| swept.to_vec(), |rt| vec![rt])
 }
@@ -696,7 +759,7 @@ fn maybe_running(
         let running = |rt: &Runtime| i.container.name().and_then(|c| is_running(*rt, c));
         let in_flight = matches!(i.phase_view(), Some(PhaseView::InFlight(_)));
         let maybe = |rt: &Runtime| match listed.get(rt) {
-            _ if in_flight => true,
+            _ if in_flight || i.on_host() => true,
             None => true,
             Some(rows) if holds_own(rows, i) => running(rt) != Some(false),
             Some(_made_since_the_listing) => running(rt) == Some(true),
@@ -859,7 +922,7 @@ fn rebuild_plan<'a>(
             }
             let being_made = matches!(i.phase_view(), Some(PhaseView::InFlight(_))) && !holds_own(rows, i);
             let copy = service_container_of(project, i, service);
-            (!being_made || copies.contains(&copy.as_str())).then_some(User { key, has_container: !being_made })
+            (!being_made || copies.contains(&copy.as_str())).then_some(User { key, has_container: !being_made && !i.on_host() })
         };
         let users: Vec<User> = state.instances.iter().filter_map(user).collect();
         let shared = global && !(copies.is_empty() && users.is_empty());
@@ -937,7 +1000,7 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
         let Some(step) = plan.iter().find(|step| step.runtime == runtime) else { return Ok(()) };
         let (rt, on) = (of(runtime), &suffixes[&runtime]);
         let others = OtherRuntimes { rebuilding: true, ..Default::default() };
-        let mut failures = 0;
+        let (mut failures, mut told) = (0, BTreeSet::new());
         let mut go_on = |result: Result<()>| match result {
             Err(e) if !alone => {
                 crate::warning!("{e:#}");
@@ -958,13 +1021,20 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
         for User { key, has_container } in &step.users {
             let inst = &state.instances[*key];
             let copy = service_container_of(&project, inst, &service);
-            let ensured = ensure_beside(rt, &config, dir, &project, &inst.instance_id, &[name.to_string()], &others);
+            let given = match inst.on_host() {
+                true => config.resolve_sandbox(&inst.sandbox).and_then(|s| given_ports(&config, &s.properties, &inst.ports)),
+                false => Ok(Vec::new()),
+            };
+            let ensured = given
+                .and_then(|given| ensure_beside(rt, &config, dir, &project, &inst.instance_id, &[name.to_string()], &given, &others));
             let wired = ensured.and_then(|(_, endpoints)| {
                 if service.spec.scope == ServiceScope::Isolated {
                     made.insert(copy.clone());
                 }
                 if !has_container {
-                    println!("{}", Style::stdout().ok(&format!("recreated {copy}{on}")));
+                    if told.insert(copy.clone()) {
+                        println!("{}", Style::stdout().ok(&format!("recreated {copy}{on}")));
+                    }
                     return Ok(());
                 }
                 let Some(container) = inst.container.name() else { return Ok(()) };
@@ -980,7 +1050,7 @@ pub fn rebuild(dir: &Path, name: &str) -> Result<()> {
             ensure_network(rt, &global_net)?;
             let container = service_container(&project, name);
             let labels = global_labels(&project, &service);
-            ensure_service(rt, dir, &project, &container, &global_net, &service, &labels, &others)?;
+            ensure_service(rt, dir, &project, &container, &global_net, &service, &labels, &[], &others)?;
             println!("{}", Style::stdout().ok(&format!("recreated {container}{on}")));
         }
         if failures > 0 {
@@ -1008,7 +1078,7 @@ pub fn ls(dir: &Path, json: bool) -> Result<()> {
         .iter()
         .filter(|(_, inst)| inst.in_project(&project) && config.sandboxes.contains_key(&inst.sandbox))
         .filter_map(|(name, inst)| {
-            let runtime = inst.runtime()?;
+            let runtime = inst.services_runtime()?;
             let services = config
                 .resolve_sandbox(&inst.sandbox)
                 .ok()
@@ -1383,6 +1453,37 @@ ports = ["5432:5432"]
     }
 
     #[test]
+    fn a_given_port_is_published_on_loopback_in_place_of_a_bare_entry() {
+        let given = [
+            GivenPort { service: "db".into(), container: 5432, host: 5433 },
+            GivenPort { service: "cache".into(), container: 6379, host: 6380 },
+        ];
+        let ports = ["5432", "127.0.0.1::5432/tcp", "5432/udp", "15432:5432", "8080"].map(String::from);
+        let published = with_given("db", &ports, &given);
+        assert_eq!(published, ["5432/udp", "15432:5432", "8080", "127.0.0.1:5433:5432"]);
+        assert_eq!(with_given("other", &ports, &given), ports);
+
+        let svc = service("[services.db]\nimage = \"postgres:16\"\nports = [\"5432\"]");
+        let docker = &crate::runtime::Dockerlike::DOCKER;
+        let args = service_run_args(docker, "c", "n", "postgres:16", &svc, &with_given("db", &svc.spec.ports, &given), &[], &[]);
+        let publishes: Vec<&[String]> = args.windows(2).filter(|w| w[0] == "-p").collect();
+        assert_eq!(publishes, [["-p", "127.0.0.1:5433:5432"]]);
+    }
+
+    #[test]
+    fn the_given_ports_are_the_recorded_ones_of_isolated_services() {
+        let config = Config::parse(
+            "[services.db]\nimage = \"i\"\n[services.cache]\nimage = \"i\"\nscope = \"global\"\nports = [\"6379:6379\"]\n\
+             [sandbox.app]\nfolder = \".\"\nisolation = \"none\"\nservices = [\"db\", \"cache\"]\n\
+             port-env = { CACHE = \"cache:6379\", DB = \"db:5432\", LATER = \"db:1\", PORT = 3000 }\n",
+        )
+        .unwrap();
+        let recorded = [("CACHE", 6379), ("DB", 5433), ("PORT", 3000)].map(|(name, port)| (name.to_string(), port)).into();
+        let given = given_ports(&config, &config.resolve_sandbox("app").unwrap().properties, &recorded).unwrap();
+        assert_eq!(given, [GivenPort { service: "db".into(), container: 5432, host: 5433 }]);
+    }
+
+    #[test]
     fn service_run_args_have_no_identity_flags() {
         let svc = service("[services.db]\nimage = \"postgres:16\"\nenv = { A = \"1\" }\nports = [\"5432:5432\"]");
         let docker = crate::runtime::Dockerlike::DOCKER;
@@ -1538,6 +1639,7 @@ ports = ["5432:5432"]
             project: String::new(),
             container: format!("devsandbox-{id}").into(),
             runtime: None,
+            services_on: None,
             folder: Default::default(),
             base_folder: Default::default(),
             checkout: None,
@@ -1698,6 +1800,41 @@ image = "node"
 
         let podman_failed = swept(&state, vec![(D, vec![service_row("db", Some("app-1"))])], |_, _| None);
         assert_eq!(podman_failed[0].1, nothing, "it may be running where nobody could look");
+    }
+
+    fn on_host(key: &str, services_on: Option<Runtime>) -> State {
+        let mut state = placed(&[(key, D)]);
+        let i = state.instances.get_mut(key).unwrap();
+        (i.container, i.runtime, i.services_on) = (crate::state::Container::OnHost, None, services_on);
+        state
+    }
+
+    #[test]
+    fn gc_keeps_the_services_of_an_instance_on_the_host_and_asks_nothing_about_it() {
+        let unasked = |_: Runtime, _: &str| -> Option<bool> { panic!("there is no container to ask about") };
+        let rows = || vec![service_row("cache", None), service_row("db", Some("app-1")), service_row("db", Some("app-2"))];
+        let state = on_host("app-1", Some(P));
+        assert_eq!(project_runtimes(&state, "proj", D), [D, P]);
+        let podman = &swept(&state, vec![(P, rows())], unasked)[0];
+        assert_eq!(podman.1, [isolated_service_container("proj", "app-2", "db")]);
+        assert_eq!(podman.2, ["devsandbox-net-proj-app-2"]);
+
+        let without = on_host("app-1", None);
+        assert_eq!(project_runtimes(&without, "proj", D), [D]);
+        assert_eq!(swept(&without, vec![(D, rows())], unasked)[0].1.len(), 3, "it has none");
+    }
+
+    #[test]
+    fn a_rebuild_remakes_the_services_of_an_instance_on_the_host_and_wires_nothing() {
+        let state = on_host("app-1", Some(P));
+        let unasked = |_: Runtime, _: &str| -> Option<bool> { panic!("there is no container to ask about") };
+        for (service, copy) in [("db", Some("app-1")), ("cache", None)] {
+            planned(service, &state, vec![(D, Vec::new()), (P, vec![service_row(service, copy)])], unasked, |plan| {
+                assert!(plan[0].users.is_empty() && plan[0].copies.is_empty(), "{service}");
+                assert_eq!(plan[1].users, [User { key: "app-1", has_container: false }], "{service}");
+                assert_eq!(plan[1].copies.len(), 1, "{service}");
+            });
+        }
     }
 
     #[test]

@@ -25,10 +25,11 @@ limitation means editing this file in the same commit.
   sessions, and `stop`, which ends what still runs, for
   this host's user only, inside the OS's own sandbox (bubblewrap,
   Seatbelt), terminals also for a machine or paired browser allowed by
-  name, with devsandbox's git and Claude Code logins in `exec`, and a port
-  per instance in an env var.
+  name, with devsandbox's git and Claude Code logins in `exec`, a port
+  per instance in an env var, and services in containers, reached on
+  loopback ports.
   `devsandbox install deps`, or a yes at a start, sets up what it needs on
-  Linux. Next: services, tools that need a config dir.
+  Linux. Next: tools that need a config dir.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1180,6 +1181,12 @@ is frozen: no new work on it.
   doesn't document (`sandbox_check`). `on_host::process::in_sandbox_of`
 - `port-env`: when something else takes an instance's port later, only the
   dev server says so. `run::ports`
+- `isolation = "none"` with `services`: a service or a `port-env` entry added
+  to the config is for new instances. When the instance has other services,
+  `start` makes the added one too, but with no port of its own. `services::given_ports`
+- The same: the ports are published where the runtime runs, so an engine on
+  another host (`DOCKER_HOST`) isn't reached on 127.0.0.1.
+  `services::with_given`
 - `isolation = "none"` on Windows: refused at `run`.
   `run::host::check_asked_here`
 - Terminals on the host from a machine or a browser
@@ -1198,7 +1205,8 @@ is frozen: no new work on it.
 - [The OS's sandbox](architecture/instances/os-sandbox.md) around
   `isolation = "none"`, on both systems:
   - The network is open, the host's own loopback ports included: what can be
-    read can be sent.
+    read can be sent. So an instance reaches another's services too, as every
+    program here does.
   - Most of the home is readable, `~/.claude`'s history included, and so is
     the caller's env: a `GITHUB_TOKEN` exported in your shell is there.
   - Your own programs still act on what is in the folder: build scripts, an

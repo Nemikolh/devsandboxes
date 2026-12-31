@@ -336,7 +336,7 @@ fn container_runtime(
     let owner = own.or_else(|| {
         state.instances.values().filter(|i| own_service(i)).max_by_key(|i| i.instance_id.len())
     });
-    if let Some(runtime) = owner.and_then(Instance::runtime) {
+    if let Some(runtime) = owner.and_then(Instance::services_runtime) {
         return runtime;
     }
     let project = |i: &&Instance| !i.project.is_empty() && container.starts_with(&services::service_container(&i.project, ""));
@@ -531,6 +531,7 @@ mod tests {
             project: "proj".into(),
             container: "devsandbox-x".into(),
             runtime: None,
+            services_on: None,
             folder: folder.into(),
             base_folder: folder.into(),
             checkout: None,
@@ -688,6 +689,7 @@ mod tests {
                 project: "proj".into(),
                 container: "devsandbox-x".into(),
                 runtime: None,
+                services_on: None,
                 folder: "/home/u/api".into(),
                 base_folder: "/home/u/api".into(),
                 checkout: None,

@@ -172,11 +172,11 @@ fn global_runtime(
     default: Runtime,
 ) -> Runtime {
     let uses = |i: &Instance| i.in_project(project) && references(config, &i.sandbox, service);
-    if let Some(named) = key.and_then(|key| state.instances.get(key)).filter(|i| uses(i)).and_then(Instance::runtime) {
+    if let Some(named) = key.and_then(|key| state.instances.get(key)).filter(|i| uses(i)).and_then(Instance::services_runtime) {
         return named;
     }
     let users: Vec<(&String, Runtime)> =
-        state.instances.iter().filter(|(_, i)| uses(i)).filter_map(|(k, i)| Some((k, i.runtime()?))).collect();
+        state.instances.iter().filter(|(_, i)| uses(i)).filter_map(|(k, i)| Some((k, i.services_runtime()?))).collect();
     let pick = |up: bool| {
         users.iter().filter(|(k, _)| !up || running.contains(*k)).map(|(_, rt)| *rt).min_by_key(|rt| *rt != default)
     };
@@ -185,7 +185,7 @@ fn global_runtime(
 
 fn service_container_ref(scope: ServiceScope, state: &State, project: &str, key: &str, service: &str) -> ContainerRef {
     let recorded = state.instances.get(key);
-    let runtime = recorded.and_then(Instance::runtime).unwrap_or_else(default_runtime);
+    let runtime = recorded.and_then(Instance::services_runtime).unwrap_or_else(default_runtime);
     let id = recorded.map_or(key, |i| i.instance_id.as_str());
     match scope {
         ServiceScope::Isolated => ContainerRef::new(runtime, services::isolated_service_container(project, id, service)),
@@ -656,6 +656,11 @@ mod tests {
         };
         let why = "`ios` runs on this host, without a container: what it listens on is on this host already, so there is nothing to forward";
         assert_eq!(refused(""), why);
+        let state: State = toml::from_str(&text("services_on = \"podman\"\ninstance_id = \"i\"\n")).unwrap();
+        let config = Config::parse("[services.db]\nimage = \"p\"\n[sandbox.ios]\nfolder = \".\"\nisolation = \"none\"\nservices = [\"db\"]\n").unwrap();
+        let service = plan(&config, &state, &BTreeSet::new(), "p", Some("ios"), Some("db")).unwrap();
+        let db = ContainerRef::new(Runtime::Podman, services::isolated_service_container("p", "i", "db"));
+        assert_eq!(service, [Planned::Inject { service_container: db }], "straight into the service, on its runtime");
         assert_eq!(refused("[instance.ios.ports]\nAPI = 4000\nPORT = 3001\n"), format!("{why}. Its ports: API=4000, PORT=3001"));
     }
     use std::time::Duration;
@@ -718,6 +723,7 @@ image = "node"
             project: String::new(),
             container: format!("devsandbox-{id}").into(),
             runtime: Some(other_than_default()),
+            services_on: None,
             folder: Default::default(),
             base_folder: Default::default(),
             checkout: None,

@@ -42,6 +42,19 @@ pub(super) fn check(sandbox: &str, pin: Runtime, ask: impl FnOnce(&[Runtime]) ->
     ask(&[pin]).into_iter().try_for_each(|(_, rows)| rows.map(drop)).map_err(refused)
 }
 
+pub(super) fn check_services(
+    sandbox: &str,
+    services: &[String],
+    on: Runtime,
+    ask: impl FnOnce(&[Runtime]) -> Vec<(Runtime, Listing)>,
+) -> Result<()> {
+    let names = services.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+    let refused = |e| {
+        anyhow::anyhow!("sandbox `{sandbox}`: its services ({names}) run in containers on {}, which can't be used here: {e:#}", of(on).name())
+    };
+    ask(&[on]).into_iter().try_for_each(|(_, rows)| rows.map(drop)).map_err(refused)
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Rehome {
     Stay(Runtime),
@@ -286,6 +299,14 @@ mod tests {
             let e = check("web", P, |_| vec![(P, Err(anyhow::anyhow!(why)))]).unwrap_err().to_string();
             assert_eq!(e, format!("sandbox `web` asks for `runtime = \"podman\"`, which can't be used here: {why}"));
         }
+    }
+
+    #[test]
+    fn services_with_no_runtime_to_run_on_are_refused_by_name() {
+        let services = ["db".to_string(), "cache".to_string()];
+        assert!(check_services("web", &services, P, |asked| asked.iter().map(|rt| (*rt, Ok(Vec::new()))).collect()).is_ok());
+        let e = check_services("web", &services, P, |_| vec![(P, Err(anyhow::anyhow!("no socket")))]).unwrap_err().to_string();
+        assert_eq!(e, "sandbox `web`: its services (`db`, `cache`) run in containers on podman, which can't be used here: no socket");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! End to end: the real `devsandbox` binary with `isolation = "none"`, on a
 //! host with no container runtime: `PATH` holds `git` and `sh` only, so
-//! anything that asked an engine would fail or say so.
+//! anything that asked an engine would fail or say so. Only
+//! [`Host::with_services`] has one, the caller's own.
 //!
 //! Every command runs `--in-process` with a cleared env, and its own `HOME`
 //! and `XDG_*` dirs under a temp root, so no daemon starts and nothing of
@@ -19,12 +20,12 @@
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -39,12 +40,27 @@ mod browser;
 mod test_support {
     use std::fmt::Display;
 
-    use super::portable::skip;
+    use super::portable::{on_ci, skip};
 
-    pub enum Need {}
+    pub enum Need {
+        Runtime,
+    }
 
-    pub fn gated<E: Display>(test: &str, _: &[Need], body: impl FnOnce() -> Result<(), E>) {
-        if let Err(why) = os_sandbox().and_then(|()| body().map_err(|e| e.to_string())) {
+    impl Need {
+        fn missing(&self) -> Option<String> {
+            let Need::Runtime = self;
+            let engine = super::engine();
+            let up = std::process::Command::new(&engine).arg("info").output().is_ok_and(|o| o.status.success());
+            (!up).then(|| format!("{engine} unavailable"))
+        }
+    }
+
+    pub fn gated<E: Display>(test: &str, needs: &[Need], body: impl FnOnce() -> Result<(), E>) {
+        if !needs.is_empty() && on_ci() && !cfg!(target_os = "linux") {
+            return eprintln!("{test}: not applicable here, CI's Linux jobs have the container runtime");
+        }
+        let met = needs.iter().find_map(Need::missing).map_or(Ok(()), Err);
+        if let Err(why) = met.and_then(|()| os_sandbox()).and_then(|()| body().map_err(|e| e.to_string())) {
             skip(test, &why);
         }
     }
@@ -64,6 +80,7 @@ struct Ran {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    has_engine: bool,
 }
 
 impl Display for Ran {
@@ -77,7 +94,7 @@ impl Ran {
     fn ok(self) -> String {
         assert_eq!(self.code, Some(0), "failed: {self}");
         for engine in ["docker", "podman"] {
-            assert!(!self.stderr.contains(engine), "asked about {engine}: {self}");
+            assert!(self.has_engine || !self.stderr.contains(engine), "asked about {engine}: {self}");
         }
         self.stdout
     }
@@ -91,6 +108,8 @@ impl Ran {
 
 struct Host {
     root: PathBuf,
+    engine: Option<String>,
+    project: OnceLock<String>,
 }
 
 impl Drop for Host {
@@ -99,6 +118,7 @@ impl Drop for Host {
         for pid in self.supervisors() {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
+        self.remove_containers();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -208,7 +228,7 @@ impl Host {
         for dir in ["bin", "home", "tmp", "cfg/repo"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        let host = Host { root: root.canonicalize().unwrap() };
+        let host = Host { root: root.canonicalize().unwrap(), engine: None, project: OnceLock::new() };
         for program in ["git", "sh"] {
             let wrapper = host.root.join("bin").join(program);
             written_by_another_process(&wrapper, &format!("#!/bin/sh\nexec '{}' \"$@\"\n", found(program).display()));
@@ -220,6 +240,70 @@ impl Host {
         host.git(&["add", "README"]);
         host.git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first"]);
         host
+    }
+
+    fn with_services(test: &str, sandbox: &str) -> Result<Host, String> {
+        let engine = engine();
+        let has_image = Command::new(&engine).args(["image", "inspect", IMAGE]).output().is_ok_and(|o| o.status.success());
+        if !has_image {
+            let pulled = Command::new(&engine).args(["pull", "-q", IMAGE]).output().map_err(|e| e.to_string())?;
+            if !pulled.status.success() {
+                return Err(format!("cannot pull {IMAGE}: {}", String::from_utf8_lossy(&pulled.stderr)));
+            }
+        }
+        let mut host = Host::new(test, sandbox);
+        let callers = ENGINE_ENV.map(|var| match std::env::var(var) {
+            Ok(value) => format!("export {var}='{value}'\n"),
+            Err(_) => format!("unset {var}\n"),
+        });
+        let script = format!("#!/bin/sh\n{}exec '{}' \"$@\"\n", callers.concat(), found(&engine).display());
+        written_by_another_process(&host.root.join("bin").join(&engine), &script);
+        host.engine = Some(engine);
+        Ok(host)
+    }
+
+    fn on_engine(&self, args: &[&str]) -> String {
+        let engine = self.engine.as_ref().expect("a host with services");
+        let out = Command::new(engine).args(args).output().unwrap();
+        assert!(out.status.success(), "{engine} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn project(&self) -> Option<&String> {
+        if let Some(recorded) = self.recorded_project() {
+            let _ = self.project.set(recorded);
+        }
+        self.project.get()
+    }
+
+    fn recorded_project(&self) -> Option<String> {
+        let state: toml::Table = std::fs::read_to_string(self.root.join("data/devsandbox/state.toml")).ok()?.parse().ok()?;
+        let (_, instance) = state.get("instance")?.as_table()?.iter().next()?;
+        Some(instance.get("project")?.as_str()?.to_string())
+    }
+
+    fn containers(&self, project: &str) -> Vec<String> {
+        self.named(project, &["ps", "--all", "--format", "{{.Names}}"])
+    }
+
+    fn networks(&self, project: &str) -> Vec<String> {
+        self.named(project, &["network", "ls", "--format", "{{.Name}}"])
+    }
+
+    fn named(&self, project: &str, listing: &[&str]) -> Vec<String> {
+        let mut names: Vec<String> = self.on_engine(listing).lines().map(str::trim).filter(|n| n.contains(project)).map(String::from).collect();
+        names.sort();
+        names
+    }
+
+    fn remove_containers(&self) {
+        let (Some(engine), Some(project)) = (&self.engine, self.project()) else { return };
+        let list = |args: &[&str]| Command::new(engine).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        for (listing, remove) in [(&["ps", "--all", "--format", "{{.Names}}"][..], &["rm", "-f"][..]), (&["network", "ls", "--format", "{{.Name}}"], &["network", "rm"])] {
+            for name in list(listing).lines().map(str::trim).filter(|n| n.contains(project.as_str())) {
+                let _ = Command::new(engine).args(remove).arg(name).output();
+            }
+        }
     }
 
     fn repo(&self) -> PathBuf {
@@ -240,6 +324,9 @@ impl Host {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOST_SAYS", "hello")
             .current_dir(&self.root);
+        if let Some(engine) = &self.engine {
+            cmd.env("DEVSANDBOX_RUNTIME", engine);
+        }
         for (var, dir) in [("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"), ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "run")] {
             cmd.env(var, self.root.join(dir));
         }
@@ -296,6 +383,7 @@ impl Host {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            has_engine: self.engine.is_some(),
         }
     }
 
@@ -340,6 +428,17 @@ impl Host {
     }
 }
 
+const IMAGE: &str = "alpine:3.20";
+
+const ENGINE_ENV: [&str; 11] = [
+    "PATH", "HOME", "TMPDIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DOCKER_HOST",
+    "DOCKER_CONFIG", "DOCKER_CONTEXT", "CONTAINER_HOST",
+];
+
+fn engine() -> String {
+    std::env::var("DEVSANDBOX_RUNTIME").ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "docker".into())
+}
+
 const PROBE: &str = "HOST_INSTANCE_PROBE";
 
 const ANSWER: &str = "the answer is ";
@@ -348,6 +447,9 @@ const ANSWER: &str = "the answer is ";
 fn in_the_sandbox() {
     let Ok(probe) = std::env::var(PROBE) else { return };
     let (what, arg) = probe.split_once(' ').unwrap();
+    if what == "said-by" {
+        return println!("\n{ANSWER}{}", said_by(arg));
+    }
     let done = |code: libc::c_int| if code == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
     let result = match what {
         "connect" => UnixStream::connect(arg).map(|_| ()),
@@ -358,6 +460,20 @@ fn in_the_sandbox() {
         other => panic!("unknown probe {other}"),
     };
     println!("\n{ANSWER}{}", result.map_or_else(|e| e.raw_os_error().unwrap_or(-1), |()| 0));
+}
+
+fn said_by(var: &str) -> String {
+    let port: u16 = std::env::var(var).unwrap_or_else(|_| panic!("no {var}")).parse().unwrap();
+    let mut said = String::new();
+    soon("the service answers", || {
+        said.clear();
+        let asked = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).and_then(|mut service| {
+            service.set_read_timeout(Some(Duration::from_secs(2)))?;
+            service.read_to_string(&mut said)
+        });
+        asked.is_ok() && !said.trim().is_empty()
+    });
+    said.trim().to_string()
 }
 
 fn reach_in(dir: &Path) -> std::io::Result<()> {
@@ -489,6 +605,107 @@ fn each_instance_keeps_ports_of_its_own_until_rm() -> Result<(), String> {
     assert!(next.stderr.contains(&format!("port: API_PORT={api} ({base} is taken)\n")), "{next}");
     next.ok();
     assert_eq!(seen("again"), want, "free again once removed");
+    Ok(())
+}
+
+const SAYS_ITS_ID: &str = "command = [\"sh\", \"-c\", \"trap exit TERM; nc -lk -p 5432 -e hostname & wait\"]";
+
+#[test_utils::docker_test]
+fn each_instance_has_services_of_its_own_on_ports_it_keeps() -> Result<(), String> {
+    let (base, shared) = (free_ports_from(27000), free_ports_from(30000));
+    let me = std::env::current_exe().unwrap();
+    let host = Host::with_services(
+        "services",
+        &format!(
+            "services = [\"db\", \"cache\"]\n\
+             port-env = {{ CACHE_PORT = \"cache:5432\", DB_PORT = \"db:5432\", PORT = {base} }}\n\
+             containerEnv = {{ URL = \"db://127.0.0.1:${{containerEnv:DB_PORT}}\", {PROBE} = \"said-by DB_PORT\" }}\n\
+             postCreateCommand = '''\"{}\" --exact in_the_sandbox --nocapture > said'''\n\
+             [services.db]\nimage = \"{IMAGE}\"\nports = [\"5432\"]\n{SAYS_ITS_ID}\n\
+             [services.cache]\nimage = \"{IMAGE}\"\nscope = \"global\"\nports = [\"127.0.0.1:{shared}:5432\"]\n{SAYS_ITS_ID}\n",
+            me.display()
+        ),
+    )?;
+    let ran = |what: &str| host.devsandbox(&[what, "app"]).ok();
+    let db_port = |run: &Value| run["ports"]["DB_PORT"].as_u64().unwrap();
+    let env = |instance: &str| host.sh(instance, "echo \"$DB_PORT $CACHE_PORT $URL\"").ok();
+    let says = |instance: &str| host.probe(instance, "said-by DB_PORT");
+
+    let (first, second) = (host.run(), host.run());
+    assert_eq!((&first["container"], &first["runtime"]), (&json!(null), &json!(null)));
+    let (one, two) = (db_port(&first), db_port(&second));
+    assert_ne!(one, two);
+    for (instance, port) in [("app", one), ("app-2", two)] {
+        assert_eq!(env(instance), format!("{port} {shared} db://127.0.0.1:{port}\n"));
+    }
+    let project = host.project().unwrap().clone();
+    let container = |own: &str| format!("devsandbox-svc-{project}-{own}");
+    let id = |name: &str| host.on_engine(&["inspect", "--format", "{{.Config.Hostname}}", name]).trim().to_string();
+    let all = [container("app-2-db"), container("app-db"), container("cache")];
+    assert_eq!(host.containers(&project), all);
+    for (instance, folder) in [("app", host.repo()), ("app-2", host.worktree("app-2"))] {
+        let own = id(&container(&format!("{instance}-db")));
+        assert_eq!(says(instance), own, "through $DB_PORT, inside the OS's sandbox");
+        let hook = std::fs::read_to_string(folder.join("said")).unwrap();
+        assert!(hook.contains(&format!("{ANSWER}{own}")), "in a lifecycle command: {hook}");
+    }
+    let published = host.on_engine(&["port", &container("app-db")]);
+    assert_eq!(published.trim(), format!("5432/tcp -> 127.0.0.1:{one}"), "on loopback only, once");
+
+    let listed: Value = serde_json::from_str(&host.devsandbox(&["service", "ls", "--json"]).ok()).unwrap();
+    for service in listed["data"].as_array().unwrap() {
+        assert_eq!(service["used_by"], json!(["app", "app-2"]), "{service}");
+    }
+    host.devsandbox(&["gc", "--force"]).ok();
+    assert_eq!(host.containers(&project), all);
+
+    let up = |name: &str| host.on_engine(&["inspect", "--format", "{{.State.Running}}", name]).trim() == "true";
+    let before = id(&container("app-db"));
+    assert!(ran("stop").contains("stopped the services of app: db"));
+    assert_eq!([up(&container("app-db")), up(&container("app-2-db")), up(&container("cache"))], [false, true, true]);
+    host.devsandbox(&["gc", "--force"]).ok();
+    assert_eq!(host.containers(&project), all, "stopped, not unused");
+    assert!(ran("start").contains("started the services of app: db"));
+    assert_eq!((says("app"), db_port(&host.listed()[0])), (before.clone(), one));
+    assert!(ran("start").contains("nothing to start"));
+
+    host.on_engine(&["rm", "-f", &container("app-db")]);
+    ran("start");
+    host.devsandbox(&["service", "rebuild", "db"]).ok();
+    let after = id(&container("app-db"));
+    assert_ne!(after, before);
+    assert_eq!(says("app"), after, "a new one, on the port recorded");
+
+    host.devsandbox(&["rename", "app", "web"]).ok();
+    assert_eq!(says("web"), after);
+    for instance in ["web", "app-2"] {
+        host.devsandbox(&["rm", instance, "--force", "--delete-branch"]).ok();
+    }
+    assert_eq!(host.containers(&project), [container("cache")], "shared, so `gc`'s to remove");
+    host.devsandbox(&["gc", "--force"]).ok();
+    assert_eq!((host.containers(&project), host.networks(&project)), (Vec::new(), Vec::new()));
+    Ok(())
+}
+
+#[test_utils::docker_test]
+fn a_failed_run_keeps_its_services_until_rm() -> Result<(), String> {
+    let host = Host::with_services(
+        "services-failed",
+        &format!("services = [\"db\"]\npostCreateCommand = \"exit 4\"\n[services.db]\nimage = \"{IMAGE}\"\n{SAYS_ITS_ID}\n"),
+    )?;
+    host.devsandbox(&["run", "app"]).refused("postCreateCommand failed");
+    let project = host.project().unwrap().clone();
+    assert_eq!(host.containers(&project), [format!("devsandbox-svc-{project}-app-db")]);
+    host.devsandbox(&["rm", "app"]).ok();
+    assert_eq!((host.containers(&project), host.networks(&project)), (Vec::new(), Vec::new()));
+    Ok(())
+}
+
+#[test_utils::host_test]
+fn services_with_no_runtime_make_nothing_and_say_which() -> Result<(), String> {
+    let host = Host::new("services-none", "runtime = \"docker\"\nservices = [\"db\"]\n[services.db]\nimage = \"i\"");
+    host.devsandbox(&["run", "app"]).refused("its services (`db`) run in containers on docker, which can't be used here: `docker` isn't on PATH");
+    assert!(!host.root.join("data/devsandbox/state.toml").exists() || host.listed().is_empty());
     Ok(())
 }
 
@@ -1267,6 +1484,7 @@ impl Served {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            has_engine: self.host.engine.is_some(),
         }
     }
 

@@ -384,8 +384,7 @@ pub fn argv(req: &VerbRequest) -> Vec<String> {
             }
             one_or_all(&mut args, target)
         }
-        Verb::Start { target } => one_or_all(&mut args, target),
-        Verb::Stop { target } => {
+        Verb::Start { target } | Verb::Stop { target } => {
             if !req.host_allowed {
                 args.push("--no-host".into());
             }
@@ -1036,6 +1035,8 @@ pub(crate) mod tests {
         assert_eq!(argv(&untrusted), with(&["run", "--no-host", "--", "web"]));
         let untrusted = VerbRequest { host_allowed: false, ..req(Verb::Stop { target: Target::All }, false) };
         assert_eq!(argv(&untrusted), with(&["stop", "--no-host", "--all"]));
+        let untrusted = VerbRequest { host_allowed: false, ..req(Verb::Start { target: one("web") }, false) };
+        assert_eq!(argv(&untrusted), with(&["start", "--no-host", "--", "web"]));
         let run = Verb::Run {
             sandbox: "-web".into(),
             name: Some("w2".into()),
@@ -1126,8 +1127,8 @@ pub(crate) mod tests {
             parse(Verb::Rebuild { target: Target::All, force: false, reprobe: false }),
             Command::Rebuild { name: None, all: true, force: false, reprobe: false, detach: false }
         ));
-        assert!(matches!(parse(Verb::Start { target: one("w") }), Command::Start { name: Some(n), all: false, detach: false } if n == "w"));
-        assert!(matches!(parse(Verb::Start { target: Target::All }), Command::Start { name: None, all: true, detach: false }));
+        assert!(matches!(parse(Verb::Start { target: one("w") }), Command::Start { name: Some(n), all: false, detach: false, no_host: false } if n == "w"));
+        assert!(matches!(parse(Verb::Start { target: Target::All }), Command::Start { name: None, all: true, detach: false, no_host: false }));
         assert!(matches!(parse(Verb::Stop { target: one("w") }), Command::Stop { name: Some(n), all: false, no_host: false } if n == "w"));
         assert!(matches!(parse(Verb::Stop { target: Target::All }), Command::Stop { name: None, all: true, no_host: false }));
         for (delete_branch, flags) in [(None, (false, false)), (Some(true), (true, false)), (Some(false), (false, true))] {

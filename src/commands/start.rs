@@ -5,7 +5,8 @@
 //! instance comes up. Exit codes of those starts are ignored: an
 //! already-running or missing container must not fail the start. An instance
 //! still being materialized or failed is refused, and skipped with a note by
-//! `--all`. Ordering that matters: remote claims refresh before the container
+//! `--all`. One on the host has only its services to start; `no_host` leaves
+//! those alone. Ordering that matters: remote claims refresh before the container
 //! starts (an `access forget` since applies to it), the CA refresh before
 //! `postStartCommand` (which may already call a claimed host), and the
 //! ssh-agent rules read the arch `ensure_recorded` just established, not the
@@ -15,13 +16,14 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
+use super::stop::own_service;
 use super::{autostart, resolve_instance, run, services, stop};
 use crate::config::{Config, ResolvedSandbox, SandboxProperties};
 use crate::features::{FeatureSource, ResolvedFeature};
-use crate::runtime::{default_runtime, Backend};
-use crate::state::{Instance, State};
+use crate::runtime::{default_runtime, of, Backend, ContainerRow, NAME_PREFIX};
+use crate::state::{Instance, State, NOT_FROM_ELSEWHERE};
 
-pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
+pub fn start(dir: &Path, name: Option<String>, all: bool, no_host: bool) -> Result<()> {
     #[cfg(unix)]
     crate::serve::fleet::mesh::check_root(dir)?;
     let state = State::load()?;
@@ -29,7 +31,23 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
         let mut started = 0;
         let mut elsewhere = super::Elsewhere::new(default_runtime());
         for (key, info) in &state.instances {
-            let Some(container) = info.container_ref() else { continue };
+            let Some(container) = info.container_ref() else {
+                let Some(on) = info.services_on.filter(|_| !no_host) else { continue };
+                if let Some(why) = run::host::not_enterable(key, info) {
+                    eprintln!("skipping: {why}");
+                    continue;
+                }
+                if elsewhere.skips(key, on) {
+                    continue;
+                }
+                let listed = of(on).list(true, NAME_PREFIX);
+                if let Some(rows) = elsewhere.or_skip(key, on, listed)?
+                    && start_services(dir, key, info, of(on), &rows)?
+                {
+                    started += 1;
+                }
+                continue;
+            };
             if let Some(why) = super::not_ready(key, info.phase_view().as_ref()) {
                 eprintln!("skipping: {why}");
                 continue;
@@ -53,6 +71,19 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
     let name = name.expect("commands::target fills a name without --all");
     let key = resolve_instance(&state, &name)?;
     let info = state.instances.get(&key).expect("key came from state");
+    if let Some(rt) = info.services_on.map(of) {
+        if no_host {
+            info.contained(&key, NOT_FROM_ELSEWHERE)?;
+        }
+        if let Some(why) = run::host::not_enterable(&key, info) {
+            bail!("{why}");
+        }
+        let rows = rt.list(true, NAME_PREFIX).with_context(|| format!("cannot start the services of `{key}`"))?;
+        if !start_services(dir, &key, info, rt, &rows)? {
+            println!("{}", crate::style::Style::stdout().dim(&format!("nothing to start: the services of {key} are running")));
+        }
+        return Ok(());
+    }
     let container = info.contained(&key, super::NOTHING_TO_START)?;
     if let Some(why) = super::not_ready(&key, info.phase_view().as_ref()) {
         bail!("{why}");
@@ -61,6 +92,38 @@ pub fn start(dir: &Path, name: Option<String>, all: bool) -> Result<()> {
         bail!("`{key}` has no container (see `devsandbox ps -a`); `devsandbox run` recreates it");
     }
     start_one(dir, &key, info)
+}
+
+fn start_services(dir: &Path, key: &str, info: &Instance, rt: &dyn Backend, rows: &[ContainerRow]) -> Result<bool> {
+    let up = |container: &str| rows.iter().any(|r| r.name == container && r.is_running());
+    let resolved = resolved_sandbox(dir, info).filter(|(_, sandbox)| sandbox.on_host());
+    let started = match resolved {
+        Some((config, sandbox)) => {
+            let names = sandbox.properties.services.as_deref().unwrap_or_default();
+            let down = services::containers_of(&config, info, names)?.into_iter().filter(|(_, container)| !up(container));
+            let down: Vec<String> = down.map(|(service, _)| service).collect();
+            if !down.is_empty() {
+                services::ensure_for_host(&config, dir, info, &sandbox.properties)?;
+            }
+            down
+        }
+        None => {
+            let own: Vec<&ContainerRow> = rows.iter().filter(|r| own_service(r, &info.project, &info.instance_id)).collect();
+            if own.is_empty() {
+                bail!("cannot start the services of `{key}`: none is left, and its sandbox `{}` isn't in this config", info.sandbox);
+            }
+            let mut started = Vec::new();
+            for row in own.into_iter().filter(|r| !r.is_running()) {
+                rt.run_checked(&["start", &row.name])?;
+                started.push(row.label("devsandbox.service").unwrap_or(&row.name).to_string());
+            }
+            started
+        }
+    };
+    if !started.is_empty() {
+        println!("{}", crate::style::Style::stdout().ok(&format!("started the services of {key}: {}", started.join(", "))));
+    }
+    Ok(!started.is_empty())
 }
 
 pub(crate) fn start_instance(dir: &Path, key: &str, info: &Instance) -> Result<()> {

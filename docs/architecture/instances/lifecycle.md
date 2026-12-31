@@ -238,7 +238,8 @@ other keys get would let it run with less.
 ## On the host
 
 `isolation = "none"`: the instance is a folder on this host, with no
-container and no runtime ([why](decisions.md#no-container)). Its record says
+container of its own ([why](decisions.md#no-container)); only the
+[`services`](#services-on-the-host) it lists run in some. Its record says
 `container = false` (`state::Container::OnHost`), so `Instance::runtime` and
 `Instance::container_ref` are `None`, and `Instance::contained` is the error
 of a verb that needs a container: `` `x` runs on this host, without a
@@ -248,19 +249,20 @@ container: … ``. All devsandbox starts for it runs in
 **Config.** `resolve_sandbox` wants the key on the `[sandbox.*]` itself and
 refuses, by name, what needs a container
 (`SandboxProperties::needing_a_container`). What stays: the folder, worktree
-and `checkout` keys, `profiles`, `placement`, `containerEnv`, `remoteEnv`,
+and `checkout` keys, `services`, with them `runtime`, `profiles`, `placement`, `containerEnv`, `remoteEnv`,
 `access` for `github` and `anthropic`, and the lifecycle commands.
 `os-sandbox`, `os-sandbox-write` and `port-env` only go with it, and `os-sandbox = false`
 has to be on the `[sandbox.*]` itself too.
 
 **`run`** takes the same steps as for a container up to the working tree,
-but asks no runtime, so it works where none is installed.
+but asks no runtime, unless it has services, so it works where none is
+installed.
 `run::host::check_asked_here` first refuses a run that this host's user
 didn't type here (`--dispatcher`, `--placement`, `--no-host`, `--place`) and
 any on Windows, and `run::host::settle_sandbox` one whose sandbox can't
 work here, before anything is made. Then `run::host::materialize`: `initializeCommand` in the
 config dir, the shared files and worktree includes, the worktree's lock, the
-env, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand` and
+services, the env, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand` and
 `postStartCommand` in the instance's folder, as the user, with no stdin. A
 failure keeps or rolls back the instance as [below](#phases-and-failure);
 `rm` and a new `run` retry it, as there is nothing to rebuild.
@@ -283,13 +285,13 @@ Ctrl-C goes to the program, not to `devsandbox`. With a terminal it is a
 [session](#sessions-on-the-host) instead, by the rules a container's `exec`
 has. `--service` is refused.
 
-**Other verbs.** `rm` asks its questions about the worktree and branch and
-contacts no runtime; a folder that isn't a worktree stays, and what the
+**Other verbs.** `rm` asks its questions about the worktree and branch; a folder that isn't a worktree stays, and what the
 instance kept in the data dir ([its own dir](os-sandbox.md#its-own-dir)) goes. `rename`, `done`,
 `profile` and `logs --build` work on the record. `code` opens the folder
 in VS Code, with nothing attached. `stop` and `rm` end
-[what still runs](#what-still-runs). `start`, `rebuild`, `logs`,
-`inspect` and `port` are refused, and `--all` passes over it without a word.
+[what still runs](#what-still-runs). `rebuild`, `logs`, `inspect` and
+`port` without `--service` are refused, and so is `start` when it has no
+services; `--all` passes over it without a word.
 
 **Status**: `host`, or `missing` when its folder is gone, with how many
 sessions and runs there are (`InstanceRow::activity`, absent when none): `ps`
@@ -306,7 +308,7 @@ terminals only, one machine or one paired device that user
 | a fleet member or linked machine: a `run` | `serve::daemon::own_command_line`, as `--no-host` |
 | the same: any call naming the instance but `sessions.*` | `serve::fleet::lent::refuse_on_host` |
 | the same, without the permission: `sessions.*`, a terminal, an `exec` | `serve::api::host_sessions`, `serve::fleet::pty::gate` |
-| a client of the API: a `run`, a `stop` | `serve::daemon::own_command_line`, as `--no-host` |
+| a client of the API: a `run`, a `start`, a `stop` | `serve::daemon::own_command_line`, as `--no-host` |
 | the same: `sessions.*`, `instances.procs`, `instances.signal` | `serve::api::host_sessions`, `serve::api::on_host` (`HostCaller`) |
 | the web page: start, stop, rebuild | `web_server::status::actions` |
 | the same, on a device without the permission: a terminal, the sessions | `web_server::app`, `serve::api::host_sessions` |
@@ -334,6 +336,8 @@ Code: `run::ports`, `config::check_port_env`.
   instances only.
 - **In the env** of `exec`, sessions and every lifecycle command,
   `initializeCommand` included (`Instance::port_env`), over the caller's own.
+- **A service's port** is a string, `DB_PORT = "db:5432"`
+  ([services](#services-on-the-host)).
 - **Refused** when the config is resolved: a name that isn't one for an env
   var, one the system, the OS's sandbox or the logins set (`ports::check_name`),
   one also in `containerEnv` or `remoteEnv`, a port outside 1 to 65535. `run
@@ -344,6 +348,44 @@ Code: `run::ports`, `config::check_port_env`.
 The daemon's forwards pass over these ports
 ([host ports](../daemon/forwards.md#host-ports)). Nothing holds one while the
 instance's own server isn't running.
+
+### Services on the host
+
+A host instance's `services` run in containers, made, named, labelled and
+networked as [any other's](services.md). It joins none of their networks and
+gets no name for them: it reaches one through a loopback port in an env var
+([why](decisions.md#a-host-instance-reaches-a-service-by-a-port)). Code:
+`services::ensure_for_host`, `given_ports`, `with_given`, `fixed_port`,
+`run::ports::Wanted`.
+
+- **Which runtime**: the sandbox's `runtime`, else the default one
+  (`run::host::services_on`), recorded in `Instance::services_on`. A field
+  apart from `runtime`, which says where the instance's own container is:
+  `Instance::runtime` stays `None`, and `Instance::services_runtime` is what
+  code about services reads for either kind. When that runtime isn't
+  installed or doesn't answer, `run` refuses before it makes anything,
+  naming the services (`pin::check_services`).
+- **An `isolated` service's port**, `"db:5432"`, is chosen as
+  [the others](#ports), from the service's own number up, passing over the
+  host ports that the sandbox's services publish themselves. The container is
+  made with `-p 127.0.0.1:<port>:5432`, in place of a `ports` entry for that
+  port that names no host port. Entries with a host port stay.
+- **A `global` service's port** is the host port its own `ports` fixes for
+  it, on `127.0.0.1` or on every address. Every instance gets that one, so
+  it isn't chosen. Without such an entry the config is refused, saying what
+  to write.
+- A service with no entry in `port-env` is started all the same.
+- **`stop`** ends the instance's processes, then stops its isolated services.
+  **`start`** starts them again, and makes a missing one on the port
+  recorded. It runs no lifecycle command, and is this host's user's only.
+  **`exec`** doesn't look at them: after a reboot, `start` brings them back.
+- **`rm`** and a rollback remove the isolated services and the network. As
+  for a container, `rm` stops when the runtime doesn't answer, and `--force`
+  forgets the instance, saying what stays. A failed `run` that is kept keeps
+  its services until `rm`.
+- **`gc`** counts such an instance as live, always: nothing says it is
+  stopped. `service rebuild` remakes its copy on the same port.
+- Published on 127.0.0.1 only, yet every program on this host can reach it.
 
 ### Terminals from elsewhere
 

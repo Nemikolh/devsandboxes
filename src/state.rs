@@ -117,6 +117,8 @@ pub struct Instance {
     pub container: Container,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Runtime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services_on: Option<Runtime>,
     pub folder: PathBuf,
     #[serde(default)]
     pub base_folder: PathBuf,
@@ -353,6 +355,10 @@ impl Instance {
 
     pub fn runtime(&self) -> Option<Runtime> {
         self.container.name().map(|_| self.runtime.unwrap_or_else(crate::runtime::default_runtime))
+    }
+
+    pub fn services_runtime(&self) -> Option<Runtime> {
+        self.runtime().or(self.services_on)
     }
 
     pub fn container_ref(&self) -> Option<ContainerRef> {
@@ -602,6 +608,7 @@ mod tests {
                 project: "abc12345".into(),
                 container: "devsandbox-repo-abc1".into(),
                 runtime: Some(Runtime::Podman),
+                services_on: None,
                 folder: "/home/u/repository-1".into(),
                 base_folder: "/home/u/repository-1".into(),
                 checkout: None,

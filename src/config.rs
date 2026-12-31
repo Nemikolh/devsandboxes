@@ -284,13 +284,13 @@ pub struct SandboxProperties {
     /// `run`; one that holds or is inside what the sandbox hides is refused.
     #[serde(rename = "os-sandbox-write")]
     pub os_sandbox_write: Option<Vec<String>>,
-    /// With `isolation = "none"`, env var name to preferred port. Each
-    /// instance gets that port, or the next free one, at `run`, and keeps it
-    /// (`commands::run::ports`).
+    /// With `isolation = "none"`, env var name to preferred port, or to a
+    /// port of one of its `services`. Each instance gets that port, or the
+    /// next free one, at `run`, and keeps it (`commands::run::ports`).
     #[serde(rename = "port-env")]
-    pub port_env: Option<BTreeMap<String, u16>>,
-    /// The container runtime an instance is created on; says nothing about
-    /// safety. Unset: `DEVSANDBOX_RUNTIME`, else the host's default. A host
+    pub port_env: Option<BTreeMap<String, EnvPort>>,
+    /// The container runtime an instance is created on, or, with
+    /// `isolation = "none"`, its `services`; says nothing about safety. Unset: `DEVSANDBOX_RUNTIME`, else the host's default. A host
     /// without it refuses the `run`, and a `rebuild` moves the instance to it
     /// (`commands::run::pin`). In `config_hash`, so changing it is drift.
     pub runtime: Option<Runtime>,
@@ -793,7 +793,7 @@ impl SandboxProperties {
             port_env: _,
             runtime: _,
             name: _,
-            services,
+            services: _,
             caches,
             persist_shell_history,
             shell_rc,
@@ -839,7 +839,6 @@ impl SandboxProperties {
             ("features", features.is_some()),
             ("mounts", mounts.is_some()),
             ("caches", caches.is_some()),
-            ("services", services.is_some()),
             ("folders", folders.is_some()),
             ("workspaceFolder", workspace_folder.is_some()),
             ("forwardPorts", forward_ports.is_some()),
@@ -1001,6 +1000,41 @@ impl<'de> Deserialize<'de> for ForwardPort {
             }
         }
         de.deserialize_any(V)
+    }
+}
+
+/// A `port-env` value: a port of the instance's own, `3000`, or one of a
+/// service's, `"db:5432"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvPort {
+    /// Service that listens on the port; the instance itself when unset.
+    pub service: Option<String>,
+    /// The preferred port on this host, and, for a service, the one in its
+    /// container.
+    pub port: u16,
+}
+
+impl EnvPort {
+    fn parse(value: &Value) -> Option<EnvPort> {
+        let port = |n: i64| u16::try_from(n).ok().filter(|p| *p != 0);
+        match value {
+            Value::Integer(n) => Some(EnvPort { service: None, port: port(*n)? }),
+            Value::String(s) => {
+                let (service, n) = s.split_once(':')?;
+                let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+                (!service.is_empty() && digits).then_some(())?;
+                Some(EnvPort { service: Some(service.to_string()), port: port(n.parse().ok()?)? })
+            }
+            _ => None,
+        }
+    }
+}
+
+const ENV_PORT_FORMS: &str = "a port is a number from 1 to 65535, or for a port of a service, `\"<service>:<port>\"`";
+
+impl<'de> Deserialize<'de> for EnvPort {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        EnvPort::parse(&Value::deserialize(de)?).ok_or_else(|| serde::de::Error::custom(ENV_PORT_FORMS))
     }
 }
 
@@ -1558,6 +1592,25 @@ impl Config {
         })
     }
 
+    fn check_service_ports(&self, sandbox: &SandboxProperties) -> Result<()> {
+        let services = sandbox.services.as_deref().unwrap_or_default();
+        for (var, EnvPort { service, port }) in sandbox.port_env.iter().flatten() {
+            let Some(service) = service else { continue };
+            let entry = format!("`{var} = \"{service}:{port}\"`");
+            if !services.contains(service) {
+                bail!("{entry} names `{service}`, which isn't in its `services`");
+            }
+            let spec = self.resolve_service(service).with_context(|| entry.clone())?.spec;
+            if spec.scope == ServiceScope::Global && crate::commands::services::fixed_port(&spec.ports, *port).is_none() {
+                bail!(
+                    "{entry}: `{service}` is one container for every instance (`scope = \"global\"`), so its port on this \
+                     host has to be fixed: write `ports = [\"127.0.0.1:{port}:{port}\"]` in `[services.{service}]`"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         let path = find(dir)?.unwrap_or_else(|| dir.join(CONFIG_FILE));
         let contents = std::fs::read_to_string(&path)
@@ -1595,6 +1648,7 @@ impl Config {
                 }
             }
         }
+        self.check_service_ports(&properties).with_context(|| format!("sandbox `{name}`: `port-env`"))?;
         if let Some(profiles) = &mut properties.profiles {
             let mut seen = std::collections::BTreeSet::new();
             profiles.retain(|p| seen.insert(p.clone()));
@@ -1605,9 +1659,10 @@ impl Config {
         if let Some(runtime) = properties.runtime {
             let key = format!("`runtime = \"{}\"`", runtime.key());
             match (properties.isolation, crate::runtime::gvisor::never_on(runtime)) {
-                (Some(Isolation::None), _) => {
-                    bail!("sandbox `{name}`: `isolation = \"none\"` runs no container, so {key} can't go with it; drop one of the two")
-                }
+                (Some(Isolation::None), _) if properties.services.as_ref().is_none_or(Vec::is_empty) => bail!(
+                    "sandbox `{name}`: `isolation = \"none\"` runs no container, so {key} can't go with it unless it has \
+                     `services`; drop one of the two"
+                ),
                 (Some(Isolation::Gvisor), Some(why)) => {
                     bail!("sandbox `{name}`: `isolation = \"gvisor\"` can't go with {key}: {why}")
                 }
@@ -1918,8 +1973,8 @@ fn check_port_env(sandbox: &Table) -> Result<()> {
         if let Err(why) = crate::commands::run::ports::check_name(name) {
             bail!("`port-env`: `{name}` {why}");
         }
-        if !port.as_integer().is_some_and(|p| (1..=i64::from(u16::MAX)).contains(&p)) {
-            bail!("`port-env`: `{name} = {port}`: a port is a number from 1 to {}", u16::MAX);
+        if EnvPort::parse(port).is_none() {
+            bail!("`port-env`: `{name} = {port}`: {ENV_PORT_FORMS}");
         }
         for key in ["containerEnv", "remoteEnv"] {
             if sandbox.get(key).and_then(|env| env.get(name)).is_some() {
@@ -2388,7 +2443,7 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
         assert_eq!(ports("", ""), None);
         let merged = ports("port-env = { PORT = 3000, API_PORT = 4000 }", "port-env = { PORT = 5000, WEB = 4000 }").unwrap();
         let want = [("API_PORT", 4000), ("PORT", 5000), ("WEB", 4000)];
-        assert_eq!(merged, want.map(|(name, port)| (name.to_string(), port)).into());
+        assert_eq!(merged, want.map(|(name, port)| (name.to_string(), EnvPort { service: None, port })).into());
 
         let err = |template: &str, sandbox: &str| format!("{:#}", resolve(template, sandbox).unwrap_err());
         for e in [err("", "image = \"i\"\nport-env = { PORT = 3000 }"), err("port-env = { PORT = 3000 }", "image = \"i\"")] {
@@ -2399,6 +2454,12 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
             ("PORT = 65536", "`PORT = 65536`: a port is"),
             ("PORT = -1", "`PORT = -1`: a port is"),
             ("PORT = \"3000\"", "`PORT = \"3000\"`: a port is"),
+            ("PORT = \"db:0\"", "`PORT = \"db:0\"`: a port is"),
+            ("PORT = \"db:65536\"", "`PORT = \"db:65536\"`: a port is"),
+            ("PORT = \"db:+1\"", "`PORT = \"db:+1\"`: a port is"),
+            ("PORT = \":5432\"", "`PORT = \":5432\"`: a port is"),
+            ("PORT = \"1:db:5432\"", "`PORT = \"1:db:5432\"`: a port is"),
+            ("PORT = true", "`PORT = true`: a port is"),
             ("\"A-B\" = 1", "`A-B` isn't a valid env var name"),
             ("PATH = 1", "`PATH` is a variable the system or devsandbox sets"),
             ("DEVSANDBOX_X = 1", "`DEVSANDBOX_X` is a variable"),
@@ -2411,6 +2472,43 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
             assert!(e.contains(&format!("sandbox `app`: `port-env`: `PORT` is in `{key}` too")), "{e}");
         }
         assert!(err("", &format!("{NONE}\nport-env = 3000")).contains("`port-env` is a table"));
+    }
+
+    #[test]
+    fn a_sandbox_on_the_host_has_services_and_a_port_env_for_theirs() {
+        let resolve = |template: &str, sandbox: &str, global: &str| {
+            Config::parse(&format!(
+                "[services.db]\nimage = \"i\"\nscope = \"isolated\"\n[services.cache]\nimage = \"i\"\nscope = \"global\"\n{global}\n\
+                 [template.t]\n{template}\n[sandbox.app]\nextends = \"t\"\nfolder = \".\"\nisolation = \"none\"\n{sandbox}\n"
+            ))
+            .unwrap()
+            .resolve_sandbox("app")
+        };
+        let both = "services = [\"db\", \"cache\"]";
+        for (template, sandbox) in [(both, ""), ("", both)] {
+            let got = resolve(template, &format!("{sandbox}\nruntime = \"podman\"\nport-env = {{ DB = \"db:5432\", PORT = 3000 }}"), "").unwrap();
+            assert!(got.on_host() && got.properties.runtime == Some(Runtime::Podman));
+            assert_eq!(got.properties.services.unwrap(), ["db", "cache"]);
+            let want = [("DB", EnvPort { service: Some("db".into()), port: 5432 }), ("PORT", EnvPort { service: None, port: 3000 })];
+            assert_eq!(got.properties.port_env.unwrap(), want.map(|(name, port)| (name.to_string(), port)).into());
+        }
+
+        let err = |sandbox: &str, global: &str| format!("{:#}", resolve("", sandbox, global).unwrap_err());
+        let e = err("services = []\nruntime = \"docker\"", "");
+        assert!(e.contains("`runtime = \"docker\"` can't go with it unless it has `services`"), "{e}");
+        let e = err("services = [\"cache\"]\nport-env = { DB = \"db:5432\" }", "");
+        assert!(e.contains("sandbox `app`: `port-env`: `DB = \"db:5432\"` names `db`, which isn't in its `services`"), "{e}");
+        let e = err("services = [\"gone\"]\nport-env = { DB = \"gone:5432\" }", "");
+        assert!(e.contains("unknown service `gone`"), "{e}");
+
+        let cache = format!("{both}\nport-env = {{ CACHE = \"cache:6379\" }}");
+        for unfixed in ["", "ports = [\"6379\"]", "ports = [\"7000:7000\"]", "ports = [\"192.0.2.1:6379:6379\", \"6379:6379/udp\"]"] {
+            let e = err(&cache, unfixed);
+            assert!(e.contains("`cache` is one container for every instance") && e.contains("`ports = [\"127.0.0.1:6379:6379\"]` in `[services.cache]`"), "{e}");
+        }
+        for fixed in ["ports = [\"6379:6379\"]", "ports = [\"127.0.0.1:16379:6379\"]"] {
+            assert!(resolve("", &cache, fixed).is_ok(), "{fixed}");
+        }
     }
 
     #[test]

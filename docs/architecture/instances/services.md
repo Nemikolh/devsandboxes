@@ -31,7 +31,9 @@ is accepted. Isolated names use the instance's persistent
 | `global` | `devsandbox-svc-<project>-<name>`, one per config root and runtime | `devsandbox-net-<project>` |
 
 A service runs on the runtime of the instance using it
-([runtimes](../runtimes.md#backend)).
+([runtimes](../runtimes.md#backend)), or, for one with no container, on the
+one recorded for its services (`Instance::services_runtime`;
+[on the host](lifecycle.md#services-on-the-host)).
 
 ### On several runtimes
 
@@ -66,7 +68,8 @@ templates because arrays concatenate under `extends` (see
 ## ensure_services
 
 Called by `materialize` (before the instance container is created), by
-`start`, and by `service rebuild`. For each listed service:
+`start`, and by `service rebuild`; for an instance on the host through
+`ensure_for_host`, with the ports it was given. For each listed service:
 
 1. `resolve_service` (exactly one of `image` / `build`).
 2. Create the scope's network if missing (`ensure_network`, see
@@ -78,7 +81,8 @@ Called by `materialize` (before the instance container is created), by
    host address publish on loopback only (`worker_policy::loopback_publish`).
    It prefers the same host port for bare `-p` specs when it's free
    (`prefer_same_host_ports`: nobody wants `5432` on a random port when
-   `5432` was available), fails early if another running container
+   `5432` was available) and no instance keeps it
+   (`State::instance_ports`), fails early if another running container
    publishes a requested host port (`check_port_conflicts`), builds a
    `build` service into `devsandbox-img-svc-<project>-<name>`
    (`service_image_tag`; `build_args`, shared with sandbox builds), then
@@ -148,6 +152,9 @@ A sandbox reaches a service as `<name>:<port>`.
   `wire_service_dns` writes `/etc/hosts` and `/etc/resolv.conf`
   ([below](#under-gvisor)).
 
+An instance on the host has no name for one: it uses
+[a loopback port](lifecycle.md#services-on-the-host).
+
 See [runtimes](../runtimes.md).
 
 ### On podman
@@ -198,6 +205,9 @@ gVisor.
 
 ## Lifecycle with the instance
 
+For an instance with a container
+([on the host](lifecycle.md#services-on-the-host) otherwise):
+
 - `stop`: stops the instance container, then its isolated service
   containers (found by `devsandbox.project` + `devsandbox.instance`).
   Global services keep running.
@@ -236,6 +246,11 @@ running, or when that listing lacks it and the runtime, asked again,
 doesn't say it runs. `is_running` alone can't tell: docker's and podman's
 answer "no such container" when they are down. The state is read after the
 listings, so an instance made while they ran counts too.
+
+An instance on the host is live on the runtime its services were made on
+(`Instance::services_on`), and on none when it has none. It has no container
+to tell whether another runtime is the same engine under a second name, so
+a global service it uses is kept on every runtime.
 
 An instance with no recorded runtime may be on any of those `gc` covers
 (`may_be_on`): it is where a listing has its container, and may be running

@@ -146,9 +146,13 @@ pub fn run(
     let sandbox = config.resolve_sandbox(&sandbox_name)?;
     let props = &sandbox.properties;
     crate::worker_policy::enforce(dir, |p| p.check_config(dir, &config, &sandbox))?;
+    let services_on = host::services_on(&sandbox, default_runtime());
     if sandbox.on_host() {
         host::check_asked_here(&sandbox_name, &extras)?;
         ports::refuse_env(props.port_env.as_ref().unwrap_or(&BTreeMap::new()), &extras.env)?;
+        if let Some(on) = services_on {
+            pin::check_services(&sandbox_name, props.services.as_deref().unwrap_or_default(), on, pin::ask)?;
+        }
     } else if let Some(runtime) = props.runtime {
         pin::check(&sandbox_name, runtime, pin::ask)?;
     } else if !crate::runtime::installed::installed() {
@@ -271,6 +275,7 @@ pub fn run(
         project: project.clone(),
         container: rt.map_or(Container::OnHost, |_| Container::Named(container_name)),
         runtime: rt.map(|rt| rt.runtime()),
+        services_on,
         folder: instance_folder,
         base_folder: folder.clone(),
         checkout: checkout.clone(),
@@ -326,13 +331,11 @@ pub fn run(
     };
     let mut tracker = Tracker::new(&instance_id, Phase::Preparing);
     let provisional = Instance { progress: Some(tracker.progress()), ..provisional };
+    let wanted = ports::Wanted::of(&config, props)?;
     let _cancel = cancel::catch();
     let given = State::update(|fresh| {
         claim_name(fresh, &instance, &instance_id)?;
-        let ports = match &props.port_env {
-            Some(wanted) => ports::claim(wanted, fresh, ports::free_here).with_context(|| format!("sandbox `{sandbox_name}`"))?,
-            None => BTreeMap::new(),
-        };
+        let ports = wanted.given(fresh, ports::free_here).with_context(|| format!("sandbox `{sandbox_name}`"))?;
         fresh.instances.insert(instance.clone(), Instance { ports: ports.clone(), ..provisional });
         if let Some(p) = profile.filter(|_| remember) {
             profile::remember(fresh, &project, &sandbox_name, &p);
@@ -341,7 +344,7 @@ pub fn run(
     })?;
     let log = crate::build_log::open(&instance_id);
     for (name, port) in &given {
-        eprintln!("{}", ports::line(name, *port, props.port_env.as_ref().and_then(|wanted| wanted.get(name)).copied()));
+        eprintln!("{}", ports::line(name, *port, wanted.preferred(name)));
     }
 
     let mut branch_start = None;
@@ -372,6 +375,7 @@ pub fn run(
         if sandbox.on_host() {
             let made = host::Made {
                 dir,
+                config: &config,
                 instance: &instance,
                 folder: &folder,
                 source: &source,
@@ -1107,6 +1111,7 @@ pub(crate) fn materialize(
         project,
         container: container.as_str().into(),
         runtime: Some(rt.runtime()),
+        services_on: None,
         folder: source.to_path_buf(),
         base_folder: folder.to_path_buf(),
         checkout,
@@ -1466,6 +1471,7 @@ mod tests {
             project: "proj1234".into(),
             container: format!("{NAME_PREFIX}{name}").into(),
             runtime: None,
+            services_on: None,
             folder: "/tmp/repo".into(),
             base_folder: "/tmp/repo".into(),
             checkout: None,
@@ -2199,7 +2205,7 @@ mod tests {
         let restart = || {
             crate::commands::stop::stop(Some(name.clone()), false, false).unwrap();
             assert_eq!(backend().is_running(&container).unwrap(), Some(false));
-            crate::commands::start::start(&cfg, Some(name.clone()), false).unwrap();
+            crate::commands::start::start(&cfg, Some(name.clone()), false, false).unwrap();
         };
         let as_root = |script: &str| backend().output_quiet(&["exec", "-u", "root", &container, "sh", "-c", script]).unwrap();
         crate::test_support::with_cleanup(cleanup, || {
@@ -2293,7 +2299,7 @@ mod tests {
             answers("cat /proc/version | tr A-Z a-z", "gvisor");
             names_work();
             crate::commands::stop::stop(Some(name.clone()), false, false).unwrap();
-            crate::commands::start::start(&cfg, Some(name.clone()), false).unwrap();
+            crate::commands::start::start(&cfg, Some(name.clone()), false, false).unwrap();
             names_work();
         });
     }

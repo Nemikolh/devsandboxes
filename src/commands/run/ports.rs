@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::commands::services::{fixed_host_ports, fixed_port};
+use crate::config::{Config, EnvPort, SandboxProperties, ServiceScope};
 use crate::devsbd::control;
 use crate::state::State;
 
@@ -39,7 +41,43 @@ fn ours(name: &str) -> bool {
     control::denied_env(name) || name.starts_with("DEVSANDBOX_")
 }
 
-pub(super) fn claim(
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Wanted {
+    claimed: BTreeMap<String, u16>,
+    fixed: BTreeMap<String, u16>,
+    published: BTreeSet<u16>,
+}
+
+impl Wanted {
+    pub(super) fn of(config: &Config, sandbox: &SandboxProperties) -> Result<Wanted> {
+        let mut wanted = Wanted::default();
+        let Some(entries) = &sandbox.port_env else { return Ok(wanted) };
+        for name in sandbox.services.iter().flatten() {
+            wanted.published.extend(fixed_host_ports(&config.resolve_service(name)?.spec.ports));
+        }
+        for (var, EnvPort { service, port }) in entries {
+            let service = service.as_ref().map(|name| config.resolve_service(name)).transpose()?;
+            let fixed = service.filter(|s| s.spec.scope == ServiceScope::Global).and_then(|s| fixed_port(&s.spec.ports, *port));
+            match fixed {
+                Some(fixed) => wanted.fixed.insert(var.clone(), fixed),
+                None => wanted.claimed.insert(var.clone(), *port),
+            };
+        }
+        Ok(wanted)
+    }
+
+    pub(super) fn given(&self, state: &State, free: impl Fn(u16) -> bool) -> Result<BTreeMap<String, u16>> {
+        let mut given = claim(&self.claimed, state, |port| !self.published.contains(&port) && free(port))?;
+        given.extend(self.fixed.clone());
+        Ok(given)
+    }
+
+    pub(super) fn preferred(&self, name: &str) -> Option<u16> {
+        self.claimed.get(name).copied()
+    }
+}
+
+fn claim(
     wanted: &BTreeMap<String, u16>,
     state: &State,
     free: impl Fn(u16) -> bool,
@@ -59,7 +97,7 @@ pub(super) fn claim(
     Ok(given)
 }
 
-pub(super) fn refuse_env(wanted: &BTreeMap<String, u16>, given: &[(String, String)]) -> Result<()> {
+pub(super) fn refuse_env(wanted: &BTreeMap<String, EnvPort>, given: &[(String, String)]) -> Result<()> {
     if let Some((name, _)) = given.iter().find(|(name, _)| wanted.contains_key(name)) {
         bail!("--env `{name}`: the sandbox's `port-env` sets it");
     }
@@ -135,6 +173,25 @@ mod tests {
     }
 
     #[test]
+    fn a_services_port_is_claimed_beside_what_services_publish_and_a_shared_ones_is_fixed() {
+        let config = Config::parse(
+            "[services.db]\nimage = \"i\"\nports = [\"5432:5432\", \"6379\"]\n\
+             [services.cache]\nimage = \"i\"\nscope = \"global\"\nports = [\"127.0.0.1:16379:6379\"]\n\
+             [sandbox.app]\nfolder = \".\"\nisolation = \"none\"\nservices = [\"db\", \"cache\"]\n\
+             port-env = { CACHE = \"cache:6379\", DB = \"db:5432\", DB_TOO = \"db:5432\", PORT = 16379 }\n",
+        )
+        .unwrap();
+        let wanted_ports = Wanted::of(&config, &config.resolve_sandbox("app").unwrap().properties).unwrap();
+        let mut state = State::default();
+        let first = wanted_ports.given(&state, |_| true).unwrap();
+        assert_eq!(first, wanted(&[("CACHE", 16379), ("DB", 5433), ("DB_TOO", 5434), ("PORT", 16380)]));
+        state.instances.insert("app".into(), Instance { ports: first, ..on_host(&[]) });
+        let second = wanted_ports.given(&state, |port| port != 16379).unwrap();
+        assert_eq!(second, wanted(&[("CACHE", 16379), ("DB", 5435), ("DB_TOO", 5436), ("PORT", 16381)]), "the shared one is the same");
+        assert_eq!((wanted_ports.preferred("DB"), wanted_ports.preferred("CACHE")), (Some(5432), None));
+    }
+
+    #[test]
     fn none_free_names_the_entry_and_the_top_of_the_range_is_not_passed() {
         let none = |preferred| claim(&wanted(&[("PORT", preferred)]), &State::default(), |_| false).unwrap_err().to_string();
         assert_eq!(none(3000), "`port-env`: no free port for `PORT` from 3000 to 3999");
@@ -196,7 +253,8 @@ mod tests {
 
     #[test]
     fn a_port_given_with_env_is_refused_not_ignored() {
-        let given = |name: &str| refuse_env(&wanted(&[("PORT", 3000)]), &[(name.to_string(), "1".to_string())]);
+        let port_env = BTreeMap::from([("PORT".to_string(), EnvPort { service: None, port: 3000 })]);
+        let given = |name: &str| refuse_env(&port_env, &[(name.to_string(), "1".to_string())]);
         assert!(given("OTHER").is_ok());
         assert_eq!(given("PORT").unwrap_err().to_string(), "--env `PORT`: the sandbox's `port-env` sets it");
     }

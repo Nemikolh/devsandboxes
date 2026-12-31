@@ -250,7 +250,8 @@ enum Command {
         #[arg(long, hide = true)]
         no_host: bool,
     },
-    /// Start a stopped sandbox instance (services included)
+    /// Start a stopped sandbox instance (services included), or the services
+    /// of one with no container
     Start {
         #[arg(help = NAME_HELP)]
         name: Option<String>,
@@ -259,6 +260,10 @@ enum Command {
         all: bool,
         #[arg(short, long, help = DETACH_HELP)]
         detach: bool,
+        /// Leave alone what has `isolation = "none"`: the daemon's `start` for
+        /// a caller that isn't this host's own command line or dashboard
+        #[arg(long, hide = true)]
+        no_host: bool,
     },
     /// Remove shared services no live instance references and orphaned
     /// shell-history files
@@ -1462,12 +1467,12 @@ fn dispatch(
             }
         }
         Command::Stop { name, all, no_host } => commands::stop::stop(name, all, no_host),
-        Command::Start { name, all, detach } => {
+        Command::Start { name, all, detach, no_host } => {
             if detach {
                 return Err(detach_refused());
             }
             build_log::enable();
-            let result = commands::start::start(dir, name, all);
+            let result = commands::start::start(dir, name, all, no_host);
             commands::autostart::autostart(dir);
             #[cfg(unix)]
             if result.is_ok() && !in_process {
