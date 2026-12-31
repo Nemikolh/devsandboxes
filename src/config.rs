@@ -1711,9 +1711,11 @@ impl Config {
             let key = crate::credentials::toml_key(kind);
             let wired_here = on_host && crate::credentials::ON_HOST_KINDS.contains(&kind.as_str());
             if on_host && !wired_here {
+                let [others @ .., last] = &crate::credentials::ON_HOST_KINDS.map(|k| format!("`{k}`"));
                 bail!(
-                    "sandbox `{name}`: `access.{key}`: with `isolation = \"none\"` devsandbox gives a sandbox its {} logins only",
-                    crate::credentials::ON_HOST_KINDS.map(|k| format!("`{k}`")).join(" and ")
+                    "sandbox `{name}`: `access.{key}`: with `isolation = \"none\"` devsandbox gives a sandbox its {} and {last} \
+                     logins only",
+                    others.join(", ")
                 );
             }
             crate::credentials::claim::check_kind(kind).with_context(|| format!("sandbox `{name}`: `access.{key}`"))?;
@@ -2384,11 +2386,11 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
             let e = err(line, HERE);
             assert!(e.contains(&format!("`{key}` (from what it extends) can't go with it")), "{key}: {e}");
         }
-        let access = "access.github.repos = [\"o/r\"]\naccess.github.enabled = true\naccess.anthropic.enabled = false";
+        let access = "access.github.repos = [\"o/r\"]\naccess.github.enabled = true\naccess.anthropic.enabled = false\naccess.chatgpt.enabled = false";
         let got = resolve("", &format!("{NONE}\n{access}")).unwrap().properties.access.unwrap();
         assert_eq!((got["github"].enabled, got["anthropic"].enabled), (Some(true), Some(false)));
         let e = err("", &format!("{NONE}\naccess.sentry.credential = \"s\""));
-        assert!(e.contains("`access.sentry`") && e.contains("its `github` and `anthropic` logins only"), "{e}");
+        assert!(e.contains("`access.sentry`") && e.contains("its `github`, `anthropic` and `chatgpt` logins only"), "{e}");
         let e = err("", "image = \"i\"\naccess.github.enabled = false");
         assert!(e.contains("only devsandbox's native claims take it"), "{e}");
         let e = err("", &format!("{NONE}\nruntime = \"docker\""));

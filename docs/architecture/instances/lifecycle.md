@@ -276,8 +276,8 @@ instance's folder. The [ports](#ports) are set over both, and
 `${containerEnv:PORT}` reads the one given, in either table.
 
 **`exec`** (`run::host::exec`) is a child process in that folder with the
-caller's stdio and env, plus the recorded one and what gives git and Claude
-Code devsandbox's logins ([host.md](../credentials/host.md)); the sandbox
+caller's stdio and env, plus the recorded one and what gives git, `gh`,
+Claude Code and Codex devsandbox's logins ([host.md](../credentials/host.md)); the sandbox
 [changes some of it](os-sandbox.md#the-env). Without a command it is
 `$SHELL -l`, else `/bin/sh -l`. The exit code is the program's, 128 plus the
 signal that ended it, 127 when it isn't found and 126 when it can't run.

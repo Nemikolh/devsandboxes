@@ -111,9 +111,11 @@ sandbox's `os-sandbox-write` paths; installing dependencies works as usual;
 the user's logins, ssh keys and agent are out of reach, git's config and
 hooks are read-only, and `devsandbox` itself refuses to run. On Linux it needs
 bubblewrap, which `devsandbox install deps` sets up; the error says so. After
-`devsandbox login github` or `anthropic`, `exec` there logs in git (the
-instance's own GitHub repos only) and Claude Code by env; without, they have
-no login, or the user's own with `os-sandbox = false`. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
+`devsandbox login github`, `anthropic` or `chatgpt`, `exec` there logs in git
+and `gh` (the instance's own GitHub repos only), Claude Code or Codex; without,
+they have no login, or the user's own with `os-sandbox = false`. On macOS `gh`
+must be built with Go 1.27 or later. Claude Code, Codex and `gh` have config
+dirs of the instance's own there, without the user's settings. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
 `ps` and `logs --build` work on it, `code` opens its folder, and
 `rebuild`, `logs`, `inspect` and `port` without `--service` are refused, and so
 is `start` when it has no services (`--all` skips it). Its `services` run in

@@ -1,7 +1,7 @@
-//! The logins of an instance with no container, by env alone
+//! The logins of an instance with no container, by env and Codex's login file
 //! (docs/architecture/credentials/host.md): what `exec` sets so that git, in
-//! the instance's own repos, and Claude Code use the broker, and how a
-//! process started in such a shell gets back the env that was there before.
+//! the instance's own repos, gh, Claude Code and Codex use the broker, and
+//! how a process started in such a shell gets back the env there was before.
 //! Pure: `commands::run::host_logins` does the I/O, `serve::host_logins`
 //! listens.
 //!
@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::claim::{self, Claim, Mode, Wiring};
-use super::{builtin, fence, git, instance};
+use super::{builtin, fence, git, instance, jwt};
 use crate::broker::redact::base64;
 use crate::state::FolderRemotes;
 
@@ -32,11 +32,52 @@ pub const GITHUB: &str = "github";
 
 pub const CLAUDE: &str = "anthropic";
 
+pub const CHATGPT: &str = "chatgpt";
+
 pub const CLAUDE_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+pub const GH_TOKEN: &str = "GH_TOKEN";
+
+pub const GH_TELEMETRY: &str = "GH_TELEMETRY";
+
+pub const CODEX_HOME: &str = "CODEX_HOME";
+
+pub const CODEX_CA: &str = "CODEX_CA_CERTIFICATE";
 
 pub const NODE_CA: &str = "NODE_EXTRA_CA_CERTS";
 
-pub const OWN_VARS: [&str; 6] = [CLAUDE_TOKEN, "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", NODE_CA];
+pub const BUNDLE_VARS: [&str; 3] = ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "DENO_CERT"];
+
+pub const OWN_VARS: [&str; 13] = [
+    CLAUDE_TOKEN,
+    GH_TOKEN,
+    GH_TELEMETRY,
+    CODEX_HOME,
+    CODEX_CA,
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    NODE_CA,
+    BUNDLE_VARS[0],
+    BUNDLE_VARS[1],
+    BUNDLE_VARS[2],
+];
+
+pub const CODEX_AUTH: &str = "auth.json";
+
+const CODEX_AUTH_TEMPLATE: &str = r#"{
+  "auth_mode": "chatgpt",
+  "OPENAI_API_KEY": null,
+  "tokens": {
+    "id_token": "{idToken}",
+    "access_token": "{accessToken}",
+    "refresh_token": "{refreshToken}",
+    "account_id": "{accountId}"
+  },
+  "last_refresh": "{now}"
+}
+"#;
 
 pub const SET_VAR: &str = "DEVSANDBOX_EXEC_SET";
 
@@ -94,6 +135,38 @@ pub fn github_claim(approved: &str) -> Result<Claim> {
 
 pub fn claude_claim() -> Result<Claim> {
     builtin::by_kind(CLAUDE).cloned().context("this devsandbox ships no `anthropic` claim")
+}
+
+pub fn codex_claim() -> Result<Claim> {
+    let file = serde_json::json!({ "path": CODEX_AUTH, "template": CODEX_AUTH_TEMPLATE });
+    claim::parse(CHATGPT, &serde_json::json!({ "phantom": { "files": [file] }, "ca": { "env": CODEX_CA } }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexPhantoms {
+    access: String,
+    refresh: String,
+    id: String,
+    account: Option<String>,
+}
+
+pub fn codex_phantoms(auth: &str) -> Option<CodexPhantoms> {
+    let doc: serde_json::Value = serde_json::from_str(auth).ok()?;
+    let mode = doc.get("auth_mode").and_then(|m| m.as_str());
+    if mode.is_some_and(|m| m != "chatgpt") || doc.get("OPENAI_API_KEY").is_some_and(|k| !k.is_null()) {
+        return None;
+    }
+    let tokens = doc.get("tokens")?;
+    let phantom = |name: &str| {
+        let token = tokens.get(name)?.as_str()?;
+        instance::looks_like_phantom(token, &[], &[]).then(|| jwt::marker(token).to_string())
+    };
+    Some(CodexPhantoms {
+        access: phantom("access_token")?,
+        refresh: phantom("refresh_token")?,
+        id: phantom("id_token")?,
+        account: tokens.get("account_id").and_then(|a| a.as_str()).map(str::to_string),
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -166,9 +239,17 @@ pub struct GitSide {
     pub lfs_ca: String,
 }
 
-pub struct ClaudeSide {
+pub struct ToolsSide {
     pub hosts: Vec<String>,
-    pub phantom: String,
+    pub node_ca: String,
+    pub bundles: [String; 3],
+    pub claude: Option<String>,
+    pub gh: Option<String>,
+    pub codex: Option<CodexSide>,
+}
+
+pub struct CodexSide {
+    pub home: String,
     pub ca: String,
 }
 
@@ -178,12 +259,12 @@ pub struct Logins<'a> {
     pub port: u16,
     pub proxy_env: &'a [(String, String)],
     pub git: Option<GitSide>,
-    pub claude: Option<ClaudeSide>,
+    pub tools: Option<ToolsSide>,
 }
 
 impl Logins<'_> {
     pub fn env(&self, base: &BTreeMap<String, String>) -> Result<Vec<(String, String)>> {
-        if self.git.is_none() && self.claude.is_none() {
+        if self.git.is_none() && self.tools.is_none() {
             return Ok(Vec::new());
         }
         let url = |route: Route| route.proxy_url(self.instance_id, self.secret, self.port);
@@ -193,19 +274,30 @@ impl Logins<'_> {
         };
         entries.extend(self.git.iter().map(|g| (LFS_CA_KEY.to_string(), g.lfs_ca.clone())));
         entries.push((format!("credential.http://127.0.0.1:{}.helper", self.port), String::new()));
-        let mut vars = Vec::new();
-        if let Some(c) = &self.claude {
-            let mut bound = c.hosts.clone();
-            bound.extend(self.git.iter().map(|_| git::GITHUB.to_string()));
-            let (proxy, no_proxy) = (url(Route::Tools), instance::no_proxy(self.proxy_env, &bound, &[]));
-            let values = [&c.phantom, &proxy, &proxy, &no_proxy, &no_proxy, &c.ca];
-            vars.extend(OWN_VARS.into_iter().zip(values).map(|(k, v)| (k.to_string(), v.clone())));
-        }
+        let mut vars = self.tools.as_ref().map(|t| self.tools_vars(t, &url(Route::Tools))).unwrap_or_default();
         let was = |(k, v): &(String, String)| (k.clone(), Changed { was: base.get(k).cloned(), set: v.clone() });
         let record = Set { vars: vars.iter().map(was).collect(), git: entries.clone() };
         vars.extend(git::config_env(base, &entries));
         vars.push((SET_VAR.to_string(), serde_json::to_string(&record).context("cannot record the env `exec` sets")?));
         Ok(vars)
+    }
+
+    fn tools_vars(&self, tools: &ToolsSide, proxy: &str) -> Vec<(String, String)> {
+        let mut bound = tools.hosts.clone();
+        bound.extend(self.git.iter().map(|_| git::GITHUB.to_string()));
+        let no_proxy = instance::no_proxy(self.proxy_env, &bound, &[]);
+        let mut vars = vec![
+            ("HTTPS_PROXY", proxy),
+            ("https_proxy", proxy),
+            ("NO_PROXY", &no_proxy),
+            ("no_proxy", &no_proxy),
+            (NODE_CA, &tools.node_ca),
+        ];
+        vars.extend(BUNDLE_VARS.into_iter().zip(tools.bundles.iter().map(String::as_str)));
+        vars.extend(tools.claude.iter().map(|phantom| (CLAUDE_TOKEN, phantom.as_str())));
+        vars.extend(tools.gh.iter().flat_map(|phantom| [(GH_TOKEN, phantom.as_str()), (GH_TELEMETRY, "false")]));
+        vars.extend(tools.codex.iter().flat_map(|c| [(CODEX_HOME, c.home.as_str()), (CODEX_CA, c.ca.as_str())]));
+        vars.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 }
 
@@ -253,13 +345,26 @@ fn set_in<'a>(env: &BTreeMap<String, String>, names: &[&'a str]) -> Option<&'a s
     names.iter().copied().find(|n| env.get(*n).is_some_and(|v| !v.is_empty()))
 }
 
+fn set_token<'a>(env: &BTreeMap<String, String>, name: &'a str) -> Option<&'a str> {
+    let token = env.get(name).filter(|t| !t.is_empty())?;
+    (!instance::looks_like_phantom(token, &[], &[])).then_some(name)
+}
+
 pub fn keeps_own_claude(env: &BTreeMap<String, String>) -> Option<String> {
     let own = set_in(env, &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
-    let token = || {
-        let token = env.get(CLAUDE_TOKEN).filter(|t| !t.is_empty())?;
-        (!instance::looks_like_phantom(token, &[], &[])).then_some(CLAUDE_TOKEN)
-    };
-    own.or_else(token).map(|var| format!("`{var}` is set"))
+    own.or_else(|| set_token(env, CLAUDE_TOKEN)).map(|var| format!("`{var}` is set"))
+}
+
+pub fn keeps_own_gh(env: &BTreeMap<String, String>) -> Option<String> {
+    let own = set_token(env, GH_TOKEN).or_else(|| set_in(env, &["GITHUB_TOKEN", "GH_HOST"]));
+    own.map(|var| format!("`{var}` is set"))
+}
+
+pub fn keeps_own_codex(env: &BTreeMap<String, String>, sandboxs: &BTreeMap<String, String>) -> Option<String> {
+    if sandboxs.contains_key(CODEX_HOME) {
+        return Some(format!("the sandbox's own env sets `{CODEX_HOME}`"));
+    }
+    set_in(env, &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"]).map(|var| format!("`{var}` is set"))
 }
 
 pub fn keeps_own_git(env: &BTreeMap<String, String>, proxied: bool) -> Option<String> {
@@ -295,13 +400,29 @@ mod tests {
         GitSide { repos, phantom: PHANTOM.into(), ca: "/data/on-host/web/ca/member.pem".into(), lfs_ca: "/data/on-host/web/ca/lfs.pem".into() }
     }
 
-    fn claude_side() -> ClaudeSide {
-        ClaudeSide { hosts: vec!["api.anthropic.com".into()], phantom: CLAUDE_PHANTOM.into(), ca: "/data/on-host/web/ca/member.pem".into() }
+    fn tools_side() -> ToolsSide {
+        ToolsSide {
+            hosts: vec!["api.anthropic.com".into()],
+            node_ca: "/data/on-host/web/ca/member.pem".into(),
+            bundles: BUNDLE_VARS.map(|var| format!("/data/on-host/web/ca/{var}.pem")),
+            claude: Some(CLAUDE_PHANTOM.into()),
+            gh: None,
+            codex: None,
+        }
     }
 
-    fn env_of(id: &str, base: &BTreeMap<String, String>, git: Option<GitSide>, claude: Option<ClaudeSide>) -> BTreeMap<String, String> {
+    fn all_tools() -> ToolsSide {
+        ToolsSide {
+            hosts: ["api.anthropic.com", "api.github.com", "chatgpt.com"].map(String::from).into(),
+            gh: Some(PHANTOM.into()),
+            codex: Some(CodexSide { home: "/data/on-host/web/codex".into(), ca: "/data/on-host/web/ca/bundle.pem".into() }),
+            ..tools_side()
+        }
+    }
+
+    fn env_of(id: &str, base: &BTreeMap<String, String>, git: Option<GitSide>, tools: Option<ToolsSide>) -> BTreeMap<String, String> {
         let proxy_env = proxy_env(base);
-        let logins = Logins { instance_id: id, secret: "s3cret", port: 40123, proxy_env: &proxy_env, git, claude };
+        let logins = Logins { instance_id: id, secret: "s3cret", port: 40123, proxy_env: &proxy_env, git, tools };
         let mut env = base.clone();
         env.extend(logins.env(base).unwrap());
         env
@@ -378,12 +499,33 @@ mod tests {
         assert_eq!(extra, [SET_VAR]);
         assert!(git::env_entries(&git).contains(&(LFS_CA_KEY.to_string(), "/data/on-host/web/ca/lfs.pem".to_string())));
         assert_eq!(dropped(&git), base);
-        let claude = env_of("web", &base, None, Some(claude_side()));
+        let claude = env_of("web", &base, None, Some(tools_side()));
         assert_eq!(git::env_entries(&claude), [("credential.http://127.0.0.1:40123.helper".to_string(), String::new())]);
         assert_eq!((claude["HTTPS_PROXY"].as_str(), &claude["https_proxy"]), ("http://devsandbox-tools-web:s3cret@127.0.0.1:40123", &claude["HTTPS_PROXY"]));
         assert_eq!((claude["NO_PROXY"].as_str(), claude["no_proxy"].as_str()), ("localhost,127.0.0.1,::1", "localhost,127.0.0.1,::1"));
         assert_eq!((claude[CLAUDE_TOKEN].as_str(), claude[NODE_CA].as_str()), (CLAUDE_PHANTOM, "/data/on-host/web/ca/member.pem"));
+        assert_eq!(claude["SSL_CERT_FILE"], "/data/on-host/web/ca/SSL_CERT_FILE.pem");
+        assert!(!claude.contains_key(GH_TOKEN) && !claude.contains_key(CODEX_HOME));
         assert_eq!(env_of("web", &base, None, None), base);
+    }
+
+    #[test]
+    fn each_tool_gets_its_variables_and_all_of_them_are_undone_and_known_as_ours() {
+        let base = map(&[
+            ("PATH", "/bin"),
+            (CODEX_HOME, "/home/u/.codex"),
+            ("SSL_CERT_FILE", "/corp.pem"),
+            (GH_TELEMETRY, "true"),
+            ("NO_PROXY", "github.com,api.github.com,chatgpt.com,intra"),
+        ]);
+        let env = env_of("web", &base, Some(git_side(app())), Some(all_tools()));
+        assert_eq!((env[GH_TOKEN].as_str(), env[GH_TELEMETRY].as_str()), (PHANTOM, "false"));
+        assert_eq!((env[CODEX_HOME].as_str(), env[CODEX_CA].as_str()), ("/data/on-host/web/codex", "/data/on-host/web/ca/bundle.pem"));
+        assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,::1,intra");
+        assert!(!env.contains_key("GITHUB_TOKEN"));
+        let set: BTreeSet<&str> = env.keys().filter(|k| !git::is_config_var(k) && base.get(*k) != env.get(*k)).map(String::as_str).collect();
+        assert_eq!(set, OWN_VARS.into_iter().chain([SET_VAR]).collect());
+        assert_eq!(dropped(&env), base);
     }
 
     #[test]
@@ -397,7 +539,7 @@ mod tests {
             ("GIT_CONFIG_KEY_0", "user.name"),
             ("GIT_CONFIG_VALUE_0", "Me"),
         ]);
-        let first = env_of("web", &base, Some(git_side(app())), Some(claude_side()));
+        let first = env_of("web", &base, Some(git_side(app())), Some(tools_side()));
         assert_eq!(first["no_proxy"], "localhost,127.0.0.1,::1,intra");
         assert_eq!(git::env_entries(&first)[0], ("user.name".to_string(), "Me".to_string()));
         assert_eq!(dropped(&first), base);
@@ -412,7 +554,7 @@ mod tests {
         let kept = [("user.name".to_string(), "Me".to_string()), ("core.editor".to_string(), "vi".to_string())];
         assert_eq!(git::env_entries(&back), kept);
 
-        let second = env_of("api", &dropped(&first), None, Some(claude_side()));
+        let second = env_of("api", &dropped(&first), None, Some(tools_side()));
         assert_eq!(second["HTTPS_PROXY"], "http://devsandbox-tools-api:s3cret@127.0.0.1:40123");
         assert_eq!(git::env_entries(&second).len(), 2, "none of the first's");
         assert_eq!(dropped(&second), base);
@@ -430,6 +572,17 @@ mod tests {
             assert_eq!(keeps_own_claude(&map(&[(var, "")])), None);
         }
         assert_eq!(keeps_own_claude(&map(&[(CLAUDE_TOKEN, CLAUDE_PHANTOM)])), None, "one of ours");
+        for var in [GH_TOKEN, "GITHUB_TOKEN", "GH_HOST"] {
+            assert_eq!(keeps_own_gh(&map(&[(var, "x")])), Some(format!("`{var}` is set")));
+            assert_eq!(keeps_own_gh(&map(&[(var, "")])), None);
+        }
+        assert_eq!(keeps_own_gh(&map(&[(GH_TOKEN, PHANTOM)])), None, "one of ours");
+        for var in ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"] {
+            assert_eq!(keeps_own_codex(&map(&[(var, "x")]), &map(&[])), Some(format!("`{var}` is set")));
+        }
+        let moved = map(&[(CODEX_HOME, "/elsewhere")]);
+        assert_eq!(keeps_own_codex(&moved, &map(&[])), None, "the caller's is replaced");
+        assert!(keeps_own_codex(&moved, &moved).unwrap().contains("the sandbox's own env"));
         for var in ["GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_NO_VERIFY"] {
             assert_eq!(keeps_own_git(&map(&[(var, "1")]), true), Some(format!("`{var}` is set")));
         }
@@ -449,6 +602,49 @@ mod tests {
         assert!(github_claim(&crate::credentials::home::tests::sentry().canonical()).is_err());
         assert!(github_claim("{}").is_err());
         assert_eq!(claude_claim().unwrap().kind, CLAUDE);
+    }
+
+    #[test]
+    fn codexs_wiring_is_the_codex_features() {
+        let (ours, features) = (codex_claim().unwrap(), instance::tests::codex());
+        assert_eq!(ours.version(), features.version());
+        let template = |claim: &Claim| claim.wiring.phantom.files.iter().map(|f| f.template.clone()).collect::<Vec<_>>();
+        assert_eq!(template(&ours), template(&features));
+        assert_eq!(ours.wiring.ca, features.wiring.ca);
+    }
+
+    #[test]
+    fn an_auth_json_is_ours_only_while_all_it_holds_are_phantoms() {
+        let auth = |change: fn(&mut serde_json::Value)| {
+            let jwt = |marker: &str| jwt::tests::token(serde_json::json!({ "exp": 5 }), marker);
+            let mut doc = serde_json::json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": null,
+                "tokens": {
+                    "id_token": jwt("dsbx_chatgpt_i"),
+                    "access_token": jwt("dsbx_chatgpt_a"),
+                    "refresh_token": "dsbx_chatgpt_r",
+                    "account_id": "acct-1",
+                },
+                "last_refresh": "2026-01-01T00:00:00Z",
+            });
+            change(&mut doc);
+            codex_phantoms(&doc.to_string())
+        };
+        let ours = auth(|_| ()).unwrap();
+        assert_eq!((ours.access.as_str(), ours.refresh.as_str(), ours.id.as_str()), ("dsbx_chatgpt_a", "dsbx_chatgpt_r", "dsbx_chatgpt_i"));
+        let refreshed = auth(|doc| {
+            doc["last_refresh"] = "2027-01-01T00:00:00Z".into();
+            doc["tokens"]["access_token"] = jwt::tests::token(serde_json::json!({ "exp": 9 }), "dsbx_chatgpt_a").into();
+        });
+        assert_eq!(refreshed, Some(ours.clone()), "the same login, whatever its dates");
+        assert_ne!(auth(|doc| doc["tokens"]["account_id"] = "acct-2".into()), Some(ours));
+        assert_eq!(auth(|doc| doc["OPENAI_API_KEY"] = "sk-proj-REAL".into()), None);
+        assert_eq!(auth(|doc| doc["auth_mode"] = "apikey".into()), None);
+        assert_eq!(auth(|doc| doc["tokens"]["refresh_token"] = "rt_REAL".into()), None);
+        assert_eq!(auth(|doc| doc["tokens"]["access_token"] = jwt::tests::token(serde_json::json!({}), "UkVBTA").into()), None);
+        assert_eq!(auth(|doc| doc["tokens"] = serde_json::Value::Null), None);
+        assert!(codex_phantoms("").is_none() && codex_phantoms("{").is_none());
     }
 
     fn isolated_git(home: &std::path::Path, env: &BTreeMap<String, String>) -> std::process::Command {

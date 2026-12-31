@@ -740,6 +740,12 @@ fn unfillable(claim: &Claim, login: &Login, template: &str) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code, reason = "only an instance on the host, unix-only, asks before it is wired"))]
+pub fn cannot_fill(selected: &Selected, login: &Login) -> Option<String> {
+    let files = selected.wirings.iter().flat_map(|(_, w)| &w.phantom.files);
+    files.into_iter().find_map(|f| unfillable(&selected.claim, login, &f.template))
+}
+
 fn json_escaped(value: &str) -> String {
     let quoted = serde_json::Value::String(value.to_string()).to_string();
     quoted[1..quoted.len() - 1].to_string()

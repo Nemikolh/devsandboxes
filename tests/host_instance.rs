@@ -537,7 +537,8 @@ fn with_no_credential_an_exec_has_the_callers_env_and_says_nothing() -> Result<(
     got.retain(|k| !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].contains(k));
     got.sort();
     let callers_and_the_sandboxs = [
-        "BUN_INSTALL_CACHE_DIR", "CARGO_HOME", "CLAUDE_CONFIG_DIR", "DENO_DIR", "DEVSANDBOX_INSIDE", "GIT_CONFIG_NOSYSTEM",
+        "BUN_INSTALL_CACHE_DIR", "CARGO_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DENO_DIR", "DEVSANDBOX_INSIDE",
+        "GH_CONFIG_DIR", "GIT_CONFIG_NOSYSTEM",
         "GOCACHE", "GOMODCACHE", "GOPATH", "HOME", "HOST_SAYS", "PATH", "PIP_CACHE_DIR", "SHELL", "TMPDIR", "TMUX_TMPDIR",
         "UV_CACHE_DIR", "WHO", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
         "YARN_GLOBAL_FOLDER", "npm_config_cache", "npm_config_store_dir", "npm_config_userconfig", "pnpm_config_store_dir",
@@ -949,7 +950,7 @@ fn without_the_oss_sandbox_an_instance_has_all_you_have() {
     let host = Host::new("bare", "os-sandbox = false\npostCreateCommand = '''echo hook > \"$HOME/hook\"'''");
     host.run();
     assert_eq!(std::fs::read_to_string(host.root.join("home/hook")).unwrap(), "hook\n");
-    let ran = host.sh("app", "echo \"$TMPDIR|$DEVSANDBOX_INSIDE|$CLAUDE_CONFIG_DIR$CARGO_HOME$npm_config_cache\"; echo x > \"$HOME/f\"").ok();
+    let ran = host.sh("app", "echo \"$TMPDIR|$DEVSANDBOX_INSIDE|$CLAUDE_CONFIG_DIR$CODEX_HOME$GH_CONFIG_DIR$CARGO_HOME$npm_config_cache\"; echo x > \"$HOME/f\"").ok();
     assert_eq!(ran, format!("{}||\n", host.root.join("tmp").display()));
     assert!(host.root.join("home/f").is_file() && !host.root.join("data/devsandbox/on-host/app/tmp").exists());
 }
@@ -1187,9 +1188,11 @@ fn an_instances_own_dir_lasts_from_one_exec_to_the_next_until_rm() -> Result<(),
     let own = host.root.join("data/devsandbox/on-host/app");
     host.sh("app", "true").ok();
     std::fs::write(own.join("ca/member.pem"), "PEM\n").unwrap();
-    host.sh("app", "echo kept > \"$TMPDIR/x\" && echo kept > \"$CLAUDE_CONFIG_DIR/x\"").ok();
+    let own_dirs = "\"$TMPDIR\" \"$CLAUDE_CONFIG_DIR\" \"$CODEX_HOME\" \"$GH_CONFIG_DIR\"";
+    host.sh("app", &format!("for dir in {own_dirs}; do echo kept > \"$dir/x\" || exit 1; done")).ok();
     host.devsandbox(&["rename", "app", "web"]).ok();
-    assert_eq!(host.sh("web", "/bin/cat \"$TMPDIR/x\" \"$CLAUDE_CONFIG_DIR/x\"").ok(), "kept\nkept\n");
+    assert_eq!(host.sh("web", &format!("for dir in {own_dirs}; do /bin/cat \"$dir/x\"; done")).ok(), "kept\n".repeat(4));
+    assert!(own.join("codex/x").is_file() && own.join("gh/x").is_file());
     assert!(own.join("tmp/x").is_file(), "not the system's temp dir");
 
     let ca = own.join("ca/member.pem");

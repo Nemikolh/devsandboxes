@@ -246,7 +246,11 @@ mod tests {
             assert!(check_name(ours).is_err(), "{ours}");
         }
         #[cfg(unix)]
-        for ours in ["CLAUDE_CONFIG_DIR", "CARGO_HOME", "npm_config_cache", "NPM_CONFIG_CACHE", "XDG_RUNTIME_DIR", "HTTPS_PROXY", "DOCKER_HOST"] {
+        for ours in ["CLAUDE_CONFIG_DIR", "CARGO_HOME", "npm_config_cache", "NPM_CONFIG_CACHE", "XDG_RUNTIME_DIR", "HTTPS_PROXY", "DOCKER_HOST", "GH_CONFIG_DIR"] {
+            assert!(check_name(ours).is_err(), "{ours}");
+        }
+        #[cfg(unix)]
+        for ours in crate::credentials::host_logins::OWN_VARS {
             assert!(check_name(ours).is_err(), "{ours}");
         }
     }

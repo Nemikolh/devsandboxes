@@ -423,7 +423,6 @@ pub(crate) fn restore(root: &Path, rel: &str, what: Restore, replace: bool) -> R
 }
 
 pub(crate) fn replace(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> Result<()> {
-    use std::io::Write;
     let comps = components(rel)?;
     let (leaf, parents) = comps.split_last().expect("components is never empty");
     let Some(dir) = walk(root, parents)? else { bail!("its parent directory is gone") };
@@ -432,6 +431,28 @@ pub(crate) fn replace(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> Result
         Some(_) => bail!("not a regular file"),
         None => bail!("no longer exists"),
     }
+    swap_in(&dir, leaf, bytes, mode)
+}
+
+pub(crate) fn place(root: &Path, rel: &str, bytes: &[u8], mode: u32) -> Result<()> {
+    let comps = components(rel)?;
+    let (leaf, parents) = comps.split_last().expect("components is never empty");
+    let Some(dir) = walk(root, parents)? else { bail!("its parent directory is gone") };
+    if lstatat(dir.as_raw_fd(), leaf)?.is_some_and(|st| !is(&st, libc::S_IFREG)) {
+        bail!("not a regular file");
+    }
+    swap_in(&dir, leaf, bytes, mode)
+}
+
+pub(crate) fn remove_file(root: &Path, rel: &str) -> Result<()> {
+    let comps = components(rel)?;
+    let (leaf, parents) = comps.split_last().expect("components is never empty");
+    let Some(dir) = walk(root, parents)? else { return Ok(()) };
+    unlink(dir.as_raw_fd(), leaf, 0)
+}
+
+fn swap_in(dir: &OwnedFd, leaf: &CString, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
     let tmp = CString::new(format!(".{}.devsandbox-{}", leaf.to_string_lossy(), std::process::id()))?;
     let mode = mode & 0o777;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
@@ -885,6 +906,28 @@ mod tests {
         symlink(&outside, r.join("l")).unwrap();
         assert!(make_dir(&r, "l/hooks").is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn place_and_remove_file_act_on_the_path_itself_never_where_a_symlink_leads() {
+        let root = temp("place");
+        let (r, outside) = (root.join("r"), root.join("outside"));
+        std::fs::write(outside.join("f"), "theirs").unwrap();
+        for text in ["one", "two"] {
+            place(&r, "a/new", text.as_bytes(), 0o600).unwrap();
+            assert_eq!(std::fs::read_to_string(r.join("a/new")).unwrap(), text);
+        }
+        symlink(outside.join("f"), r.join("a/l")).unwrap();
+        symlink(&outside, r.join("l")).unwrap();
+        assert!(place(&r, "a/l", b"x", 0o600).is_err() && place(&r, "l/f", b"x", 0o600).is_err() && place(&r, "l/g", b"x", 0o600).is_err());
+        assert!(remove_file(&r, "l/f").is_err());
+        for gone in ["a/l", "a/new", "a/new", "none/new"] {
+            remove_file(&r, gone).unwrap();
+        }
+        assert!(!r.join("a/new").exists() && r.join("a/l").symlink_metadata().is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(outside.join("f")).unwrap(), "theirs");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

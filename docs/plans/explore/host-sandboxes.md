@@ -1,52 +1,30 @@
 # Host sandboxes: no container
 
-Status: agreed, in small steps. What exists (the key, worktree, record,
-row, `rm`, `exec` and its sessions, from other machines and the web page too
-once allowed, `stop`, ports, services):
+Status: ideas, none agreed. `isolation = "none"` is built:
 [lifecycle](../../architecture/instances/lifecycle.md#on-the-host), the OS's
-own sandbox around it:
-[os-sandbox](../../architecture/instances/os-sandbox.md), what it needs
-installed: [missing-deps](../../architecture/instances/missing-deps.md), and git
-and Claude Code logged in there:
-[host.md](../../architecture/credentials/host.md). The rest below is
-proposed.
-
-For work a Linux container can't do (Xcode, the iOS simulator, macOS
-signing, a GPU through Metal), or that needs the Linux host itself (its GPU
-stack, KVM). It is a weaker boundary than a container, and only its own user,
-on its own host, may start one:
-[why](../../architecture/instances/decisions.md#no-container). The other
-isolation levels are in [isolation](isolation.md).
+own sandbox around it
+([os-sandbox](../../architecture/instances/os-sandbox.md)), what it needs
+installed ([missing-deps](../../architecture/instances/missing-deps.md)) and
+its logins ([host.md](../../architecture/credentials/host.md)). Below is what
+it doesn't do, and what was measured that would help. The other isolation
+levels are in [isolation](../active/isolation.md).
 
 ## What's missing
 
 | part | on the host |
 |---|---|
 | `logs` | what a lifecycle command or an `exec` prints isn't kept |
-| credentials | git and Claude Code in `exec`; not the lifecycle commands, nor tools that need a config dir (below) |
+| credentials | not in the lifecycle commands, nor for other tools than those four |
 | extra `folders` | their targets are container paths: needs a meaning on the host |
 | `autostart` | reruns `postStartCommand` after a boot |
-
-## Credentials
-
-Tools that need more than git and Claude Code do:
-
-- a config dir per instance for those with a login file (`CODEX_HOME`,
-  `GH_CONFIG_DIR`). A phantom file never lands in your real home, where it
-  would replace a real login; a tool with no such variable is not wired;
-- the member CA for the others (`SSL_CERT_FILE` and the per-tool ones),
-  never in the login keychain, where every app would trust it. Go tools on
-  macOS read `SSL_CERT_FILE` only when built with Go 1.27 or later; before
-  that they fail TLS to intercepted hosts. Tools that only use the keychain
-  can't be wired.
 
 ## What the sandbox's trials found
 
 [The OS's own sandbox](../../architecture/instances/os-sandbox.md) is built.
-What was measured on the way that the steps below need, on throwaway CI
+What was measured on the way that the rest needs, on throwaway CI
 machines (macOS 26.7 with Xcode 26.6, Ubuntu 24.04 with bubblewrap 0.9):
 
-- **Cutting the network** (not a step yet). On Linux, with no network at all,
+- **Cutting the network** (not planned yet). On Linux, with no network at all,
   one socket bound in reached a server outside. That socket is the
   instance's alone, so
   [the bridge is the identity](../../architecture/credentials/decisions.md#the-bridge-is-the-identity)
@@ -66,10 +44,6 @@ machines (macOS 26.7 with Xcode 26.6, Ubuntu 24.04 with bubblewrap 0.9):
 - **Signing** with a real identity needs the keychain, which is closed. Not
   tried.
 
-## Steps
-
-1. The tools that need a config dir.
-
 ## Open questions
 
 - Is the OS's sandbox boundary enough for more of what `"none"` refuses from
@@ -77,4 +51,5 @@ machines (macOS 26.7 with Xcode 26.6, Ubuntu 24.04 with bubblewrap 0.9):
   same refusals.
 - On macOS, whether signing with a real identity can work with the keychain
   closed.
+- Whether Codex's own sandbox can start inside ours on macOS. Not tried.
 - Whether the network can be cut on both, leaving the broker's listener.

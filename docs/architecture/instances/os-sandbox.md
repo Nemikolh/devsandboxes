@@ -43,7 +43,7 @@ where a path really is. One that isn't UTF-8 or has a line break is refused.
 
 | access | what |
 |---|---|
-| writable | the instance's folder; the shared git dir; its own `tmp`, `claude`, `npm` and `cache` ([below](#its-own-dir)); the `os-sandbox-write` paths; the `worktree-link` store when it has one |
+| writable | the instance's folder; the shared git dir; its own `tmp`, `claude`, `codex`, `gh`, `npm` and `cache` ([below](#its-own-dir)); the `os-sandbox-write` paths; the `worktree-link` store when it has one |
 | writable, less other programs' sockets | macOS only: `/private/tmp`, `DARWIN_USER_TEMP_DIR`, `DARWIN_USER_CACHE_DIR`, which Xcode and clang need |
 | read-only inside those | what your own programs act on outside, below; devsandbox's cache dir |
 | hidden, neither read nor written | devsandbox's data, config, state and runtime dirs; the logins, browser profiles and shell histories of `places::hidden`, where they usually are and where `XDG_*`, `GH_CONFIG_DIR`, `DOCKER_CONFIG`, `CARGO_HOME`, `GNUPGHOME`, `KUBECONFIG` and the like moved them |
@@ -74,7 +74,8 @@ a hidden one, is refused (`policy::refused`).
 
 **What inside could have changed** since the last start is checked: the
 folder and each `os-sandbox-write` path must still be where they were
-recorded, not a link to somewhere else (`os_sandbox::unmoved`).
+recorded, not a link to somewhere else (`os_sandbox::unmoved`), and so must
+its own `codex` and `gh` dirs.
 
 ### The env
 
@@ -88,6 +89,7 @@ which wins:
 |---|---|
 | `TMPDIR`, `TMUX_TMPDIR` | the instance's temp dir |
 | `CLAUDE_CONFIG_DIR` | the instance's `claude` |
+| `CODEX_HOME`, `GH_CONFIG_DIR` | the instance's `codex` and `gh`, with a login or without: the user's are hidden or read-only |
 | `npm_config_userconfig` | an empty file: npm fails on a `~/.npmrc` it can't read |
 | `XDG_RUNTIME_DIR` | Linux: a private one |
 | the tools' cache variables | dirs in the instance's `cache` ([below](#tools-caches)) |
@@ -160,6 +162,8 @@ Go's module cache included (`os_sandbox::forget`).
 |---|---|
 | `tmp` | temp files, shared by the instance's `exec`s, so a tmux started in one is reached from the next |
 | `claude` | Claude Code's config dir. `~/.claude` can't be writable, as its settings run commands outside, and its login is hidden. Seeded to skip the onboarding when devsandbox's login is wired |
+| `codex` | Codex's config dir, with [devsandbox's login](../credentials/host.md#codex) when it is wired. With `os-sandbox = false` it is there only then |
+| `gh` | `gh`'s config dir, empty at first |
 | `npm` | the empty user config |
 | `cache` | [what tools download](#tools-caches) |
 | `ca` | [the CA files](../credentials/host.md#the-ca-files), read-only inside |

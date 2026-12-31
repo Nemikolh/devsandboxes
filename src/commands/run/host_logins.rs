@@ -2,7 +2,9 @@
 //! (docs/architecture/credentials/host.md): which are granted, asked of the
 //! credential home at each `exec` so that a `devsandbox login` reaches the
 //! next one; what the instance's record and the daemon need for them; and
-//! the member CA's file. The env itself is `credentials::host_logins`'s.
+//! the files that hold the member CA. The env itself is
+//! `credentials::host_logins`'s. gh and Codex are wired only where they are
+//! installed, so that no other instance has their hosts go through us.
 //!
 //! Nothing here fails an `exec`, it warns in one line. Where one of ours
 //! can't stand the user's own does, except in the OS's sandbox, which hides
@@ -17,20 +19,28 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{Access, Config};
 use crate::credentials::ca::MemberCa;
-use crate::credentials::host_logins::{self as logins, CLAUDE, ClaudeSide, GITHUB, GitSide, Logins, NODE_CA, Repos};
-use crate::credentials::instance::{self, Intercept, NATIVE_WIRING, ProxyPort, Selected};
-use crate::credentials::{claim::TokenKind, git, home, store::Store, tokens, trust};
+use crate::credentials::host_logins::{
+    self as logins, BUNDLE_VARS, CHATGPT, CLAUDE, CODEX_CA, CODEX_HOME, CodexSide, GITHUB, GitSide, Logins, NODE_CA, Repos, ToolsSide,
+};
+use crate::credentials::instance::{self, Held, Intercept, Login, NATIVE_WIRING, ProxyPort, Selected};
+use crate::credentials::{ON_HOST_KINDS, claim::Claim, claim::TokenKind, git, home, store::Store, tokens, trust};
 use crate::state::{Instance, State};
+
+use super::codex_home::{CodexHome, Holds};
+use super::{go_build, os_sandbox};
+
+const SHELLS: [&str; 4] = ["sh", "bash", "zsh", "fish"];
 
 pub(super) fn env(key: &str, info: &Instance, base: &BTreeMap<String, String>, program: &str) -> Vec<(String, String)> {
     let wired = crate::daemon_config::data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
-        .and_then(|data| wire(&data, key, info, base, crate::serve::client::login_port));
+        .and_then(|data| wire(&data, key, info, base, &Tools::installed(base, &info.folder), crate::serve::client::login_port));
     match wired {
         Ok(wired) => {
             if let Some(pem) = &wired.reissued {
                 super::claims::reinstall_running(key, pem);
             }
-            if let Some(note) = no_login(key, info, base, program, &wired.absent) {
+            let note = no_login(key, info, base, program, &wired.absent);
+            if let Some(note) = note.or_else(|| gh_refused(key, info, program, wired.gh_refused.as_deref()?)) {
                 crate::note!("{note}");
             }
             wired.env
@@ -47,6 +57,35 @@ pub(super) struct Wired {
     pub env: Vec<(String, String)>,
     reissued: Option<String>,
     absent: Vec<&'static str>,
+    gh_refused: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Tools {
+    gh: Option<PathBuf>,
+    codex: Option<PathBuf>,
+    gos_ca_check: bool,
+}
+
+impl Tools {
+    fn installed(base: &BTreeMap<String, String>, folder: &Path) -> Tools {
+        let find = |program: &str| os_sandbox::find_program(program, base.get("PATH").map(String::as_str), folder);
+        Tools { gh: find("gh"), codex: find("codex"), gos_ca_check: cfg!(target_os = "macos") }
+    }
+
+    fn gh_trusts_our_ca(&self, gh: &Path) -> Result<(), String> {
+        let (major, minor) = go_build::READS_CA_FILE;
+        let needed = format!("on macOS only a gh built with Go {major}.{minor} or later trusts devsandbox's certificate");
+        match go_build::go_version(gh) {
+            _ if !self.gos_ca_check => Ok(()),
+            Some(built) if built >= go_build::READS_CA_FILE => Ok(()),
+            Some((major, minor)) => Err(format!("{needed}, and `{}` is built with Go {major}.{minor}: update it", gh.display())),
+            None => Err(format!(
+                "{needed}, and `{}` doesn't say what built it, as a script or a version manager's shim: put gh itself first on `PATH`",
+                gh.display()
+            )),
+        }
+    }
 }
 
 fn no_login(key: &str, info: &Instance, base: &BTreeMap<String, String>, program: &str, absent: &[&str]) -> Option<String> {
@@ -55,26 +94,42 @@ fn no_login(key: &str, info: &Instance, base: &BTreeMap<String, String>, program
     }
     let program = Path::new(program).file_name()?.to_str()?;
     let off = |kind: &str, access: &BTreeMap<String, Access>| access.get(kind).and_then(|a| a.enabled) == Some(false);
-    if program == "claude" && absent.contains(&CLAUDE) {
-        let logged_in = base.get("CLAUDE_CONFIG_DIR").is_some_and(|dir| Path::new(dir).join(".credentials.json").exists());
-        if logged_in || logins::keeps_own_claude(base).is_some() || off(CLAUDE, &access(info).unwrap_or_default()) {
-            return None;
+    let logged_in = |dir: &str, file: &str| base.get(dir).is_some_and(|dir| Path::new(dir).join(file).exists());
+    let agent = |name: &str, kind: &str, own: bool| {
+        (!own && !off(kind, &access(info).unwrap_or_default())).then(|| {
+            format!("{name} has no login in the sandbox of `{key}`, which can't reach yours: `devsandbox login {kind}` gives it one")
+        })
+    };
+    match program {
+        "claude" if absent.contains(&CLAUDE) => {
+            agent("Claude Code", CLAUDE, logged_in("CLAUDE_CONFIG_DIR", ".credentials.json") || logins::keeps_own_claude(base).is_some())
         }
-        return Some(format!(
-            "Claude Code has no login in the sandbox of `{key}`, which can't reach yours: `devsandbox login {CLAUDE}` gives it one"
-        ));
+        "codex" if absent.contains(&CHATGPT) => {
+            let own = logins::keeps_own_codex(base, &BTreeMap::new()).is_some();
+            agent("Codex", CHATGPT, logged_in(CODEX_HOME, logins::CODEX_AUTH) || own)
+        }
+        "gh" if logged_in(os_sandbox::GH_DIR, "hosts.yml") || logins::keeps_own_gh(base).is_some() => None,
+        _ if (["gh", "git"].contains(&program) || SHELLS.contains(&program)) && absent.contains(&GITHUB) => {
+            let access = access(info).ok()?;
+            let fence = crate::broker::policy::fence_of(info, access.get(GITHUB).unwrap_or(&Access::default()));
+            let tool = if program == "gh" { "gh" } else { "git" };
+            (!fence.is_empty() && !off(GITHUB, &access)).then(|| {
+                format!(
+                    "{tool} has no `{GITHUB}` login in the sandbox of `{key}`, which can't reach yours: `devsandbox login {GITHUB}` \
+                     gives it one (`access.{GITHUB}.enabled = false` drops this note)"
+                )
+            })
+        }
+        _ => None,
     }
-    if ["git", "sh", "bash", "zsh", "fish"].contains(&program) && absent.contains(&GITHUB) {
-        let access = access(info).ok()?;
-        let fence = crate::broker::policy::fence_of(info, access.get(GITHUB).unwrap_or(&Access::default()));
-        return (!fence.is_empty() && !off(GITHUB, &access)).then(|| {
-            format!(
-                "git has no `{GITHUB}` login in the sandbox of `{key}`, which can't reach yours: `devsandbox login {GITHUB}` gives \
-                 it one (`access.{GITHUB}.enabled = false` drops this note)"
-            )
-        });
-    }
-    None
+}
+
+fn gh_refused(key: &str, info: &Instance, program: &str, why: &str) -> Option<String> {
+    let program = Path::new(program).file_name()?.to_str()?;
+    (program == "gh" || SHELLS.contains(&program)).then(|| match info.os_sandbox.off {
+        true => format!("gh in `{key}` keeps your own login: {why}"),
+        false => format!("gh has no login in the sandbox of `{key}`, though git has: {why}"),
+    })
 }
 
 fn without(key: &str, info: &Instance, kind: &str, why: &str) -> String {
@@ -89,77 +144,210 @@ pub(super) fn wire(
     key: &str,
     info: &Instance,
     base: &BTreeMap<String, String>,
+    tools: &Tools,
     port: impl FnOnce() -> Result<u16>,
 ) -> Result<Wired> {
     let state = data.join("state.toml");
     let creds = home::load(&home::path(data))?;
-    if !creds.values().any(|e| [GITHUB, CLAUDE].contains(&e.kind.as_str())) {
+    let recorded = |kind: &str| info.claims.iter().any(|c| c.kind == kind);
+    let codex_home = CodexHome::of(data, &info.instance_id);
+    let codex_logged_out = || match codex_home.log_out() {
+        Err(e) if recorded(CHATGPT) => crate::warning!("`{key}`: {e:#}"),
+        _ => {}
+    };
+    if !creds.values().any(|e| ON_HOST_KINDS.contains(&e.kind.as_str())) {
+        codex_logged_out();
         if !info.claims.is_empty() {
-            record(&state, key, info, &[], None)?;
+            record(&state, key, info, &Granted::default(), None)?;
         }
-        return Ok(Wired { absent: vec![CLAUDE, GITHUB], ..Wired::default() });
+        return Ok(Wired { absent: vec![CLAUDE, GITHUB, CHATGPT], ..Wired::default() });
     }
     let access = access(info)?;
-    let (mut granted, mut absent) = (Vec::new(), Vec::new());
-    for kind in [CLAUDE, GITHUB] {
+    let (mut granted, mut absent) = (Granted::default(), Vec::new());
+    for kind in [CLAUDE, GITHUB, CHATGPT] {
+        let unused = kind == CHATGPT && tools.codex.is_none();
         match grant(data, &creds, kind, access.get(kind), info.profile.as_deref()) {
-            Ok(Grant::Claim(claim)) => granted.push(Selected::of(NATIVE_WIRING, *claim)),
+            Ok(Grant::Claim(claim, login)) => {
+                granted.claims.push(Selected::of(NATIVE_WIRING, *claim));
+                granted.codex = granted.codex.or(login);
+            }
             Ok(Grant::None) => absent.push(kind),
+            _ if unused => {}
             Ok(Grant::Unapproved(why)) => crate::note!("{}", without(key, info, kind, &why)),
-            Err(e) => crate::warning!("`{key}` runs without devsandbox's `{kind}` login: {e:#}"),
+            Err(e) => crate::warning!("{}", unusable(key, kind, &e)),
         }
     }
+    if absent.contains(&CHATGPT) {
+        codex_logged_out();
+    }
 
-    let claude = here(&granted, CLAUDE, |why| format!("`{key}` keeps your own `{CLAUDE}` login: {why}"), || logins::keeps_own_claude(base));
+    let own = |kind: &'static str| move |why: &str| format!("`{key}` keeps your own `{kind}` login: {why}");
+    let claude = here(&granted, CLAUDE, own(CLAUDE), || logins::keeps_own_claude(base));
+    let mut codex = tools.codex.is_some() && here(&granted, CHATGPT, own(CHATGPT), || logins::keeps_own_codex(base, &info.exec_env()));
+    let mut made_inside = false;
+    if granted.has(CHATGPT) && (codex || recorded(CHATGPT)) {
+        match codex_home.holds() {
+            Ok(Holds::Nothing | Holds::Ours(_)) => {}
+            Ok(Holds::Theirs) => {
+                if codex {
+                    crate::note!("{}", codex_made_inside(key, info, &codex_home));
+                }
+                (codex, made_inside) = (false, true);
+            }
+            Err(e) => {
+                if codex {
+                    crate::warning!("{}", unusable(key, CHATGPT, &e));
+                }
+                codex = false;
+            }
+        }
+    }
     let fence = crate::broker::policy::fence_of(info, access.get(GITHUB).unwrap_or(&Access::default()));
-    let git = !fence.is_empty() && here(&granted, GITHUB, |why| without(key, info, GITHUB, why), || logins::keeps_own_git(base, claude));
-    granted.retain(|s| {
-        let kind = s.claim.kind.as_str();
-        (kind == CLAUDE && claude) || (kind == GITHUB && git) || info.claims.iter().any(|c| c.kind == kind)
+    let github = granted.has(GITHUB) && !fence.is_empty();
+    let mut refused = None;
+    let gh = github
+        && tools.gh.as_deref().is_some_and(|gh| match logins::keeps_own_gh(base) {
+            Some(why) => {
+                crate::note!(
+                    "gh in `{key}` keeps your own login: {why} (`access.{GITHUB}.enabled = false` drops this note, and git's login with it)"
+                );
+                false
+            }
+            None => {
+                refused = tools.gh_trusts_our_ca(gh).err();
+                refused.is_none()
+            }
+        });
+    let proxied = claude || codex || gh;
+    let git = github && here(&granted, GITHUB, |why| without(key, info, GITHUB, why), || logins::keeps_own_git(base, proxied));
+    granted.claims.retain(|s| match s.claim.kind.as_str() {
+        CLAUDE => claude || recorded(CLAUDE),
+        CHATGPT => codex || (recorded(CHATGPT) && !made_inside),
+        kind => git || gh || recorded(kind),
     });
-    if !claude && !git {
-        if granted.len() != info.claims.len() {
+    if !proxied && !git {
+        if granted.claims.len() != info.claims.len() {
             record(&state, key, info, &granted, None)?;
         }
-        return Ok(Wired { absent, ..Wired::default() });
+        return Ok(Wired { absent, gh_refused: refused, ..Wired::default() });
     }
+    granted.gh = gh;
 
     let port = port()?;
-    let claude_hosts = hosts_of(&granted, CLAUDE);
     let mut ca = MemberCa::load_or_create(data)?;
-    let bound = claude_hosts.iter().cloned().chain((!hosts_of(&granted, GITHUB).is_empty()).then(|| git::GITHUB.to_string()));
-    let grew = ca.ensure_hosts(&bound.collect())?;
+    let mut bound = granted.tool_hosts(info.intercept.as_ref());
+    bound.extend(granted.has(GITHUB).then(|| git::GITHUB.to_string()));
+    let grew = ca.ensure_hosts(&bound.into_iter().collect())?;
     let pem = ca.cert_pem().context("the member CA has no certificate")?;
     let files = CaFiles::of(data, &info.instance_id);
     write_if_changed(&files.member, pem)?;
     let proxy_env = logins::proxy_env(base);
     let listening = Listening { port, proxy_env: &proxy_env, bundle: &files.member, fingerprint: trust::fingerprint(pem) };
-    let recorded = record(&state, key, info, &granted, Some(&listening))?;
+    let mut now = record(&state, key, info, &granted, Some(&listening))?;
+    let codex = match codex.then(|| log_codex_in(&codex_home, &granted, &now.claims)).transpose() {
+        Ok(dir) => dir,
+        Err(e) => {
+            crate::warning!("{}", unusable(key, CHATGPT, &e));
+            granted.claims.retain(|s| s.claim.kind != CHATGPT);
+            now = record(&state, key, info, &granted, Some(&listening))?;
+            None
+        }
+    };
 
     let phantom = |kind: &str| -> Result<String> {
-        let claim = recorded.claims.iter().find(|c| c.kind == kind);
+        let claim = now.claims.iter().find(|c| c.kind == kind);
         Ok(claim.with_context(|| format!("no `{kind}` claim was recorded"))?.phantom.clone())
     };
-    let shown = |path: &Path| path.to_str().map(str::to_string).with_context(|| format!("`{}` isn't UTF-8", path.display()));
+    let roots = trust::host_roots();
     let git = match git {
         true => Some(GitSide {
-            repos: Repos::fenced(&fence, recorded.remotes.iter()),
+            repos: Repos::fenced(&fence, now.remotes.iter()),
             phantom: phantom(GITHUB)?,
             ca: shown(&files.member)?,
-            lfs_ca: shown(&lfs_ca(&files, own_git_ca(&info.folder, base), pem)?)?,
+            lfs_ca: shown(&lfs_ca(&files, &roots, own_git_ca(&info.folder, base), pem)?)?,
         }),
         false => None,
     };
-    let claude = match claude {
-        true => Some(ClaudeSide {
-            hosts: claude_hosts,
-            phantom: phantom(CLAUDE)?,
-            ca: shown(&node_ca(&files, base.get(NODE_CA).map(String::as_str), pem)?)?,
-        }),
+    let tools = match claude || codex.is_some() || gh {
+        true => {
+            let bundle = |var: &str| shown(&bundle(&files, &roots, own_file(base, var), pem)?);
+            let [ssl, requests, deno] = BUNDLE_VARS;
+            Some(ToolsSide {
+                hosts: granted.hosts_of(|kind| match kind {
+                    CLAUDE => claude,
+                    CHATGPT => codex.is_some(),
+                    _ => gh,
+                }),
+                node_ca: shown(&node_ca(&files, own_file(base, NODE_CA), pem)?)?,
+                bundles: [bundle(ssl)?, bundle(requests)?, bundle(deno)?],
+                claude: claude.then(|| phantom(CLAUDE)).transpose()?,
+                gh: gh.then(|| phantom(GITHUB)).transpose()?,
+                codex: codex.map(|dir| anyhow::Ok(CodexSide { home: shown(&dir)?, ca: bundle(CODEX_CA)? })).transpose()?,
+            })
+        }
         false => None,
     };
-    let env = Logins { instance_id: &info.instance_id, secret: &recorded.secret, port, proxy_env: &proxy_env, git, claude }.env(base)?;
-    Ok(Wired { env, reissued: grew.then(|| pem.to_string()), absent })
+    let env = Logins { instance_id: &info.instance_id, secret: &now.secret, port, proxy_env: &proxy_env, git, tools }.env(base)?;
+    Ok(Wired { env, reissued: grew.then(|| pem.to_string()), absent, gh_refused: refused })
+}
+
+fn shown(path: &Path) -> Result<String> {
+    path.to_str().map(str::to_string).with_context(|| format!("`{}` isn't UTF-8", path.display()))
+}
+
+fn unusable(key: &str, kind: &str, why: &anyhow::Error) -> String {
+    format!("`{key}` runs without devsandbox's `{kind}` login: {why:#}")
+}
+
+fn codex_made_inside(key: &str, info: &Instance, home: &CodexHome) -> String {
+    let used = match info.os_sandbox.off {
+        true => "keeps your own login",
+        false => "uses the login made there",
+    };
+    format!(
+        "Codex in `{key}` {used}, not devsandbox's: `{}` holds one made in `{key}`, and deleting it gives Codex devsandbox's \
+         (`access.{CHATGPT}.enabled = false` drops this note)",
+        home.auth_path().display()
+    )
+}
+
+fn log_codex_in(home: &CodexHome, granted: &Granted, claims: &[instance::InstanceClaim]) -> Result<PathBuf> {
+    let (selected, login) = granted.codex_login().context("no login was found for it")?;
+    let claim = claims.iter().find(|c| c.kind == CHATGPT).context("no `chatgpt` claim was recorded")?;
+    let rendered = instance::render_files(selected, claim, "", "", &[], &Held::Login(login.clone()), Instance::now());
+    if let Some(unwritten) = rendered.unwritten.first() {
+        bail!("{}", unwritten.why);
+    }
+    home.log_in(&rendered.files.first().context("its claim names no file")?.content)
+}
+
+#[derive(Default)]
+struct Granted {
+    claims: Vec<Selected>,
+    codex: Option<Login>,
+    gh: bool,
+}
+
+impl Granted {
+    fn has(&self, kind: &str) -> bool {
+        self.claims.iter().any(|s| s.claim.kind == kind)
+    }
+
+    fn codex_login(&self) -> Option<(&Selected, &Login)> {
+        self.claims.iter().find(|s| s.claim.kind == CHATGPT).zip(self.codex.as_ref())
+    }
+
+    fn hosts_of(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+        let claims = self.claims.iter().map(|s| &s.claim).filter(|c| wanted(&c.kind));
+        let hosts = claims.flat_map(|c| c.pinned.upstreams.iter().map(|u| u.host.clone()));
+        hosts.filter(|host| host != git::GITHUB).collect()
+    }
+
+    fn tool_hosts(&self, before: Option<&Intercept>) -> Vec<String> {
+        let api = self.hosts_of(|kind| kind == GITHUB);
+        let another_shells_gh = before.is_some_and(|i| api.iter().any(|host| i.hosts.contains(host)));
+        self.hosts_of(|kind| kind != GITHUB || self.gh || another_shells_gh)
+    }
 }
 
 fn access(info: &Instance) -> Result<BTreeMap<String, Access>> {
@@ -167,8 +355,8 @@ fn access(info: &Instance) -> Result<BTreeMap<String, Access>> {
     Ok(Config::load(dir)?.resolve_sandbox(&info.sandbox)?.properties.access.unwrap_or_default())
 }
 
-fn here(granted: &[Selected], kind: &str, said: impl FnOnce(&str) -> String, own: impl FnOnce() -> Option<String>) -> bool {
-    if !granted.iter().any(|s| s.claim.kind == kind) {
+fn here(granted: &Granted, kind: &str, said: impl FnOnce(&str) -> String, own: impl FnOnce() -> Option<String>) -> bool {
+    if !granted.has(kind) {
         return false;
     }
     let Some(why) = own() else { return true };
@@ -176,15 +364,10 @@ fn here(granted: &[Selected], kind: &str, said: impl FnOnce(&str) -> String, own
     false
 }
 
-fn hosts_of(granted: &[Selected], kind: &str) -> Vec<String> {
-    let claims = granted.iter().map(|s| &s.claim).filter(|c| c.kind == kind);
-    claims.flat_map(|c| c.pinned.upstreams.iter().map(|u| u.host.clone())).collect()
-}
-
 enum Grant {
     None,
     Unapproved(String),
-    Claim(Box<crate::credentials::claim::Claim>),
+    Claim(Box<Claim>, Option<Login>),
 }
 
 fn grant(data: &Path, creds: &home::Home, kind: &str, access: Option<&Access>, profile: Option<&str>) -> Result<Grant> {
@@ -217,14 +400,27 @@ fn grant(data: &Path, creds: &home::Home, kind: &str, access: Option<&Access>, p
                 }
             }
         }
+        CHATGPT => logins::codex_claim()?,
         _ => logins::claude_claim()?,
     };
     let wanted = access.and_then(|a| a.as_.as_deref()).map(TokenKind::parse).transpose()?;
     tokens::pick(claim.pinned.tokens.as_ref(), &tokens::offered(&entry.as_)?, wanted, kind, name)?;
-    if kind == CLAUDE && entry.approved_claim(&claim.version()).is_none() {
+    let login = (kind == CHATGPT).then(|| codex_login(data, &found.key.to_string(), &claim)).transpose()?;
+    if kind != GITHUB && entry.approved_claim(&claim.version()).is_none() {
         home::update(&home::path(data), |h| home::record_builtin(h, name, &claim.canonical()))?;
     }
-    Ok(Grant::Claim(Box::new(claim)))
+    Ok(Grant::Claim(Box::new(claim), login))
+}
+
+fn codex_login(data: &Path, credential: &str, claim: &Claim) -> Result<Login> {
+    match super::claims::held_in(data, credential) {
+        Held::Login(login) => match instance::cannot_fill(&Selected::of(NATIVE_WIRING, claim.clone()), &login) {
+            Some(why) => bail!("{why}"),
+            None => Ok(login),
+        },
+        Held::Unusable(why) => bail!("{why}"),
+        Held::Nothing => bail!("credential `{credential}` holds no login"),
+    }
 }
 
 struct Listening<'a> {
@@ -241,19 +437,22 @@ struct Recorded {
     remotes: Vec<crate::state::FolderRemotes>,
 }
 
-fn record(state: &Path, key: &str, info: &Instance, granted: &[Selected], at: Option<&Listening>) -> Result<Recorded> {
+fn record(state: &Path, key: &str, info: &Instance, granted: &Granted, at: Option<&Listening>) -> Result<Recorded> {
     State::update_at(state, |s| {
         let remotes = super::remotes::instance_folders(info).filter_map(|f| s.folder_remotes.get(&super::remotes::folder_key(f)));
         let remotes = remotes.cloned().collect();
         let fresh = s.instances.values_mut().find(|i| i.instance_id == info.instance_id);
         let inst = fresh.with_context(|| format!("instance `{key}` is gone"))?;
-        let claims = instance::plan(granted, &inst.claims, None, None, None, &[], instance::mint_phantom)?.claims;
+        let mut claims = instance::plan(&granted.claims, &inst.claims, None, None, None, &[], instance::mint_phantom)?.claims;
+        if let (Some((selected, login)), Some(claim)) = (granted.codex_login(), claims.iter_mut().find(|c| c.kind == CHATGPT)) {
+            instance::mint_file_phantoms(selected, claim, login, "", &[], instance::mint_phantom)?;
+        }
         if inst.incarnation.is_none() && !claims.is_empty() {
             inst.incarnation = Some(instance::mint_incarnation()?);
         }
         inst.claims = claims;
-        let hosts = hosts_of(granted, CLAUDE);
-        let github = granted.iter().find(|s| s.claim.kind == GITHUB);
+        let hosts = granted.tool_hosts(inst.intercept.as_ref());
+        let github = granted.claims.iter().find(|s| s.claim.kind == GITHUB);
         let git_on = |port: u16| github.map(|_| ProxyPort { port, hosts: vec![git::GITHUB.to_string()] });
         let lfs_on = |port: u16| github.and_then(|g| g.claim.pinned.lfs.as_ref()).map(|_| port);
         let Some(at) = at else {
@@ -283,6 +482,7 @@ fn record(state: &Path, key: &str, info: &Instance, granted: &[Selected], at: Op
 }
 
 struct CaFiles {
+    dir: PathBuf,
     member: PathBuf,
     node: PathBuf,
     lfs: PathBuf,
@@ -290,17 +490,34 @@ struct CaFiles {
 
 impl CaFiles {
     fn of(data: &Path, instance_id: &str) -> CaFiles {
-        let dir = super::os_sandbox::own_dir(data, instance_id).join("ca");
-        CaFiles { member: dir.join("member.pem"), node: dir.join("node.pem"), lfs: dir.join("lfs.pem") }
+        let dir = os_sandbox::own_dir(data, instance_id).join("ca");
+        CaFiles { member: dir.join("member.pem"), node: dir.join("node.pem"), lfs: dir.join("lfs.pem"), dir }
     }
 }
 
-fn node_ca(files: &CaFiles, own: Option<&str>, member: &str) -> Result<PathBuf> {
-    let Some(own) = own.filter(|p| !p.is_empty()).and_then(|p| std::fs::read_to_string(p).ok()) else {
-        return Ok(files.member.clone());
-    };
+fn own_file(base: &BTreeMap<String, String>, var: &str) -> Option<String> {
+    base.get(var).filter(|path| !path.is_empty()).and_then(|path| std::fs::read_to_string(path).ok())
+}
+
+fn node_ca(files: &CaFiles, own: Option<String>, member: &str) -> Result<PathBuf> {
+    let Some(own) = own else { return Ok(files.member.clone()) };
     write_if_changed(&files.node, &format!("{}\n{member}", own.trim_end()))?;
     Ok(files.node.clone())
+}
+
+fn bundle(files: &CaFiles, roots: &str, own: Option<String>, member: &str) -> Result<PathBuf> {
+    let name = match &own {
+        Some(own) => format!("bundle-{}.pem", &trust::fingerprint(own)[..16]),
+        None => "bundle.pem".to_string(),
+    };
+    let path = files.dir.join(name);
+    write_if_changed(&path, &with_roots(roots, own, member))?;
+    Ok(path)
+}
+
+fn with_roots(roots: &str, own: Option<String>, member: &str) -> String {
+    let own = own.map(|pem| format!("{}\n", pem.trim_end())).unwrap_or_default();
+    format!("{roots}{own}{member}")
 }
 
 fn own_git_ca(folder: &Path, base: &BTreeMap<String, String>) -> Option<String> {
@@ -312,9 +529,8 @@ fn own_git_ca(folder: &Path, base: &BTreeMap<String, String>) -> Option<String> 
     std::fs::read_to_string(folder.join(path.trim_end_matches('\n'))).ok()
 }
 
-fn lfs_ca(files: &CaFiles, own: Option<String>, member: &str) -> Result<PathBuf> {
-    let own = own.map(|pem| format!("{}\n", pem.trim_end())).unwrap_or_default();
-    write_if_changed(&files.lfs, &format!("{}{own}{member}", trust::host_roots()))?;
+fn lfs_ca(files: &CaFiles, roots: &str, own: Option<String>, member: &str) -> Result<PathBuf> {
+    write_if_changed(&files.lfs, &with_roots(roots, own, member))?;
     Ok(files.lfs.clone())
 }
 
@@ -341,7 +557,7 @@ mod tests {
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
     use super::super::os_sandbox;
-    use super::super::tests::http_backend;
+    use super::super::tests::{fake_github_api, http_backend};
     use super::*;
     use crate::broker::redact::{base64, basic_auth};
     use crate::broker::serve::Service;
@@ -359,6 +575,7 @@ mod tests {
     struct Rig {
         root: PathBuf,
         data: PathBuf,
+        tools: Tools,
     }
 
     impl Drop for Rig {
@@ -384,7 +601,7 @@ mod tests {
                 std::fs::create_dir_all(root.join(dir)).unwrap();
             }
             let root = root.canonicalize().unwrap();
-            let rig = Rig { data: root.join("data/devsandbox"), root };
+            let rig = Rig { data: root.join("data/devsandbox"), root, tools: Tools::default() };
             rig.config("");
             let mut state = State::default();
             for name in instances {
@@ -454,7 +671,7 @@ mod tests {
         }
 
         fn exec(&self, key: &str, base: &BTreeMap<String, String>, port: impl FnOnce() -> Result<u16>) -> Result<BTreeMap<String, String>> {
-            let wired = wire(&self.data, key, &self.instance(key), base, port)?;
+            let wired = wire(&self.data, key, &self.instance(key), base, &self.tools, port)?;
             let mut env = base.clone();
             env.extend(wired.env);
             Ok(env)
@@ -467,7 +684,8 @@ mod tests {
             ca.ensure_hosts(&hosts.collect()).unwrap();
             let files = CaFiles::of(&self.data, instance_id);
             write_if_changed(&files.member, ca.cert_pem().unwrap()).unwrap();
-            lfs_ca(&files, None, ca.cert_pem().unwrap()).unwrap();
+            lfs_ca(&files, &trust::host_roots(), None, ca.cert_pem().unwrap()).unwrap();
+            bundle(&files, &trust::host_roots(), None, ca.cert_pem().unwrap()).unwrap();
         }
 
         fn upstream_repo(&self, base: &BTreeMap<String, String>) -> (PathBuf, PathBuf) {
@@ -528,7 +746,13 @@ mod tests {
 
     impl<'a> Inside<'a> {
         fn new(rig: &'a Rig, daemon: Arc<HostLogins>) -> Result<Inside<'a>, String> {
-            let host = os_sandbox::Host::with_env(&rig.base(&[("XDG_DATA_HOME", rig.root.join("data").to_str().unwrap())]));
+            Inside::with(rig, daemon, &rig.base(&[]))
+        }
+
+        fn with(rig: &'a Rig, daemon: Arc<HostLogins>, base: &BTreeMap<String, String>) -> Result<Inside<'a>, String> {
+            let mut env = base.clone();
+            env.insert("XDG_DATA_HOME".into(), shown(&rig.root.join("data")).unwrap());
+            let host = os_sandbox::Host::with_env(&env);
             host.ready().map_err(|e| format!("{e:#}"))?;
             Ok(Inside { rig, host, daemon })
         }
@@ -537,7 +761,9 @@ mod tests {
         fn run(&self, dir: &Path, argv: &[&str]) -> (bool, String, String) {
             let info = self.rig.instance("web");
             let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
-            let logins = |base: &BTreeMap<String, String>| wire(&self.rig.data, "web", &info, base, || self.daemon.listen()).unwrap().env;
+            let logins = |base: &BTreeMap<String, String>| {
+                wire(&self.rig.data, "web", &info, base, &self.rig.tools, || self.daemon.listen()).unwrap().env
+            };
             let mut ready = os_sandbox::command(&self.host, "web", &info, &argv, dir, "1790000000-a1b2", logins).unwrap().unwrap();
             ready.command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
             let out = ready.spawn().unwrap().child.wait_with_output().unwrap();
@@ -715,10 +941,10 @@ mod tests {
         let rig = Rig::new("said", &["web"]);
         let mut info = rig.instance("web");
         info.github_repos = vec!["allowed-org/app".into()];
-        let both = [CLAUDE, GITHUB];
+        let both = [CLAUDE, GITHUB, CHATGPT];
         let base = rig.base(&[]);
         let said = |info: &Instance, base: &BTreeMap<String, String>, program: &str, absent: &[&str]| no_login("web", info, base, program, absent);
-        for (program, login) in [("claude", "`devsandbox login anthropic`"), ("/usr/bin/git", "`devsandbox login github`"), ("/bin/zsh", "`devsandbox login github`")] {
+        for (program, login) in [("claude", "`devsandbox login anthropic`"), ("/usr/bin/git", "`devsandbox login github`"), ("/bin/zsh", "`devsandbox login github`"), ("gh", "`devsandbox login github`"), ("codex", "`devsandbox login chatgpt`")] {
             let note = said(&info, &base, program, &both).unwrap();
             assert!(note.contains(login), "{program}: {note}");
         }
@@ -728,8 +954,22 @@ mod tests {
         let logged_in = rig.root.join("home");
         std::fs::write(logged_in.join(".credentials.json"), "{}").unwrap();
         assert_eq!(said(&info, &rig.base(&[("CLAUDE_CONFIG_DIR", logged_in.to_str().unwrap())]), "claude", &both), None);
-        rig.config("access.github.enabled = false\naccess.anthropic.enabled = false");
-        assert_eq!((said(&info, &base, "git", &both), said(&info, &base, "claude", &both)), (None, None), "turned off");
+        for (program, var, file) in [("codex", CODEX_HOME, "auth.json"), ("gh", os_sandbox::GH_DIR, "hosts.yml")] {
+            let base = rig.base(&[(var, logged_in.to_str().unwrap())]);
+            assert!(said(&info, &base, program, &both).is_some(), "{program}");
+            std::fs::write(logged_in.join(file), "{}").unwrap();
+            assert_eq!(said(&info, &base, program, &both), None, "{program} has a login made there");
+        }
+        assert_eq!(said(&info, &rig.base(&[("CODEX_API_KEY", "k")]), "codex", &both), None);
+        assert_eq!(said(&info, &rig.base(&[("GH_TOKEN", "k")]), "gh", &both), None);
+        for program in ["gh", "/bin/zsh"] {
+            assert!(gh_refused("web", &info, program, "it is old").unwrap().ends_with("though git has: it is old"));
+        }
+        assert_eq!(gh_refused("web", &info, "git", "it is old"), None);
+        rig.config("access.github.enabled = false\naccess.anthropic.enabled = false\naccess.chatgpt.enabled = false");
+        for program in ["git", "gh", "claude", "codex"] {
+            assert_eq!(said(&info, &base, program, &both), None, "{program} is turned off");
+        }
         rig.config("");
         assert!(without("web", &info, GITHUB, "x").contains("has no `github` login"));
         info.os_sandbox.off = true;
@@ -806,6 +1046,327 @@ mod tests {
         os_sandbox::forget(&rig.data, "web-id").unwrap();
         assert!(!Path::new(&plain[NODE_CA]).exists() && !Path::new(&with_own[NODE_CA]).exists() && !lfs.exists());
         os_sandbox::forget(&rig.data, "web-id").unwrap();
+    }
+
+    #[test]
+    fn every_other_tool_gets_the_hosts_roots_the_users_own_file_and_ours() {
+        let rig = Rig::new("bundles", &["web"]);
+        rig.logins();
+        let (corp, other) = (rig.root.join("home/corp.pem"), rig.root.join("home/other.pem"));
+        std::fs::write(&corp, "CORP\n").unwrap();
+        std::fs::write(&other, "OTHER").unwrap();
+        let read = |env: &BTreeMap<String, String>, var: &str| std::fs::read_to_string(&env[var]).unwrap();
+        let plain = rig.exec("web", &rig.base(&[("DENO_CERT", "/nowhere.pem")]), || Ok(40123)).unwrap();
+        let member = read(&plain, NODE_CA);
+        for var in BUNDLE_VARS {
+            assert_eq!(plain[var], plain["SSL_CERT_FILE"], "one file for the same content");
+            assert_eq!(read(&plain, var), format!("{}{member}", trust::host_roots()));
+        }
+        let own = [("SSL_CERT_FILE", corp.to_str().unwrap()), ("REQUESTS_CA_BUNDLE", other.to_str().unwrap())];
+        let env = rig.exec("web", &rig.base(&own), || Ok(40123)).unwrap();
+        assert_eq!(read(&env, "SSL_CERT_FILE"), format!("{}CORP\n{member}", trust::host_roots()));
+        assert_eq!(read(&env, "REQUESTS_CA_BUNDLE"), format!("{}OTHER\n{member}", trust::host_roots()));
+        assert_eq!(env["DENO_CERT"], plain["DENO_CERT"]);
+        assert_eq!(read(&plain, "SSL_CERT_FILE"), read(&env, "DENO_CERT"), "another shell's stays as it was");
+
+        rig.config("access.anthropic.enabled = false");
+        let git_only = rig.exec("web", &rig.base(&[]), || Ok(40123)).unwrap();
+        assert!(!git_only.contains_key("SSL_CERT_FILE") && !git_only.contains_key("HTTPS_PROXY"));
+    }
+
+    #[test]
+    fn gh_is_wired_where_it_is_installed_and_the_user_set_no_login_of_their_own() {
+        let mut rig = Rig::new("gh", &["web"]);
+        rig.login("github", GITHUB, GIT_TOKEN, |_| {});
+        let hosts = |rig: &Rig| rig.instance("web").intercept.unwrap().hosts.into_iter().collect::<BTreeSet<_>>();
+        let base = rig.base(&[]);
+        let without = rig.exec("web", &base, || Ok(40123)).unwrap();
+        assert!(!without.contains_key("GH_TOKEN") && !without.contains_key("HTTPS_PROXY"));
+        assert!(git::is_config_var("GIT_CONFIG_COUNT") && without.contains_key("GIT_CONFIG_COUNT"), "git is");
+        assert_eq!(hosts(&rig), BTreeSet::new());
+
+        rig.tools.gh = Some("/usr/bin/gh".into());
+        let env = rig.exec("web", &base, || Ok(40123)).unwrap();
+        assert_eq!(env["GH_TOKEN"], rig.instance("web").claims[0].phantom);
+        assert_eq!(env["GH_TELEMETRY"], "false");
+        assert!(env.contains_key("HTTPS_PROXY") && !env.contains_key(logins::CLAUDE_TOKEN) && !env.contains_key(CODEX_HOME));
+        let api = hosts(&rig);
+        assert!(api.contains("api.github.com") && !api.contains("github.com"), "{api:?}");
+
+        for var in ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"] {
+            let own = rig.base(&[(var, "mine")]);
+            let env = rig.exec("web", &own, || Ok(40123)).unwrap();
+            assert_eq!(env[var], "mine");
+            assert!(!env.contains_key("HTTPS_PROXY") && !env.contains_key("GH_TELEMETRY"), "{var}");
+            assert!(env.contains_key("GIT_CONFIG_COUNT"), "{var}: git stays wired");
+            assert_eq!(hosts(&rig), api, "{var}: another shell's gh does too");
+        }
+        State::update_at(&rig.state(), |s| {
+            s.instances.get_mut("web").unwrap().github_repos.clear();
+            s.folder_remotes.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rig.exec("web", &base, no_daemon).unwrap(), base, "no repo of GitHub's");
+    }
+
+    #[test]
+    fn a_gh_whose_go_doesnt_read_our_ca_is_left_alone_with_the_reason() {
+        let mut rig = Rig::new("gh-go", &["web"]);
+        rig.login("github", GITHUB, GIT_TOKEN, |_| {});
+        let gh = rig.root.join("home/gh");
+        let base = rig.base(&[]);
+        for (program, checked, refused) in [
+            (go_build::tests::program("go1.27.1"), true, None),
+            (go_build::tests::program("go1.26.4"), true, Some("is built with Go 1.26")),
+            (b"#!/bin/sh\n".to_vec(), true, Some("doesn't say what built it")),
+            (go_build::tests::program("go1.26.4"), false, None),
+        ] {
+            std::fs::write(&gh, program).unwrap();
+            rig.tools = Tools { gh: Some(gh.clone()), codex: None, gos_ca_check: checked };
+            let wired = wire(&rig.data, "web", &rig.instance("web"), &base, &rig.tools, || Ok(40123)).unwrap();
+            let names: BTreeSet<&str> = wired.env.iter().map(|(k, _)| k.as_str()).collect();
+            assert!(names.contains("GIT_CONFIG_COUNT"));
+            assert_eq!(names.contains("GH_TOKEN"), refused.is_none(), "{refused:?}");
+            match refused {
+                Some(why) => assert!(wired.gh_refused.as_deref().unwrap().contains(why), "{:?}", wired.gh_refused),
+                None => assert_eq!(wired.gh_refused, None),
+            }
+        }
+        rig.tools = Tools { gh: Some(gh), codex: None, gos_ca_check: true };
+        std::fs::write(rig.root.join("home/gh"), "a shim").unwrap();
+        let own = wire(&rig.data, "web", &rig.instance("web"), &rig.base(&[("GH_TOKEN", "mine")]), &rig.tools, || Ok(40123)).unwrap();
+        assert_eq!(own.gh_refused, None, "with a login of the user's own there is nothing to say");
+    }
+
+    fn with_codex(tag: &str) -> Rig {
+        let mut rig = Rig::new(tag, &["web"]);
+        crate::commands::run::claims::tests::chatgpt_logged_in(&rig.data);
+        rig.tools.codex = Some("/usr/bin/codex".into());
+        rig
+    }
+
+    #[test]
+    fn codex_gets_a_home_of_its_own_with_phantoms_where_it_is_installed() {
+        let mut rig = with_codex("codex");
+        let users = rig.root.join("home/.codex");
+        std::fs::create_dir(&users).unwrap();
+        let base = rig.base(&[(CODEX_HOME, users.to_str().unwrap())]);
+        rig.tools.codex = None;
+        assert_eq!(rig.exec("web", &base, no_daemon).unwrap(), base);
+        assert!(rig.instance("web").claims.is_empty());
+
+        rig.tools.codex = Some("/usr/bin/codex".into());
+        let env = rig.exec("web", &base, || Ok(40123)).unwrap();
+        let home = CodexHome::of(&rig.data, "web-id");
+        assert_eq!(Path::new(&env[CODEX_HOME]), home.auth_path().parent().unwrap());
+        assert_eq!(std::fs::read_dir(&users).unwrap().count(), 0, "the user's own is never written to");
+        assert_eq!(env[CODEX_CA], env["SSL_CERT_FILE"]);
+        let auth = std::fs::read_to_string(home.auth_path()).unwrap();
+        assert!(matches!(home.holds().unwrap(), Holds::Ours(_)), "{auth}");
+        let real = instance::tests::chatgpt_login("acct-1").access;
+        assert!(!auth.contains(&real) && !auth.contains("rt_REAL") && auth.contains("acct-1"), "{auth}");
+        let inst = rig.instance("web");
+        let hosts: BTreeSet<String> = inst.intercept.unwrap().hosts.into_iter().collect();
+        assert_eq!(hosts, BTreeSet::from(["chatgpt.com".to_string(), "auth.openai.com".to_string()]));
+        assert!(auth.contains(&inst.claims[0].phantom));
+        assert_eq!(rig.exec("web", &base, || Ok(40123)).unwrap(), env);
+        assert_eq!(std::fs::read_to_string(home.auth_path()).unwrap(), auth, "the same phantoms, so the same file");
+
+        for var in ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"] {
+            let own = rig.base(&[(var, "mine")]);
+            assert_eq!(rig.exec("web", &own, no_daemon).unwrap(), own);
+        }
+        assert_eq!(rig.instance("web").claims.len(), 1, "another shell's Codex stays wired");
+        rig.config("access.chatgpt.enabled = false");
+        assert_eq!(rig.exec("web", &base, no_daemon).unwrap(), base);
+        assert!(!home.auth_path().exists() && rig.instance("web").claims.is_empty());
+
+        rig.config("");
+        rig.exec("web", &base, || Ok(40123)).unwrap();
+        assert!(home.auth_path().exists());
+        home::update(&home::path(&rig.data), |h| {
+            h.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rig.exec("web", &base, no_daemon).unwrap(), base);
+        assert!(!home.auth_path().exists(), "gone with the login");
+    }
+
+    #[test]
+    fn a_login_codex_made_inside_is_its_own_and_its_hosts_arent_brokered() {
+        let rig = with_codex("codex-own");
+        rig.login("claude", CLAUDE, CLAUDE_TOKEN, |_| {});
+        let base = rig.base(&[]);
+        rig.exec("web", &base, || Ok(40123)).unwrap();
+        let home = CodexHome::of(&rig.data, "web-id");
+        let theirs = r#"{"OPENAI_API_KEY":"sk-proj-REAL"}"#;
+        std::fs::write(home.auth_path(), theirs).unwrap();
+        let env = rig.exec("web", &base, || Ok(40123)).unwrap();
+        assert!(!env.contains_key(CODEX_HOME) && env.contains_key(logins::CLAUDE_TOKEN));
+        let inst = rig.instance("web");
+        assert_eq!(inst.claims.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>(), [CLAUDE]);
+        assert!(!inst.intercept.unwrap().hosts.iter().any(|h| h.contains("openai") || h.contains("chatgpt")));
+        home::update(&home::path(&rig.data), |h| {
+            h.clear();
+            Ok(())
+        })
+        .unwrap();
+        rig.exec("web", &base, no_daemon).unwrap();
+        assert_eq!(std::fs::read_to_string(home.auth_path()).unwrap(), theirs);
+    }
+
+    #[test]
+    fn a_link_planted_for_codexs_login_costs_codex_its_login_and_nobody_else() {
+        let rig = with_codex("codex-link");
+        rig.login("claude", CLAUDE, CLAUDE_TOKEN, |_| {});
+        let base = rig.base(&[]);
+        rig.exec("web", &base, || Ok(40123)).unwrap();
+        let auth = CodexHome::of(&rig.data, "web-id").auth_path();
+        let (dir, outside) = (auth.parent().unwrap(), rig.root.join("home/victim"));
+        let ours = std::fs::read_to_string(&auth).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("auth.json"), &ours).unwrap();
+        let untouched = |what: &str| {
+            let env = rig.exec("web", &base, || Ok(40123)).unwrap();
+            assert!(!env.contains_key(CODEX_HOME) && env.contains_key(logins::CLAUDE_TOKEN), "{what}");
+            rig.config("access.chatgpt.enabled = false");
+            rig.exec("web", &base, || Ok(40123)).unwrap();
+            rig.config("");
+            assert_eq!(std::fs::read_to_string(outside.join("auth.json")).unwrap(), ours, "{what}");
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{what}");
+        };
+        std::fs::remove_file(&auth).unwrap();
+        std::os::unix::fs::symlink(outside.join("auth.json"), &auth).unwrap();
+        untouched("the file");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir).unwrap();
+        untouched("the dir");
+    }
+
+    fn real_gh(rig: &mut Rig) -> Result<bool, String> {
+        rig.tools = Tools { codex: None, ..Tools::installed(&rig.base(&[]), &rig.root.join("repo")) };
+        let gh = rig.tools.gh.as_deref().ok_or("gh isn't installed")?;
+        Ok(rig.tools.gh_trusts_our_ca(gh).is_ok())
+    }
+
+    fn for_gh(rig: &Rig, way_out: u16) -> BTreeMap<String, String> {
+        rig.base(&[
+            ("GH_CONFIG_DIR", rig.root.join("home/gh-config").to_str().unwrap()),
+            ("GH_NO_UPDATE_NOTIFIER", "1"),
+            ("GH_PROMPT_DISABLED", "1"),
+            ("HTTPS_PROXY", &format!("http://127.0.0.1:{way_out}")),
+        ])
+    }
+
+    fn github_with_a_user(head: &str, body: &[u8]) -> Vec<u8> {
+        if !head.starts_with("GET /user ") {
+            return fake_github_api(head, body);
+        }
+        let user = r#"{"login":"octo","id":7}"#;
+        let len = user.len();
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{user}").into_bytes()
+    }
+
+    #[track_caller]
+    fn only_the_real_token_was_sent(seen: &Seen) {
+        let sent = authorizations(seen);
+        assert!(!sent.is_empty() && sent.iter().all(|a| a.ends_with(&format!(" {GIT_TOKEN}"))), "{sent:?}");
+    }
+
+    const GH_CALLS: [(&[&str], &str); 2] =
+        [(&["gh", "api", "user", "--jq", ".login"], "octo"), (&["gh", "api", "repos/allowed-org/app", "--jq", ".full_name"], "allowed-org/app")];
+
+    #[test_utils::host_test]
+    fn gh_end_to_end_reaches_the_fenced_repo_with_a_token_it_never_saw() -> Result<(), String> {
+        let mut rig = Rig::new("gh-e2e", &["web"]);
+        rig.login("github", GITHUB, GIT_TOKEN, |_| {});
+        if !real_gh(&mut rig)? {
+            return Ok(());
+        }
+        let (theirs, theirs_saw) = recording_proxy();
+        let (port, seen) = upstream_server(github_with_a_user);
+        let daemon = rig.daemon(&[("api.github.com", port)]);
+        let env = rig.exec("web", &for_gh(&rig, theirs), || daemon.listen()).unwrap();
+        assert!(!env.values().any(|v| v.contains(GIT_TOKEN)), "{env:?}");
+        let gh = |argv: &[&str]| {
+            let out = Command::new(rig.tools.gh.as_ref().unwrap()).env_clear().envs(&env).args(&argv[1..]).current_dir(&rig.root).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        for (argv, want) in GH_CALLS {
+            let ran = gh(argv);
+            assert!(ran.0 && ran.1 == want, "{argv:?}: {ran:?}");
+        }
+        assert!(!gh(&["gh", "api", "repos/other/lib/issues", "-f", "title=t"]).0, "a write outside the instance's repos");
+        assert!(!seen.lock().unwrap().iter().any(|(head, _)| head.starts_with("POST ")), "it never reached GitHub");
+        only_the_real_token_was_sent(&seen);
+        assert_eq!(*theirs_saw.lock().unwrap(), Vec::<String>::new());
+        daemon.close();
+        Ok(())
+    }
+
+    #[test_utils::host_test]
+    fn gh_inside_the_os_sandbox_uses_a_login_it_cant_read() -> Result<(), String> {
+        let mut rig = Rig::out_of_temp("gh-inside", &["web"]);
+        rig.login("github", GITHUB, GIT_TOKEN, |_| {});
+        if !real_gh(&mut rig)? {
+            return Ok(());
+        }
+        rig.git_ok(&rig.base(&[]), &rig.root.join("repo"), &["init", "-q"]);
+        let (theirs, theirs_saw) = recording_proxy();
+        let (port, seen) = upstream_server(github_with_a_user);
+        let inside = Inside::with(&rig, rig.daemon(&[("api.github.com", port)]), &for_gh(&rig, theirs))?;
+        for (argv, want) in GH_CALLS {
+            let ran = inside.run(&rig.root.join("repo"), argv);
+            assert!(ran.0 && ran.1.trim() == want, "{argv:?}: {ran:?}");
+        }
+        inside.sees_no_login_of_ours(&[GIT_TOKEN]);
+        inside.reads_its_ca_and_cant_change_it();
+        only_the_real_token_was_sent(&seen);
+        assert_eq!(*theirs_saw.lock().unwrap(), Vec::<String>::new());
+        inside.daemon.close();
+        Ok(())
+    }
+
+    const CODEX: &str = "#!/bin/sh
+token=$(sed -n 's/.*\"access_token\": \"\\([^\"]*\\)\".*/\\1/p' \"$CODEX_HOME/auth.json\")
+exec curl -sS --max-time 20 --cacert \"$CODEX_CA_CERTIFICATE\" -H \"Authorization: Bearer $token\" \\
+  https://chatgpt.com/backend-api/codex/models
+";
+
+    #[test_utils::host_test]
+    fn a_codex_shaped_request_inside_the_os_sandbox_uses_a_login_it_cant_read() -> Result<(), String> {
+        if !Command::new("curl").arg("--version").output().is_ok_and(|out| out.status.success()) {
+            return Err("curl isn't installed".into());
+        }
+        let mut rig = Rig::out_of_temp("codex-inside", &["web"]);
+        let login = crate::commands::run::claims::tests::chatgpt_logged_in(&rig.data);
+        let store = Store::in_data(&rig.data);
+        let Some(Record::OAuth(mut token)) = store.get("chatgpt").unwrap() else { panic!("no login was stored") };
+        token.expires_at = Some(Instance::now() + 3600);
+        store.put("chatgpt", &Record::OAuth(token)).unwrap();
+        let repo = rig.root.join("repo");
+        rig.git_ok(&rig.base(&[]), &repo, &["init", "-q"]);
+        std::fs::create_dir(repo.join("bin")).unwrap();
+        std::fs::write(repo.join("codex.sh"), CODEX).unwrap();
+        let installed = Command::new("install").args(["-m", "755", "codex.sh", "bin/codex"]).current_dir(&repo).status().unwrap();
+        assert!(installed.success());
+        let path = format!("{}:{}", repo.join("bin").display(), std::env::var("PATH").unwrap());
+        let base = rig.base(&[("PATH", &path)]);
+        rig.tools = Tools { gh: None, ..Tools::installed(&base, &repo) };
+        assert_eq!(rig.tools.codex, Some(repo.join("bin/codex")));
+
+        let (port, seen) = upstream_server(|_, _| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".to_vec());
+        let inside = Inside::with(&rig, rig.daemon(&[("chatgpt.com", port)]), &base)?;
+        let ran = inside.run(&repo, &["codex"]);
+        assert!(ran.0 && ran.1 == "hi", "{ran:?}");
+        inside.sees_no_login_of_ours(&["rt_REAL"]);
+        let auth = inside.sh("/bin/cat \"$CODEX_HOME/auth.json\"").1;
+        assert!(auth.contains("dsbx_chatgpt_") && !auth.contains("rt_REAL") && !auth.contains(&login.access), "{auth}");
+        assert_eq!(authorizations(&seen), BTreeSet::from([format!("Bearer {}", login.access)]));
+        inside.daemon.close();
+        Ok(())
     }
 
     #[test]

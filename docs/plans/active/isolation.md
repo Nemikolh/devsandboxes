@@ -3,8 +3,9 @@
 Status: one VM per sandbox is agreed, how is proposed; nothing built. The
 `runtime` and `isolation` keys, gVisor and instances on several runtimes
 exist: [decisions](../../architecture/decisions.md#isolation-is-a-requirement),
-[runtimes](../../architecture/runtimes.md#pinning). No container at all has
-its own plan ([host-sandboxes](host-sandboxes.md)).
+[runtimes](../../architecture/runtimes.md#pinning). No container at all is
+built too; what it could still do is in
+[host-sandboxes](../explore/host-sandboxes.md).
 
 A container on docker or podman shares a kernel with every other container
 of that engine, and gVisor puts a userspace one in between. A VM is the

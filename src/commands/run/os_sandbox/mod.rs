@@ -20,7 +20,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::config::{MountContext, SandboxProperties, substitute};
-use crate::credentials::host_logins::CLAUDE_TOKEN;
+use crate::credentials::host_logins::{CLAUDE_TOKEN, CODEX_HOME};
 use crate::deps::{Dep, INSTALL, Missing};
 use crate::state::{Instance, OsSandbox, State};
 #[cfg(not(target_os = "macos"))]
@@ -40,9 +40,11 @@ pub(crate) const INSIDE: &str = "DEVSANDBOX_INSIDE";
 
 const CLAUDE_DIR: &str = "CLAUDE_CONFIG_DIR";
 
+pub(super) const GH_DIR: &str = "GH_CONFIG_DIR";
+
 const NPMRC: &str = "npm_config_userconfig";
 
-const OWN_VARS: [&str; 5] = ["TMPDIR", "TMUX_TMPDIR", CLAUDE_DIR, NPMRC, "XDG_RUNTIME_DIR"];
+const OWN_VARS: [&str; 7] = ["TMPDIR", "TMUX_TMPDIR", CLAUDE_DIR, CODEX_HOME, GH_DIR, NPMRC, "XDG_RUNTIME_DIR"];
 
 const DROPPED: &[&str] = &[
     "SSH_AUTH_SOCK",
@@ -119,6 +121,8 @@ pub(super) fn simulator_note(instance: &str) -> Option<String> {
 struct Own {
     temp: PathBuf,
     claude: PathBuf,
+    codex: PathBuf,
+    gh: PathBuf,
     npm: PathBuf,
     cache: PathBuf,
     ca: PathBuf,
@@ -134,7 +138,21 @@ impl Own {
             builder.create(&path).with_context(|| format!("cannot create {}", path.display()))?;
             path.canonicalize().with_context(|| format!("cannot resolve {}", path.display()))
         };
-        let own = Own { temp: made("tmp")?, claude: made("claude")?, npm: made("npm")?, cache: made("cache")?, ca: made("ca")? };
+        let unlinked = |name: &str| -> Result<PathBuf> {
+            made(name)?;
+            let path = dir.canonicalize().with_context(|| format!("cannot resolve {}", dir.display()))?.join(name);
+            unmoved(&path)?;
+            Ok(path)
+        };
+        let own = Own {
+            temp: made("tmp")?,
+            claude: made("claude")?,
+            codex: unlinked(super::codex_home::DIR)?,
+            gh: unlinked("gh")?,
+            npm: made("npm")?,
+            cache: made("cache")?,
+            ca: made("ca")?,
+        };
         create_if_missing(&own.npmrc(), "")?;
         Ok(own)
     }
@@ -173,6 +191,8 @@ fn env_inside(
     env.insert("TMPDIR".into(), temp.into());
     env.insert("TMUX_TMPDIR".into(), temp.into());
     env.insert(CLAUDE_DIR.into(), own.claude.clone().into());
+    env.insert(CODEX_HOME.into(), own.codex.clone().into());
+    env.insert(GH_DIR.into(), own.gh.clone().into());
     env.insert(NPMRC.into(), own.npmrc().into());
     if let Some(uid) = linux {
         env.insert("XDG_RUNTIME_DIR".into(), bwrap::runtime_dir(uid).into());
@@ -478,7 +498,7 @@ fn policy_of(host: &Host, info: &Instance, home: &Path, own: &Own, git: &Git, re
     if cfg!(target_os = "linux") {
         rules.retain(|r| r.kind != Kind::Absent);
     }
-    let written = [&info.folder, &own.temp, &own.claude, &own.npm, &own.cache].into_iter().chain(&info.os_sandbox.write);
+    let written = [&info.folder, &own.temp, &own.claude, &own.codex, &own.gh, &own.npm, &own.cache].into_iter().chain(&info.os_sandbox.write);
     rules.extend(places::rules(written.cloned(), Access::Writable));
     rules.extend(places::rules(shared_temp(), Access::SharedTemp));
     rules.extend(git.rules());
@@ -511,14 +531,25 @@ fn policy_of(host: &Host, info: &Instance, home: &Path, own: &Own, git: &Git, re
     Ok(policy)
 }
 
-fn runnable(program: &str, path: Option<&OsStr>, cwd: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn named(program: &str, path: Option<&OsStr>, cwd: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
     let places: Vec<PathBuf> = match program.contains('/') {
         true => vec![cwd.join(program)],
         false => std::env::split_paths(path.unwrap_or(OsStr::new("/usr/bin:/bin"))).map(|dir| cwd.join(dir).join(program)).collect(),
     };
-    let found: Vec<std::fs::Metadata> = places.iter().filter_map(|p| p.metadata().ok()).collect();
-    if found.iter().any(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+    places.into_iter().filter_map(|p| p.metadata().ok().map(|m| (p, m))).collect()
+}
+
+fn runs(file: &std::fs::Metadata) -> bool {
+    file.is_file() && std::os::unix::fs::PermissionsExt::mode(&file.permissions()) & 0o111 != 0
+}
+
+pub(super) fn find_program(program: &str, path: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+    named(program, path.map(OsStr::new), cwd).into_iter().find(|(_, m)| runs(m)).map(|(p, _)| p)
+}
+
+fn runnable(program: &str, path: Option<&OsStr>, cwd: &Path) -> io::Result<()> {
+    let found = named(program, path, cwd);
+    if found.iter().any(|(_, m)| runs(m)) {
         return Ok(());
     }
     Err(if found.is_empty() { io::ErrorKind::NotFound } else { io::ErrorKind::PermissionDenied }.into())
@@ -728,7 +759,7 @@ mod tests {
 
     fn own() -> Own {
         let dir = |name: &str| Path::new("/d/web").join(name);
-        Own { temp: dir("tmp"), claude: dir("claude"), npm: dir("npm"), cache: dir("cache"), ca: dir("ca") }
+        Own { temp: dir("tmp"), claude: dir("claude"), codex: dir("codex"), gh: dir("gh"), npm: dir("npm"), cache: dir("cache"), ca: dir("ca") }
     }
 
     fn inside(host: &Env, recorded: &BTreeMap<String, String>, linux: Option<u32>) -> Env {
@@ -737,7 +768,7 @@ mod tests {
 
     #[test]
     fn the_env_loses_what_leads_outside_unless_the_sandbox_sets_it() {
-        let host = env(&[("SSH_AUTH_SOCK", "/a"), ("DISPLAY", ":0"), ("TMPDIR", "/t"), ("NPM_CONFIG_USERCONFIG", "/n"), ("LANG", "C")]);
+        let host = env(&[("SSH_AUTH_SOCK", "/a"), ("DISPLAY", ":0"), ("TMPDIR", "/t"), ("NPM_CONFIG_USERCONFIG", "/n"), ("LANG", "C"), ("CODEX_HOME", "/u/.codex")]);
         let mut mac = inside(&host, &BTreeMap::new(), None);
         mac.retain(|_, v| !Path::new(v).starts_with("/d/web/cache"));
         let want = env(&[
@@ -745,14 +776,17 @@ mod tests {
             ("TMPDIR", "/d/web/tmp"),
             ("TMUX_TMPDIR", "/d/web/tmp"),
             ("CLAUDE_CONFIG_DIR", "/d/web/claude"),
+            ("CODEX_HOME", "/d/web/codex"),
+            ("GH_CONFIG_DIR", "/d/web/gh"),
             ("npm_config_userconfig", "/d/web/npm/npmrc"),
             ("DEVSANDBOX_INSIDE", "web"),
         ]);
         assert_eq!(mac, want);
-        let recorded = [("SSH_AUTH_SOCK", "/mine"), ("CLAUDE_CONFIG_DIR", "/c"), (INSIDE, "no")].map(|(k, v)| (k.into(), v.into())).into();
+        let recorded = [("SSH_AUTH_SOCK", "/mine"), ("CLAUDE_CONFIG_DIR", "/c"), ("CODEX_HOME", "/x"), ("GH_CONFIG_DIR", "/g"), (INSIDE, "no")].map(|(k, v)| (k.into(), v.into())).into();
         let linux = inside(&host, &recorded, Some(7));
         let got = |name: &str| linux.get(OsStr::new(name)).and_then(|v| v.to_str());
         assert_eq!((got("SSH_AUTH_SOCK"), got("CLAUDE_CONFIG_DIR"), got(INSIDE)), (Some("/mine"), Some("/c"), Some("web")));
+        assert_eq!((got("CODEX_HOME"), got("GH_CONFIG_DIR")), (Some("/x"), Some("/g")));
         assert_eq!((got("TMPDIR"), got("XDG_RUNTIME_DIR"), got("DISPLAY")), (Some("/tmp"), Some("/run/user/7"), None));
     }
 
@@ -800,6 +834,26 @@ mod tests {
         forget(&root, "web").unwrap();
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_the_place_of_the_codex_or_gh_dir_is_not_made_writable() {
+        for name in ["codex", "gh"] {
+            let root = std::env::temp_dir().join(format!("dsv-os-sandbox-own-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let own = Own::make(&root, "web").unwrap();
+            assert!(own.codex.is_dir() && own.gh.is_dir());
+            let planted = own_dir(&root, "web").join(name);
+            std::fs::remove_dir(&planted).unwrap();
+            std::os::unix::fs::symlink(&outside, &planted).unwrap();
+            let e = Own::make(&root, "web").err().unwrap().to_string();
+            assert!(e.contains("replaced it with a link"), "{e}");
+            forget(&root, "web").unwrap();
+            assert!(outside.is_dir());
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]
@@ -872,5 +926,9 @@ mod tests {
         assert_eq!(kind("bin/sh", ""), Ok(()), "from the folder it starts in");
         assert_eq!(kind("sh", "/nowhere"), Err(io::ErrorKind::NotFound));
         assert_eq!(kind("/etc/hosts", ""), Err(io::ErrorKind::PermissionDenied));
+        let at = |program: &str, path: Option<&str>| find_program(program, path, Path::new("/"));
+        assert_eq!(at("sh", Some("/nowhere:/bin")), Some("/bin/sh".into()));
+        assert_eq!(at("sh", Some("bin")), Some("/bin/sh".into()), "from the folder it starts in");
+        assert!(at("sh", None).is_some() && at("sh", Some("/nowhere")).is_none() && at("hosts", Some("/etc")).is_none());
     }
 }

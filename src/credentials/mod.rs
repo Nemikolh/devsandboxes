@@ -35,7 +35,7 @@ use anyhow::{Result, bail};
 
 const MAX_NAME: usize = 64;
 
-pub const ON_HOST_KINDS: [&str; 2] = ["github", "anthropic"];
+pub const ON_HOST_KINDS: [&str; 3] = ["github", "anthropic", "chatgpt"];
 
 pub fn check_name(name: &str) -> Result<()> {
     let part = name.strip_prefix(claim::MCP_NAMESPACE).unwrap_or(name);

@@ -81,7 +81,7 @@ Everything devsandbox starts there, lifecycle commands included, runs inside you
 | | inside |
 |---|---|
 | **Can be written** | the instance's folder, its git repository, a temp dir and package caches of its own, and what you name in `os-sandbox-write` |
-| **Can't be read** | your SSH keys, keychain, browser profiles, shell history, cloud and package registry logins, your Claude Code login, and devsandbox's own data |
+| **Can't be read** | your SSH keys, keychain, browser profiles, shell history, cloud and package registry logins, the logins of `gh`, Claude Code and Codex, and devsandbox's own data |
 | **Can't be reached** | ssh-agent, Docker, Podman, your tmux, your other processes |
 | **Read-only** | git's config and hooks and your `devsandboxes.toml`, as your own programs act on them |
 
@@ -187,10 +187,12 @@ What you get is the rest of devsandbox: a worktree and branch per instance, the 
 
 - The sandbox has to say it itself. A template can't, and a host without a container runtime never falls back to it.
 - Anything that needs a container is refused with it: `image`, `features`, `mounts` and so on.
-- `devsandbox exec` logs in git, for the sandbox's own GitHub repos, and Claude Code with your [devsandbox logins](/docs/security/agent-secrets). The process never sees the real tokens. Without a devsandbox login those tools have none in there, as yours are hidden: `devsandbox login github` and `devsandbox login anthropic` give them one. With `os-sandbox = false`, they use your own.
-- Claude Code starts with a config dir of its own, without your settings.
+- `devsandbox exec` logs in git and `gh`, for the sandbox's own GitHub repos, Claude Code and Codex with your [devsandbox logins](/docs/security/agent-secrets). The process never sees the real tokens. Without a devsandbox login those tools have none in there, as yours are hidden: `devsandbox login github`, `devsandbox login anthropic` and `devsandbox login chatgpt` give them one. With `os-sandbox = false`, they use your own.
+- Claude Code, Codex and `gh` start with config dirs of their own, without your settings: Codex doesn't read your `config.toml`, for example.
+- On macOS, `gh` gets the login only when it was built with Go 1.27 or later, and not through a version manager's shim. When it doesn't, devsandbox tells you why. git isn't affected.
+- If you run `codex login` in there with no devsandbox login, the real tokens stay in the instance until `rm`, where what runs in it can read them. `devsandbox login chatgpt` avoids that.
 - git can't write its config in there: `git push -u` pushes, then fails to record the upstream.
-- While Claude Code is logged in this way, other programs in that terminal can fail to connect to Anthropic's hosts, as they don't know devsandbox's certificate.
+- In a terminal with these logins, a program that only trusts the macOS keychain, or certificates of its own, can't connect to Anthropic's, OpenAI's or GitHub's API hosts, as it doesn't know devsandbox's certificate. curl, Node and Python can.
 - Only you can start one, from that host's command line or dashboard. A dispatcher, your other machines, the web dashboard and your paired devices can't.
 - Terminals from another machine or a paired browser are off. You turn them on for one of them, on that host: `devsandbox machine set my-laptop --host-terminals on` or `devsandbox web set my-phone --host-terminals on`. **It gives a shell on your host as you, inside the OS's sandbox.** `off` hangs up what is open, and the sessions go on. An instance with `os-sandbox = false` never opens from elsewhere.
 - A terminal opened with `devsandbox exec` is a session: it goes on when you close it, and `devsandbox exec <instance> --attach` gets back to it.

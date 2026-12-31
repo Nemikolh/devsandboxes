@@ -2,12 +2,14 @@
 
 How an `isolation = "none"` instance
 ([on the host](../instances/lifecycle.md#on-the-host)) gets devsandbox's
-git and Claude Code logins, by env alone and with nothing written in the
-user's home. Read this before touching what its `exec` sets or the
+logins for git, `gh`, Claude Code and Codex, by env and one file of the
+instance's own, with nothing written in the user's home. Read this before touching what its `exec` sets or the
 daemon's listener for it.
 
 Code: `src/commands/run/host_logins.rs` (what is wired, the record, the CA
-files), `src/credentials/host_logins.rs` (the env, pure),
+files), `src/commands/run/codex_home.rs` (Codex's login file),
+`src/commands/run/go_build.rs` (the Go a program was built with),
+`src/credentials/host_logins.rs` (the env, pure),
 `src/serve/host_logins.rs` (the listener), `src/devsbd/httpproxy.rs` (the
 proxy protocol, shared with the helper).
 
@@ -15,7 +17,7 @@ proxy protocol, shared with the helper).
 logins there are.** The process holds a phantom, and can neither read the
 credential nor approve its own request: the data dir and the daemon's socket
 are hidden, and so are the user's ssh keys, keychain, credential helpers'
-files and Claude Code login. The network is open, so whatever else the
+files, and the logins of `gh`, Claude Code and Codex. The network is open, so whatever else the
 process can read can leave.
 
 **With `os-sandbox = false` they are a convenience, not a protection.** The
@@ -36,8 +38,9 @@ credential (`home::resolve`, with its profile and
 `access.<kind>.credential`). With none, the tool keeps the user's own
 login and nothing is said; in the sandbox, one `note:` names the
 `devsandbox login` to run when the program started is one that would use it
-(`host_logins::no_login`): `claude`, or `git` or a shell in an instance with
-a GitHub repo. A credential that can't be used (several
+(`host_logins::no_login`): `claude`, `codex`, or `git`, `gh` or a shell in an
+instance with a GitHub repo. A login made inside, in the tool's own config
+dir, silences it. A credential that can't be used (several
 granted, a missing secret, one that stopped working) is one `warning:`,
 and so is a daemon that can't be reached. An `exec` never fails over a
 login.
@@ -45,11 +48,17 @@ login.
 | kind | claim | not wired, with a note, when |
 |---|---|---|
 | `anthropic` | the built-in | the env sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or a `CLAUDE_CODE_OAUTH_TOKEN` that isn't a phantom |
-| `github` | the last one the credential approved (`Entry::latest_approved`), since a feature brings it and none runs here; devsandbox adds the git wiring | the credential approved none that covers `github.com`; the env sets `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH` or `GIT_SSL_NO_VERIFY`; `NO_PROXY` covers `github.com` and Claude Code isn't wired |
+| `github` | the last one the credential approved (`Entry::latest_approved`), since a feature brings it and none runs here; devsandbox adds the git wiring | the credential approved none that covers `github.com`; the env sets `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH` or `GIT_SSL_NO_VERIFY`; `NO_PROXY` covers `github.com` and no other tool is wired |
+| `github`, for `gh` | the same | the env sets `GITHUB_TOKEN`, `GH_HOST` or a `GH_TOKEN` that isn't a phantom; on macOS, [its Go is too old](#gh). git stays wired |
+| `chatgpt` | the built-in, with the codex feature's wiring (`host_logins::codex_claim`) | the env sets `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN`; the sandbox's own env sets `CODEX_HOME`; [a login was made inside](#codex) |
 
 `github` also needs a repo in the [fence](fence.md); with none, nothing is
 wired or said. `access.<kind>.enabled = false` turns a kind off, silently.
 `access` takes no other kind here (`credentials::ON_HOST_KINDS`).
+
+`gh` and Codex are wired only when the program is on the `PATH` the `exec`
+gives (`os_sandbox::find_program`). Without it their hosts don't go through
+the broker, unless another shell of the instance still open has them.
 
 The claims go on the instance's record as a container's do, with the proxy
 password (`Intercept::secret`), under the state lock and only when
@@ -85,16 +94,55 @@ finds no request it fits. git's other repos keep their own CA setting.
 the entry for `org/app` would catch `org/app2`. `app.github.io` begins with
 `app.git`, so a rewritten ssh URL comes with an entry keeping that one.
 
-## Claude Code
+## The other tools
+
+With any of `gh`, Claude Code and Codex wired:
 
 | variable | value |
 |---|---|
-| `CLAUDE_CODE_OAUTH_TOKEN` | the phantom |
 | `HTTPS_PROXY`, `https_proxy` | the listener, with the general user |
 | `NO_PROXY`, `no_proxy` | loopback and the user's own entries, less those covering a claim's host |
 | `NODE_EXTRA_CA_CERTS` | the member CA, after the user's own file of that name if there was one |
+| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `DENO_CERT` | a bundle ([below](#the-ca-files)), so that curl, Python, Go and Deno programs in the same shell reach the claims' hosts too |
 
-With git alone wired, none of these is set.
+With git alone wired, none of these is set. Then, for each tool:
+
+| tool | variable | value |
+|---|---|---|
+| Claude Code | `CLAUDE_CODE_OAUTH_TOKEN` | the phantom |
+| `gh` | `GH_TOKEN` | the phantom git has |
+| | `GH_TELEMETRY` | `false` |
+| Codex | `CODEX_HOME` | the instance's `codex` dir, over the caller's |
+| | `CODEX_CA_CERTIFICATE` | a bundle, after the user's own file of that name |
+
+### gh
+
+A Go program on macOS reads `SSL_CERT_FILE` only when built with Go 1.27 or
+later; an older `gh` would fail TLS on every call. So there, `gh` is wired
+only when its build info names such a Go (`go_build::go_version`, which reads
+the file itself and needs no `go`). An older one, or a file with no build
+info, such as a script or a version manager's shim, isn't wired; starting
+`gh` or a shell then says why in one `note:`.
+
+### Codex
+
+Codex takes a login only from `auth.json` in its config dir. An `exec` that
+wires it writes one there from the template and renderer containers use
+(`instance::render_files`), with this instance's phantoms.
+
+| what `auth.json` is | at an `exec` that wires Codex | when the login is gone or turned off |
+|---|---|---|
+| missing | written | |
+| ours: all its tokens are phantoms | kept when they are this login's, dates aside, as Codex refreshes it; else replaced | removed |
+| anything else: a login made inside | kept, and Codex isn't wired, with a note | kept |
+
+A login made inside is Codex's own, so its hosts leave the broker's list: the
+broker refuses OpenAI's login host to what isn't brokered.
+
+What runs in the sandbox can write in that dir. It is read, written and
+emptied through `nofollow`, which takes no link in the place of the dir or
+of the file: with one there, nothing is touched, Codex isn't wired and a
+`warning:` says so. The lock, `codex.lock`, is beside the dir, out of reach.
 
 ## The CA files
 
@@ -105,13 +153,16 @@ In the data dir's `on-host/<instance id>/ca/`:
 | `member.pem` | the member CA, for git, and for Claude Code when the user had no file of their own |
 | `node.pem` | the user's `NODE_EXTRA_CA_CERTS` file, then the member CA |
 | `lfs.pem` | the host's roots, the file the user's own `http.sslCAInfo` for `github.com` names, then the member CA |
+| `bundle.pem` | the host's roots, then the member CA |
+| `bundle-<hash>.pem` | the host's roots, a file the user's own variable names, then the member CA; one for each such file, named by its content, so that shells started from different envs don't share one |
 
-The last is written whenever git is wired, whether the claim takes part in
+`lfs.pem` is written whenever git is wired, whether the claim takes part in
 LFS or not, since git-lfs goes through the proxy either way. It holds
 everything because git-lfs trusts only what the file holds, and uses it for
 the user's other `github.com` repos too, which it dials directly. A host
 whose roots don't load gets Mozilla's set (`trust::host_roots`). A user's
-`http.sslCAInfo` that can't be read is left out.
+`http.sslCAInfo`, or a file one of the variables names, that can't be read is
+left out.
 
 Each `exec` rewrites them when they differ, so a reissued CA reaches open
 shells too: the sandbox mounts the dir, read-only, not the files. `rm`
@@ -147,7 +198,7 @@ instance id and a route:
 
 | user | `CONNECT` to the broker |
 |---|---|
-| `devsandbox-tools-<id>` | the `anthropic` claim's hosts, port 443 |
+| `devsandbox-tools-<id>` | port 443 of the hosts of the claims wired: `anthropic`'s, `chatgpt`'s, and `github`'s but `github.com` when `gh` is |
 | `devsandbox-git-<id>` | `github.com`, port 443 |
 
 Proven, the connection's `Caller` is that instance and the broker's usual

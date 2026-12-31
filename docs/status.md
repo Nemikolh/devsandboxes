@@ -19,18 +19,6 @@ limitation means editing this file in the same commit.
   it. `tests/two_runtimes.rs` runs docker and podman side by side. Next:
   `isolation = "vm"`, a VM per sandbox.
   → [plan](plans/active/isolation.md)
-- **instances** (host): sandboxes without a container, for work that must
-  run on the host itself. Built: `isolation = "none"` on a sandbox, with its
-  worktree, record, row, lifecycle commands, `rm`, `exec` with resumable
-  sessions, and `stop`, which ends what still runs, for
-  this host's user only, inside the OS's own sandbox (bubblewrap,
-  Seatbelt), terminals also for a machine or paired browser allowed by
-  name, with devsandbox's git and Claude Code logins in `exec`, a port
-  per instance in an env var, and services in containers, reached on
-  loopback ports.
-  `devsandbox install deps`, or a yes at a start, sets up what it needs on
-  Linux. Next: tools that need a config dir.
-  → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
   (feature-declared, `endpoint.open`, `devsandbox endpoint`, wake on
@@ -287,6 +275,9 @@ is frozen: no new work on it.
 - **instances**: ideas from sandbawks: process checkpoints, idle pause,
   warm pools, clone, egress policy, not-ready signals for agents.
   → [explore](plans/explore/sandbawks-ideas.md)
+- **instances** (host): for `isolation = "none"`: `logs`, extra `folders`,
+  `autostart`, logins for lifecycle commands, a cut network.
+  → [explore](plans/explore/host-sandboxes.md)
 - **instances**: `.worktreeinclude.local`, `**`/`[...]` in `worktree-link`,
   read-only store mounts, an unlink/restore command, shared files served by
   `devsbd` from tmpfs.
@@ -1261,14 +1252,29 @@ is frozen: no new work on it.
     is refused.
   - An interactive `sh` (dash) that isn't in a session, as in `exec app -- sh |
     tee log`, ends with exit code 2: its terminal is led from outside.
-- Logins with `isolation = "none"`: git and Claude Code only, and only in
-  `exec`: lifecycle commands don't get them.
+- Logins with `isolation = "none"`: git, `gh`, Claude Code and Codex only, and
+  only in `exec`: lifecycle commands don't get them.
   → [host](architecture/credentials/host.md)
-- Logins with `isolation = "none"`: while Claude Code is wired, another
-  program in that shell calling `api.anthropic.com`, `claude.ai`,
-  `claude.com` or `platform.claude.com` through `HTTPS_PROXY` fails TLS
-  unless it reads `NODE_EXTRA_CA_CERTS`. `access.anthropic.enabled = false`
-  turns it off.
+- Logins with `isolation = "none"`: a program that trusts only the keychain,
+  or certificates of its own, fails TLS on the hosts of the logins wired in
+  that shell (Anthropic's, OpenAI's login host and `chatgpt.com`, GitHub's
+  API). Go programs built before Go 1.27 are among them on macOS.
+  `access.<kind>.enabled = false` turns a login off.
+- Logins with `isolation = "none"`: a user's `SSL_CERT_FILE` or `SSL_CERT_DIR`
+  stands for the host's roots in every CA file made, so
+  `REQUESTS_CA_BUNDLE` and `DENO_CERT` then hold no more than it does.
+  `credentials::trust::host_roots`
+- Logins with `isolation = "none"`: `gh` writes only to the instance's repos.
+  Built with Go before 1.27 on macOS, or started through a script or a shim
+  there, it isn't logged in at all. `run::go_build`
+- Logins with `isolation = "none"`: Codex has a config dir of its own, so your
+  `config.toml` and prompts aren't there. In the OS's sandbox the same goes
+  for `gh`'s settings and aliases.
+- Logins with `isolation = "none"`: a `codex login` made inside with no
+  devsandbox login stays in the instance's dir until `rm`, readable to what
+  runs there, and isn't brokered. `run::codex_home`
+- `isolation = "none"` on macOS: Codex's own sandbox isn't expected to start
+  inside ours, as one Seatbelt sandbox can't start another. Not tried.
 - Logins with `isolation = "none"`: a GitHub remote written without `.git`
   keeps the user's ssh keys, which the OS's sandbox hides, when it is an ssh
   URL, or when a dotfile rewrites https to ssh; so does one naming a `Host` alias of `~/.ssh/config`.

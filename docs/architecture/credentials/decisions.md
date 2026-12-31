@@ -77,11 +77,30 @@ says which it is. Mechanism: [host.md](host.md#the-listener).
   `github.com` only for git, in the fenced repos. Rejected: all of
   `github.com`. Tools that don't read our CA variables would fail TLS, and
   the user's other repos would lose the logins they have.
+- **A tool is wired only when it is there.** `gh` and Codex are looked up on
+  the `PATH` the program gets. Rejected: wiring them always, which would send
+  GitHub's and OpenAI's hosts through the broker, and fail the tools that
+  don't take our CA, in instances that use neither.
+- **A login file goes in a config dir of the instance's own**, never the
+  user's. Rejected: a phantom in the real home, where it would replace a real
+  login, for every shell outside too; copying the user's config beside it,
+  which can hold keys and commands to run. A tool that has no variable for
+  its config dir isn't wired.
+- **The member CA goes in files that variables name.** Rejected: the login
+  keychain, where every app of the user would trust it. What reads only the
+  keychain can't be wired.
+- **On macOS, `gh` is checked for the Go it was built with** before it is
+  wired: before 1.27 Go ignores `SSL_CERT_FILE` there, and `gh` would lose the
+  login it has for one that fails every call. Rejected: `gh`'s own version
+  (packagers build one release with different Gos); trying a call (slow, and
+  needs the network); wiring one that can't be read (a shim says nothing of
+  what it starts).
 - **A login that can't be wired never fails an `exec`**, with a line at
   most: a shell on one's own host has to open. The user's own login stands
   there instead, unless the OS's sandbox hides it.
 - Code: `serve::host_logins`, `credentials::host_logins::Route`,
-  `credentials::instance::Intercept::secret`
+  `credentials::instance::Intercept::secret`, `run::host_logins::Tools`,
+  `run::codex_home`, `run::go_build`
 
 ## Credentials, not the network
 

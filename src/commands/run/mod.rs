@@ -27,10 +27,14 @@ mod binds;
 pub(crate) mod cgroup;
 pub(crate) mod claims;
 pub(crate) mod clone;
+#[cfg(unix)]
+mod codex_home;
 mod editor;
 mod facts;
 mod folders;
 pub(crate) mod git;
+#[cfg(unix)]
+mod go_build;
 mod gpu;
 pub(crate) mod host;
 #[cfg(unix)]
@@ -3829,7 +3833,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fake_github_api(head: &str, body: &[u8]) -> Vec<u8> {
+    pub(super) fn fake_github_api(head: &str, body: &[u8]) -> Vec<u8> {
         let repo = |id: u64, node: &str, name: &str| {
             serde_json::json!({ "id": id, "node_id": node, "full_name": name, "private": false })
         };
