@@ -521,6 +521,26 @@ that nothing suggests more. Mechanism: [lifecycle](lifecycle.md#on-the-host),
   `state::OsSandbox`, `commands::run::host`, `commands::run::os_sandbox`, `serve::daemon::own_command_line`,
   `serve::fleet::lent::refuse_on_host`
 
+## A host instance keeps its ports
+
+Each `port-env` entry is chosen once, at `run`, and recorded until `rm`
+([ports](lifecycle.md#ports)).
+
+- **Why recorded**: a bookmark, a `.env` file and an OAuth callback keep
+  working, and a lifecycle command and a later `exec` agree. A stopped dev
+  server's port isn't given to another instance meanwhile.
+- **The preferred port first, then upwards**, so a single instance has the
+  port everyone expects, and the next ones are easy to guess.
+- **Chosen under the state lock.** Two `run`s at once would otherwise both
+  find the same port free.
+- **An env var the config names**, as only the project knows what its server
+  reads. It wins over the caller's own `PORT`, and a second source for the
+  name is refused, so there is one answer.
+- Rejected: port 0, or a random one each time, which changes at every start; a
+  hash of the name, which collides, may be taken and moves with a name;
+  forwards, since the server itself binds the host's port here and two still
+  meet on it; holding the port open, which the server would then find taken.
+
 ## Only known dependencies are installed
 
 What a sandbox lacks on the host is one of a closed list (`deps::Dep`), and

@@ -275,6 +275,7 @@ mod tests {
             container: Some(format!("devsandbox-{name}")),
             runtime: Some(crate::runtime::default_runtime()),
             os_sandbox: None,
+            ports: Default::default(),
             status,
             uptime_secs: 0,
             cpu: None,

@@ -123,6 +123,20 @@ cargo, npm, pnpm, Yarn, Bun, Deno, Go, pip and uv install with nothing to set up
 
 To place a cache yourself, set the tool's variable in `containerEnv`.
 
+### A port for each instance
+
+Instances share your host's ports, so two dev servers would both want 3000. `port-env` gives each instance a port of its own, in a variable you name:
+
+```toml title="devsandboxes.toml"
+[sandbox.web]
+folder = "../my-app"
+isolation = "none"
+port-env = { PORT = 3000 }
+containerEnv = { APP_URL = "http://localhost:${containerEnv:PORT}" }
+```
+
+The first instance gets 3000 and the next one 3001, or the next port that is free. `run` prints it, and it stays the same until `rm`, so bookmarks keep working. Your server has to read the variable: `vite --port $PORT`, for example. A changed `port-env` applies to new instances.
+
 ### Letting it write more
 
 Other paths outside the folder are read-only, the caches of tools such as Gradle and Maven included. Name those you need:

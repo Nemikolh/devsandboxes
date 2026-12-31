@@ -16,7 +16,8 @@
 //! exit isn't removal. Neither a configured forward's `state.toml` write
 //! nor an ad-hoc one's store write undoes what another process wrote since
 //! the load. Open forwards never take a host port saved for a configured
-//! forward of their root.
+//! forward of their root, and none picks one an instance on this host was
+//! given (`State::instance_ports`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -368,7 +369,8 @@ impl Daemon {
             .canonicalize()
             .map_err(|e| (ApiError::not_found(format!("no directory {}: {e}", req.dir.display())), None))?;
         let project = self.root(&dir).project.clone();
-        let reserved = project.and_then(|p| State::load().ok().map(|s| root_saved_ports(&s, &p))).unwrap_or_default();
+        let mut reserved = given_ports();
+        reserved.extend(project.and_then(|p| State::load().ok().map(|s| root_saved_ports(&s, &p))).unwrap_or_default());
         let mut next_id = self.next_id;
         let opened = self.root(&dir).open(req, &reserved, &mut next_id, now);
         self.next_id = next_id;
@@ -400,7 +402,7 @@ impl Daemon {
             machine: Some(machine),
         };
         let (id, entry) =
-            bind_open(key, port, req.callback, &BTreeSet::new(), |host_port| self.start_remote(entry.clone(), host_port))?;
+            bind_open(key, port, req.callback, &given_ports(), |host_port| self.start_remote(entry.clone(), host_port))?;
         if let Some(r) = self.remote.get_mut(&id) {
             r.opened = Some(now);
         }
@@ -421,7 +423,8 @@ impl Daemon {
             host_port: 0,
             machine: Some(machine),
         };
-        let (id, entry) = self.start_remote(entry, req.host_port).map_err(|e| bind_failed(req.host_port, &e))?;
+        let started = past_reserved(req.host_port, &given_ports(), |host_port| self.start_remote(entry.clone(), host_port));
+        let (id, entry) = started.map_err(|e| bind_failed(req.host_port, &e))?;
         let forward = &self.remote[&id].forward;
         let added = Added { id, local: forward.status().local_addr.to_string(), target: route_label_or(forward, req) };
         self.persist(|entries| entries.push(entry));
@@ -587,8 +590,13 @@ impl Daemon {
             },
         };
         let deadline = std::time::Instant::now() + RESTORE_PORT_WAIT;
-        let mut first = self.start_saved(&dir, entry, HostPort::Fixed(entry.host_port));
-        while matches!(&first, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+        let given = given_ports();
+        let mut first = match given.contains(&entry.host_port) {
+            true => Err(std::io::ErrorKind::AddrInUse.into()),
+            false => self.start_saved(&dir, entry, HostPort::Fixed(entry.host_port)),
+        };
+        while !given.contains(&entry.host_port)
+            && matches!(&first, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(50));
@@ -596,7 +604,8 @@ impl Daemon {
         }
         let started = match first {
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                self.start_saved(&dir, entry, HostPort::Prefer(entry.host_port)).map(|now| (now, true))
+                past_reserved(HostPort::Prefer(entry.host_port), &given, |host_port| self.start_saved(&dir, entry, host_port))
+                    .map(|now| (now, true))
             }
             started => started.map(|now| (now, false)),
         };
@@ -705,6 +714,25 @@ impl Daemon {
 
 type OpenError = (ApiError, Option<String>);
 
+fn given_ports() -> BTreeSet<u16> {
+    State::load().map(|state| state.instance_ports().collect()).unwrap_or_default()
+}
+
+fn past_reserved<T>(
+    host_port: HostPort,
+    reserved: &BTreeSet<u16>,
+    mut start: impl FnMut(HostPort) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let HostPort::Prefer(port @ 1..) = host_port else { return start(host_port) };
+    for p in candidates(None, port, reserved) {
+        match start(HostPort::Fixed(p)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            started => return started,
+        }
+    }
+    start(HostPort::Prefer(0))
+}
+
 fn bind_open<T>(
     key: &str,
     port: u16,
@@ -713,8 +741,8 @@ fn bind_open<T>(
     mut start: impl FnMut(HostPort) -> std::io::Result<T>,
 ) -> Result<T, OpenError> {
     if callback && reserved.contains(&port) {
-        let note = format!("{key}: port {port} is saved for a configured forward; an OAuth callback to it won't reach {key}");
-        return Err((ApiError::bind_failed(format!("port {port}: saved for a configured forward")), Some(note)));
+        let note = format!("{key}: port {port} is saved for a configured forward or kept for an instance on this host; an OAuth callback to it won't reach {key}");
+        return Err((ApiError::bind_failed(format!("port {port}: saved for a configured forward or kept for an instance on this host")), Some(note)));
     }
     if callback {
         return start(HostPort::Fixed(port)).map_err(|e| {
@@ -934,7 +962,8 @@ impl Root {
             host_port: 0,
             machine: None,
         };
-        let (id, entry) = self.start_adhoc(entry, req.host_port, next_id).map_err(|e| bind_failed(req.host_port, &e))?;
+        let started = past_reserved(req.host_port, &given_ports(), |host_port| self.start_adhoc(entry.clone(), host_port, next_id));
+        let (id, entry) = started.map_err(|e| bind_failed(req.host_port, &e))?;
         let forward = &self.live[&id];
         let local = forward.status().local_addr.to_string();
         let target = route_label_or(forward, req);
@@ -1117,7 +1146,7 @@ fn saved_port(state: &State, project: &str, c: &Configured) -> Option<u16> {
 }
 
 fn reserved_ports(state: &State, project: &str, c: &Configured) -> BTreeSet<u16> {
-    let mut out = BTreeSet::new();
+    let mut out: BTreeSet<u16> = state.instance_ports().collect();
     for (key, inst) in &state.instances {
         for (entry, port) in &inst.forwarded_ports {
             if !(c.owner == Owner::Instance(key.clone()) && *entry == c.entry) {
@@ -1416,16 +1445,40 @@ forwardPorts = ["redis:6379"]
 
         let mut attempts = Vec::new();
         let (e, note) = bind_open("web", 3001, true, &reserved, fake_start(&mut attempts, &[])).unwrap_err();
-        assert_eq!((e.code, e.message.as_str()), ("bind-failed", "port 3001: saved for a configured forward"));
+        assert_eq!((e.code, e.message.as_str()), ("bind-failed", "port 3001: saved for a configured forward or kept for an instance on this host"));
         assert_eq!(
             note.as_deref(),
-            Some("web: port 3001 is saved for a configured forward; an OAuth callback to it won't reach web")
+            Some("web: port 3001 is saved for a configured forward or kept for an instance on this host; an OAuth callback to it won't reach web")
         );
         assert!(attempts.is_empty(), "never tried");
 
         let mut attempts = Vec::new();
         assert_eq!(bind_open("web", 3005, true, &reserved, fake_start(&mut attempts, &[])).unwrap(), 3005);
         assert_eq!(attempts, vec![HostPort::Fixed(3005)]);
+    }
+
+    #[test]
+    fn a_forward_asked_to_prefer_a_port_passes_the_reserved_ones_and_an_exact_one_is_obeyed() {
+        let reserved: BTreeSet<u16> = [3000, 3001].into();
+        let mut attempts = Vec::new();
+        assert_eq!(past_reserved(HostPort::Prefer(3000), &reserved, fake_start(&mut attempts, &[3002])).unwrap(), 3003);
+        assert_eq!(attempts, vec![HostPort::Fixed(3002), HostPort::Fixed(3003)]);
+        for exact in [HostPort::Fixed(3000), HostPort::Prefer(0)] {
+            let mut attempts = Vec::new();
+            past_reserved(exact, &reserved, fake_start(&mut attempts, &[])).unwrap();
+            assert_eq!(attempts, vec![exact]);
+        }
+        assert!(past_reserved(HostPort::Prefer(80), &reserved, fake_start(&mut Vec::new(), &[])).is_err(), "only a taken one is passed");
+    }
+
+    #[test]
+    fn a_configured_forward_never_picks_a_port_an_instance_was_given() {
+        let (_, mut state) = fixture();
+        let mut on_host = inst("ios", "p2", &[]);
+        on_host.ports = [("PORT".to_string(), 3002)].into();
+        state.instances.insert("ios".into(), on_host);
+        let api2 = cfg(Owner::Instance("api-2".into()), "3000");
+        assert_eq!(reserved_ports(&state, "p1", &api2), [3000, 3001, 3002].into());
     }
 
     #[test]
@@ -1742,7 +1795,7 @@ forwardPorts = ["redis:6379"]
         let p = *reserved.first().unwrap();
         let (e, note) = r.open(&open_req(&root, p, true), &reserved, &mut next_id, now).unwrap_err();
         assert_eq!(e.code, "bind-failed");
-        assert!(note.unwrap().contains(&format!("port {p} is saved for a configured forward")));
+        assert!(note.unwrap().contains(&format!("port {p} is saved for a configured forward or kept")));
         let direct = r.open(&open_req(&root, p, false), &reserved, &mut next_id, now).unwrap();
         assert!(!direct.reused && direct.host_port != p, "{direct:?}");
 

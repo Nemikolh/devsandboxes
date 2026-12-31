@@ -91,6 +91,10 @@ pub(super) fn same_variable(a: &OsStr, b: &str) -> bool {
     a == b || (any_case(b) && a.eq_ignore_ascii_case(b))
 }
 
+pub(super) fn moves(name: &str) -> bool {
+    CACHES.iter().flat_map(|c| c.vars).any(|var| same_variable(OsStr::new(name), var))
+}
+
 impl Cache {
     fn outside(&self, env: &Env, home: &Path, mac: bool) -> PathBuf {
         let said = |name: &str| {

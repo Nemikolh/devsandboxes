@@ -408,7 +408,8 @@ status, never `missing`. An instance made with `isolation = "none"` has no
 container: its `container` and `runtime` are `null` and its status `host`,
 or `missing` when its folder is gone; `os_sandbox`, on these rows only, is
 whether it is in the OS's sandbox; `activity` says how many `sessions`
-and `runs` it has, absent when none; what needs a container answers an
+and `runs` it has, absent when none; `ports` is what its `port-env` gave it,
+`{"PORT": 3001}`, absent when nothing (`run --json` has it too); what needs a container answers an
 error for it. Each other instance row says its `runtime`, and a
 service's `containers` are `[name, status, runtime]`: an isolated one has
 one per instance using it, a global one, one per runtime those are on (the

@@ -46,6 +46,13 @@ pub enum Planned {
 
 const OWN_PORTS: &str = "what it listens on is on this host already, so there is nothing to forward";
 
+fn own_ports(info: &Instance) -> String {
+    match crate::render::ports(&info.ports) {
+        given if given.is_empty() => OWN_PORTS.to_string(),
+        given => format!("{OWN_PORTS}. Its ports: {given}"),
+    }
+}
+
 pub fn plan(
     config: &Config,
     state: &State,
@@ -61,7 +68,7 @@ pub fn plan(
                 .instances
                 .get(key)
                 .ok_or_else(|| format!("no sandbox instance `{key}`"))?;
-            let container = info.contained(key, OWN_PORTS).map_err(|e| e.to_string())?;
+            let container = info.contained(key, &own_ports(info)).map_err(|e| e.to_string())?;
             if !running.contains(key) {
                 return Err(format!("instance `{key}` is not running (devsandbox start {key})"));
             }
@@ -639,6 +646,18 @@ fn process_reprint_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_instance_on_the_host_is_refused_with_the_ports_it_was_given() {
+        let text = |ports: &str| format!("[instance.ios]\nsandbox = \"ios\"\ncontainer = false\nfolder = \"/f\"\nworkspace = \"/f\"\ncreated_unix = 0\n{ports}");
+        let refused = |ports: &str| {
+            let state: State = toml::from_str(&text(ports)).unwrap();
+            plan(&Config::parse("").unwrap(), &state, &BTreeSet::new(), "p", Some("ios"), None).unwrap_err()
+        };
+        let why = "`ios` runs on this host, without a container: what it listens on is on this host already, so there is nothing to forward";
+        assert_eq!(refused(""), why);
+        assert_eq!(refused("[instance.ios.ports]\nAPI = 4000\nPORT = 3001\n"), format!("{why}. Its ports: API=4000, PORT=3001"));
+    }
     use std::time::Duration;
 
     const CONFIG: &str = r#"
@@ -725,6 +744,7 @@ image = "node"
             config_dir: None,
             extra_env: Default::default(),
             forwarded_ports: Default::default(),
+            ports: Default::default(),
             done: None,
             incarnation: None,
             intercept: None,

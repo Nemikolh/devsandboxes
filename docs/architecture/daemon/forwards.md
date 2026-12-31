@@ -149,6 +149,12 @@ upward over `PREFER_SPAN` (100) ports, skipping only `AddrInUse`, then an
 OS-assigned port. Spec `<port>` is `Prefer(port)`, `<host>:<port>` is
 `Fixed(host)` (`parse_port_spec`). Bind address defaults to `127.0.0.1`.
 
+The daemon never picks a port given to an instance on this host
+([ports](../instances/lifecycle.md#ports), `State::instance_ports`), whether
+or not anything listens on it: `past_reserved` steps over them for `Prefer`,
+a forward restored on one moves, and configured and open forwards count them
+as saved. An exact host port asked for in `forwards.add` is obeyed.
+
 ## Daemon forwards: `Registry`
 
 One `serve-forwards` thread owns every daemon forward, so they outlive any
@@ -212,8 +218,8 @@ its owner stops and runs again; a failed start is reported once.
 
 Host port: always `127.0.0.1`. `candidates`: the saved port, then the
 entry's host port (else the target port) upward over `PREFER_SPAN`,
-skipping ports saved for any other forward so a stopped instance keeps its
-own; each tried `Fixed`. The chosen port is saved in `state.toml`
+skipping ports saved for any other forward, or given to an instance on this
+host, so a stopped instance keeps its own; each tried `Fixed`. The chosen port is saved in `state.toml`
 (`Instance.forwarded_ports`, kept across `rebuild`, gone with `rm`; or
 `State.global_forwarded_ports[project]`), keyed by the entry's canonical
 form, at once, so the forwards started after it in the same sync skip it.
@@ -249,13 +255,13 @@ to `Root::open`, which answers an `OpenForward` (bound host port,
   forward (`local_opener` over `port::resolver`), never on a host port
   `state.toml` saves for a configured forward of the root
   (`root_saved_ports`: its instances' and its global services', running
-  or not), so an open never takes a configured forward's port away. A
+  or not) or gave an instance on this host, so an open never takes a configured forward's port away. A
   direct one tries `HostPort::Fixed` from the container port up
   (`candidates`, past taken and saved ports, `PREFER_SPAN` ports), then
   `Prefer(0)`, also when a port can't be bound for any reason but
   `AddrInUse` (a privileged port). A callback is `HostPort::Fixed(port)`;
   when that port is saved (`<key>: port N is saved for a configured
-  forward; an OAuth callback to it won't reach <key>`) or the bind fails
+  forward or kept for an instance on this host; an OAuth callback to it won't reach <key>`) or the bind fails
   (taken, or another error), the answer is `bind-failed` and a
   `forwards.status` line (also in `serve.log`) says the callback won't
   reach the instance. Reuse comes first, so a configured forward of that

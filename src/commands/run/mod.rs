@@ -48,6 +48,7 @@ mod origin;
 #[cfg(unix)]
 pub(crate) mod os_sandbox;
 pub(crate) mod pin;
+pub(crate) mod ports;
 pub(crate) mod profile;
 mod progress;
 pub(crate) mod remotes;
@@ -147,6 +148,7 @@ pub fn run(
     crate::worker_policy::enforce(dir, |p| p.check_config(dir, &config, &sandbox))?;
     if sandbox.on_host() {
         host::check_asked_here(&sandbox_name, &extras)?;
+        ports::refuse_env(props.port_env.as_ref().unwrap_or(&BTreeMap::new()), &extras.env)?;
     } else if let Some(runtime) = props.runtime {
         pin::check(&sandbox_name, runtime, pin::ask)?;
     } else if !crate::runtime::installed::installed() {
@@ -295,6 +297,7 @@ pub fn run(
         config_dir: Some(config_dir.clone()),
         extra_env: effective_extra_env(&extras.env, None),
         forwarded_ports: Default::default(),
+        ports: Default::default(),
         done: None,
         incarnation: None,
         intercept: None,
@@ -324,15 +327,22 @@ pub fn run(
     let mut tracker = Tracker::new(&instance_id, Phase::Preparing);
     let provisional = Instance { progress: Some(tracker.progress()), ..provisional };
     let _cancel = cancel::catch();
-    State::update(|fresh| {
+    let given = State::update(|fresh| {
         claim_name(fresh, &instance, &instance_id)?;
-        fresh.instances.insert(instance.clone(), provisional);
+        let ports = match &props.port_env {
+            Some(wanted) => ports::claim(wanted, fresh, ports::free_here).with_context(|| format!("sandbox `{sandbox_name}`"))?,
+            None => BTreeMap::new(),
+        };
+        fresh.instances.insert(instance.clone(), Instance { ports: ports.clone(), ..provisional });
         if let Some(p) = profile.filter(|_| remember) {
             profile::remember(fresh, &project, &sandbox_name, &p);
         }
-        Ok(())
+        Ok(ports)
     })?;
     let log = crate::build_log::open(&instance_id);
+    for (name, port) in &given {
+        eprintln!("{}", ports::line(name, *port, props.port_env.as_ref().and_then(|wanted| wanted.get(name)).copied()));
+    }
 
     let mut branch_start = None;
     let result = (|| {
@@ -529,6 +539,9 @@ pub struct RunRecord {
     pub worktree: Option<String>,
     /// Worktree branch, `None` without a worktree.
     pub branch: Option<String>,
+    /// As [`crate::snapshot::InstanceRow::ports`].
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, u16>,
 }
 
 impl RunRecord {
@@ -544,6 +557,7 @@ impl RunRecord {
             base_folder: path(&info.base_folder),
             worktree: info.worktree.as_deref().map(path),
             branch: info.branch.clone(),
+            ports: info.ports.clone(),
         }
     }
 }
@@ -1120,6 +1134,7 @@ pub(crate) fn materialize(
         extra_env: run_env,
         os_sandbox: Default::default(),
         forwarded_ports,
+        ports: Default::default(),
         incarnation: Some(wired.incarnation),
         claims: wired.claims,
         resend: wired.resend,
@@ -1477,6 +1492,7 @@ mod tests {
             config_dir: None,
             extra_env: Default::default(),
             forwarded_ports: Default::default(),
+            ports: Default::default(),
             done: None,
             incarnation: None,
             intercept: None,
@@ -1583,6 +1599,12 @@ mod tests {
         assert_eq!(data["folder"], "/cfg/.worktrees/repo-2");
         assert_eq!(data["worktree"], "/cfg/.worktrees/repo-2");
         assert_eq!(data["branch"], "sandbox/repo-2");
+
+        wt.ports = BTreeMap::from([("PORT".to_string(), 3001)]);
+        let data = &doc("repo-2", &wt)["data"];
+        assert_eq!(data["ports"], serde_json::json!({"PORT": 3001}));
+        #[cfg(unix)]
+        crate::serve::dts::assert_matches("RunRecord", data);
     }
 
     #[test]

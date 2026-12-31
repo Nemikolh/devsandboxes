@@ -472,6 +472,7 @@ mod tests {
             config_dir: None,
             extra_env: Default::default(),
             forwarded_ports: Default::default(),
+            ports: Default::default(),
             done: None,
             incarnation: None,
             intercept: None,

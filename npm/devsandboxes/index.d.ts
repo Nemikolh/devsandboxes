@@ -67,6 +67,8 @@ export interface InstanceRow {
   runtime: Runtime | null;
   /** Without a container: whether what runs in it is in the OS's sandbox. Absent with one. */
   os_sandbox?: boolean;
+  /** The ports it was given for its `port-env`, by variable; absent when none. */
+  ports?: Record<string, number>;
   status: ContainerStatus;
   /** What runs in an instance with no container; absent when nothing does, and for one with a container. */
   activity?: HostActivity;
@@ -418,6 +420,8 @@ export interface RunRecord {
   worktree: string | null;
   /** Worktree branch; `null` without a worktree. */
   branch: string | null;
+  /** The ports it was given for its `port-env`, by variable; absent when none. */
+  ports?: Record<string, number>;
 }
 
 // ---------------------------------------------------------------------------

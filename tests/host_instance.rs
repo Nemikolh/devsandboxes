@@ -19,6 +19,7 @@
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -426,6 +427,82 @@ fn with_no_credential_an_exec_has_the_callers_env_and_says_nothing() -> Result<(
         "YARN_GLOBAL_FOLDER", "npm_config_cache", "npm_config_store_dir", "npm_config_userconfig", "pnpm_config_store_dir",
     ];
     assert_eq!(got, callers_and_the_sandboxs, "{ran}");
+    Ok(())
+}
+
+fn free_ports_from(start: u16) -> u16 {
+    let free = |port: u16| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok() && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+    let mut bases = (start..start + 3000).step_by(10);
+    bases.find(|base| (*base..base + 10).all(free)).expect("ten free ports in a row")
+}
+
+#[test_utils::host_test]
+fn each_instance_keeps_ports_of_its_own_until_rm() -> Result<(), String> {
+    let base = free_ports_from(20000);
+    let host = Host::new(
+        "ports",
+        &format!(
+            "port-env = {{ API_PORT = {base}, PORT = {base} }}\n\
+             os-sandbox-write = [\"logs\"]\n\
+             containerEnv = {{ URL = \"http://localhost:${{containerEnv:PORT}}\" }}\n\
+             remoteEnv = {{ API = \"at ${{containerEnv:API_PORT}}\" }}\n\
+             initializeCommand = '''echo \"$API_PORT $PORT\" >> logs/ports'''\n\
+             postCreateCommand = '''echo \"$API_PORT $PORT\" > ports'''\n"
+        ),
+    );
+    let given = |api: u16, port: u16| json!({"API_PORT": api, "PORT": port});
+
+    let first = host.run();
+    assert_eq!(first["ports"], given(base, base + 1));
+    let second = host.run();
+    assert_eq!(second["ports"], given(base + 2, base + 3), "nothing listens on the first one's");
+    let _firsts_server = TcpListener::bind((Ipv4Addr::LOCALHOST, base + 1)).unwrap();
+    let _a_strangers = TcpListener::bind((Ipv4Addr::LOCALHOST, base + 4)).unwrap();
+    let third = host.run();
+    assert_eq!(third["ports"], given(base + 5, base + 6));
+
+    let hooks = std::fs::read_to_string(host.root.join("cfg/logs/ports")).unwrap();
+    assert_eq!(hooks, format!("{base} {}\n{} {}\n{} {}\n", base + 1, base + 2, base + 3, base + 5, base + 6));
+    assert_eq!(std::fs::read_to_string(host.worktree("app-2").join("ports")).unwrap(), format!("{} {}\n", base + 2, base + 3));
+
+    let seen = |instance: &str| {
+        let mut exec = host.command("", &["exec", instance, "--", "sh", "-c", "echo \"$API_PORT $PORT $URL $API\""]);
+        let out = exec.env("PORT", "1").stdin(Stdio::null()).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (api, port) = (base + 2, base + 3);
+    let want = format!("{api} {port} http://localhost:{port} at {api}\n");
+    assert_eq!([seen("app-2"), seen("app-2")], [want.clone(), want.clone()], "over the caller's own PORT, each time");
+    let mut session = host.terminal(&["exec", "app-2"]);
+    session.types("echo \"in $PORT\"; exit\n");
+    session.shows(&format!("in {port}"));
+    assert_eq!(session.code(), Some(0));
+
+    host.devsandbox(&["rename", "app-2", "web"]).ok();
+    assert_eq!(seen("web"), want);
+    let web = host.listed().into_iter().find(|r| r["name"] == "web").unwrap();
+    assert_eq!(web["ports"], second["ports"]);
+    host.devsandbox(&["port", "web", "3000"]).refused(&format!("Its ports: API_PORT={api}, PORT={port}"));
+
+    host.devsandbox(&["rm", "web", "--delete-branch", "--force"]).ok();
+    let next = host.devsandbox(&["run", "app", "--name", "again"]);
+    assert!(next.stderr.contains(&format!("port: API_PORT={api} ({base} is taken)\n")), "{next}");
+    next.ok();
+    assert_eq!(seen("again"), want, "free again once removed");
+    Ok(())
+}
+
+#[test_utils::host_test]
+fn without_the_oss_sandbox_the_ports_are_there_too_and_env_cant_move_them() -> Result<(), String> {
+    let base = free_ports_from(24000);
+    let host = Host::new("ports-bare", &format!("os-sandbox = false\nport-env = {{ PORT = {base} }}\ninitializeCommand = \"echo $PORT > given\""));
+    host.devsandbox(&["run", "app", "--env", "PORT=1"]).refused("--env `PORT`: the sandbox's `port-env` sets it");
+    assert!(host.listed().is_empty());
+    assert_eq!(host.run()["ports"], json!({"PORT": base}));
+    assert_eq!(std::fs::read_to_string(host.root.join("cfg/given")).unwrap(), format!("{base}\n"));
+    let mut exec = host.command("", &["exec", "app", "--", "sh", "-c", "echo $PORT"]);
+    let out = exec.env("PORT", "1").stdin(Stdio::null()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{base}\n"));
     Ok(())
 }
 

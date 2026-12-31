@@ -25,9 +25,10 @@ limitation means editing this file in the same commit.
   sessions, and `stop`, which ends what still runs, for
   this host's user only, inside the OS's own sandbox (bubblewrap,
   Seatbelt), terminals also for a machine or paired browser allowed by
-  name, with devsandbox's git and Claude Code logins in `exec`.
+  name, with devsandbox's git and Claude Code logins in `exec`, and a port
+  per instance in an env var.
   `devsandbox install deps`, or a yes at a start, sets up what it needs on
-  Linux. Next: ports, services, tools that need a config dir.
+  Linux. Next: services, tools that need a config dir.
   → [plan](plans/active/host-sandboxes.md)
 - **instances** (agents): background agents in their instance, driven
   from zidane's GUI through instance endpoints. Built: local endpoints
@@ -1177,6 +1178,8 @@ is frozen: no new work on it.
   terminal prints isn't kept, so there is no `logs`. `on_host::Kept::record`
 - `isolation = "none"` on macOS: what is found there rests on a call Apple
   doesn't document (`sandbox_check`). `on_host::process::in_sandbox_of`
+- `port-env`: when something else takes an instance's port later, only the
+  dev server says so. `run::ports`
 - `isolation = "none"` on Windows: refused at `run`.
   `run::host::check_asked_here`
 - Terminals on the host from a machine or a browser

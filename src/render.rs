@@ -2,6 +2,8 @@
 //! The JSON line classification and `humanize_secs` are shared by the
 //! dashboard and the CLI so both render alike.
 
+use std::collections::BTreeMap;
+
 use crate::style::{Role, Style};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +63,10 @@ pub fn humanize_secs(secs: u64) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+pub fn ports(ports: &BTreeMap<String, u16>) -> String {
+    ports.iter().map(|(name, port)| format!("{name}={port}")).collect::<Vec<_>>().join(", ")
 }
 
 pub fn table<R: AsRef<[Cell]>>(style: Style, headers: &[&str], rows: &[R]) -> String {

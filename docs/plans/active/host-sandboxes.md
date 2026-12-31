@@ -2,7 +2,7 @@
 
 Status: agreed, in small steps. What exists (the key, worktree, record,
 row, `rm`, `exec` and its sessions, from other machines and the web page too
-once allowed, `stop`):
+once allowed, `stop`, ports):
 [lifecycle](../../architecture/instances/lifecycle.md#on-the-host), the OS's
 own sandbox around it:
 [os-sandbox](../../architecture/instances/os-sandbox.md), what it needs
@@ -23,14 +23,10 @@ isolation levels are in [isolation](isolation.md).
 | part | on the host |
 |---|---|
 | `logs` | what a lifecycle command or an `exec` prints isn't kept |
-| ports | already on the host: no forward, but two instances of one dev server collide |
 | services | kept where the host has a runtime, reached on published loopback ports instead of by name |
 | credentials | git and Claude Code in `exec`; not the lifecycle commands, nor tools that need a config dir (below) |
 | extra `folders` | their targets are container paths: needs a meaning on the host |
 | `autostart` | reruns `postStartCommand` after a boot |
-
-- **Ports**: a port per instance handed out through an env var the config
-  names, so parallel worktrees don't fight over 3000.
 
 ## Credentials
 
@@ -73,7 +69,7 @@ machines (macOS 26.7 with Xcode 26.6, Ubuntu 24.04 with bubblewrap 0.9):
 
 ## Steps
 
-1. Ports, services, and the tools that need a config dir.
+1. Services, and the tools that need a config dir.
 
 ## Open questions
 

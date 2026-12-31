@@ -1418,6 +1418,7 @@ folder = "."
             config_dir: Some("/cfg".into()),
             extra_env: Default::default(),
             forwarded_ports: Default::default(),
+            ports: Default::default(),
             done: None,
             incarnation: None,
             intercept: None,

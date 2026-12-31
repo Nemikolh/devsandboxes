@@ -25,7 +25,8 @@ state and `Snapshot.error` says why.
   `missing`, `host` for an instance
   [without a container](../instances/lifecycle.md#on-the-host), whose row
   has `container` and `runtime` `null`, and `activity` with how many
-  sessions and runs there are, absent when none, `unknown` while its runtime wasn't asked or has never
+  sessions and runs there are and `ports` with those it was given, each
+  absent when none, `unknown` while its runtime wasn't asked or has never
   answered), `runtime` (the one its container is on), uptime, cpu/mem as
   the runtime's preformatted strings, folders, services, `drift`
   (`Drift`: `kind` `config`/`build`/`both` and the build `parts` that

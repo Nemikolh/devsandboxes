@@ -457,7 +457,7 @@ fn prefer_same_host_ports(rt: &dyn Backend, container: &str, ports: &[String]) -
 }
 
 fn host_port_free(bare: &BarePort) -> bool {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     let ip: IpAddr = match bare.ip {
         Some(ip) => match ip.parse() {
             Ok(ip) => ip,
@@ -469,11 +469,7 @@ fn host_port_free(bare: &BarePort) -> bool {
     if bare.udp() {
         return UdpSocket::bind(addr).is_ok();
     }
-    if TcpListener::bind(addr).is_err() {
-        return false;
-    }
-    let target = if ip.is_unspecified() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { ip };
-    TcpStream::connect_timeout(&SocketAddr::new(target, bare.port), std::time::Duration::from_millis(200)).is_err()
+    super::run::ports::nothing_listens(addr).unwrap_or(false)
 }
 
 fn check_port_conflicts(rt: &dyn Backend, container: &str, ports: &[String]) -> Result<()> {
@@ -1568,6 +1564,7 @@ ports = ["5432:5432"]
             config_dir: None,
             extra_env: Default::default(),
             forwarded_ports: Default::default(),
+            ports: Default::default(),
             done: None,
             incarnation: None,
             intercept: None,

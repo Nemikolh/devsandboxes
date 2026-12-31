@@ -36,6 +36,8 @@ pub const CLAUDE_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 pub const NODE_CA: &str = "NODE_EXTRA_CA_CERTS";
 
+pub const OWN_VARS: [&str; 6] = [CLAUDE_TOKEN, "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", NODE_CA];
+
 pub const SET_VAR: &str = "DEVSANDBOX_EXEC_SET";
 
 pub const LFS_CA_KEY: &str = "http.https://github.com/?lfs.sslCAInfo";
@@ -196,15 +198,8 @@ impl Logins<'_> {
             let mut bound = c.hosts.clone();
             bound.extend(self.git.iter().map(|_| git::GITHUB.to_string()));
             let (proxy, no_proxy) = (url(Route::Tools), instance::no_proxy(self.proxy_env, &bound, &[]));
-            let set = [
-                (CLAUDE_TOKEN, &c.phantom),
-                ("HTTPS_PROXY", &proxy),
-                ("https_proxy", &proxy),
-                ("NO_PROXY", &no_proxy),
-                ("no_proxy", &no_proxy),
-                (NODE_CA, &c.ca),
-            ];
-            vars.extend(set.map(|(k, v)| (k.to_string(), v.clone())));
+            let values = [&c.phantom, &proxy, &proxy, &no_proxy, &no_proxy, &c.ca];
+            vars.extend(OWN_VARS.into_iter().zip(values).map(|(k, v)| (k.to_string(), v.clone())));
         }
         let was = |(k, v): &(String, String)| (k.clone(), Changed { was: base.get(k).cloned(), set: v.clone() });
         let record = Set { vars: vars.iter().map(was).collect(), git: entries.clone() };

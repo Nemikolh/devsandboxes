@@ -70,7 +70,8 @@ mounted), `workspace`, `workspace_file`, `remote_env`, `remote_user` and
 volumes `rm` deletes), `bind_dirs` (per-instance bind sources `run`
 created, which `rm` deletes), `shell_history`, `ssh_auth_sock`, `devsbd_arch`,
 `dispatcher` (owning dispatcher's id), `profile`
-([profiles](profiles.md#per-instance)), `forwarded_ports`, `incarnation`
+([profiles](profiles.md#per-instance)), `forwarded_ports`, `ports`
+([on the host](#ports)), `incarnation`
 and `claims` (credential claims with their phantoms, broker listeners and
 phantom files: [images and features](images-and-features.md#credential-claims)),
 `github_repos` (the GitHub repo fence's snapshot:
@@ -87,7 +88,7 @@ rename moves no per-instance state. `branch`, `folders`, `volumes` and
 `bind_dirs` record what `run` made, so `rm` deletes exactly that even if the
 config changed since; `branch_created` is false for a reused branch, which
 `rm` never offers to delete. `exec_env` layers `tool_env`, `home` as `HOME`,
-`remote_env`, `extra_env` and `git_env`, later winning: the saved `extra_env`
+`remote_env`, `extra_env`, `ports` and `git_env`, later winning: the saved `extra_env`
 may be newer than the container's own env (an `ensure` replaced it), and
 `git_env` already holds what the others set of git's command-scope env. An
 in-flight `progress` whose pid is dead, or recorded in an earlier boot, reads
@@ -249,7 +250,7 @@ refuses, by name, what needs a container
 (`SandboxProperties::needing_a_container`). What stays: the folder, worktree
 and `checkout` keys, `profiles`, `placement`, `containerEnv`, `remoteEnv`,
 `access` for `github` and `anthropic`, and the lifecycle commands.
-`os-sandbox` and `os-sandbox-write` only go with it, and `os-sandbox = false`
+`os-sandbox`, `os-sandbox-write` and `port-env` only go with it, and `os-sandbox = false`
 has to be on the `[sandbox.*]` itself too.
 
 **`run`** takes the same steps as for a container up to the working tree,
@@ -269,7 +270,8 @@ failure keeps or rolls back the instance as [below](#phases-and-failure);
 in `remote_env` (`run::host::resolve_env`), set over the env the command
 starts with. This host's env stands where the image's would:
 `${containerEnv:X}` reads it at `run`. `${containerWorkspaceFolder}` is the
-instance's folder.
+instance's folder. The [ports](#ports) are set over both, and
+`${containerEnv:PORT}` reads the one given, in either table.
 
 **`exec`** (`run::host::exec`) is a child process in that folder with the
 caller's stdio and env, plus the recorded one and what gives git and Claude
@@ -308,6 +310,40 @@ terminals only, one machine or one paired device that user
 | the same: `sessions.*`, `instances.procs`, `instances.signal` | `serve::api::host_sessions`, `serve::api::on_host` (`HostCaller`) |
 | the web page: start, stop, rebuild | `web_server::status::actions` |
 | the same, on a device without the permission: a terminal, the sessions | `web_server::app`, `serve::api::host_sessions` |
+
+### Ports
+
+`port-env = { PORT = 3000 }` gives each instance a port of its own, in an
+env var the config names, so that parallel instances of one dev server don't
+meet on one ([why it is kept](decisions.md#a-host-instance-keeps-its-ports)).
+Code: `run::ports`, `config::check_port_env`.
+
+- **Chosen at `run`**, in the state update that adds the record, so two
+  `run`s at once never get the same one: the port the config prefers, else
+  the next free one of the 1000 from it up. None free fails the `run`, naming
+  the entry, before anything is made.
+- **Free** means that no instance of this host has it recorded, whatever its
+  config root and stopped or not, that no forward's saved port and not the
+  login proxy's (`forwarded_ports`, `global_forwarded_ports`, `login_port`)
+  is it, and that nothing listens on it, on loopback or on every address, in
+  IPv4 and IPv6 (`ports::free_here`). A port this user may not listen on
+  isn't free.
+- **Recorded** in `Instance::ports` and never chosen again: `rename` keeps
+  it, and it is free once the record is gone, by `rm` or a rollback. A failed
+  `run` that is kept keeps its ports. A changed `port-env` is for new
+  instances only.
+- **In the env** of `exec`, sessions and every lifecycle command,
+  `initializeCommand` included (`Instance::port_env`), over the caller's own.
+- **Refused** when the config is resolved: a name that isn't one for an env
+  var, one the system, the OS's sandbox or the logins set (`ports::check_name`),
+  one also in `containerEnv` or `remoteEnv`, a port outside 1 to 65535. `run
+  --env` of such a name is refused too.
+- **Shown** by `run`, one line each on stderr, `run --json`, the instance's
+  row, the dashboard's detail and the refusal of `devsandbox port`.
+
+The daemon's forwards pass over these ports
+([host ports](../daemon/forwards.md#host-ports)). Nothing holds one while the
+instance's own server isn't running.
 
 ### Terminals from elsewhere
 

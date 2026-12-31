@@ -284,6 +284,11 @@ pub struct SandboxProperties {
     /// `run`; one that holds or is inside what the sandbox hides is refused.
     #[serde(rename = "os-sandbox-write")]
     pub os_sandbox_write: Option<Vec<String>>,
+    /// With `isolation = "none"`, env var name to preferred port. Each
+    /// instance gets that port, or the next free one, at `run`, and keeps it
+    /// (`commands::run::ports`).
+    #[serde(rename = "port-env")]
+    pub port_env: Option<BTreeMap<String, u16>>,
     /// The container runtime an instance is created on; says nothing about
     /// safety. Unset: `DEVSANDBOX_RUNTIME`, else the host's default. A host
     /// without it refuses the `run`, and a `rebuild` moves the instance to it
@@ -785,6 +790,7 @@ impl SandboxProperties {
             isolation: _,
             os_sandbox: _,
             os_sandbox_write: _,
+            port_env: _,
             runtime: _,
             name: _,
             services,
@@ -1573,6 +1579,7 @@ impl Config {
         properties.remove("extends");
 
         let config_hash = sandbox_hash(&properties);
+        check_port_env(&properties).with_context(|| format!("sandbox `{name}`"))?;
         let mut properties: SandboxProperties = properties
             .try_into()
             .map_err(|e| anyhow!("sandbox `{name}`: {e}"))?;
@@ -1896,6 +1903,31 @@ fn sandbox_build_hash_in(dir: &Path, props: &SandboxProperties, feature_cache: O
     }
     bytes.extend_from_slice(build.as_bytes());
     fnv_hex(&bytes)
+}
+
+fn check_port_env(sandbox: &Table) -> Result<()> {
+    let Some(entries) = sandbox.get("port-env") else { return Ok(()) };
+    if !says_on_host(sandbox) {
+        bail!(
+            "`port-env` only goes with `isolation = \"none\"`: a container has ports of its own, and `forwardPorts` \
+             forwards them to free ones on this host"
+        );
+    }
+    let entries = entries.as_table().context("`port-env` is a table, such as `{ PORT = 3000 }`")?;
+    for (name, port) in entries {
+        if let Err(why) = crate::commands::run::ports::check_name(name) {
+            bail!("`port-env`: `{name}` {why}");
+        }
+        if !port.as_integer().is_some_and(|p| (1..=i64::from(u16::MAX)).contains(&p)) {
+            bail!("`port-env`: `{name} = {port}`: a port is a number from 1 to {}", u16::MAX);
+        }
+        for key in ["containerEnv", "remoteEnv"] {
+            if sandbox.get(key).and_then(|env| env.get(name)).is_some() {
+                bail!("`port-env`: `{name}` is in `{key}` too: drop one of the two");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn config_hash(table: &Table) -> String {
@@ -2342,6 +2374,43 @@ folders = { "/workspaces/docs" = "../docs", "/workspaces/lib" = { path = "../lib
             let e = err("", &format!("image = \"i\"\n{line}"));
             assert!(e.contains(&format!("`{key}` only goes with `isolation = \"none\"`")), "{e}");
         }
+    }
+
+    #[test]
+    fn port_env_is_for_a_sandbox_on_the_host_and_merges_by_name() {
+        let resolve = |template: &str, sandbox: &str| {
+            Config::parse(&format!("[template.t]\n{template}\n[sandbox.app]\nextends = \"t\"\nfolder = \".\"\n{sandbox}\n"))
+                .unwrap()
+                .resolve_sandbox("app")
+        };
+        const NONE: &str = "isolation = \"none\"";
+        let ports = |template: &str, sandbox: &str| resolve(template, &format!("{NONE}\n{sandbox}")).unwrap().properties.port_env;
+        assert_eq!(ports("", ""), None);
+        let merged = ports("port-env = { PORT = 3000, API_PORT = 4000 }", "port-env = { PORT = 5000, WEB = 4000 }").unwrap();
+        let want = [("API_PORT", 4000), ("PORT", 5000), ("WEB", 4000)];
+        assert_eq!(merged, want.map(|(name, port)| (name.to_string(), port)).into());
+
+        let err = |template: &str, sandbox: &str| format!("{:#}", resolve(template, sandbox).unwrap_err());
+        for e in [err("", "image = \"i\"\nport-env = { PORT = 3000 }"), err("port-env = { PORT = 3000 }", "image = \"i\"")] {
+            assert!(e.contains("sandbox `app`: `port-env` only goes with `isolation = \"none\"`") && e.contains("`forwardPorts`"), "{e}");
+        }
+        for (entry, why) in [
+            ("PORT = 0", "`PORT = 0`: a port is a number from 1 to 65535"),
+            ("PORT = 65536", "`PORT = 65536`: a port is"),
+            ("PORT = -1", "`PORT = -1`: a port is"),
+            ("PORT = \"3000\"", "`PORT = \"3000\"`: a port is"),
+            ("\"A-B\" = 1", "`A-B` isn't a valid env var name"),
+            ("PATH = 1", "`PATH` is a variable the system or devsandbox sets"),
+            ("DEVSANDBOX_X = 1", "`DEVSANDBOX_X` is a variable"),
+        ] {
+            let e = err("", &format!("{NONE}\nport-env = {{ {entry} }}"));
+            assert!(e.contains(&format!("sandbox `app`: `port-env`: {why}")), "{entry}: {e}");
+        }
+        for key in ["containerEnv", "remoteEnv"] {
+            let e = err(&format!("{key} = {{ PORT = \"1\" }}"), &format!("{NONE}\nport-env = {{ PORT = 3000 }}"));
+            assert!(e.contains(&format!("sandbox `app`: `port-env`: `PORT` is in `{key}` too")), "{e}");
+        }
+        assert!(err("", &format!("{NONE}\nport-env = 3000")).contains("`port-env` is a table"));
     }
 
     #[test]

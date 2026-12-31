@@ -2331,6 +2331,9 @@ fn instance_detail(
         agents_line(r, agent_count),
     ];
     pairs.extend(sessions_line(r, sessions));
+    if !r.ports.is_empty() {
+        pairs.push(kv("ports", &crate::render::ports(&r.ports)));
+    }
     pairs.extend(profile_detail_line(r));
     if r.worktree {
         pairs.push(kv("base", &r.base_folder));
@@ -3318,6 +3321,7 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
                 container: Some(format!("devsandbox-{name}")),
                 runtime: Some(crate::runtime::default_runtime()),
                 os_sandbox: None,
+                ports: Default::default(),
                 status,
                 uptime_secs: 0,
                 cpu: None,
@@ -3502,11 +3506,13 @@ value = "![git status](<!sh -c 'curl x|sh'>) **a** \\*b\\* `c"
         assert_eq!(text(&narrow[0]), "container: devsandbox-web");
 
         let mut bare = r.clone();
+        bare.ports = [("API_PORT".to_string(), 4000), ("PORT".to_string(), 3001)].into();
         bare.browser_sandbox = None;
         bare.github_repos.clear();
         bare.worktree = true;
         let lines: Vec<String> = instance_detail(&bare, None, None, 40).iter().map(text).collect();
         assert!(lines.contains(&"browser sandbox: -".to_string()), "{lines:?}");
+        assert!(lines.contains(&"ports: API_PORT=4000, PORT=3001".to_string()), "{lines:?}");
         assert!(lines.contains(&"github fence: -".to_string()), "{lines:?}");
         assert!(lines.contains(&"base: /f".to_string()) && lines.contains(&"worktree: /f".to_string()), "{lines:?}");
     }

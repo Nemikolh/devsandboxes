@@ -40,6 +40,10 @@ pub(crate) const INSIDE: &str = "DEVSANDBOX_INSIDE";
 
 const CLAUDE_DIR: &str = "CLAUDE_CONFIG_DIR";
 
+const NPMRC: &str = "npm_config_userconfig";
+
+const OWN_VARS: [&str; 5] = ["TMPDIR", "TMUX_TMPDIR", CLAUDE_DIR, NPMRC, "XDG_RUNTIME_DIR"];
+
 const DROPPED: &[&str] = &[
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
@@ -150,6 +154,10 @@ fn create_if_missing(path: &Path, text: &str) -> Result<()> {
     }
 }
 
+pub(crate) fn owns(name: &str) -> bool {
+    name == INSIDE || OWN_VARS.contains(&name) || DROPPED.contains(&name) || caches::moves(name)
+}
+
 fn env_inside(
     key: &str,
     host: &Env,
@@ -165,7 +173,7 @@ fn env_inside(
     env.insert("TMPDIR".into(), temp.into());
     env.insert("TMUX_TMPDIR".into(), temp.into());
     env.insert(CLAUDE_DIR.into(), own.claude.clone().into());
-    env.insert("npm_config_userconfig".into(), own.npmrc().into());
+    env.insert(NPMRC.into(), own.npmrc().into());
     if let Some(uid) = linux {
         env.insert("XDG_RUNTIME_DIR".into(), bwrap::runtime_dir(uid).into());
     }
@@ -726,6 +734,16 @@ mod tests {
         let got = |name: &str| linux.get(OsStr::new(name)).and_then(|v| v.to_str());
         assert_eq!((got("SSH_AUTH_SOCK"), got("CLAUDE_CONFIG_DIR"), got(INSIDE)), (Some("/mine"), Some("/c"), Some("web")));
         assert_eq!((got("TMPDIR"), got("XDG_RUNTIME_DIR"), got("DISPLAY")), (Some("/tmp"), Some("/run/user/7"), None));
+    }
+
+    #[test]
+    fn every_variable_it_sets_or_drops_is_known_as_its_own() {
+        for linux in [None, Some(7)] {
+            for name in inside(&Env::new(), &BTreeMap::new(), linux).keys() {
+                assert!(owns(name.to_str().unwrap()), "{name:?}");
+            }
+        }
+        assert!(DROPPED.iter().all(|name| owns(name)) && owns("NPM_CONFIG_CACHE") && !owns("PORT"));
     }
 
     #[test]

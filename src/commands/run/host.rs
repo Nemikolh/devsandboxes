@@ -79,7 +79,8 @@ pub(super) fn materialize(made: &Made, props: &SandboxProperties, ctx: &MountCon
     }
     if let Some(cmd) = &props.initialize_command {
         let ran = match info.os_sandbox.off {
-            true => run_host_commands(made.dir, cmd, |argv, command| {
+            true => run_host_commands(made.dir, cmd, |argv, mut command| {
+                command.envs(info.port_env());
                 attend(&info, argv, |_| Ok(Ok(Ready::bare(command))), Ready::spawn)?.context("nothing was started")
             }),
             false => {
@@ -103,7 +104,8 @@ pub(super) fn materialize(made: &Made, props: &SandboxProperties, ctx: &MountCon
     }
 
     let workspace = made.source.to_string_lossy().into_owned();
-    let env = resolve_env(props, &workspace, std::env::vars_os().filter_map(utf8_pair).collect(), ctx);
+    let host = std::env::vars_os().filter_map(utf8_pair).chain(info.port_env()).collect();
+    let env = resolve_env(props, &workspace, host, ctx);
     tracker.record(|i| {
         i.workspace = workspace;
         i.remote_env = env;

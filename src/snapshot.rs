@@ -154,6 +154,10 @@ pub struct InstanceRow {
     /// Absent with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_sandbox: Option<bool>,
+    /// The ports it was given for its `port-env`, by variable; absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, u16>,
     pub status: ContainerStatus,
     pub uptime_secs: u64,
     pub cpu: Option<String>,
@@ -1093,6 +1097,7 @@ fn instance_row(
         container: container.as_ref().map(|c| c.name.clone()),
         runtime: container.as_ref().map(|c| c.runtime),
         os_sandbox: inst.on_host().then_some(!inst.os_sandbox.off),
+        ports: inst.ports.clone(),
         status,
         uptime_secs: now_unix.saturating_sub(inst.created_unix),
         cpu,
@@ -1257,10 +1262,15 @@ mod tests {
             assert!(row.on_host() && row.drift.is_none() && row.cpu.is_none());
             assert_eq!(serde_json::to_value(&row.status).unwrap(), serde_json::json!({"state": "host"}));
             assert_eq!(row.status_label(), "host");
-            assert!(serde_json::to_value(&row).unwrap().get("activity").is_none(), "nothing runs");
+            let json = serde_json::to_value(&row).unwrap();
+            assert!(json.get("activity").is_none(), "nothing runs");
+            assert!(json.get("ports").is_none(), "none given");
         }
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(row(&RuntimeView::disk()).status, ContainerStatus::Missing);
+        let given = crate::state::Instance { ports: [("PORT".to_string(), 3001)].into(), ..state.instances["a"].clone() };
+        let row = instance_row("a", &given, None, &RuntimeView::disk(), &resolved, 0);
+        assert_eq!(serde_json::to_value(&row).unwrap()["ports"], serde_json::json!({"PORT": 3001}));
     }
 
     #[test]

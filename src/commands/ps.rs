@@ -290,6 +290,7 @@ mod tests {
             container: Some(format!("devsandbox-{name}")),
             runtime: Some(default_runtime()),
             os_sandbox: None,
+            ports: Default::default(),
             status,
             uptime_secs: 2 * 3600 + 5 * 60,
             cpu: None,

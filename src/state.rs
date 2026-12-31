@@ -167,6 +167,8 @@ pub struct Instance {
     pub extra_env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub forwarded_ports: BTreeMap<String, u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -380,8 +382,13 @@ impl Instance {
         env.extend(self.home.iter().map(|h| ("HOME".to_string(), h.clone())));
         env.extend(self.remote_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         env.extend(self.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        env.extend(self.port_env());
         env.extend(self.git_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         env
+    }
+
+    pub fn port_env(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.ports.iter().map(|(name, port)| (name.clone(), port.to_string()))
     }
 
     pub fn phase_view(&self) -> Option<PhaseView> {
@@ -469,6 +476,10 @@ pub struct ImageFacts {
 }
 
 impl State {
+    pub fn instance_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.instances.values().flat_map(|i| i.ports.values().copied())
+    }
+
     pub fn remember_image_facts(&mut self, id: String, facts: ImageFacts) {
         self.image_facts.insert(id, facts);
         while self.image_facts.len() > IMAGE_FACTS_CAP {
@@ -617,6 +628,7 @@ mod tests {
                 config_dir: Some("/home/u/.devsandboxes".into()),
                 extra_env: BTreeMap::from([("PR_NUMBER".into(), "42".into())]),
                 forwarded_ports: BTreeMap::from([("8080:3000".into(), 8081)]),
+                ports: BTreeMap::from([("PORT".into(), 3001)]),
                 os_sandbox: Default::default(),
                 done: Some(1_790_900_000),
                 incarnation: Some("Zx9".into()),
@@ -707,6 +719,7 @@ mod tests {
         );
         assert_eq!(back.instances["repo-abc1"].extra_env["PR_NUMBER"], "42");
         assert_eq!(back.instances["repo-abc1"].forwarded_ports["8080:3000"], 8081);
+        assert_eq!(back.instances["repo-abc1"].exec_env()["PORT"], "3001");
         assert_eq!(back.instances["repo-abc1"].done, Some(1_790_900_000));
         assert_eq!(back.instances["repo-abc1"].home.as_deref(), Some("/home/vscode"));
         assert_eq!(back.instances["repo-abc1"].profile.as_deref(), Some("work"));

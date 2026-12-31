@@ -168,6 +168,7 @@ pub fn record(entry: &Entry) -> Instance {
         config_dir: Some(entry.root.clone()),
         extra_env: Default::default(),
         forwarded_ports: Default::default(),
+        ports: Default::default(),
         done: None,
         incarnation: Some(entry.id.clone()),
         intercept: entry.lfs.map(|lfs| Intercept {

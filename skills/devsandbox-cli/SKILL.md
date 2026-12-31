@@ -116,7 +116,10 @@ instance's own GitHub repos only) and Claude Code by env; without, they have
 no login, or the user's own with `os-sandbox = false`. `run`, `exec`, `rm`, `rename`, `done`, `profile`,
 `ps` and `logs --build` work on it, `code` opens its folder, and
 `start`, `rebuild`, `logs`, `inspect` and `port` are refused (`--all` skips
-it). `ps` counts what runs in it, `host (1 session, 2 runs)`: a run is an
+it). When its sandbox has `port-env`, each instance has ports of its own in
+those env vars, the same until `rm`: start servers on `$PORT`, not on a fixed
+port. `run` prints them (`port: PORT=3001 (3000 is taken)`), and `ports` in
+`run --json` and `ps --json` has them. `ps` counts what runs in it, `host (1 session, 2 runs)`: a run is an
 `exec` without a terminal or a lifecycle command that still runs or left
 something in the background. `stop` ends all of it (`stop --all` too) and
 succeeds when nothing runs; `rm` ends it first. With `os-sandbox = false`, a
