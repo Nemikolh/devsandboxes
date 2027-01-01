@@ -48,7 +48,7 @@ jobs:
           target/debug/devsandbox install gvisor --runtime docker --yes
       - name: Install what isolation = "none" needs, under the AppArmor profile Ubuntu 26.04 loads itself
         run: |
-          sudo apt-get remove -y bubblewrap
+          sudo dpkg --remove --force-depends bubblewrap
           none="$RUNNER_TEMP/none"
           on_none() { target/debug/devsandbox --in-process -C "$none" "$@"; }
           mkdir -p "$none/repo"

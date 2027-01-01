@@ -236,7 +236,10 @@ requests:
   broker (no `git-lfs` skips that test locally, fails it here). The two
   Linux suites run these too, with the bubblewrap `devsandbox install deps`
   sets up: `test` on Ubuntu 26.04, which loads an AppArmor profile for it,
-  `test-podman` on 24.04, where the command does. On your own Linux machine these tests skip without a `bwrap`
+  `test-podman` on 24.04, where the command does. The 26.04 image comes with
+  bubblewrap, so `test` first removes it, with `dpkg` and not `apt-get`:
+  the browsers depend on it, and apt would remove them and install the
+  Firefox snap, a minute of every run. On your own Linux machine these tests skip without a `bwrap`
   that works.
 - `build-windows` builds `devsandbox` on Windows: a release ships a
   Windows binary and most of the code is `cfg(unix)`, so a wrong gate
