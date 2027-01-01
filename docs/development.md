@@ -218,7 +218,10 @@ requests:
   (`scripts/devsbts-tags.sh`): `govulncheck` fails on a known vulnerability
   in code the sidecar reaches, and Dependabot (`.github/dependabot.yml`)
   proposes the module's updates weekly, so its dependencies
-  (`tailscale.com` among them) stay tracked.
+  (`tailscale.com` among them) stay tracked. It also builds the sidecar,
+  for the Go cache: it shares one with `test` and, finishing first, is the
+  job that saves it, and `go vet` and `go test` leave nothing in it that
+  the sidecar's own build flags can reuse.
 - `test-podman` runs the same Rust suite, without the page or the
   sidecar, under rootless podman as the runner user
   (`DEVSANDBOX_RUNTIME=podman`), the runtime mode `test` can't reach;

@@ -27,7 +27,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: devsbts/go.mod
-          cache-dependency-path: devsbts/go.sum
+          cache-dependency-path: |
+            devsbts/go.sum
+            scripts/build-devsbts.sh
+            scripts/devsbts-tags.sh
       - run: scripts/build-devsbts.sh
       - name: Start a systemd user manager
         run: |
@@ -93,10 +96,14 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: devsbts/go.mod
-          cache-dependency-path: devsbts/go.sum
+          cache-dependency-path: |
+            devsbts/go.sum
+            scripts/build-devsbts.sh
+            scripts/devsbts-tags.sh
       - run: echo "TAGS=$(../scripts/devsbts-tags.sh)" >> "$GITHUB_ENV"
       - run: go vet -tags "$TAGS" ./...
       - run: go test -tags "$TAGS" ./...
+      - run: ../scripts/build-devsbts.sh
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
       - run: govulncheck -tags "$TAGS" ./...
 
