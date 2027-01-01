@@ -1692,6 +1692,17 @@ exec curl -sS --max-time 20 --cacert \"$CODEX_CA_CERTIFICATE\" -H \"Authorizatio
         daemon.close();
     }
 
+    fn bind_once_no_forked_child_holds(port: u16) -> TcpListener {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(listener) => return listener,
+                Err(e) if std::time::Instant::now() > deadline => panic!("127.0.0.1:{port} is still held: {e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
     #[test]
     fn the_port_outlives_the_daemon_and_a_taken_one_is_replaced() {
         let rig = Rig::new("port", &["web"]);
@@ -1707,14 +1718,14 @@ exec curl -sS --max-time 20 --cacert \"$CODEX_CA_CERTIFICATE\" -H \"Authorizatio
         assert_eq!(first.wired(), 1);
         first.close();
         assert!(first.listen().is_err(), "a daemon that stops doesn't listen again");
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        drop(bind_once_no_forked_child_holds(port));
 
         let second = rig.daemon(&[]);
         second.resume();
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok(), "back on the recorded port with no exec asking");
         second.close();
 
-        let _squatter = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let _squatter = bind_once_no_forked_child_holds(port);
         let third = rig.daemon(&[]);
         let other = third.listen().unwrap();
         assert_ne!(other, port);
