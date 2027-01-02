@@ -1,0 +1,23 @@
+name: VM trial
+on: push
+env: {GH_TOKEN: "${{ github.token }}"}
+jobs:
+  disk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy: {fail-fast: false, matrix: {on: [lima-virtiofs], home: [ext4, xfs]}}
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/dotnet
+      - if: matrix.home == 'xfs'
+        run: truncate -s 40G /home/runner/x.img && sudo mkfs.xfs -q -m reflink=1 /home/runner/x.img && mkdir -p ~/.lima && sudo mount -o loop,discard /home/runner/x.img ~/.lima && sudo chown $USER ~/.lima
+      - run: bash vm/setup.sh ${{ matrix.on }}
+      - run: bash vm/disk.sh ${{ matrix.on }}-${{ matrix.home }} $VM_FLAGS
+  dind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy: {fail-fast: false, matrix: {on: [docker, kata-rust]}}
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash vm/setup.sh ${{ matrix.on }}
+      - run: bash vm/dind.sh ${{ matrix.on }} $VM_FLAGS
